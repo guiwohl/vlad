@@ -1,0 +1,72 @@
+namespace core
+
+pub fn Subjects.restore(locations: core.edges.Locations, survivors: core.terminals.Survivors) -> Subjects
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let organisation = match core.organisation.restore(locations.record(.Organisation))? {
+        .Found(found) => found
+        .SetAside { reason, kept_at } => {
+            core.edges.note(locations, "the saved organisation was set aside because $reason; it is kept at $kept_at.")
+            agents.Organisation.empty()
+        }
+    }
+    let settings = core.settings.State.of("")
+    let _ = settings.happened(core.settings.run(.ReadFile, locations.settings()), 0)
+    let recoveries = core.documents.find_recoveries(locations.recovery())?
+    for damaged in recoveries.damaged { core.edges.note(locations, "a recovered text could not be read; it is kept at $damaged.") }
+    let started_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+    Subjects {
+        organisation: core.organisation.State.of(with_orphans(organisation, survivors, locations)),
+        terminals: core.terminals.State.empty(history_lines(settings)),
+        settings,
+        documents: core.documents.State.of(move recoveries.recovered, started_ms),
+        projects: core.projects.State.empty(),
+        meters: core.meters.State.unread(),
+        usage: core.usage.State.unread(),
+        audience: core.hub.Audience.nobody(),
+    }
+}
+
+pub fn Subjects.begin(
+    mut subjects: Subjects, survivors: core.terminals.Survivors, saved: core.terminals.SavedTerminals, now_ms: u64,
+) -> Reaction {
+    let reaction = subjects.terminals.recover(survivors.found, saved)
+    for terminal in subjects.organisation.terminals() {
+        if subjects.terminals.place_of(terminal).is_some() { continue }
+        if survivors.older_holder == .StillServing {
+            subjects.terminals.leave_out_of_reach(terminal)
+            continue
+        }
+        let .Some(launch) = subjects.organisation.resume(terminal, start_commands(subjects.settings), now_ms) else { continue }
+        launch.directory = subjects.terminals.directory_of(terminal) ?? launch.directory
+        reaction.requests.push(.Terminal(core.terminals.Request { terminal, action: .Open(launch) }))
+    }
+    reaction.then(subjects.documents.begin())
+    reaction.then(subjects.usage.begin(core.usage.wanted_providers(subjects.settings)))
+    reaction
+}
+
+pub fn saved_terminals(locations: core.edges.Locations) -> core.terminals.SavedTerminals needs { std.sys.Fs, std.sys.Stdio } {
+    let path = locations.record(.Terminals)
+    try {
+        if !std.sys.Fs.exists(path)? { return core.terminals.SavedTerminals { terminals: [] } }
+        core.terminals.restore_terminals(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => {
+            core.edges.note(locations, "$path could not be read, so the terminals start small.")
+            core.terminals.SavedTerminals { terminals: [] }
+        }
+    }
+}
+
+priv fn with_orphans(
+    organisation: agents.Organisation, survivors: core.terminals.Survivors, locations: core.edges.Locations,
+) -> agents.Organisation needs { std.sys.Fs, std.sys.Stdio } {
+    let orphans = core.organisation.without_tab(organisation, [survivor.terminal for survivor in survivors.found])
+    if orphans.is_empty() { return organisation.clone() }
+    try { core.organisation.adopt(organisation, orphans, "/")? } catch {
+        corruption => {
+            core.edges.note(locations, "${orphans.len()} programs run without a tab and could not be given one: $corruption")
+            organisation.clone()
+        }
+    }
+}

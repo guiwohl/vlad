@@ -1,0 +1,149 @@
+namespace core.terminals
+
+priv const REMEMBERED_SIZES: u64 = 16
+
+priv const LOOKED_AT_AFTER_MS: u64 = 500
+
+@derive(Copy, Eq) priv enum Condition {
+    Live
+    Ended { ending: contract.terminal.Ending }
+    OutOfReach
+}
+
+@derive(Copy, Eq, Show) priv struct SizeSince { offset: u64, size: contract.terminal.Size }
+
+@derive(Copy, Eq) priv struct Viewer { client: contract.ClientId, size: contract.terminal.Size }
+
+priv struct Held {
+    terminal: contract.TerminalId
+    screen: Screen
+    condition: Condition
+    process: Option<u32>
+    sizes: Vec<SizeSince>
+    heard_until: u64
+    already_answered_until: u64
+    shown: u64
+    viewers: Vec<Viewer>
+    leading: Option<contract.ClientId>
+    look_at_ms: Option<u64>
+}
+
+priv fn held_from_start(terminal: contract.TerminalId, history_lines: u64) -> Held {
+    Held {
+        terminal,
+        screen: Screen.blank(SIZE_BEFORE_ATTACHING, history_lines),
+        condition: .Live,
+        process: .None,
+        sizes: [SizeSince { offset: 0, size: SIZE_BEFORE_ATTACHING }],
+        heard_until: 0,
+        already_answered_until: 0,
+        shown: 0,
+        viewers: [],
+        leading: .None,
+        look_at_ms: .None,
+    }
+}
+
+priv fn held_since(survivor: Survivor, sizes: Vec<SizeSince>, history_lines: u64) -> Held {
+    let first = SIZE_BEFORE_ATTACHING
+    for since in sizes {
+        if since.offset <= survivor.oldest { first = since.size }
+    }
+    let known: Vec<SizeSince> = [SizeSince { offset: survivor.oldest, size: first }]
+    for since in sizes {
+        if since.offset > survivor.oldest { known.push(since) }
+    }
+    Held {
+        screen: Screen.blank(first, history_lines),
+        process: survivor.process,
+        sizes: known,
+        heard_until: survivor.oldest,
+        already_answered_until: survivor.written,
+        ..held_from_start(survivor.terminal, history_lines)
+    }
+}
+
+priv fn size_of(held: Held) -> contract.terminal.Size { held.sizes[held.sizes.len() - 1].size }
+
+priv fn life_of(held: Held) -> contract.terminal.Life {
+    match held.condition {
+        .Live => .Running
+        .OutOfReach => .Running
+        .Ended(ending) => .Ended(ending)
+    }
+}
+
+priv fn write_down(mut held: Held, mut heard: Heard, offset: u64, output: [u8], now_ms: u64) {
+    let from: u64 = 0
+    while from < output.len() {
+        let until = next_boundary(held, offset + from, offset + output.len()) - offset
+        let is_news = !is_catching_up(held)
+        let news = held.screen.show(output[from..until])
+        heard.reaction.events.push(event_of(held, .OutputProduced {
+            offset: contract.terminal.OutputOffset { bytes: held.shown }, bytes: output[from..until].to_vec(),
+        }))
+        held.shown += until - from
+        held.heard_until = offset + until
+        apply_size_at(mut held, mut heard, offset + until)
+        if is_news { pass_on(held, mut heard, news) }
+        from = until
+    }
+    if is_catching_up(held) { return }
+    if held.look_at_ms.is_none() { held.look_at_ms = .Some(now_ms + LOOKED_AT_AFTER_MS) }
+}
+
+priv fn is_catching_up(held: Held) -> bool { held.heard_until < held.already_answered_until }
+
+priv fn next_boundary(held: Held, from: u64, until: u64) -> u64 {
+    let nearest = until
+    if held.already_answered_until > from { nearest = std.num.min(nearest, held.already_answered_until) }
+    for since in held.sizes {
+        if since.offset > from { nearest = std.num.min(nearest, since.offset) }
+    }
+    nearest
+}
+
+priv fn apply_size_at(mut held: Held, mut heard: Heard, offset: u64) {
+    let size: Option<contract.terminal.Size> = .None
+    for since in held.sizes {
+        if since.offset == offset { size = .Some(since.size) }
+    }
+    let taken = size ?? held.screen.size()
+    if taken == held.screen.size() { return }
+    held.screen.resize(taken)
+    heard.reaction.events.push(event_of(held, .Resized(taken)))
+}
+
+priv fn pass_on(held: Held, mut heard: Heard, news: Vec<News>) {
+    heard.signals.push(.OutputSeen)
+    for item in news {
+        match item {
+            .Bell => heard.reaction.events.push(event_of(held, .BellRang))
+            .Notification(text) => heard.signals.push(.NotificationReceived(text.clone()))
+            .Answer(bytes) => heard.reaction.requests.push(request_to(held, .Input(bytes.clone())))
+            .Title(title) => {
+                heard.reaction.events.push(event_of(held, .TitleChanged(title.clone())))
+                heard.signals.push(.TitleChanged(title.clone()))
+            }
+        }
+    }
+}
+
+priv fn take_size(mut held: Held, mut heard: Heard, size: contract.terminal.Size) {
+    if size_of(held) == size { return }
+    let since = std.num.max(held.heard_until, held.already_answered_until)
+    held.sizes.push(SizeSince { offset: since, size })
+    if held.sizes.len() > REMEMBERED_SIZES {
+        let _ = held.sizes.try_remove(0)
+    }
+    if !is_catching_up(held) { apply_size_at(mut held, mut heard, since) }
+    if held.condition == .Live { heard.reaction.requests.push(request_to(held, .Resize(size))) }
+}
+
+priv fn event_of(held: Held, move event: contract.terminal.Event) -> contract.Event {
+    .Terminal { terminal: held.terminal, event }
+}
+
+priv fn request_to(held: Held, move action: Action) -> core.Request {
+    .Terminal(Request { terminal: held.terminal, action })
+}

@@ -6,8 +6,11 @@ namespace core
     Stop
 }
 
+@derive(Copy, Eq, Show) pub enum Record { Organisation, Terminals }
+
 @derive(Eq) pub enum Errand {
-    StoreOrganisation { text: str }
+    Store { record: Record, text: str }
+    FindForeground { terminal: contract.TerminalId, process: u32 }
     Settings { errand: core.settings.Errand }
     Documents { errand: core.documents.Errand }
     Observing { errand: core.observing.Errand }
@@ -18,8 +21,10 @@ namespace core
 
 @derive(Eq, Show) pub enum Happening {
     Terminal { happening: core.terminals.Happening }
-    OrganisationStored
-    StoringOrganisationFailed
+    TerminalsLost
+    ClientLeft { client: contract.ClientId }
+    Stored { record: Record }
+    StoringFailed { record: Record }
     Settings { happening: core.settings.Happening }
     Documents { happening: core.documents.Happening }
     Observing { happening: core.observing.Happening }
@@ -27,13 +32,14 @@ namespace core
     Meters { happening: core.meters.Happening }
     Usage { happening: core.usage.Happening }
     UsageUnread { explanation: str }
+    Nothing
 }
 
-pub const LANES: u64 = 9
+pub const LANES: u64 = 10
 
 pub fn Errand.lane(errand: Errand) -> u64 {
     match errand {
-        .StoreOrganisation { .. } => 0
+        .Store { .. } => 0
         .Settings { .. } => 1
         .Documents { .. } => 2
         .Observing { .. } => 3
@@ -44,11 +50,13 @@ pub fn Errand.lane(errand: Errand) -> u64 {
         }
         .Meters { .. } => 7
         .Usage { .. } => 8
+        .FindForeground { .. } => 9
     }
 }
 
 pub struct Subjects {
     pub organisation: core.organisation.State
+    pub terminals: core.terminals.State
     pub settings: core.settings.State
     pub documents: core.documents.State
     pub projects: core.projects.State
@@ -66,6 +74,10 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
         }
         .Agent(report) => subjects.organisation.report(report, asker, now_ms)
         .Settings(change) => subjects.settings.obey(change, asker)
+        .Terminal { terminal, command: wish } => {
+            let heard = subjects.terminals.obey(terminal, wish, asker, now_ms)
+            subjects.with_signals(terminal, heard, now_ms)
+        }
         .StopCore(working_agents) => stop(subjects.organisation, working_agents, asker)
         .Document(change) => {
             subjects.documents.obey(change, asker, core.documents.Preferences.chosen(subjects.settings), now_ms)
@@ -74,36 +86,50 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
         .Tree { space, command: wish } => subjects.projects.obey_tree(space, wish, asker)
         .Git { space, command: wish } => subjects.projects.obey_git(space, wish, asker)
         .ReportStatusLine(document) => Reaction.asking(.Errand(.Usage(.HearClaude { asker, document: document.clone() })))
-        .Terminal { .. } => {
-            Reaction.refusing(asker, refusal(.Failed, "This core cannot do that yet."))
-        }
     }
 }
 
 pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u64) -> Reaction {
     match happening {
-        .Terminal(terminal) => subjects.organisation.happened(terminal, now_ms)
-        .OrganisationStored => {
-            subjects.organisation.stored(now_ms)
+        .Terminal(terminal) => subjects.terminal_happened(terminal, now_ms)
+        .TerminalsLost => subjects.terminals_lost(now_ms)
+        .ClientLeft(client) => {
+            subjects.terminals.left_by(client)
             Reaction.none()
         }
-        .StoringOrganisationFailed => {
-            subjects.organisation.storing_failed(now_ms)
+        .Stored(record) => {
+            match record {
+                .Organisation => subjects.organisation.stored(now_ms)
+                .Terminals => subjects.terminals.stored(now_ms)
+            }
             Reaction.none()
         }
-        .Settings(file) => subjects.settings.happened(file, now_ms)
         .Documents(happened) => subjects.documents.happened(happened, core.documents.Preferences.chosen(subjects.settings), now_ms)
         .Observing(noticed) => subjects.observed(noticed, now_ms)
         .Projects(done) => subjects.project_happened(done, now_ms)
         .Meters(read) => subjects.meters.happened(read, interval_ms(subjects.settings, "meters.refresh_interval"), now_ms)
         .Usage(read) => subjects.usage.happened(read, now_ms)
         .UsageUnread(_) => subjects.usage.unreadable(now_ms)
+        .StoringFailed(record) => {
+            match record {
+                .Organisation => subjects.organisation.storing_failed(now_ms)
+                .Terminals => subjects.terminals.storing_failed(now_ms)
+            }
+            Reaction.none()
+        }
+        .Settings(file) => {
+            let reaction = subjects.settings.happened(file, now_ms)
+            subjects.terminals.keep_history(history_lines(subjects.settings))
+            reaction
+        }
+        .Nothing => Reaction.none()
     }
 }
 
-pub fn Subjects.state(subjects: Subjects, subject: contract.Subject) -> Option<contract.State> {
+pub fn Subjects.state(mut subjects: Subjects, subject: contract.Subject) -> Option<contract.State> {
     match subject {
         .Organisation => .Some(.Organisation(subjects.organisation.snapshot(subjects.documents.open_documents())))
+        .Terminal(terminal) => subjects.terminals.snapshot(terminal).map { move snapshot => .Terminal { terminal, snapshot } }
         .Settings => .Some(.Settings(subjects.settings.snapshot()))
         .Document(document) => match subjects.documents.snapshot(document) {
             .Some(snapshot) => .Some(.Document { document, snapshot })
@@ -119,44 +145,50 @@ pub fn Subjects.state(subjects: Subjects, subject: contract.Subject) -> Option<c
         }
         .Meters => .Some(.Meters(subjects.meters.snapshot()))
         .Usage => .Some(.Usage(subjects.usage.snapshot(core.usage.wanted_providers(subjects.settings))))
-        .Terminal { .. } => .None
     }
 }
 
-pub fn Subjects.restore(locations: core.edges.Locations) -> Subjects needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let organisation = match core.organisation.restore(locations.organisation())? {
-        .Found(found) => found
-        .SetAside { reason, kept_at } => {
-            core.edges.note(locations, "the saved organisation was set aside because $reason; it is kept at $kept_at.")
-            agents.Organisation.empty()
-        }
-    }
-    let settings = core.settings.State.of("")
-    let _ = settings.happened(core.settings.run(.ReadFile, locations.settings()), 0)
-    let recoveries = core.documents.find_recoveries(locations.recovery())?
-    for damaged in recoveries.damaged { core.edges.note(locations, "a recovered text could not be read; it is kept at $damaged.") }
-    let started_ms = (std.time.wall_ns() / 1_000_000).to_u64()
-    Subjects {
-        organisation: core.organisation.State.of(organisation),
-        settings,
-        documents: core.documents.State.of(move recoveries.recovered, started_ms),
-        projects: core.projects.State.empty(),
-        meters: core.meters.State.unread(),
-        usage: core.usage.State.unread(),
-        audience: core.hub.Audience.nobody(),
-    }
+pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
+    let earliest = sooner(subjects.organisation.next_deadline(), subjects.settings.next_deadline())
+    for deadline in [
+        subjects.terminals.next_deadline(),
+        subjects.documents.next_deadline(),
+        subjects.projects.next_deadline(),
+        subjects.meters.next_deadline(),
+        subjects.usage.next_deadline(interval_ms(subjects.settings, "usage.refresh_interval")),
+    ] { earliest = sooner(earliest, deadline) }
+    earliest
+}
+
+pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
+    let reaction = subjects.organisation.time_passed(now_ms)
+    reaction.then(subjects.terminals.time_passed(now_ms))
+    reaction.then(subjects.settings.time_passed(now_ms))
+    reaction.then(subjects.documents.time_passed(core.documents.Preferences.chosen(subjects.settings), now_ms))
+    reaction.then(subjects.projects.time_passed(now_ms))
+    reaction.then(subjects.meters.time_passed(now_ms))
+    let usage_interval_ms = interval_ms(subjects.settings, "usage.refresh_interval")
+    reaction.then(subjects.usage.time_passed(core.usage.wanted_providers(subjects.settings), usage_interval_ms, now_ms))
+    reaction
+}
+
+pub fn Subjects.unsaved(subjects: Subjects) -> Vec<Errand> {
+    let errands: Vec<Errand> = [.Documents(keeping.clone()) for keeping in subjects.documents.unsaved()]
+    if subjects.organisation.unsaved() is .Some(text) { errands.push(.Store { record: .Organisation, text }) }
+    if subjects.terminals.unsaved() is .Some(text) { errands.push(.Store { record: .Terminals, text }) }
+    errands
 }
 
 pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: core.edges.Locations) -> Happening
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     match errand {
-        .StoreOrganisation(text) => try {
-            core.organisation.store(locations.organisation(), text)?
-            .OrganisationStored
+        .Store { record, text } => try {
+            std.sys.Fs.write(locations.record(record), std.bytes.of_str(text))?
+            .Stored(record)
         } catch {
             error => {
-                core.edges.note(locations, "the organisation could not be saved: $error")
-                .StoringOrganisationFailed
+                core.edges.note(locations, "a change could not be saved: $error")
+                .StoringFailed(record)
             }
         }
         .Settings(change) => .Settings(core.settings.run(change, locations.settings()))
@@ -165,7 +197,11 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
             if done.trouble() is .Some(trouble) { core.edges.note(locations, trouble) }
             .Documents(done)
         }
-        .Observing(work) => .Observing(workshop.lookout.run(work))
+        .Observing(work) => {
+            let done = workshop.lookout.run(work)
+            if done.trouble() is .Some(trouble) { core.edges.note(locations, trouble) }
+            .Observing(done)
+        }
         .Projects(work) => {
             let done = work.run(mut workshop.indexes)
             if done.trouble() is .Some(trouble) { core.edges.note(locations, trouble) }
@@ -178,65 +214,44 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
                 .UsageUnread("$error")
             }
         }
+        .FindForeground { terminal, process } => match core.edges.foreground_of(process) {
+            .Some(name) => .Terminal(core.terminals.Happening { terminal, occurrence: .ForegroundChanged(name) })
+            .None => .Nothing
+        }
     }
 }
 
-pub fn Subjects.begin(mut subjects: Subjects) -> Reaction {
-    let reaction = subjects.organisation.resume(start_commands(subjects.settings))
-    reaction.then(subjects.documents.begin())
-    reaction.then(subjects.usage.begin(core.usage.wanted_providers(subjects.settings)))
+priv fn Subjects.terminal_happened(mut subjects: Subjects, happening: core.terminals.Happening, now_ms: u64) -> Reaction {
+    let terminal = happening.terminal
+    if happening.occurrence is .Ended(ending) {
+        let again = subjects.organisation.launch_after_failed_resume(terminal, ending, start_commands(subjects.settings), now_ms)
+        if again is .Some(launch) {
+            return Reaction.asking(.Terminal(core.terminals.Request { terminal, action: .StartAgain(launch.clone()) }))
+        }
+    }
+    let heard = subjects.terminals.happened(happening, now_ms)
+    let reaction = subjects.organisation.happened(happening, now_ms)
+    reaction.then(subjects.with_signals(terminal, heard, now_ms))
+    if happening.occurrence is .OpeningFailed(_) && !subjects.organisation.terminals().contains(terminal) {
+        subjects.terminals.forget(terminal, now_ms)
+    }
     reaction
 }
 
-pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
-    let earliest = sooner(subjects.organisation.next_deadline(), subjects.settings.next_deadline())
-    for deadline in [
-        subjects.documents.next_deadline(),
-        subjects.projects.next_deadline(),
-        subjects.meters.next_deadline(),
-        subjects.usage.next_deadline(interval_ms(subjects.settings, "usage.refresh_interval")),
-    ] { earliest = sooner(earliest, deadline) }
-    earliest
-}
-
-pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
-    let reaction = subjects.organisation.time_passed(now_ms)
-    reaction.then(subjects.settings.time_passed(now_ms))
-    reaction.then(subjects.documents.time_passed(core.documents.Preferences.chosen(subjects.settings), now_ms))
-    reaction.then(subjects.projects.time_passed(now_ms))
-    reaction.then(subjects.meters.time_passed(now_ms))
-    let usage_interval_ms = interval_ms(subjects.settings, "usage.refresh_interval")
-    reaction.then(subjects.usage.time_passed(core.usage.wanted_providers(subjects.settings), usage_interval_ms, now_ms))
+priv fn Subjects.terminals_lost(mut subjects: Subjects, now_ms: u64) -> Reaction {
+    let reaction = Reaction.none()
+    for terminal in subjects.terminals.living() {
+        let ended = core.terminals.Happening { terminal, occurrence: .Ended(.Signalled(1)) }
+        reaction.then(subjects.terminal_happened(ended, now_ms))
+    }
     reaction
 }
 
-pub fn Subjects.unsaved(subjects: Subjects) -> Vec<Errand> {
-    let errands: Vec<Errand> = [.Documents(keeping.clone()) for keeping in subjects.documents.unsaved()]
-    if subjects.organisation.unsaved() is .Some(text) { errands.push(.StoreOrganisation(text)) }
-    errands
-}
-
-pub fn sooner(first: Option<u64>, second: Option<u64>) -> Option<u64> {
-    match (first, second) {
-        (.Some(left), .Some(right)) => .Some(std.num.min(left, right))
-        (.Some(left), .None) => .Some(left)
-        (.None, other) => other
-    }
-}
-
-priv fn start_commands(chosen: core.settings.State) -> core.organisation.StartCommands {
-    let shell = words(chosen, "terminal.shell")
-    core.organisation.StartCommands {
-        claude: words(chosen, "agents.claude_command"),
-        codex: words(chosen, "agents.codex_command"),
-        shell: if shell.is_empty() { .LoginShell } else { .Command(shell) },
-    }
-}
-
-priv fn words(chosen: core.settings.State, key: str) -> Vec<str> {
-    match chosen.value(key) {
-        .Some(.TextList { items }) => items.clone()
-        .Some(.Text { text }) => if text.is_empty() { [] } else { [text.clone()] }
-        _ => []
-    }
+priv fn Subjects.with_signals(
+    mut subjects: Subjects, terminal: contract.TerminalId, heard: core.terminals.Heard, now_ms: u64,
+) -> Reaction {
+    let reaction = Reaction { events: heard.reaction.events.clone(), requests: heard.reaction.requests.clone(), ..Reaction.none() }
+    for signal in heard.signals { reaction.then(subjects.organisation.hear(terminal, signal, now_ms)) }
+    reaction.replies = heard.reaction.replies.clone()
+    reaction
 }
