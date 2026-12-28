@@ -6,6 +6,10 @@ namespace core.organisation
     pub shell: core.terminals.Program
 }
 
+priv const RESUMED_FAILS_WITHIN_MS: u64 = 10_000
+
+@derive(Copy, Eq) priv enum Beginning { Fresh, Resumed }
+
 priv struct Running {
     agent: agents.Agent
     program: contract.organisation.Program
@@ -16,11 +20,12 @@ pub struct State {
     priv organisation: agents.Organisation
     priv running: Map<agents.TabId, Running>
     priv opening: Map<agents.TabId, core.Asker>
-    priv saving: Saving
+    priv resumed_until_ms: Map<agents.TabId, u64>
+    priv saving: core.Saving
 }
 
 pub fn State.of(organisation: agents.Organisation) -> State {
-    let state = State { organisation: organisation.clone(), running: Map.new(), opening: Map.new(), saving: .Settled }
+    let state = State { organisation: organisation.clone(), running: Map.new(), opening: Map.new(), resumed_until_ms: Map.new(), saving: .Settled }
     for tab in organisation.tabs() {
         if organisation.tab(tab) is .Some(found) { state.running.insert(tab, starting(found.program)) }
     }
@@ -31,13 +36,19 @@ pub fn State.snapshot(state: State, documents: [contract.organisation.OpenDocume
     contract.organisation.Snapshot { documents: documents.to_vec(), ..picture(state.organisation, state.running) }
 }
 
-pub fn State.resume(state: State, commands: StartCommands) -> core.Reaction {
-    let reaction = core.Reaction.none()
-    for tab in state.organisation.tabs() {
-        let .Some(launch) = launch_of(state.organisation, tab, commands) else { continue }
-        reaction.requests.push(.Terminal(core.terminals.Request { terminal: terminal_of(tab), action: .Resume(launch) }))
-    }
-    reaction
+pub fn State.resume(mut state: State, tab: contract.TerminalId, commands: StartCommands, now_ms: u64) -> Option<core.terminals.Launch> {
+    let resumed = tab_in(tab)
+    state.resumed_until_ms.insert(resumed, now_ms + RESUMED_FAILS_WITHIN_MS)
+    launch_of(state.organisation, resumed, commands, .Resumed)
+}
+
+pub fn State.launch_after_failed_resume(
+    mut state: State, terminal: contract.TerminalId, ending: contract.terminal.Ending, commands: StartCommands, now_ms: u64,
+) -> Option<core.terminals.Launch> {
+    let until_ms = state.resumed_until_ms.remove(tab_in(terminal))?
+    let is_agent = state.organisation.tab(tab_in(terminal))?.program is .Claude | .Codex
+    if !is_agent || ending == .Exited(0) || now_ms > until_ms { return .None }
+    launch_of(state.organisation, tab_in(terminal), commands, .Fresh)
 }
 
 pub fn State.terminals(state: State) -> Vec<contract.TerminalId> {
@@ -59,16 +70,24 @@ priv fn starting(program: agents.LaunchProgram) -> Running {
     Running { agent: agents.Agent.running(process), program: launched_program(program), silent_at_ms: .None }
 }
 
-priv fn launch_of(organisation: agents.Organisation, tab: agents.TabId, commands: StartCommands) -> Option<core.terminals.Launch> {
+priv fn launch_of(organisation: agents.Organisation, tab: agents.TabId, commands: StartCommands, beginning: Beginning) -> Option<core.terminals.Launch> {
     let .Some(seated) = organisation.tab(tab) else { return .None }
     let .Some(space) = organisation.space_of(tab) else { return .None }
     let .Some(home) = pictured_space(picture(organisation, Map.new()), space_id(space)) else { return .None }
     let program: core.terminals.Program = match seated.program {
         .Shell => commands.shell.clone()
-        .Claude => .Command(commands.claude.clone())
-        .Codex => .Command(commands.codex.clone())
+        .Claude => .Command(started(commands.claude, beginning, ["--continue"]))
+        .Codex => .Command(started(commands.codex, beginning, ["resume", "--last"]))
         .OpenCode => .Command(["opencode"])
         .Other(name) => .Command([name.as_text().to_owned()])
     }
     .Some(core.terminals.Launch { program, directory: home.directory.text.clone(), size: core.terminals.SIZE_BEFORE_ATTACHING })
+}
+
+priv fn started(command: Vec<str>, beginning: Beginning, resuming: [str]) -> Vec<str> {
+    let words = command.clone()
+    if beginning == .Resumed {
+        for word in resuming { words.push(word.clone()) }
+    }
+    words
 }

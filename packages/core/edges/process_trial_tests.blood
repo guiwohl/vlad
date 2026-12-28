@@ -4,6 +4,8 @@ priv const SOON_NS: u64 = 20_000_000_000
 
 priv const BUILD_CLAIM: str = "/tmp/vlad-core-trial-build"
 
+priv const BUILT_IN: str = "build/core-trial"
+
 priv const A_MOMENT_NS: u64 = 1_000_000
 
 priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.SystemEnv }
@@ -19,10 +21,12 @@ priv struct Trial { folder: str, program: str, environment: Vec<str> }
 priv linear struct Call { socket: std.os.Fd, reader: contract.FrameReader, last_request: u64 }
 
 priv fn begin_trial(folder: str) -> Trial needs { std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
-    let program = "$folder/core"
-    build_core(program)?
+    let program = built_core()?
     let environment: Vec<str> = [
         "PATH=/usr/bin:/bin",
+        "SHELL=/bin/sh",
+        "HOME=$folder",
+        "PS1=> ",
         "VLAD_INSTANCE=trial",
         "XDG_RUNTIME_DIR=$folder",
         "XDG_STATE_HOME=$folder/state",
@@ -31,12 +35,39 @@ priv fn begin_trial(folder: str) -> Trial needs { std.sys.Fs, std.sys.Process } 
     Trial { folder: folder.clone(), program, environment }
 }
 
-priv fn build_core(program: str) needs { std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
+priv fn built_core() -> str needs { std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
     let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
     defer std.sys.Fs.Lock.release(move one_at_a_time)
+    let program = "$BUILT_IN/core"
+    if is_up_to_date(program)? { return program }
+    std.sys.Fs.make_dir_all(BUILT_IN)?
+    if std.sys.Fs.exists(program)? { std.sys.Fs.remove(program)? }
+    std.sys.write_text("$BUILT_IN/begun", "")?
     let arguments: Vec<str> = ["build", "core.main.main", "--dev", "-o", program.clone()]
     let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
     if built.status != (std.sys.Exit.Code { code: 0 }) { fail .Building("${built.stdout}${built.stderr}") }
+    program
+}
+
+priv fn is_up_to_date(program: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(program)? { return false }
+    let arguments: Vec<str> = ["packages", "-newer", "$BUILT_IN/begun", "-print", "-quit"]
+    let changed = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("find") })?
+    changed.status == (std.sys.Exit.Code { code: 0 }) && changed.stdout.is_empty()
+}
+
+priv fn end_holder(trial: Trial) needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
+    let reached = try std.sys.Unix.connect("${trial.folder}/vlad/trial/holder-${holder.PROTOCOL_VERSION}.sock")
+    match move reached {
+        .Ok(socket) => {
+            let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
+            std.sys.Net.close_quiet(move socket)
+            let .Some(found) = peer else { return }
+            let .Some(process) = found.pid() else { return }
+            let _ = try std.sys.Process.kill(process.to_u64(), 9)
+        }
+        .Err(_) => {}
+    }
 }
 
 priv fn organisation_file(trial: Trial) -> str { "${trial.folder}/state/vlad/trial/organisation.json" }
