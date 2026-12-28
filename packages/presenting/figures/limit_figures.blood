@@ -14,6 +14,9 @@ pub struct LimitLine {
     pub level: Level,
     pub time_left: str,
     pub pace: Pace,
+    pub even_pace: Option<f32>,
+    pub heading: Option<f32>,
+    pub outlook: Outlook,
 }
 
 @derive(Eq, Show)
@@ -65,7 +68,7 @@ priv fn known_limits(windows: Vec<contract.usage.WindowUsage>, measured_at: cont
     }
 }
 
-priv fn limit_line(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, levels: Levels, now: contract.Timestamp) -> LimitLine {
+fn limit_line(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, levels: Levels, now: contract.Timestamp) -> LimitLine {
     let used = percent(limit.used)
     LimitLine {
         name: window_name(limit.window),
@@ -74,6 +77,9 @@ priv fn limit_line(limit: contract.usage.WindowUsage, measured_at: contract.Time
         level: Level.reached(used, levels.high, levels.critical),
         time_left: time_left(limit.resets_at, now),
         pace: pace(limit, measured_at, now),
+        even_pace: even_pace(limit, now),
+        heading: heading(limit, measured_at, now),
+        outlook: outlook(limit, measured_at, now),
     }
 }
 
@@ -129,14 +135,18 @@ pub fn pace(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, 
     let .Some(reset) = limit.resets_at else { return if limit.used.basis_points >= 10_000 { .Exhausted } else { .Steady } }
     if reset.unix_milliseconds <= now.unix_milliseconds { return .Steady }
     if limit.used.basis_points >= 10_000 { return .Exhausted }
-    let length = match limit.window {
+    let length = window_length(limit.window)
+    let remaining = std.num.min(reset.unix_milliseconds.saturating_sub(measured_at.unix_milliseconds), length)
+    let elapsed = std.num.max(length - remaining, length / 10)
+    if limit.used.basis_points.to_u64() * length > elapsed * 10_000 { .RunningOut } else { .Steady }
+}
+
+fn window_length(window: contract.usage.Window) -> u64 {
+    match window {
         .Session => SESSION_MILLISECONDS,
         .Week | .WeekOfModel { .. } => WEEK_MILLISECONDS,
         .Spanning { minutes } => std.num.max(std.u64.saturating_mul(minutes, 60_000), 1),
     }
-    let remaining = std.num.min(reset.unix_milliseconds.saturating_sub(measured_at.unix_milliseconds), length)
-    let elapsed = std.num.max(length - remaining, length / 10)
-    if limit.used.basis_points.to_u64() * length > elapsed * 10_000 { .RunningOut } else { .Steady }
 }
 
 pub fn Pace.warning(pace: Pace) -> Option<str> {
