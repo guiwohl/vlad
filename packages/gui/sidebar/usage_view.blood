@@ -1,24 +1,99 @@
 namespace gui.sidebar
 
-fn usage_part(mut v: ui.View<Event>, contents: Contents, width: f32, look: gui.parts.Look) {
+priv const PACE_MARK_WIDTH: f32 = 2.0
+
+priv const PACE_MARK_HEIGHT: f32 = 9.0
+
+priv const WRAPPING_LOSS: f32 = 1.1
+
+priv const FULL_TURN: f32 = 360.0
+
+fn usage_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32, look: gui.parts.Look) {
     let limits = presenting.figures.provider_limits(contents.usage, contents.choices.figures, contents.now)
     if limits.is_empty() { return }
-    let inner = width - 2.0 * gui.tokens.SPACE_MEDIUM
-    v.stack("usage", ui.Box { pad: ui.Insets.xy(gui.tokens.SPACE_TIGHT, 0.0) }) { mut v =>
+    let inner = width - 2.0 * CONTENT_MARGIN
+    v.stack("usage", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0) }) { mut v =>
         let owner = v.scope_id().child("open")
-        let style = v.style(ui.Style {
-            radius: gui.tokens.RADIUS_MEDIUM,
+        let style = v.style(gui.motion.moving(ui.Style {
+            radius: gui.tokens.RADIUS_SMALL,
+            bg: .Some(ui.Color.clear()),
             hover_bg: .Some(look.theme.hover_ink()),
             pressed_bg: .Some(look.theme.press_ink()),
-            pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, gui.tokens.SPACE_TIGHT),
+            pad: ui.Insets.xy(CONTENT_MARGIN - LIST_MARGIN, gui.tokens.SPACE_TIGHT),
             focus_for: owner,
-        })
-        v.col("open", ui.Box { gap: gui.tokens.SPACE_MEDIUM, style }) { mut v =>
+        }, .Touch, look.motion))
+        v.col("open", ui.Box { style }) { mut v =>
             v.on_click(.DashboardAsked)
-            v.describe_click_label("Open usage dashboard")
-            let columns = limit_columns(mut v, limits, inner, look.theme.measure)
-            for provider in limits { provider_part(mut v, provider, columns, inner, look) }
+            v.describe_click_label("Open usage")
+            match presenting.figures.foremost_limit(limits) {
+                .Some(foremost) => foremost_part(mut v, foremost, inner, look),
+                .None => unknown_part(mut v, limits, inner - look.theme.measure.row(), look),
+            }
         }
-        gui.parts.hint(mut v, owner, "Open usage dashboard", .Start, look)
+        refresh_place(mut v, state, look)
+    }
+}
+
+priv fn foremost_part(mut v: ui.View<Event>, foremost: presenting.figures.ForemostLimit, width: f32, look: gui.parts.Look) {
+    let is_old = foremost.freshness == .Old
+    let level: presenting.figures.Level = if is_old { .Ordinary } else { level_told(foremost.line) }
+    v.row("name", ui.Box { h: .Fixed(look.theme.measure.line(.Body)), align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        icons.show(mut v, "icon", if foremost.provider == .Claude { .Agent(.Claude) } else { .Agent(.Codex) }, gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+        gui.parts.words(mut v, "words", "${presenting.figures.provider_name(foremost.provider)} ${foremost.line.name.lower()}", .Body, look.theme.text, look.theme.measure)
+        v.space()
+        gui.parts.figure(mut v, "used", foremost.line.used, .Label, if is_old { look.theme.quiet_text } else { strained_ink(level, look) }, gui.motion.Telling.over(), look)
+    }
+    limit_with_pace(mut v, foremost.line, level, width, look)
+    let words = if is_old { "as of ${foremost.age}" } else { foremost.line.outlook.glance() }
+    v.row("outlook", ui.Box { h: .Fixed(look.theme.measure.line(.Body)), align: .Center }) { mut v =>
+        gui.parts.words(mut v, "words", words, .Caption, if level == .Ordinary { look.theme.quiet_text } else { strained_ink(level, look) }, look.theme.measure)
+    }
+}
+
+fn level_told(line: presenting.figures.LimitLine) -> presenting.figures.Level {
+    match line.outlook {
+        .Exhausted { .. } => .Critical,
+        .RunsOut { .. } => if line.level == .Critical { .Critical } else { .High },
+        _ => line.level,
+    }
+}
+
+priv fn limit_with_pace(mut v: ui.View<Event>, line: presenting.figures.LimitLine, level: presenting.figures.Level, width: f32, look: gui.parts.Look) {
+    v.stack("level", ui.Box { w: .Fixed(width), h: .Fixed(PACE_MARK_HEIGHT) }) { mut v =>
+        v.decorative()
+        v.row("place", ui.Box { h: .Fill, align: .Center }) { mut v => gui.parts.level_bar(mut v, "bar", line.share, level, width, gui.motion.Telling.over(), look) }
+        let .Some(pace) = line.even_pace else { return }
+        let left = gui.motion.travel(mut v, "pace", (width - PACE_MARK_WIDTH) * pace, .Tell)
+        v.row("pace", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("before", .Fixed(left), .Fill)
+            v.rect("mark", ui.Box { w: .Fixed(PACE_MARK_WIDTH), h: .Fill, style: v.style(ui.Style { bg: .Some(look.theme.text.ink()), corners: .Capsule }) })
+        }
+    }
+}
+
+priv fn unknown_part(mut v: ui.View<Event>, limits: Vec<presenting.figures.ProviderLimits>, width: f32, look: gui.parts.Look) {
+    let words = "Reading limits…"
+    for limit in limits {
+        if limit.reading is .Unavailable { explanation } { words = explanation.clone(); break }
+    }
+    v.col("unknown", ui.Box { w: .Fixed(width) }) { mut v =>
+        let font = look.theme.measure.font(.Caption)
+        let lines = std.num.max((v.measure_text(words, font) * WRAPPING_LOSS / width).ceil(), 1.0)
+        v.text_box("words", words, .Fixed(width), .Fixed(lines * font.line_height + gui.tokens.SPACE_TIGHT), v.style(ui.Style { font, color: .Some(look.theme.quiet_text.ink()) }))
+    }
+}
+
+priv fn refresh_place(mut v: ui.View<Event>, state: State, look: gui.parts.Look) {
+    let side = look.theme.measure.row()
+    let style = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { right: CONTENT_MARGIN - LIST_MARGIN - (side - gui.tokens.ICON_SMALL) / 2.0, bottom: gui.tokens.SPACE_HAIR } })
+    v.col("refresh place", ui.Box { h: .Fill, justify: .End, align: .End, style }) { mut v =>
+        let owner = v.scope_id().child("refresh")
+        let ground = v.style(ui.Style { radius: gui.tokens.RADIUS_SMALL, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()), focus_for: owner })
+        let turn = gui.motion.travel(mut v, "refresh turn", state.refreshes.to_f32() * FULL_TURN, .Tell)
+        v.row("refresh", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: ground }) { mut v =>
+            v.on_click(.UsageRefreshAsked)
+            v.describe_click_label("Read the limits again")
+            icons.show(mut v, "icon", .Action(.Refresh), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink(), turned_degrees: turn })
+        }
     }
 }
