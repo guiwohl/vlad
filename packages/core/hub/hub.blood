@@ -12,6 +12,12 @@ pub const REMEMBERED_CLIENTS: u64 = 64
     Farewell
 }
 
+@derive(Eq, Show) pub enum Look {
+    Seen { state: contract.State }
+    NotYet
+    Absent
+}
+
 @derive(Copy, Eq, Show) priv enum Standing {
     Unidentified
     Identified { client: contract.ClientId }
@@ -30,10 +36,11 @@ pub struct Hub {
     priv replies: std.OrderedMap<contract.ClientId, Replies>
     priv revisions: Map<contract.Subject, u64>
     priv last_identity: u64
+    priv standing_notices: Vec<contract.Notice>
 }
 
 pub fn Hub.issuing_after(last_identity: u64) -> Hub {
-    Hub { links: [], replies: std.OrderedMap.new(), revisions: Map.new(), last_identity }
+    Hub { links: [], replies: std.OrderedMap.new(), revisions: Map.new(), last_identity, standing_notices: [] }
 }
 
 pub fn Hub.connect(mut hub: Hub, connection: ConnectionId) {
@@ -76,8 +83,19 @@ pub fn Hub.deliver(mut hub: Hub, events: [contract.Event], replies: [core.Reply]
     for reply in replies { answer(mut hub, reply) }
 }
 
+pub fn Hub.tell_everyone(mut hub: Hub, notices: [contract.Notice]) {
+    for notice in notices {
+        for at in 0..hub.links.len() {
+            if !(hub.links[at].standing is .Identified(_)) || is_full(hub.links[at].queue) { continue }
+            send(mut hub, at, .Notice(notice.clone()))
+        }
+    }
+}
+
+pub fn Hub.tell_newcomers(mut hub: Hub, move standing: Vec<contract.Notice>) { hub.standing_notices = standing }
+
 pub fn Hub.next_outgoing(
-    mut hub: Hub, connection: ConnectionId, state_of: contract.Subject -> Option<contract.State>,
+    mut hub: Hub, connection: ConnectionId, look_at: contract.Subject -> Look,
 ) -> Outgoing {
     let .Some(at) = link_of(hub, connection) else { return .Farewell }
     while take_next(mut hub.links[at].queue) is .Some(pending) {
@@ -86,9 +104,14 @@ pub fn Hub.next_outgoing(
             .Event { frame, .. } => return .Frame(frame)
             .Snapshot(subject) => subject
         }
-        let .Some(state) = state_of(subject) else {
-            hub.links[at].subscriptions.retain { subscribed => subscribed != subject }
-            continue
+        let state = match look_at(subject) {
+            .Seen(state) => state.clone()
+            .NotYet => continue
+            .Absent => {
+                hub.links[at].subscriptions.retain { subscribed => subscribed != subject }
+                send(mut hub, at, .Absent(subject))
+                continue
+            }
         }
         let revision = contract.Revision { number: revision_of(hub, subject) }
         match framed(.Snapshot { revision, state }) {
@@ -117,10 +140,24 @@ priv fn greet(mut hub: Hub, at: u64, message: contract.ClientMessage) {
         hub.links[at].standing = .Dismissed
         return
     }
+    if !contract.CURRENT.speaks_with(version) {
+        hub.links[at].standing = .Dismissed
+        send(mut hub, at, .Refused { version: contract.CURRENT, explanation: version_refusal(contract.CURRENT, version) })
+        return
+    }
     let client = identify(mut hub, returning)
-    let compatible = contract.CURRENT.speaks_with(version)
-    hub.links[at].standing = if compatible { .Identified(client) } else { .Dismissed }
+    hub.links[at].standing = .Identified(client)
     send(mut hub, at, .Greeting { version: contract.CURRENT, client })
+    for notice in hub.standing_notices.clone() { send(mut hub, at, .Notice(notice.clone())) }
+}
+
+priv fn version_refusal(ours: contract.Version, theirs: contract.Version) -> str {
+    let versions = "The running core speaks version ${ours.major}.${ours.minor} and this program speaks version ${theirs.major}.${theirs.minor}."
+    if theirs.major > ours.major {
+        "$versions The core is older: stop it when your agents can wait, then open this program again."
+    } else {
+        "$versions Update this program, then open it again."
+    }
 }
 
 priv fn identify(mut hub: Hub, returning: Option<contract.ClientId>) -> contract.ClientId {

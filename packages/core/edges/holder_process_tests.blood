@@ -1,0 +1,107 @@
+namespace core.edges
+
+priv fn until_notice(mut call: Call, awaited: contract.Notice)
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    loop {
+        if next_heard(mut call)? is .Notice(notice) && notice == awaited { return }
+    }
+}
+
+priv fn until_lost_and_ended(mut call: Call) needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let is_told = false
+    let has_ended = false
+    while !is_told || !has_ended {
+        match next_heard(mut call)? {
+            .Notice(.HolderLost) => is_told = true
+            .Event { event: .Terminal { event: .Ended(_), .. }, .. } => has_ended = true
+            _ => {}
+        }
+    }
+}
+
+priv fn await_removal(path: str) needs { std.sys.Fs, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() > deadline { fail .TooLate("the removal of $path") }
+        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
+    }
+}
+
+priv fn let_it_age(moments: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(moments * 1_000_000_000)) }
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a lost holder is told, its tabs end, and they can be started again in a new one" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let terminal = open_shell(mut call)?
+        let _ = look_at(mut call, terminal)?
+        let_it_age(6)
+        end_holder(trial)
+        until_lost_and_ended(mut call)?
+        await_file(holder_socket(trial))?
+        assert ask_core(mut call, .Terminal { terminal, command: .Restart })? == .Done(.Nothing)
+        let seen = look_at(mut call, terminal)?
+        type_text(mut call, terminal, "echo typed $$((40+2))\n")?
+        watch_until(mut call, mut seen, "typed 42")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a core whose program was replaced by an update still starts its holder" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let built = begin_trial(folder.path())?
+        let trial = Trial { folder: built.folder.clone(), program: "${built.folder}/updated", environment: built.environment.clone() }
+        let copying: Vec<str> = [built.program.clone(), trial.program.clone()]
+        let _ = std.sys.Process.run_status(std.sys.Command { args: copying, ..std.sys.command("cp") })?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        std.sys.Fs.remove(trial.program)?
+        std.sys.write_text(trial.program, "another version")?
+        end_holder(trial)
+        until_notice(mut call, .HolderLost)?
+        let terminal = open_shell(mut call)?
+        let seen = look_at(mut call, terminal)?
+        type_text(mut call, terminal, "echo typed $$((40+2))\n")?
+        watch_until(mut call, mut seen, "typed 42")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a pasted picture is a private file whose path is typed, gone once the tab closes" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let terminal = open_shell(mut call)?
+        let picture = "${trial.folder}/vlad/trial/pictures/${terminal.number}-1.png"
+        let paste: contract.Command = .Terminal { terminal, command: .PasteImage { bytes: [7, 8, 9], format: .Png } }
+        assert ask_core(mut call, paste)? == .Done(.Nothing)
+        assert std.sys.Fs.read(picture)? == [7, 8, 9]
+        assert std.sys.Fs.lstat(picture)?.mode & 0o077 == 0
+        let seen = look_at(mut call, terminal)?
+        watch_until(mut call, mut seen, "pictures/${terminal.number}-1.png")?
+        let close: contract.Command = .Organisation(.CloseTab { tab: contract.TabId { number: terminal.number }, ongoing_work: .End })
+        let _ = ask_core(mut call, close)?
+        await_removal(picture)?
+    }
+}

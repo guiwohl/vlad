@@ -4,6 +4,10 @@ priv const REMEMBERED_SIZES: u64 = 16
 
 priv const LOOKED_AT_AFTER_MS: u64 = 500
 
+priv const DROPPED_INPUT_TOLD_EVERY_MS: u64 = 1_000
+
+priv const BLANK_SCREEN: str = "\x1bc"
+
 @derive(Copy, Eq) priv enum Condition {
     Live
     Ended { ending: contract.terminal.Ending }
@@ -26,6 +30,7 @@ priv struct Held {
     viewers: Vec<Viewer>
     leading: Option<contract.ClientId>
     look_at_ms: Option<u64>
+    dropped_input_told_ms: Option<u64>
 }
 
 priv fn held_from_start(terminal: contract.TerminalId, history_lines: u64) -> Held {
@@ -41,6 +46,7 @@ priv fn held_from_start(terminal: contract.TerminalId, history_lines: u64) -> He
         viewers: [],
         leading: .None,
         look_at_ms: .None,
+        dropped_input_told_ms: .None,
     }
 }
 
@@ -90,6 +96,34 @@ priv fn write_down(mut held: Held, mut heard: Heard, offset: u64, output: [u8], 
     }
     if is_catching_up(held) { return }
     if held.look_at_ms.is_none() { held.look_at_ms = .Some(now_ms + LOOKED_AT_AFTER_MS) }
+}
+
+priv fn say_in(mut held: Held, mut heard: Heard, text: str) {
+    let _ = held.screen.show(std.bytes.of_str(text))
+    heard.reaction.events.push(event_of(held, .OutputProduced {
+        offset: contract.terminal.OutputOffset { bytes: held.shown }, bytes: std.bytes.of_str(text),
+    }))
+    held.shown += text.len()
+}
+
+priv fn start_afresh(mut held: Held, mut heard: Heard) {
+    say_in(mut held, mut heard, BLANK_SCREEN)
+    if held.condition != .Live { heard.reaction.events.push(event_of(held, .Restarted)) }
+    held.condition = .Live
+    await_program(mut held, .None)
+}
+
+priv fn await_program(mut held: Held, process: Option<u32>) {
+    held.process = process
+    held.sizes = [SizeSince { offset: 0, size: size_of(held) }]
+    held.heard_until = 0
+    held.already_answered_until = 0
+}
+
+priv fn drop_input(mut held: Held, mut heard: Heard, now_ms: u64) {
+    if held.dropped_input_told_ms is .Some(told_ms) && now_ms < told_ms + DROPPED_INPUT_TOLD_EVERY_MS { return }
+    held.dropped_input_told_ms = .Some(now_ms)
+    heard.reaction.notices.push(.InputDropped(held.terminal))
 }
 
 priv fn is_catching_up(held: Held) -> bool { held.heard_until < held.already_answered_until }

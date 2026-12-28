@@ -5,7 +5,7 @@ pub fn State.happened(mut state: State, happening: core.terminals.Happening, now
     match happening.occurrence {
         .Opened { .. } => opened(mut state, tab_in(terminal))
         .OpeningFailed(explanation) => opening_failed(mut state, tab_in(terminal), explanation, now_ms)
-        .OutputProduced { .. } | .Gone => core.Reaction.none()
+        .OutputProduced { .. } | .InputDropped | .Gone => core.Reaction.none()
         .ForegroundChanged(process) => state.hear(terminal, .ForegroundProgramChanged(process.clone()), now_ms)
         .Ended(_) => state.hear(terminal, .ProgramEnded, now_ms)
     }
@@ -17,16 +17,7 @@ pub fn State.hear(mut state: State, terminal: contract.TerminalId, signal: agent
     let agent = before.agent.after(agents.Observation { at_ms: now_ms, signal: signal.clone() })
     let program = foreground_program(agent.program()) ?? before.program.clone()
     let silent_at_ms = silence_after(agent, signal, before.silent_at_ms, now_ms)
-    let reaction = core.Reaction.none()
-    if program != before.program {
-        reaction.events.push(.Organisation(.TabProgramChanged { tab: tab_id(tab), program: program.clone() }))
-    }
-    let status = shown_status(agent.status())
-    if status != shown_status(before.agent.status()) {
-        reaction.events.push(.Organisation(.TabStatusChanged { tab: tab_id(tab), status }))
-    }
-    state.running.insert(tab, Running { agent, program, silent_at_ms })
-    reaction
+    change_running(mut state, tab, before, Running { agent, program, silent_at_ms })
 }
 
 pub fn State.next_deadline(state: State) -> Option<u64> {
@@ -65,8 +56,27 @@ priv fn silence_after(agent: agents.Agent, signal: agents.Signal, expected: Opti
 }
 
 priv fn opened(mut state: State, tab: agents.TabId) -> core.Reaction {
-    let .Some(asker) = state.opening.remove(tab) else { return core.Reaction.none() }
+    let .Some(asker) = state.opening.remove(tab) else { return started_anew(mut state, tab) }
     core.Reaction.answering(asker, .TabCreated { tab: tab_id(tab), terminal: terminal_of(tab) })
+}
+
+priv fn started_anew(mut state: State, tab: agents.TabId) -> core.Reaction {
+    let .Some(before) = state.running.get_cloned(tab) else { return core.Reaction.none() }
+    let .Some(seated) = state.organisation.tab(tab) else { return core.Reaction.none() }
+    change_running(mut state, tab, before, starting(seated.program))
+}
+
+priv fn change_running(mut state: State, tab: agents.TabId, before: Running, move running: Running) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    if running.program != before.program {
+        reaction.events.push(.Organisation(.TabProgramChanged { tab: tab_id(tab), program: running.program.clone() }))
+    }
+    let status = shown_status(running.agent.status())
+    if status != shown_status(before.agent.status()) {
+        reaction.events.push(.Organisation(.TabStatusChanged { tab: tab_id(tab), status }))
+    }
+    state.running.insert(tab, running)
+    reaction
 }
 
 priv fn opening_failed(mut state: State, tab: agents.TabId, explanation: str, now_ms: u64) -> core.Reaction {

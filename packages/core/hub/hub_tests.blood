@@ -6,13 +6,15 @@ priv const THERE: ConnectionId = ConnectionId { number: 2 }
 
 priv const NAMED: contract.Command = .StopCore(.KeepAndRefuse)
 
-priv fn no_state(_subject: contract.Subject) -> Option<contract.State> { .None }
+priv fn no_state(_subject: contract.Subject) -> Look { .NotYet }
+
+priv fn absent(_subject: contract.Subject) -> Look { .Absent }
 
 priv fn meters() -> contract.meters.Snapshot {
     contract.meters.Snapshot { processor: .None, graphics: .None, memory: .None, temperature: .None }
 }
 
-priv fn metered(_subject: contract.Subject) -> Option<contract.State> { .Some(.Meters(meters())) }
+priv fn metered(_subject: contract.Subject) -> Look { .Seen(.Meters(meters())) }
 
 priv fn measured() -> contract.Event { .Meters(.Measured(meters())) }
 
@@ -32,8 +34,10 @@ priv fn decoded(frame: [u8]) -> contract.CoreMessage fails { contract.FrameTooLa
     contract.CoreMessage.decode(frame[4..])?
 }
 
-priv fn next(mut hub: Hub, connection: ConnectionId) -> Option<contract.CoreMessage> {
-    let .Frame(frame) = hub.next_outgoing(connection, metered) else { return .None }
+priv fn next(mut hub: Hub, connection: ConnectionId) -> Option<contract.CoreMessage> { next_seen(mut hub, connection, metered) }
+
+priv fn next_seen(mut hub: Hub, connection: ConnectionId, look_at: contract.Subject -> Look) -> Option<contract.CoreMessage> {
+    let .Frame(frame) = hub.next_outgoing(connection, look_at) else { return .None }
     let message: Option<contract.CoreMessage> = try decoded(frame)
     message
 }
@@ -85,12 +89,15 @@ test "a client that comes back takes over from its abandoned connection" {
     assert hub.next_outgoing(HERE, no_state) == .Farewell
 }
 
-test "a client of another major version hears our version and is let go" {
+test "a client of another major version is refused with an explanation and let go" {
     let hub = Hub.issuing_after(40)
     hub.connect(HERE)
     let version = contract.Version { major: contract.CURRENT.major + 1, minor: 0 }
     let _ = said(mut hub, HERE, .Greeting { version, returning: .None })
-    assert next(mut hub, HERE) is .Some(.Greeting { version: ours, .. }) && ours == contract.CURRENT
+    assert next(mut hub, HERE) == .Some(.Refused {
+        version: contract.CURRENT,
+        explanation: "The running core speaks version 1.0 and this program speaks version 2.0. The core is older: stop it when your agents can wait, then open this program again.",
+    })
     assert hub.next_outgoing(HERE, no_state) == .Farewell
 }
 
@@ -225,4 +232,33 @@ test "only so many absent clients are remembered" {
     }
     assert identified(mut hub, HERE, .Some(contract.ClientId { number: 1 })) == contract.ClientId { number: REMEMBERED_CLIENTS + 2 }
     assert identified(mut hub, THERE, .Some(contract.ClientId { number: 2 })) == contract.ClientId { number: 2 }
+}
+
+test "someone who asks for what does not exist is told, and once" {
+    let hub = Hub.issuing_after(40)
+    let _ = identified(mut hub, HERE, .None)
+    let _ = said(mut hub, HERE, .Subscribe(.Meters))
+    assert next_seen(mut hub, HERE, absent) == .Some(.Absent(.Meters))
+    hub.deliver([measured()], [])
+    assert next(mut hub, HERE).is_none()
+}
+
+test "what is not there yet is told once it is" {
+    let hub = Hub.issuing_after(40)
+    let _ = identified(mut hub, HERE, .None)
+    let _ = said(mut hub, HERE, .Subscribe(.Meters))
+    assert next_seen(mut hub, HERE, no_state).is_none()
+    hub.deliver([measured()], [])
+    assert next(mut hub, HERE) is .Some(.Event { .. })
+}
+
+test "a notice reaches everyone here, and a lasting one also whoever comes later" {
+    let hub = Hub.issuing_after(40)
+    let _ = identified(mut hub, HERE, .None)
+    hub.tell_everyone([.HolderLost])
+    hub.tell_newcomers([.OlderHolderServing])
+    let _ = identified(mut hub, THERE, .None)
+    assert next(mut hub, HERE) == .Some(.Notice(.HolderLost))
+    assert next(mut hub, HERE).is_none()
+    assert next(mut hub, THERE) == .Some(.Notice(.OlderHolderServing))
 }
