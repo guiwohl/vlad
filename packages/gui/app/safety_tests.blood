@@ -84,3 +84,92 @@ test "an unreadable desktop theme is said and the window keeps its own colours" 
     assert state.notice is .Some(_)
     assert state.theme == before
 }
+
+priv fn copy_request() -> str { "\u{1b}]52;c;aGVsbG8=\u{7}" }
+
+priv fn Stage.program_says(mut stage: Stage, words: str) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let offset = contract.terminal.OutputOffset { bytes: stage.printed }
+    stage.printed += words.len()
+    let event: contract.Event = .Terminal { terminal: terminal_of(1), event: .OutputProduced { offset, bytes: std.bytes.of_str(words) } }
+    stage.effects.clear()
+    stage.core_says(.Event { revision: contract.Revision { number: 2 }, event })?
+}
+
+priv fn Stage.with_talking_program() -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_tabs(one_agent())?
+    stage.replays(1, "")?
+    stage
+}
+
+test "a program on screen may write the clipboard" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        stage.program_says(copy_request())?
+        assert stage.effects == [.WriteClipboard("hello")]
+    }
+}
+
+test "a program writes no clipboard while its window or tab is not the one in use" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        stage.send(.FocusMoved(.Elsewhere))?
+        stage.program_says(copy_request())?
+        assert !stage.effects.contains(.WriteClipboard("hello"))
+        stage.send(.FocusMoved(.Focused))?
+        stage.send(.PageTurned(.Usage))?
+        stage.program_says(copy_request())?
+        assert !stage.effects.contains(.WriteClipboard("hello"))
+    }
+}
+
+test "a program never learns what the clipboard holds" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        for question in ["\u{1b}]52;c;?\u{7}", "\u{1b}]52;;?\u{1b}\\", "\u{1b}]5522;type=read;dGV4dC9wbGFpbg==\u{1b}\\"] {
+            stage.told.clear()
+            stage.program_says(question)?
+            assert stage.effects.is_empty()
+            assert !stage.told.any({ message => message is .Command { .. } })
+        }
+    }
+}
+
+test "typing that was on its way when the core restarted is told and not sent again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        stage.send(.LineBroken)?
+        client.MemoryCore.cut()
+        stage.exchange()?
+        stage.clock = 6_000
+        stage.told.clear()
+        stage.exchange()?
+        stage.core_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 8 } })?
+        let .Some(notice) = stage.state.notice else { assert false }
+        assert notice.text.contains("may not have reached")
+        assert !stage.asked(.Terminal { terminal: terminal_of(1), command: .Input([10]) })
+    }
+}
+
+test "a program writes no clipboard once the person turned that off, while their own copy still does" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        stage.shows_state(.Settings(contract.settings.Snapshot { settings: [setting("terminal.programs_may_copy", .Switch(false))], problems: [] }))?
+        stage.program_says(copy_request())?
+        assert !stage.effects.contains(.WriteClipboard("hello"))
+        stage.state.carry_out([ui.terminal.PaneAction.CopyText("mine")])
+        assert stage.state.take_effects().contains(.WriteClipboard("mine"))
+    }
+}
+
+test "a file on another machine is not handed to a program here" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.effects.clear()
+        stage.send(.OpenedOutside(NOTES))?
+        assert stage.effects == [.OpenAddress("/work/vlad/notes.txt")]
+        stage.effects.clear()
+        stage.state.core_place = .AnotherMachine
+        stage.send(.OpenedOutside(NOTES))?
+        assert stage.effects.is_empty()
+    }
+}

@@ -29,6 +29,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.history_lines` | History | `10000` | a whole number from 0 to 200000 in steps of 1000 | How many lines each terminal keeps above the screen. |
 | `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. |
 | `terminal.copy_on_select` | Copy on select | `false` | true or false | Puts selected text on the clipboard without a shortcut. |
+| `terminal.programs_may_copy` | Programs may copy | `true` | true or false | Programs in a terminal may write the clipboard. They can never read it. |
 | `terminal.bell` | Bell | `visual` | one of none, visual, sound | What happens when a program rings the bell. |
 | `terminal.padding` | Padding | `8` | a whole number from 0 to 32 | The empty space around the text of a terminal, in pixels. |
 | `terminal.shell` | Shell | empty | text of at most 1024 bytes | The program a new terminal runs. Empty uses your login shell. |

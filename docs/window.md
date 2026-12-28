@@ -39,8 +39,20 @@ them. The machine and the usage are followed only while something on screen show
 
 ## Opening it twice
 
-The window holds `window.sock` beside the socket of the core, or `window-HOST.sock` for a core on another machine. A second `vlad` finds it held, rings it, passes
-its path to the core and ends. The window that is open then asks Hyprland to focus it.
+The window holds `window.sock` beside the socket of the core, or `window-HOST.sock` for a core on another machine. A second `vlad` finds it held, rings it, hands
+it its path and ends. The window that is open asks the core for that path and Hyprland for the focus.
+
+Only what this window asked for moves it. A file or folder another program opens joins the list and nothing else.
+
+## Closing
+
+The window waits up to two seconds for the core to confirm what was typed, then asks. Input to a terminal that was
+on its way when the core restarted is never sent again; a notice says it may not have arrived.
+
+## What a program in a terminal may do
+
+It may write the clipboard while its tab is on screen in the focused window, unless `terminal.programs_may_copy` is
+off. It can never read it. A link opens only when it is a web or mail address, in a terminal as in a Markdown page.
 
 ## Starting
 
