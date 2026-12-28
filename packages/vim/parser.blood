@@ -1,0 +1,281 @@
+namespace vim
+
+priv const LARGEST_COUNT: u64 = 999999
+
+@derive(Copy) priv struct Prefix { priv register: Option<u32>, priv count: Option<u64>, priv length: u64 }
+
+priv fn prefix_of(keys: Vec<Key>, from: u64) -> Prefix {
+    let register: Option<u32> = .None
+    let count: Option<u64> = .None
+    let at = from
+    while at < keys.len() {
+        let scalar = scalar_of(keys[at])
+        if scalar == '"' && at + 1 < keys.len() {
+            register = .Some(scalar_of(keys[at + 1]))
+            at += 2
+            continue
+        }
+        if scalar < '0' || scalar > '9' || (scalar == '0' && count.is_none()) { break }
+        let digit: u64 = (scalar - '0').to_u64()
+        count = .Some(std.num.min((count ?? 0) * 10 + digit, LARGEST_COUNT))
+        at += 1
+    }
+    Prefix { register, count, length: at - from }
+}
+
+priv fn parse(keys: Vec<Key>, grammar: Grammar) -> Parsed {
+    let prefix = prefix_of(keys, 0)
+    let at = prefix.length
+    if at >= keys.len() || (scalar_of(keys[at]) == '"' && at + 1 >= keys.len()) {
+        return .Incomplete(.Command)
+    }
+    if grammar == .Visual {
+        if parse_visual(keys, at) is .Some(parsed) { return finished(parsed, prefix) }
+    } else if operator_at(keys, at) is .Some((operator, length)) {
+        return parse_operand(keys, at + length, operator, prefix)
+    }
+    finished(parse_plain(keys, at), prefix)
+}
+
+priv enum Partial {
+    More
+    Unknown
+    Ready(Action)
+}
+
+priv fn finished(partial: Partial, prefix: Prefix) -> Parsed {
+    match partial {
+        .More => .Incomplete(.Command),
+        .Unknown => .Invalid,
+        .Ready(action) => .Complete(Command { register: prefix.register, count: prefix.count, action: action.clone() }),
+    }
+}
+
+priv fn operator_at(keys: Vec<Key>, at: u64) -> Option<(Operator, u64)> {
+    let operator = match scalar_of(keys[at]) {
+        'd' => Operator.Delete,
+        'c' => Operator.Change,
+        'y' => Operator.Yank,
+        '>' => Operator.Indent,
+        '<' => Operator.Outdent,
+        '=' => Operator.Reindent,
+        'g' => return g_operator(scalar_in(keys, at + 1)),
+        _ => return .None,
+    }
+    .Some((operator, 1u64))
+}
+
+priv fn g_operator(scalar: u32) -> Option<(Operator, u64)> {
+    match scalar {
+        'u' => .Some((Operator.Lowercase, 2u64)),
+        'U' => .Some((Operator.Uppercase, 2u64)),
+        '~' => .Some((Operator.ToggleCase, 2u64)),
+        'q' => .Some((Operator.Format, 2u64)),
+        _ => .None,
+    }
+}
+
+priv fn doubles(operator: Operator, scalar: u32) -> bool {
+    match operator {
+        .Delete => scalar == 'd',
+        .Change => scalar == 'c',
+        .Yank => scalar == 'y',
+        .Indent => scalar == '>',
+        .Outdent => scalar == '<',
+        .Reindent => scalar == '=',
+        .Lowercase => scalar == 'u',
+        .Uppercase => scalar == 'U',
+        .ToggleCase => scalar == '~',
+        .Format => scalar == 'q',
+    }
+}
+
+priv fn parse_operand(keys: Vec<Key>, from: u64, operator: Operator, outer: Prefix) -> Parsed {
+    let inner = prefix_of(keys, from)
+    let at = from + inner.length
+    if at >= keys.len() { return .Incomplete(.Target) }
+    if keys[at] == .Escape { return .Complete(Command { register: .None, count: .None, action: .Do(.Cancel) }) }
+    let count: Option<u64> = match (outer.count, inner.count) {
+        (.Some(first), .Some(second)) => .Some(std.num.min(first * second, LARGEST_COUNT)),
+        (.Some(only), .None) | (.None, .Some(only)) => .Some(only),
+        (.None, .None) => .None,
+    }
+    let scalar = scalar_of(keys[at])
+    let span = if doubles(operator, scalar) {
+        Span.Lines
+    } else if scalar == 'g' && at + 1 < keys.len() && doubles(operator, scalar_of(keys[at + 1])) && g_operator(scalar_of(keys[at + 1])).is_some() {
+        Span.Lines
+    } else if scalar == 'i' || scalar == 'a' {
+        if at + 1 >= keys.len() { return .Incomplete(.Target) }
+        let .Some(kind) = object_kind(scalar_of(keys[at + 1])) else { return .Invalid }
+        let surround = if scalar == 'i' { Surround.Inner } else { Surround.Around }
+        Span.Object(TextObject { surround, kind })
+    } else if scalar == '/' {
+        Span.Searched(.Forward)
+    } else if scalar == '?' {
+        Span.Searched(.Backward)
+    } else {
+        match parse_motion(keys, at) {
+            .More => return .Incomplete(.Target),
+            .Unknown => return .Invalid,
+            .Found(motion) => Span.Over(motion.clone()),
+        }
+    }
+    .Complete(Command { register: outer.register, count, action: .Operate { operator, span } })
+}
+
+priv fn parse_plain(keys: Vec<Key>, at: u64) -> Partial {
+    if keys[at] is .Control(chord) { return control_action(chord) }
+    match keys[at] {
+        .Escape => return .Ready(.Do(.Cancel)),
+        .PageUp => return .Ready(.Do(.Page { direction: .Backward, stride: .FullPage })),
+        .PageDown => return .Ready(.Do(.Page { direction: .Forward, stride: .FullPage })),
+        .Delete => return .Ready(.Operate { operator: .Delete, span: .Over(.Right) }),
+        _ => {}
+    }
+    let scalar = scalar_of(keys[at])
+    if single_key_action(scalar) is .Some(action) { return .Ready(action) }
+    let following = scalar_in(keys, at + 1)
+    let waiting = at + 1 >= keys.len()
+    match scalar {
+        'r' => if waiting { .More } else { replacement_action(keys[at + 1]) },
+        'm' => if waiting { .More } else { named(following, .SetMark(following)) },
+        '@' => if waiting { .More } else { named(following, .Play(following)) },
+        'q' => if waiting { .More } else { named(following, .Record(following)) },
+        'Z' => if waiting {
+            .More
+        } else {
+            match following {
+                'Z' => .Ready(.Do(.SaveAndQuit)),
+                'Q' => .Ready(.Do(.QuitDiscarding)),
+                _ => .Unknown,
+            }
+        },
+        'z' => if waiting { .More } else { alignment_action(following) },
+        _ => {
+            if scalar == 'g' && !waiting {
+                if g_action(following) is .Some(action) { return .Ready(action) }
+            }
+            match parse_motion(keys, at) {
+                .More => .More,
+                .Unknown => .Unknown,
+                .Found(motion) => .Ready(.Move(motion.clone())),
+            }
+        }
+    }
+}
+
+priv fn control_action(chord: Chord) -> Partial {
+    let verb = match chord {
+        .D => Verb.Page { direction: .Forward, stride: .HalfPage },
+        .U => Verb.Page { direction: .Backward, stride: .HalfPage },
+        .F => Verb.Page { direction: .Forward, stride: .FullPage },
+        .B => Verb.Page { direction: .Backward, stride: .FullPage },
+        .R => Verb.Redo,
+        .V => Verb.Visual(.Blockwise),
+        .H => return .Ready(.Move(.Left)),
+        .O | .W => return .Unknown,
+    }
+    .Ready(.Do(verb))
+}
+
+priv fn single_key_action(scalar: u32) -> Option<Action> {
+    let action = match scalar {
+        'x' => Action.Operate { operator: .Delete, span: .Over(.Right) },
+        'X' => Action.Operate { operator: .Delete, span: .Over(.Left) },
+        's' => Action.Operate { operator: .Change, span: .Over(.Right) },
+        'S' => Action.Operate { operator: .Change, span: .Lines },
+        'D' => Action.Operate { operator: .Delete, span: .Over(.LineEnd) },
+        'C' => Action.Operate { operator: .Change, span: .Over(.LineEnd) },
+        'Y' => Action.Operate { operator: .Yank, span: .Over(.LineEnd) },
+        'i' => Action.Do(.Insert(.Here)),
+        'a' => Action.Do(.Insert(.After)),
+        'I' => Action.Do(.Insert(.FirstNonBlank)),
+        'A' => Action.Do(.Insert(.LineEnd)),
+        'o' => Action.Do(.Insert(.LineBelow)),
+        'O' => Action.Do(.Insert(.LineAbove)),
+        'R' => Action.Do(.Overtype),
+        '~' => Action.Do(.ToggleCharacters),
+        'p' => Action.Do(.Paste(.After)),
+        'P' => Action.Do(.Paste(.Before)),
+        'u' => Action.Do(.Undo),
+        '.' => Action.Do(.Repeat),
+        'J' => Action.Do(.Join(.Spaced)),
+        'v' => Action.Do(.Visual(.Charwise)),
+        'V' => Action.Do(.Visual(.Linewise)),
+        ':' => Action.Do(.CommandLine(.Ex)),
+        '/' => Action.Do(.CommandLine(.SearchForward)),
+        '?' => Action.Do(.CommandLine(.SearchBackward)),
+        _ => return .None,
+    }
+    .Some(action)
+}
+
+priv fn replacement_action(key: Key) -> Partial {
+    match key {
+        .Character(typed) => .Ready(.Do(.ReplaceCharacter(typed.clone()))),
+        .Enter => .Ready(.Do(.ReplaceCharacter("\n"))),
+        .Tab => .Ready(.Do(.ReplaceCharacter("\t"))),
+        .Escape => .Ready(.Do(.Cancel)),
+        _ => .Unknown,
+    }
+}
+
+priv fn named(name: u32, move verb: Verb) -> Partial {
+    if name == 0 { return .Unknown }
+    .Ready(.Do(verb))
+}
+
+priv fn alignment_action(scalar: u32) -> Partial {
+    match scalar {
+        't' => .Ready(.Do(.Align(.Top))),
+        'z' | '.' => .Ready(.Do(.Align(.Center))),
+        'b' | '-' => .Ready(.Do(.Align(.Bottom))),
+        _ => .Unknown,
+    }
+}
+
+priv fn g_action(scalar: u32) -> Option<Action> {
+    match scalar {
+        'v' => .Some(.Do(.Reselect)),
+        'i' => .Some(.Do(.Insert(.LastInsert))),
+        'J' => .Some(.Do(.Join(.Raw))),
+        _ => .None,
+    }
+}
+
+priv fn parse_visual(keys: Vec<Key>, at: u64) -> Option<Partial> {
+    if keys[at] == .Delete { return .Some(.Ready(.OperateSelection(.Delete))) }
+    let scalar = scalar_of(keys[at])
+    let action = match scalar {
+        'd' | 'x' => Action.OperateSelection(.Delete),
+        'c' | 's' => Action.OperateSelection(.Change),
+        'y' => Action.OperateSelection(.Yank),
+        '>' => Action.OperateSelection(.Indent),
+        '<' => Action.OperateSelection(.Outdent),
+        '=' => Action.OperateSelection(.Reindent),
+        'u' => Action.OperateSelection(.Lowercase),
+        'U' => Action.OperateSelection(.Uppercase),
+        '~' => Action.OperateSelection(.ToggleCase),
+        'X' | 'D' => Action.OperateSelectedLines(.Delete),
+        'C' | 'S' | 'R' => Action.OperateSelectedLines(.Change),
+        'Y' => Action.OperateSelectedLines(.Yank),
+        'o' => Action.Do(.SwapEnds),
+        'I' => Action.Do(.BlockInsert(.Before)),
+        'A' => Action.Do(.BlockInsert(.After)),
+        'g' => {
+            let following = scalar_in(keys, at + 1)
+            if at + 1 >= keys.len() { return .Some(.More) }
+            let .Some((operator, _)) = g_operator(following) else { return .None }
+            Action.OperateSelection(operator)
+        }
+        'i' | 'a' => {
+            if at + 1 >= keys.len() { return .Some(.More) }
+            let .Some(kind) = object_kind(scalar_of(keys[at + 1])) else { return .Some(.Unknown) }
+            let surround = if scalar == 'i' { Surround.Inner } else { Surround.Around }
+            Action.SelectObject(TextObject { surround, kind })
+        }
+        _ => return .None,
+    }
+    .Some(.Ready(action))
+}

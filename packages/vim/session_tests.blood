@@ -1,0 +1,128 @@
+namespace vim
+
+priv fn requests_after(before: str, keys: str) -> Vec<Request> {
+    let editor = editor(before)
+    type_keys(mut editor, keys)
+    editor.requests.clone()
+}
+
+priv fn mode_after(before: str, keys: str) -> Mode {
+    let editor = editor(before)
+    type_keys(mut editor, keys)
+    editor.vim.mode()
+}
+
+test "file commands are asked of the host" {
+    assert requests_after("|a", ":w<CR>") == [Request.Save { path: .None }]
+    assert requests_after("|a", ":w notes.md<CR>") == [Request.Save { path: .Some("notes.md") }]
+    assert requests_after("|a", ":q<CR>") == [Request.Quit(.Keep)]
+    assert requests_after("|a", ":q!<CR>") == [Request.Quit(.Discard)]
+    assert requests_after("|a", ":wq<CR>") == [Request.SaveAndQuit]
+    assert requests_after("|a", "ZZ") == [Request.SaveAndQuit]
+    assert requests_after("|a", ":e other.md<CR>") == [Request.Open { path: .Some("other.md"), unsaved: .Keep }]
+    assert requests_after("|a", ":noh<CR>") == [Request.ClearSearchHighlight]
+}
+
+test "moving by screen line is left to the host, which knows where lines wrap" {
+    assert requests_after("|a", "3gj") == [Request.MoveByDisplayLines { direction: .Forward, count: 3 }]
+    assert requests_after("|a", "gk") == [Request.MoveByDisplayLines { direction: .Backward, count: 1 }]
+}
+
+test "half pages move the cursor and scroll as far" {
+    let editor = editor("|1\n2\n3\n4\n5\n6\n7\n8\n9")
+    editor.viewport = Viewport { first_line: 0, height: 6 }
+    type_keys(mut editor, "<C-d>")
+    assert shown(editor) == "1\n2\n3\n|4\n5\n6\n7\n8\n9"
+    assert editor.requests == [Request.Scroll(.Lines { direction: .Forward, count: 3 })]
+}
+
+test "z commands place the cursor line on screen" {
+    assert requests_after("|a", "zz") == [Request.Scroll(.CursorLine(.Center))]
+    assert requests_after("|a", "zt") == [Request.Scroll(.CursorLine(.Top))]
+}
+
+test "the plus register is the system clipboard" {
+    assert requests_after("|one two", "\"+yw") == [Request.SetClipboard { content: "one " }]
+    let editor = editor("|x")
+    editor.vim.set_clipboard("pasted")
+    type_keys(mut editor, "\"+P")
+    assert shown(editor) == "paste|dx"
+}
+
+test "the mode follows what the keys are doing" {
+    assert mode_after("|a", "") == .Normal
+    assert mode_after("|a", "d") == .OperatorPending
+    assert mode_after("|a", "2d3") == .OperatorPending
+    assert mode_after("|a", "dt") == .OperatorPending
+    assert mode_after("|a", "d<Esc>") == .Normal
+    assert mode_after("|a", "i") == .Insert
+    assert mode_after("|a", "R") == .Replace
+    assert mode_after("|a", "v") == .Visual
+    assert mode_after("|a", "V") == .VisualLine
+    assert mode_after("|a", "<C-v>") == .VisualBlock
+    assert mode_after("|a", "vv") == .Normal
+    assert mode_after("|a", ":") == .CommandLine
+}
+
+test "the command line shows what is being typed" {
+    let editor = editor("|a")
+    type_keys(mut editor, "/ab<BS>c")
+    assert editor.vim.command_line() == .Some("/ac")
+    type_keys(mut editor, "<Esc>")
+    assert editor.vim.command_line() == .None
+}
+
+test "the register being recorded is known" {
+    let editor = editor("|a")
+    type_keys(mut editor, "qw")
+    assert editor.vim.recording_register() == .Some("w")
+    type_keys(mut editor, "vq")
+    assert editor.vim.recording_register() == .None
+}
+
+test "what cannot be done is said, not ignored" {
+    assert requests_after("|a", "/zz<CR>").contains(Request.Rejected(.PatternNotFound { pattern: "zz" }))
+    assert requests_after("|a", "'q") == [Request.Rejected(.MarkNotSet { name: "q" })]
+    assert requests_after("|a", "\"wp") == [Request.Rejected(.EmptyRegister { name: "w" })]
+    assert requests_after("|a", ":frob<CR>") == [Request.Rejected(.UnknownCommand { text: "frob" })]
+    assert requests_after("|a", ":set wrap<CR>") == [Request.Rejected(.UnsupportedOption { name: "wrap" })]
+    assert requests_after("|a", "gz") == [Request.Rejected(.UnknownCommand { text: "gz" })]
+    assert requests_after("|a", "n") == [Request.Rejected(.NoPreviousSearch)]
+}
+
+test "a macro that runs itself forever is stopped" {
+    assert requests_after("|abc", "qqlh@qq@q").contains(Request.Rejected(.ReplayTooLong))
+}
+
+test "set changes how the engine behaves" {
+    check_case("|a", ":set sw=2<CR>>>", "|  a")
+    check_case("|a", ":set noet<CR>>>", "|\ta")
+    check_case("|x ABC", ":set ic<CR>/abc<CR>", "x |ABC")
+    check_case("|x ABC abc", ":set ic scs<CR>/abc<CR>", "x |ABC abc")
+}
+
+test "gq wraps a paragraph to the text width" {
+    check_case("|aaa bbb ccc\nddd", ":set tw=7<CR>gqip", "aaa bbb\n|ccc ddd")
+}
+
+test "a selection made with the mouse becomes a visual selection" {
+    let editor = editor("|abcdef")
+    editor.selections = [Highlight { anchor: 1, head: 4 }]
+    type_keys(mut editor, "d")
+    assert shown(editor) == "a|ef"
+}
+
+test "windows line ends stay whole" {
+    check_case("a|b\r\ncd", "ox<Esc>", "ab\r\n|x\r\ncd")
+    check_case("a|b\r\ncd", "dd", "c|d")
+}
+
+test "marks follow text that others change" {
+    let editor = editor("ab|cd")
+    type_keys(mut editor, "ma0")
+    editor.vim.follow([documents.Replacement { start: 0, end: 0, text: "XY" }])
+    let outcome_text = documents.FileText { byte_order_mark: .Absent, content: "XYabcd" }
+    editor.document = documents.Document.open(outcome_text)
+    type_keys(mut editor, "`a")
+    assert shown(editor) == "XYab|cd"
+}

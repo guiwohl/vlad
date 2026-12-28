@@ -1,0 +1,168 @@
+namespace vim
+
+priv fn operate(mut vim: Vim, mut work: Work, operator: Operator, move span: Span, command: Command) fails { Rejection } {
+    if span is .Searched(direction) {
+        let prompt: Prompt = if direction == .Forward { Prompt.SearchForward } else { Prompt.SearchBackward }
+        open_operator_search(mut vim, prompt, operator, command)
+        return
+    }
+    let count = command.count.unwrap_or(1)
+    let range = match span {
+        .Lines => lines_range(work.buffer, vim.head, count)?,
+        .Object(object) => {
+            let .Some(found) = object_range(work.buffer, vim.head, object, count) else { fail Rejection.NothingThere }
+            found
+        }
+        .Over(motion) => motion_range(mut vim, work, operator, motion.clone(), command.count)?,
+        .Searched(_) => return,
+    }
+    if operator == .Yank && span is .Object(_) { vim.head = range.start }
+    if span is .Object(object) && becomes_linewise(work.buffer, range, operator, object.kind) { range = whole_lines(work.buffer, range) }
+    apply_operator(mut vim, mut work, operator, range, command.register)
+    vim.memory.column = .None
+}
+
+priv fn becomes_linewise(buffer: Buffer, range: Range, operator: Operator, kind: ObjectKind) -> bool {
+    if operator != .Delete && operator != .Yank { return false }
+    if range.start > buffer.first_non_blank(range.start) || range.end != buffer.line_end(range.end) { return false }
+    if range.end <= range.start { return false }
+    if buffer.line_start(range.end) != buffer.line_start(range.start) { return kind == .Sentence || operator == .Delete }
+    kind == .Sentence && operator == .Delete
+}
+
+priv fn lines_range(buffer: Buffer, from: u64, count: u64) -> Range fails { Rejection } {
+    if count > 1 && buffer.next_line(from).is_none() { fail Rejection.NothingThere }
+    let last = lines_away(buffer, from, .Forward, count - 1)
+    Range { start: buffer.line_start(from), end: buffer.line_end(last), shape: .Linewise }
+}
+
+priv fn whole_lines(buffer: Buffer, range: Range) -> Range {
+    Range { start: buffer.line_start(range.start), end: buffer.line_end(range.end), shape: .Linewise }
+}
+
+priv fn motion_range(
+    mut vim: Vim, work: Work, operator: Operator, move motion: Motion, count: Option<u64>,
+) -> Range fails { Rejection } {
+    let buffer_from = vim.head
+    let chosen = match motion {
+        .NextWord(size) => {
+            if operator == .Change && class_at(work.buffer, buffer_from, size) != .Blank {
+                Motion.ChangeWordEnd(size)
+            } else {
+                motion
+            }
+        }
+        _ => motion,
+    }
+    let by_word = chosen is .NextWord(_)
+    let ground = Ground { viewport: work.viewport, from: vim.head }
+    let found = reach_of(mut vim.memory, work.buffer, ground, chosen, count)?
+    let .Some(target) = found else { fail Rejection.NothingThere }
+    let start = std.num.min(vim.head, target.at)
+    let end = std.num.max(vim.head, target.at)
+    match target.reach {
+        .Linewise => whole_lines(work.buffer, Range { start, end, shape: .Linewise }),
+        .Inclusive => Range { start, end: work.buffer.next(end), shape: .Charwise },
+        .Exclusive => if by_word {
+            word_range(work.buffer, start, end)
+        } else {
+            exclusive_range(work.buffer, start, end)
+        },
+    }
+}
+
+priv fn word_range(buffer: Buffer, start: u64, end: u64) -> Range {
+    let line = buffer.line_start(end)
+    if line <= buffer.line_start(start) || buffer.first_non_blank(end) < end {
+        return Range { start, end, shape: .Charwise }
+    }
+    if buffer.is_empty_line(start) {
+        return whole_lines(buffer, Range { start, end: start, shape: .Linewise })
+    }
+    Range { start, end: buffer.line_end(line - 1), shape: .Charwise }
+}
+
+priv fn exclusive_range(buffer: Buffer, start: u64, end: u64) -> Range {
+    if end <= start || buffer.line_start(end) != end { return Range { start, end, shape: .Charwise } }
+    let earlier = buffer.line_end(end - 1)
+    if start <= buffer.first_non_blank(start) {
+        return whole_lines(buffer, Range { start, end: earlier, shape: .Linewise })
+    }
+    Range { start, end: earlier, shape: .Charwise }
+}
+
+priv fn apply_operator(mut vim: Vim, mut work: Work, operator: Operator, range: Range, chosen: Option<u32>) {
+    match operator {
+        .Yank => yank(mut vim, mut work, range, chosen),
+        .Delete => delete(mut vim, mut work, range, chosen),
+        .Change => change_range(mut vim, mut work, range, chosen),
+        .Indent => shift_lines(mut vim, mut work, range, .Right, 1),
+        .Outdent => shift_lines(mut vim, mut work, range, .Left, 1),
+        .Reindent => reindent_lines(mut vim, mut work, range),
+        .Lowercase => recase(mut vim, mut work, range, |content| std.text.lower(content)),
+        .Uppercase => recase(mut vim, mut work, range, |content| std.text.upper(content)),
+        .ToggleCase => recase(mut vim, mut work, range, |content| toggled_case(content)),
+        .Format => format_lines(mut vim, mut work, range),
+    }
+}
+
+priv fn register_of(buffer: Buffer, range: Range) -> Register {
+    let content = buffer.slice(range.start, range.end).replace("\r\n", "\n")
+    if range.shape == .Linewise { return Register { content: "${content}\n", shape: .Linewise } }
+    Register { content, shape: range.shape }
+}
+
+priv fn yank(mut vim: Vim, mut work: Work, range: Range, chosen: Option<u32>) {
+    let register = register_of(work.buffer, range)
+    store(mut vim, mut work, chosen, move register, .Yanked)
+    if range.start >= vim.head { return }
+    vim.head = if range.shape == .Linewise {
+        work.buffer.on_character(work.buffer.at_column(range.start, work.buffer.column(vim.head)))
+    } else {
+        range.start
+    }
+}
+
+priv fn delete(mut vim: Vim, mut work: Work, range: Range, chosen: Option<u32>) {
+    if range.start == range.end && range.shape == .Charwise { return }
+    let register = register_of(work.buffer, range)
+    store(mut vim, mut work, chosen, move register, .Deleted)
+    if range.shape != .Linewise {
+        change(mut vim, mut work, range.start, range.end, "")
+        vim.head = work.buffer.on_character(range.start)
+        return
+    }
+    let column = vim.memory.column ?? work.buffer.column(vim.head)
+    let start = range.start
+    let end = range.end
+    if end < work.buffer.end() {
+        end = work.buffer.next(end)
+    } else if start > 0 {
+        start = work.buffer.line_end(start - 1)
+    }
+    change(mut vim, mut work, start, end, "")
+    let line = work.buffer.line_start(std.num.min(start, work.buffer.end()))
+    let landing = if start < range.start { work.buffer.line_start(start) } else { line }
+    vim.head = work.buffer.on_character(work.buffer.at_column(landing, column))
+}
+
+priv fn change_range(mut vim: Vim, mut work: Work, range: Range, chosen: Option<u32>) {
+    let indent = if range.shape == .Linewise { work.buffer.indent_of(range.start) } else { "" }
+    if range.start < range.end || range.shape == .Linewise {
+        let register = register_of(work.buffer, range)
+        store(mut vim, mut work, chosen, move register, .Deleted)
+    }
+    change(mut vim, mut work, range.start, range.end, indent)
+    vim.head = range.start + indent.len()
+    let insertion = fresh_insertion(.Here, 1, vim.head)
+    if !indent.is_empty() { insertion.auto_indented = .Some(vim.head) }
+    vim.state = .Insert(insertion)
+}
+
+priv fn recase(mut vim: Vim, mut work: Work, range: Range, recased: |str| -> str) {
+    let content = recased(work.buffer.slice(range.start, range.end))
+    let unchanged = content == work.buffer.slice(range.start, range.end)
+    if !unchanged { change(mut vim, mut work, range.start, range.end, content) }
+    vim.head = work.buffer.on_character(range.start)
+    if range.shape == .Linewise { vim.head = work.buffer.on_character(work.buffer.first_non_blank(range.start)) }
+}

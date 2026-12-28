@@ -1,0 +1,95 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Shift { Left, Right }
+
+priv fn line_starts(buffer: Buffer, range: Range) -> Vec<u64> {
+    let starts: Vec<u64> = [buffer.line_start(range.start)]
+    let at = buffer.line_start(range.start)
+    while buffer.next_line(at) is .Some(next) {
+        if next > range.end { break }
+        starts.push(next)
+        at = next
+    }
+    starts
+}
+
+priv fn shift_lines(mut vim: Vim, mut work: Work, range: Range, way: Shift, times: u64) {
+    let column = vim.memory.column ?? work.buffer.column(vim.head)
+    let replacements: Vec<documents.Replacement> = []
+    let distance = times * vim.memory.options.shift_width
+    for start in line_starts(work.buffer, range) {
+        if work.buffer.is_empty_line(start) { continue }
+        let end = work.buffer.first_non_blank(start)
+        let width = indent_width(vim.memory.options, work.buffer.slice(start, end))
+        let wanted = match way {
+            .Right => width + distance,
+            .Left => width - std.num.min(width, distance),
+        }
+        let text = indent_of_width(vim.memory.options, wanted)
+        if text == work.buffer.slice(start, end) { continue }
+        replacements.push(documents.Replacement { start, end, text })
+    }
+    change_all(mut vim, mut work, move replacements)
+    vim.head = work.buffer.on_character(work.buffer.at_column(range.start, column))
+}
+
+priv fn indent_before(buffer: Buffer, start: u64) -> str {
+    let at = start
+    while at > 0 {
+        at = buffer.line_start(at - 1)
+        if !buffer.is_blank_line(at) { return buffer.indent_of(at) }
+    }
+    ""
+}
+
+priv fn reindent_lines(mut vim: Vim, mut work: Work, range: Range) {
+    let indent = indent_before(work.buffer, work.buffer.line_start(range.start))
+    let replacements: Vec<documents.Replacement> = []
+    for start in line_starts(work.buffer, range) {
+        let end = work.buffer.first_non_blank(start)
+        let text = if work.buffer.is_blank_line(start) { "" } else { indent.clone() }
+        if text == work.buffer.slice(start, end) { continue }
+        replacements.push(documents.Replacement { start, end, text })
+    }
+    change_all(mut vim, mut work, move replacements)
+    vim.head = work.buffer.on_character(work.buffer.first_non_blank(range.start))
+}
+
+priv fn format_lines(mut vim: Vim, mut work: Work, range: Range) {
+    let start = work.buffer.line_start(range.start)
+    let end = work.buffer.line_end(range.end)
+    let newline = work.buffer.newline()
+    let formatted: Vec<str> = []
+    let line = ""
+    let indent = ""
+    for at in line_starts(work.buffer, Range { start, end, shape: .Linewise }) {
+        if work.buffer.is_blank_line(at) {
+            if !line.is_empty() { formatted.push(std.mem.replace(mut line, "")) }
+            formatted.push("")
+            continue
+        }
+        if line.is_empty() { indent = work.buffer.indent_of(at) }
+        for word in words_of(work.buffer.slice(at, work.buffer.line_end(at))) {
+            if line.is_empty() {
+                line = "${indent}${word}"
+            } else if std.text.grapheme_count(line) + 1 + std.text.grapheme_count(word) <= vim.memory.options.text_width {
+                line = "${line} ${word}"
+            } else {
+                formatted.push(std.mem.replace(mut line, "${indent}${word}"))
+            }
+        }
+    }
+    if !line.is_empty() { formatted.push(line.clone()) }
+    let content = std.text.join(formatted, newline)
+    if content != work.buffer.slice(start, end) { change(mut vim, mut work, start, end, content) }
+    let last = start + content.len()
+    vim.head = work.buffer.on_character(work.buffer.first_non_blank(last))
+}
+
+priv fn words_of(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for piece in line.replace("\t", " ").split(" ") {
+        if !piece.is_empty() { words.push(piece.clone()) }
+    }
+    words
+}
