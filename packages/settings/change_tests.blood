@@ -1,0 +1,108 @@
+namespace settings
+
+priv fn written() -> str {
+    "# My settings\n\n[terminal]\n# bigger for the projector\nfont_size = 20 # was 14\nfuture_knob = \"kept\"\n\n[plugins.other]\nenabled = true\n"
+}
+
+priv fn another_value(setting: Setting) -> Value {
+    match setting.kind {
+        .Toggle { default } => .Toggle { on: !default },
+        .Choice { options, default } => .Choice { name: other_option(options, default) },
+        .Whole { lowest, step, default, .. } => .Whole { number: if default == lowest { lowest + step } else { lowest } },
+        .Decimal { lowest, step, default, .. } => .Decimal { number: if default == lowest { lowest + step } else { lowest } },
+        .Text { .. } => .Text { text: "a \"quoted\" path\\here" },
+        .FontFamily { .. } => .FontFamily { name: "Iosevka Term" },
+        .KeyChord { .. } => .KeyChord { chord: .None },
+        .Colour { .. } => .Colour { colour: Colour { red: 1, green: 2, blue: 3 } },
+        .TextList { members, .. } => .TextList { items: other_items(members) },
+        .Duration { shortest, longest, default } => .Duration { duration: if default == shortest { longest } else { shortest } },
+    }
+}
+
+priv fn other_option(options: Vec<NamedOption>, default: str) -> str {
+    for option in options {
+        if option.name != default { return option.name.clone() }
+    }
+    default.clone()
+}
+
+priv fn other_items(members: Members) -> Vec<str> {
+    match members {
+        .Anything => ["one", "two words"],
+        .OnlyThese { names } => [names[names.len() - 1].clone()],
+    }
+}
+
+priv fn check_every_line_kept(before: str, after: str) {
+    let produced = after.split("\n")
+    let next: u64 = 0
+    for line in before.split("\n") {
+        while next < produced.len() && produced[next] != line {
+            next += 1
+        }
+        assert next < produced.len()
+        next += 1
+    }
+}
+
+test "a changed setting reads back and every other line stays" {
+    let before = "# My settings\n\n[future]\nknob = \"kept\" # note\n"
+    for setting in catalogue() {
+        let value = another_value(setting)
+        let after = apply_change(before, setting.key(), value)?
+        assert Settings.resolve(after).value(setting.key()) == .Some(value)
+        check_every_line_kept(before, after)
+    }
+}
+
+test "changing a written setting touches its line alone and keeps its note" {
+    let after = apply_change(written(), "terminal.font_size", .Whole { number: 24 })?
+    assert after == written().replace("font_size = 20 # was 14", "font_size = 24 # was 14")
+}
+
+test "a new setting joins its section" {
+    let after = apply_change(written(), "terminal.ligatures", .Toggle { on: true })?
+    check_every_line_kept(written(), after)
+    assert after.split("[terminal]").len() == 2
+    assert Settings.resolve(after).value("terminal.ligatures") == .Some(.Toggle { on: true })
+}
+
+test "setting a default value drops the key from the file" {
+    let after = apply_change(written(), "terminal.font_size", .Whole { number: 13 })?
+    assert !after.contains("font_size")
+    assert after.contains("future_knob")
+    assert after.contains("# bigger for the projector")
+}
+
+test "a reset drops the key and keeps the rest" {
+    let after = apply_reset(written(), "terminal.font_size")?
+    assert !after.contains("font_size")
+    assert after.contains("[plugins.other]\nenabled = true")
+}
+
+test "resetting what was never written changes nothing" {
+    assert apply_reset(written(), "editor.vim")? == written()
+}
+
+test "a refused value is not written" {
+    let outcome = try apply_change(written(), "terminal.font_size", .Whole { number: 900 })
+    let .Err(failure) = outcome else {
+        assert false
+        return
+    }
+    assert failure.message().contains("too large")
+}
+
+test "an unknown setting cannot be changed or reset" {
+    assert (try apply_change("", "terminal.nothing", .Toggle { on: true })) is .Err(_)
+    assert (try apply_reset("", "terminal.nothing")) is .Err(_)
+}
+
+test "a broken file is left alone and the broken line is named" {
+    let outcome = try apply_change("[terminal]\nbell =\n", "terminal.font_size", .Whole { number: 24 })
+    let .Err(failure) = outcome else {
+        assert false
+        return
+    }
+    assert failure.message().contains("line 2")
+}

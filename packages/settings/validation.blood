@@ -1,0 +1,188 @@
+namespace settings
+
+@derive(Eq, Show)
+pub struct ValueProblem {
+    pub key: str
+    pub problem: str
+    pub accepted: str
+}
+
+pub fn ValueProblem.message(refused: ValueProblem) -> str {
+    "${refused.key}: ${refused.problem}; use ${refused.accepted}."
+}
+
+priv struct Rejection {
+    reason: str
+}
+
+priv fn Setting.refusal(setting: Setting, problem: str) -> ValueProblem {
+    ValueProblem { key: setting.key(), problem: problem.clone(), accepted: setting.kind.accepted() }
+}
+
+pub fn Setting.accept(setting: Setting, raw: toml.Value) -> Value fails { ValueProblem } {
+    try { accept_kind(setting.kind, raw)? } catch { rejection => fail setting.refusal(rejection.reason.clone()) }
+}
+
+pub fn Setting.check(setting: Setting, value: Value) fails { ValueProblem } {
+    let accepted = setting.accept(raw_value(value))?
+    if accepted != value {
+        fail setting.refusal("the value \"${value.text()}\" is of another type")
+    }
+}
+
+pub fn Setting.parse(setting: Setting, text: str) -> Value fails { ValueProblem } {
+    let .Some(raw) = typed_raw(setting.kind, text) else {
+        fail setting.refusal("\"$text\" cannot be read")
+    }
+    setting.accept(raw)?
+}
+
+priv fn typed_raw(kind: Kind, text: str) -> Option<toml.Value> {
+    match kind {
+        .Toggle { .. } | .Whole { .. } | .Decimal { .. } => literal_raw(text.trim()),
+        .TextList { .. } => if text.trim().starts_with("[") { literal_raw(text.trim()) } else { .Some(comma_separated(text)) },
+        .Choice { .. } | .Text { .. } | .FontFamily { .. } | .KeyChord { .. } | .Colour { .. } | .Duration { .. } => .Some(.Str { v: text.clone() }),
+    }
+}
+
+priv fn literal_raw(text: str) -> Option<toml.Value> {
+    let parsed = try toml.parse("value = $text")
+    match parsed {
+        .Ok(document) => document.get("value"),
+        .Err(_) => .None,
+    }
+}
+
+priv fn comma_separated(text: str) -> toml.Value {
+    let items: Vec<str> = []
+    for part in text.split(",") {
+        if part.trim().is_empty() { continue }
+        items.push(part.trim().clone())
+    }
+    raw_list(items)
+}
+
+priv fn accept_kind(kind: Kind, raw: toml.Value) -> Value fails { Rejection } {
+    match kind {
+        .Toggle { .. } => accept_toggle(raw)?,
+        .Choice { options, .. } => accept_choice(options, raw)?,
+        .Whole { lowest, highest, step, .. } => accept_whole(lowest, highest, step, raw)?,
+        .Decimal { lowest, highest, step, .. } => accept_decimal(lowest, highest, step, raw)?,
+        .Text { longest, .. } => accept_text(longest, raw)?,
+        .FontFamily { .. } => accept_font(raw)?,
+        .KeyChord { .. } => accept_shortcut(raw)?,
+        .Colour { .. } => accept_colour(raw)?,
+        .TextList { members, fewest, .. } => accept_list(members, fewest, raw)?,
+        .Duration { shortest, longest, .. } => accept_duration(shortest, longest, raw)?,
+    }
+}
+
+priv fn text_of(raw: toml.Value) -> str fails { Rejection } {
+    let .Str { v } = raw else { fail Rejection { reason: "the value is not text in quotes" } }
+    v.clone()
+}
+
+priv fn accept_toggle(raw: toml.Value) -> Value fails { Rejection } {
+    let .Bool { v } = raw else { fail Rejection { reason: "the value is not true or false" } }
+    .Toggle { on: v }
+}
+
+priv fn accept_choice(options: Vec<NamedOption>, raw: toml.Value) -> Value fails { Rejection } {
+    let name = text_of(raw)?
+    for option in options {
+        if option.name == name { return .Choice { name } }
+    }
+    fail Rejection { reason: "\"$name\" is not an option" }
+}
+
+priv fn accept_whole(lowest: i64, highest: i64, step: i64, raw: toml.Value) -> Value fails { Rejection } {
+    let .Int { v } = raw else { fail Rejection { reason: "the value is not a whole number" } }
+    if v < lowest { fail Rejection { reason: "$v is too small" } }
+    if v > highest { fail Rejection { reason: "$v is too large" } }
+    if (v - lowest) % step != 0 { fail Rejection { reason: "$v falls between two steps" } }
+    .Whole { number: v }
+}
+
+priv fn number_of(raw: toml.Value) -> f64 fails { Rejection } {
+    match raw {
+        .Float { v } => v,
+        .Int { v } => v.to_f64(),
+        .Str { .. } | .Bool { .. } | .DateTime { .. } | .Array { .. } | .Table { .. } => fail Rejection { reason: "the value is not a number" },
+    }
+}
+
+priv fn accept_decimal(lowest: f64, highest: f64, step: f64, raw: toml.Value) -> Value fails { Rejection } {
+    let number = number_of(raw)?
+    if !(number >= lowest) { fail Rejection { reason: "$number is too small" } }
+    if number > highest { fail Rejection { reason: "$number is too large" } }
+    if !is_on_step((number - lowest) / step) { fail Rejection { reason: "$number falls between two steps" } }
+    .Decimal { number }
+}
+
+priv fn is_on_step(steps: f64) -> bool {
+    let tolerance = 0.000001
+    let nearest = (steps + 0.5).to_u64().to_f64()
+    steps - nearest < tolerance && nearest - steps < tolerance
+}
+
+priv fn accept_text(longest: u64, raw: toml.Value) -> Value fails { Rejection } {
+    let text = text_of(raw)?
+    if text.len() > longest { fail Rejection { reason: "the text is too long" } }
+    .Text { text }
+}
+
+priv fn accept_font(raw: toml.Value) -> Value fails { Rejection } {
+    let name = text_of(raw)?
+    if name.trim().is_empty() { fail Rejection { reason: "the font family is empty" } }
+    .FontFamily { name }
+}
+
+priv fn accept_shortcut(raw: toml.Value) -> Value fails { Rejection } {
+    let text = text_of(raw)?
+    if text == "none" { return .KeyChord { chord: .None } }
+    let chord = try { Chord.parse(text)? } catch { problem => fail Rejection { reason: shortcut_problem(text, problem) } }
+    .KeyChord { chord: .Some(chord) }
+}
+
+priv fn shortcut_problem(text: str, problem: ChordError) -> str {
+    let reason = match problem {
+        .NoKey => "has no key",
+        .UnknownKey => "names a key that does not exist",
+        .SecondKey => "has two keys",
+        .RepeatedModifier => "repeats a modifier",
+        .PlainTyping => "would take over normal typing",
+    }
+    "\"$text\" $reason"
+}
+
+priv fn accept_colour(raw: toml.Value) -> Value fails { Rejection } {
+    let text = text_of(raw)?
+    let colour = try { Colour.parse(text)? } catch { _ => fail Rejection { reason: "\"$text\" is not a colour" } }
+    .Colour { colour }
+}
+
+priv fn accept_duration(shortest: Duration, longest: Duration, raw: toml.Value) -> Value fails { Rejection } {
+    let text = text_of(raw)?
+    let duration = try { Duration.parse(text)? } catch { _ => fail Rejection { reason: "\"$text\" is not a time" } }
+    if duration.milliseconds < shortest.milliseconds { fail Rejection { reason: "$text is too short" } }
+    if duration.milliseconds > longest.milliseconds { fail Rejection { reason: "$text is too long" } }
+    .Duration { duration }
+}
+
+priv fn accept_list(members: Members, fewest: u64, raw: toml.Value) -> Value fails { Rejection } {
+    let .Array { items: raw_items } = raw else { fail Rejection { reason: "the value is not a list" } }
+    let items: Vec<str> = []
+    for raw_item in raw_items {
+        let item = text_of(raw_item)?
+        check_member(members, items, item)?
+        items.push(item)
+    }
+    if items.len() < fewest { fail Rejection { reason: "the list is too short" } }
+    .TextList { items }
+}
+
+priv fn check_member(members: Members, earlier: Vec<str>, item: str) fails { Rejection } {
+    let .OnlyThese { names } = members else { return }
+    if !names.contains(item) { fail Rejection { reason: "\"$item\" is not a known name" } }
+    if earlier.contains(item) { fail Rejection { reason: "\"$item\" appears twice" } }
+}

@@ -1,0 +1,51 @@
+namespace settings
+
+pub enum ChangeError {
+    UnknownSetting { key: str },
+    Refused { problem: ValueProblem },
+    Unreadable { line: u64, reason: str },
+    Unwritable { key: str, reason: str },
+}
+
+pub fn ChangeError.message(failure: ChangeError) -> str {
+    match failure {
+        .UnknownSetting { key } => "${key}: there is no such setting; check its spelling against the settings reference.",
+        .Refused { problem } => problem.message(),
+        .Unreadable { line, reason } => "the settings file cannot be read at line ${line}: ${reason}; correct that line first.",
+        .Unwritable { key, reason } => "${key}: the settings file cannot take this change: ${reason}; edit the file by hand.",
+    }
+}
+
+pub fn apply_change(text: str, key: str, value: Value) -> str fails { ChangeError } {
+    let setting = known(key)?
+    try { setting.check(value)? } catch { problem => fail .Refused { problem: problem.clone() } }
+    if value == setting.kind.default_value() { return apply_reset(text, key)? }
+    let written = try toml.set_value(text, key, literal(value))
+    edited(written, key)?
+}
+
+pub fn apply_reset(text: str, key: str) -> str fails { ChangeError } {
+    known(key)?
+    let written = try toml.delete_path_with(text, key, true, .V1_1)
+    edited(written, key)?
+}
+
+priv fn known(key: str) -> Setting fails { ChangeError } {
+    let .Some(setting) = find(key) else { fail .UnknownSetting { key: key.clone() } }
+    setting.clone()
+}
+
+priv fn edited(written: Result<str, toml.EditError>, key: str) -> str fails { ChangeError } {
+    match written {
+        .Ok(text) => text.clone(),
+        .Err(refusal) => fail edit_failure(refusal, key),
+    }
+}
+
+priv fn edit_failure(refusal: toml.EditError, key: str) -> ChangeError {
+    match refusal {
+        .Parse { error } => .Unreadable { line: error.line, reason: error.msg.clone() },
+        .NotFound { .. } => .Unwritable { key: key.clone(), reason: "the key is not where it was expected" },
+        .Conflict { msg, .. } => .Unwritable { key: key.clone(), reason: msg.clone() },
+    }
+}
