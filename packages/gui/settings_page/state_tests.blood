@@ -1,0 +1,94 @@
+namespace gui.settings_page
+
+fn snapshot_with(chosen: Vec<(str, contract.settings.Value)>) -> contract.settings.Snapshot {
+    contract.settings.Snapshot {
+        settings: [
+            contract.settings.Setting { key: contract.settings.Key { name: name.clone() }, value: value.clone(), source: .Chosen } for (name, value) in chosen
+        ],
+        problems: [],
+    }
+}
+
+fn change_to(name: str, value: contract.settings.Value) -> Vec<Request> {
+    [.Change(.Set { key: contract.settings.Key { name: name.clone() }, value: value.clone() })]
+}
+
+fn problem_of(snapshot: contract.settings.Snapshot, key: str) -> Option<str> {
+    for line in lines_of(snapshot) { if line.setting.key() == key { return line.problem.clone() } }
+    .None
+}
+
+test "typing changes nothing until it is finished" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    assert state.receive(.Typed { key: "sidebar.width", text: "300" }, snapshot).is_empty()
+    assert state.receive(.TypingFinished, snapshot) == change_to("sidebar.width", .Whole(300))
+    assert state.receive(.TypingFinished, snapshot).is_empty()
+}
+
+test "a value that cannot be used is kept and explained, never sent" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    let _ = state.receive(.Typed { key: "sidebar.width", text: "90" }, snapshot)
+    assert state.receive(.TypingFinished, snapshot).is_empty()
+    let .Some(typing) = state.typing else { fail std.NotFound {} }
+    assert typing.text == "90"
+    assert typing.refused == .Some("90 is too small. Use a whole number from 160 to 600 in steps of 10.")
+}
+
+test "the steps of a number stop at its limits" {
+    let state = State.new()
+    assert state.receive(.Nudged { key: "sidebar.width", nudge: .Up }, snapshot_with([])) == change_to("sidebar.width", .Whole(270))
+    assert state.receive(.Nudged { key: "sidebar.width", nudge: .Up }, snapshot_with([("sidebar.width", .Whole(600))])).is_empty()
+}
+
+test "a decimal steps without collecting rounding errors" {
+    let state = State.new()
+    assert state.receive(.Nudged { key: "terminal.line_height", nudge: .Up }, snapshot_with([])) == change_to("terminal.line_height", .Decimal(1_250))
+}
+
+test "a part of a list can be hidden, shown again at the end, and moved" {
+    let state = State.new()
+    let without_usage: [str; 3] = ["meters", "spaces", "files"]
+    let hidden = snapshot_with([("sidebar.sections", .List { items: [name.clone() for name in without_usage] })])
+    assert state.receive(.MemberFlipped { key: "sidebar.sections", name: "usage" }, snapshot_with([])) == change_to("sidebar.sections", .List { items: ["meters", "spaces", "files"] })
+    assert state.receive(.MemberFlipped { key: "sidebar.sections", name: "usage" }, hidden) == change_to("sidebar.sections", .List { items: ["meters", "spaces", "files", "usage"] })
+    assert state.receive(.MemberMoved { key: "sidebar.sections", name: "spaces", nudge: .Up }, hidden) == change_to("sidebar.sections", .List { items: ["spaces", "meters", "files"] })
+    assert state.receive(.MemberMoved { key: "sidebar.sections", name: "meters", nudge: .Up }, hidden).is_empty()
+}
+
+test "a recorded shortcut is sent and Backspace removes it" {
+    let state = State.new()
+    let key = first_shortcut()
+    let _ = state.receive(.Recorder { key: key.clone(), event: .Begin }, snapshot_with([]))
+    assert state.receive(.Recorder { key: key.clone(), event: .Pressed { text: "Ctrl+Alt+F9" } }, snapshot_with([])) == change_to(key, .Text { text: "Ctrl+Alt+F9" })
+    let bound = snapshot_with([(key.clone(), .Text { text: "Ctrl+Alt+F9" })])
+    assert state.receive(.Recorder { key: key.clone(), event: .Cleared }, bound) == change_to(key, .Text { text: "none" })
+}
+
+fn first_shortcut() -> str {
+    for setting in settings.catalogue() { if setting.kind is .KeyChord { .. } { return setting.key() } }
+    ""
+}
+
+test "the defaults hold no conflict of shortcuts" {
+    for line in lines_of(snapshot_with([])) { assert line.problem == .None }
+}
+
+test "two shortcuts that collide in one place are explained at both" {
+    let same_place = [setting.key() for setting in settings.catalogue() if setting.kind is .KeyChord { scope: .Global, .. }]
+    let snapshot = snapshot_with([(same_place[0].clone(), .Text { text: "Ctrl+Alt+F9" }), (same_place[1].clone(), .Text { text: "Ctrl+Alt+F9" })])
+    assert problem_of(snapshot, same_place[0]).is_some() && problem_of(snapshot, same_place[1]).is_some()
+}
+
+test "a reset asks the server to forget the choice" {
+    let state = State.new()
+    assert state.receive(.ResetAsked { key: "sidebar.width" }, snapshot_with([])) == [Request.Change(.Reset(contract.settings.Key { name: "sidebar.width" }))]
+}
+
+test "one shortcut may do different things in different places" {
+    let terminal = [setting.key() for setting in settings.catalogue() if setting.kind is .KeyChord { scope: .Terminal, .. }]
+    let editor = [setting.key() for setting in settings.catalogue() if setting.kind is .KeyChord { scope: .Editor, .. }]
+    let snapshot = snapshot_with([(terminal[0].clone(), .Text { text: "Ctrl+Alt+F9" }), (editor[0].clone(), .Text { text: "Ctrl+Alt+F9" })])
+    assert problem_of(snapshot, terminal[0]) == .None && problem_of(snapshot, editor[0]) == .None
+}

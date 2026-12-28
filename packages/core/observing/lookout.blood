@@ -1,0 +1,80 @@
+namespace core.observing
+
+priv linear struct Post { watch: Watch, watcher: project.Watcher }
+
+pub linear struct Lookout { priv posts: Vec<Post> }
+
+pub fn Lookout.new() -> Lookout { Lookout { posts: Vec.new_linear() } }
+
+pub fn Lookout.is_idle(lookout: Lookout) -> bool { lookout.posts.len_linear() == 0 }
+
+pub fn Lookout.close(move lookout: Lookout) needs { std.sys.Fs } {
+    let Lookout { posts } = move lookout
+    for post in move posts { leave_post(move post) }
+}
+
+pub fn Lookout.run(mut lookout: Lookout, errand: Errand) -> Happening needs { std.sys.Fs } {
+    match errand {
+        .Follow { watch, part } => {
+            follow(mut lookout, watch, part) catch {
+                std.sys.IoError { kind, path } => return failed(watch, "$path: $kind")
+                project.GitUnreadable { reason } => return failed(watch, reason)
+                project.PathRefused { path, .. } => return failed(watch, "$path is not inside the folder")
+            }
+            .Following(watch.clone())
+        }
+        .Unfollow(watch) => {
+            if lookout.place_of(watch) is .Some(at) {
+                let post = lookout.posts.swap_remove(at) catch { std.NotFound {} => return .Unfollowed(watch.clone()) }
+                leave_post(move post)
+            }
+            .Unfollowed(watch.clone())
+        }
+    }
+}
+
+pub fn Lookout.notices(mut lookout: Lookout) -> Vec<Happening> needs { std.sys.Clock, std.sys.Fs } {
+    let happenings: Vec<Happening> = []
+    for at in 0..lookout.posts.len_linear() {
+        let watch = lookout.posts[at].watch.clone()
+        let seen = try lookout.posts[at].watcher.next_events(0)
+        match move seen {
+            .Ok(events) => if !events.is_empty() { happenings.push(.Noticed { watch, events }) }
+            .Err(error) => happenings.push(.FollowingFailed { watch, explanation: "$error" })
+        }
+    }
+    happenings
+}
+
+priv fn follow(mut lookout: Lookout, watch: Watch, part: Part)
+    needs { std.sys.Fs } fails { std.sys.IoError, project.GitUnreadable, project.PathRefused } {
+    let directory = project.Directory.open(part.root)?
+    let repository: Option<project.Repository> = if part.repository == .Followed { project.Repository.around(directory)? } else { .None }
+    let wanted = project.WatchedPart { folders: paths(part.folders)?, files: paths(part.files)?, repository }
+    let at = match lookout.place_of(watch) {
+        .Some(held) => held
+        .None => {
+            lookout.posts.push_linear(Post { watch: watch.clone(), watcher: project.Watcher.open()? })
+            lookout.posts.len_linear() - 1
+        }
+    }
+    let _ = lookout.posts[at].watcher.follow(directory, wanted)?
+}
+
+priv fn failed(watch: Watch, move explanation: str) -> Happening { .FollowingFailed { watch: watch.clone(), explanation } }
+
+priv fn paths(texts: [str]) -> Vec<project.RelativePath> fails { project.PathRefused } {
+    let parsed: Vec<project.RelativePath> = []
+    for text in texts { parsed.push(project.RelativePath.parse(text)?) }
+    parsed
+}
+
+priv fn Lookout.place_of(lookout: Lookout, watch: Watch) -> Option<u64> {
+    for at in 0..lookout.posts.len_linear() { if lookout.posts[at].watch == watch { return .Some(at) } }
+    .None
+}
+
+priv fn leave_post(move post: Post) needs { std.sys.Fs } {
+    let Post { watcher, .. } = move post
+    watcher.close()
+}

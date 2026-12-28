@@ -1,0 +1,186 @@
+namespace core
+
+priv const WIDE: contract.terminal.Size = contract.terminal.Size { columns: 200, rows: 50 }
+
+priv const NARROW: contract.terminal.Size = contract.terminal.Size { columns: 90, rows: 30 }
+
+priv fn at_terminal(command: contract.terminal.Command) -> contract.Command {
+    .Terminal { terminal: terminal(2), command: command.clone() }
+}
+
+priv fn wish(action: core.terminals.Action) -> Request {
+    .Terminal(core.terminals.Request { terminal: terminal(2), action: action.clone() })
+}
+
+priv fn prints(mut process: Core, offset: u64, text: str, now_ms: u64) -> Vec<Request> {
+    process.happened(occurred(2, .OutputProduced { offset, bytes: std.bytes.of_str(text) }), now_ms)
+}
+
+priv fn two_at_a_terminal() -> Core {
+    let process = space_with_a_tab()
+    let _ = greet(mut process, SECOND, .None)
+    for connection in [FIRST, SECOND] {
+        let _ = say(mut process, connection, .Subscribe(.Terminal(terminal(2))), 0)
+        let _ = heard(mut process, connection)
+    }
+    process
+}
+
+priv fn terminal_events_in(messages: Vec<contract.CoreMessage>) -> Vec<contract.terminal.Event> {
+    let events: Vec<contract.terminal.Event> = []
+    for message in messages {
+        if message is .Event { event: .Terminal { event, .. }, .. } { events.push(event.clone()) }
+    }
+    events
+}
+
+priv fn terminal_seen(mut process: Core) -> contract.terminal.Snapshot fails { std.NotFound } {
+    let .Some(.Terminal { snapshot, .. }) = process.subjects.state(.Terminal(terminal(2))) else { fail std.NotFound {} }
+    snapshot.clone()
+}
+
+priv fn restarted(organisation: agents.Organisation, survivors: core.terminals.Survivors, directory: Option<str>) -> (Core, Vec<Request>) {
+    let process = Core.new(subjects_holding(organisation, ""), 200)
+    let saved = core.terminals.SavedTerminals {
+        terminals: [core.terminals.SavedTerminal { terminal: 2, directory: directory.clone(), sizes: [core.terminals.SavedSize { offset: 0, columns: 90, rows: 30 }] }],
+    }
+    let requests = process.begin(survivors, saved, 0)
+    (process, [request.clone() for request in requests if request is .Terminal(_)])
+}
+
+priv fn organisation_with_an_agent() -> agents.Organisation { space_with_a_tab().subjects.organisation.organisation.clone() }
+
+priv fn nobody_left() -> core.terminals.Survivors { core.terminals.Survivors { found: [], older_holder: .Absent } }
+
+priv fn one_left(oldest: u64, written: u64) -> core.terminals.Survivors {
+    let survivor = core.terminals.Survivor { terminal: terminal(2), process: .Some(7), oldest, written }
+    core.terminals.Survivors { found: [survivor], older_holder: .Absent }
+}
+
+test "everyone at a terminal hears what its program prints" {
+    let process = two_at_a_terminal()
+    let _ = prints(mut process, 0, "hello", 0)
+    let expected: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 0 }, bytes: std.bytes.of_str("hello") }
+    assert terminal_events_in(heard(mut process, FIRST)) == [expected.clone()]
+    assert terminal_events_in(heard(mut process, SECOND)) == [expected]
+    assert terminal_seen(mut process)?.next_output.bytes == 5
+}
+
+test "a terminal takes the size of whoever last came to it or typed in it" {
+    let process = two_at_a_terminal()
+    let _ = ask(mut process, FIRST, 3, at_terminal(.Attach(WIDE)), 0)
+    assert ask(mut process, SECOND, 1, at_terminal(.Attach(NARROW)), 0) == [wish(.Resize(NARROW))]
+    let typed = ask(mut process, FIRST, 4, at_terminal(.Input([97])), 0)
+    assert typed == [wish(.Resize(WIDE)), wish(.Input([97]))]
+    assert ask(mut process, SECOND, 2, at_terminal(.Resize(NARROW)), 0).is_empty()
+    assert terminal_seen(mut process)?.size == WIDE
+}
+
+test "someone who left no longer decides the size" {
+    let process = two_at_a_terminal()
+    let _ = ask(mut process, SECOND, 1, at_terminal(.Attach(NARROW)), 0)
+    process.disconnect(SECOND, 0)
+    assert ask(mut process, FIRST, 3, at_terminal(.Resize(WIDE)), 0) == [wish(.Resize(WIDE))]
+}
+
+test "a question a program asks its terminal is answered by the core" {
+    let process = two_at_a_terminal()
+    assert prints(mut process, 0, "\x1b[6n", 0) == [wish(.Input(std.bytes.of_str("\x1b[1;1R")))]
+}
+
+test "a restarted core follows a living program from the oldest output kept, and answers nothing twice" {
+    let (process, requests) = restarted(organisation_with_an_agent(), one_left(100, 104), .None)
+    assert requests == [wish(.Follow(100))]
+    assert prints(mut process, 100, "\x1b[6n", 0).is_empty()
+    assert prints(mut process, 104, "\x1b[6n", 0) == [wish(.Input(std.bytes.of_str("\x1b[1;1R")))]
+    assert terminal_seen(mut process)?.size == NARROW
+}
+
+test "output printed before the restart does not make an agent look busy" {
+    let (process, _) = restarted(organisation_with_an_agent(), one_left(0, 5), .None)
+    let _ = prints(mut process, 0, "hello", 20_000)
+    assert organisation_of(mut process).tabs[0].status == .Idle
+}
+
+test "an agent whose program is gone resumes its conversation where it last was" {
+    let (_, requests) = restarted(organisation_with_an_agent(), nobody_left(), .Some("/work/site"))
+    let launch = core.terminals.Launch { program: .Command(["claude", "--continue"]), directory: "/work/site", size: core.terminals.SIZE_BEFORE_ATTACHING }
+    assert requests == [wish(.Open(launch))]
+}
+
+test "an agent with nothing to resume is started afresh" {
+    let (process, _) = restarted(organisation_with_an_agent(), nobody_left(), .None)
+    let _ = process.happened(occurred(2, .Opened { process: 9 }), 100)
+    let launch = core.terminals.Launch { program: .Command(["claude"]), directory: "/work", size: core.terminals.SIZE_BEFORE_ATTACHING }
+    assert process.happened(occurred(2, .Ended(.Exited(1))), 900) == [wish(.StartAgain(launch))]
+    let _ = process.happened(occurred(2, .Opened { process: 10 }), 1_000)
+    assert process.happened(occurred(2, .Ended(.Exited(1))), 1_100).is_empty()
+    assert terminal_seen(mut process)?.life == .Ended(.Exited(1))
+}
+
+test "a tab held by an older holder says so, and nothing disturbs it" {
+    let older = core.terminals.Survivors { found: [], older_holder: .StillServing }
+    let (process, requests) = restarted(organisation_with_an_agent(), older, .None)
+    assert requests.is_empty()
+    let _ = greet(mut process, FIRST, .None)
+    let _ = heard(mut process, FIRST)
+    assert ask(mut process, FIRST, 3, at_terminal(.Input([97])), 0).is_empty()
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Failed)
+    assert std.text.from_utf8_lossy(terminal_seen(mut process)?.replay).contains("older vlad holder")
+}
+
+test "a living program without a tab is given one" {
+    let organisation = core.organisation.adopt(organisation_with_an_agent(), [terminal(41)], "/")?
+    let (process, _) = restarted(organisation, nobody_left(), .None)
+    let snapshot = organisation_of(mut process)
+    assert [space.name.clone() for space in snapshot.spaces] == ["Site", "Recovered"]
+    assert snapshot.tabs[1].terminal == terminal(41)
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    let _ = greet(mut process, FIRST, .None)
+    let _ = organise(mut process, 1, .CreateTab { place, program: .Shell })
+    assert organisation_of(mut process).tabs.all { held => held.terminal != terminal(42) }
+}
+
+test "the sizes and the directory of a terminal are kept for the next core" {
+    let process = two_at_a_terminal()
+    let _ = ask(mut process, FIRST, 3, at_terminal(.Attach(NARROW)), 0)
+    let _ = prints(mut process, 0, "\x1b]7;file://host/work/site\x07", 0)
+    let kept = core.terminals.restore_terminals(process.subjects.terminals.unsaved() ?? "")?
+    assert kept.terminals[0].directory == .Some("/work/site")
+    assert kept.terminals[0].sizes[kept.terminals[0].sizes.len() - 1] == (core.terminals.SavedSize { offset: 0, columns: 90, rows: 30 })
+}
+
+test "a terminal that lost its holder is shown as ended" {
+    let process = two_at_a_terminal()
+    let _ = process.happened(.TerminalsLost, 0)
+    assert terminal_events_in(heard(mut process, FIRST)) == [.Ended(.Signalled(1))]
+}
+
+test "an image cannot be pasted yet, and that is said" {
+    let process = two_at_a_terminal()
+    let _ = ask(mut process, FIRST, 3, at_terminal(.PasteImage { bytes: [1], format: .Png }), 0)
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Failed)
+}
+
+test "a size chosen while old output is still being read waits until it has been" {
+    let (process, _) = restarted(organisation_with_an_agent(), one_left(0, 10), .None)
+    let _ = greet(mut process, FIRST, .None)
+    let _ = prints(mut process, 0, "hello", 0)
+    let _ = say(mut process, FIRST, .Subscribe(.Terminal(terminal(2))), 0)
+    let _ = ask(mut process, FIRST, 3, at_terminal(.Attach(WIDE)), 0)
+    let _ = heard(mut process, FIRST)
+    assert terminal_seen(mut process)?.size == NARROW
+    let _ = prints(mut process, 5, "world and more", 0)
+    let events = terminal_events_in(heard(mut process, FIRST))
+    assert events.len() == 3 && events[1] == .Resized(WIDE)
+    assert terminal_seen(mut process)?.size == WIDE
+}
+
+test "a terminal that could not be opened leaves nothing behind" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    let _ = organise(mut process, 2, .CreateTab { place, program: .Shell })
+    let _ = process.happened(occurred(2, .OpeningFailed("no such folder")), 0)
+    assert process.subjects.terminals.place_of(terminal(2)).is_none()
+}

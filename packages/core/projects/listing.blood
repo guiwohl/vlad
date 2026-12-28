@@ -1,0 +1,102 @@
+namespace core.projects
+
+priv fn look_at_stale(mut open_project: Project, mut reaction: core.Reaction) {
+    let folders: Vec<str> = []
+    for open in mut open_project.folders {
+        if open.look != .Stale { continue }
+        open.look = .Underway
+        folders.push(open.folder.clone())
+    }
+    if !folders.is_empty() { reaction.requests.push(.Errand(.Projects(.List { root: open_project.root.clone(), folders }))) }
+}
+
+priv fn folder_listed(mut open_project: Project, homes: [Home], mut reaction: core.Reaction, listed: ListedFolder) {
+    let .Some(at) = open_project.folders.find_index({ open => open.folder == listed.folder }) else { return }
+    conclude_look(mut open_project.folders[at].look)
+    let is_root = listed.folder.is_empty()
+    match listed.listing {
+        .Entries(entries) => entries_seen(mut open_project, homes, mut reaction, at, entries)
+        .Gone | .Unreadable(_) if is_root => entries_seen(mut open_project, homes, mut reaction, at, [])
+        .Gone => {
+            refuse_waiting(mut open_project.folders[at], mut reaction, core.refusal(.Missing, "${listed.folder} does not exist."))
+            close_folders(mut open_project, homes, mut reaction, listed.folder)
+        }
+        .Unreadable(refusal) => {
+            refuse_waiting(mut open_project.folders[at], mut reaction, refusal)
+            if open_project.folders[at].entries.is_none() { close_folders(mut open_project, homes, mut reaction, listed.folder) }
+        }
+    }
+}
+
+priv fn refuse_waiting(mut open: OpenFolder, mut reaction: core.Reaction, refusal: contract.Refusal) {
+    for asker in std.mem.take(mut open.askers) { reaction.then(core.Reaction.refusing(asker, refusal.clone())) }
+}
+
+priv fn entries_seen(mut open_project: Project, homes: [Home], mut reaction: core.Reaction, at: u64, entries: [project.Entry]) {
+    let folder = open_project.folders[at].folder.clone()
+    let before = std.mem.replace(mut open_project.folders[at].entries, .Some(entries.to_vec()))
+    match before {
+        .Some(known) => announce_changes(mut open_project, homes, mut reaction, folder, known, entries)
+        .None => if folder.is_empty() {
+            for space in spaces_at(homes, open_project.root) { reaction.renewed.push(.Tree(space)) }
+        } else {
+            announce(homes, open_project.root, mut reaction, .Expanded(shown_folder(open_project.root, folder, entries)))
+        }
+    }
+    for open in mut open_project.folders {
+        if open.folder != folder { continue }
+        for asker in std.mem.take(mut open.askers) { reaction.then(core.Reaction.answering(asker, .Nothing)) }
+    }
+}
+
+priv fn announce_changes(
+    mut open_project: Project, homes: [Home], mut reaction: core.Reaction, folder: str, before: [project.Entry], after: [project.Entry],
+) {
+    let shown = shown_path(open_project.root, folder)
+    let place = project.RelativePath.parse(folder) catch { project.PathRefused { .. } => return }
+    for change in project.changes_of_folder(place, before, after) {
+        match change {
+            .EntryAdded { entry, .. } => announce(homes, open_project.root, mut reaction, .Created { folder: shown.clone(), entry: shown_entry(entry) })
+            .EntryChanged { entry, .. } => announce(homes, open_project.root, mut reaction, .EntryChanged { folder: shown.clone(), entry: shown_entry(entry) })
+            .EntryRemoved { name, .. } => {
+                let gone = if folder.is_empty() { name.clone() } else { "$folder/$name" }
+                close_folders(mut open_project, homes, mut reaction, gone)
+                announce(homes, open_project.root, mut reaction, .Removed(shown_path(open_project.root, gone)))
+            }
+            .FolderGone { .. } => {}
+        }
+    }
+}
+
+priv fn relocate(mut open_project: Project, homes: [Home], mut reaction: core.Reaction, from: str, to: str) {
+    let entry = taken_entry(mut open_project, from)
+    let destination = folder_holding(to)
+    let is_shown_at_destination = open_project.folders.any({ open => open.folder == destination && open.entries.is_some() })
+    let .Some(moved) = entry else { return }
+    for open in mut open_project.folders {
+        if holds_path(from, open.folder) { open.folder = "$to${open.folder[from.len()..]}" }
+    }
+    if is_shown_at_destination {
+        for open in mut open_project.folders {
+            if open.folder != destination { continue }
+            let entries = std.mem.replace(mut open.entries, .None) ?? []
+            entries.push(project.Entry { name: name_at_end(to), ..moved.clone() })
+            open.entries = .Some(entries)
+        }
+    }
+    announce(homes, open_project.root, mut reaction, .Moved { from: shown_path(open_project.root, from), to: shown_path(open_project.root, to) })
+}
+
+priv fn taken_entry(mut open_project: Project, path: str) -> Option<project.Entry> {
+    let folder = folder_holding(path)
+    let name = name_at_end(path)
+    for open in mut open_project.folders {
+        if open.folder != folder { continue }
+        let .Some(entries) = std.mem.replace(mut open.entries, .None) else { return .None }
+        let taken: Option<project.Entry> = .None
+        if entries.find_index({ entry => entry.name == name }) is .Some(at) { taken = entries.try_remove(at) }
+        open.entries = .Some(entries)
+        return taken
+    }
+    .None
+}

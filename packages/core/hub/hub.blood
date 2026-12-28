@@ -40,9 +40,12 @@ pub fn Hub.connect(mut hub: Hub, connection: ConnectionId) {
     hub.links.push(Link { connection, standing: .Unidentified, subscriptions: [], queue: empty_queue() })
 }
 
-pub fn Hub.disconnect(mut hub: Hub, connection: ConnectionId) {
+pub fn Hub.disconnect(mut hub: Hub, connection: ConnectionId) -> Option<contract.ClientId> {
+    let at = link_of(hub, connection)?
+    let standing = hub.links[at].standing
     hub.links.retain { link => link.connection != connection }
     forget_oldest_absent(mut hub)
+    if standing is .Identified(client) { .Some(client) } else { .None }
 }
 
 pub fn Hub.is_listening(hub: Hub, connection: ConnectionId) -> bool {
@@ -83,10 +86,7 @@ pub fn Hub.next_outgoing(
             .Event { frame, .. } => return .Frame(frame)
             .Snapshot(subject) => subject
         }
-        let .Some(state) = state_of(subject) else {
-            hub.links[at].subscriptions.retain { subscribed => subscribed != subject }
-            continue
-        }
+        let .Some(state) = state_of(subject) else { continue }
         let revision = contract.Revision { number: revision_of(hub, subject) }
         match framed(.Snapshot { revision, state }) {
             .Some(frame) => return .Frame(frame.clone())
@@ -174,9 +174,10 @@ priv fn announce(mut hub: Hub, event: contract.Event) {
     let subject = event.subject()
     let number = revision_of(hub, subject) + 1
     hub.revisions.insert(subject, number)
+    if !hub.links.any({ link => follows(link, subject) }) { return }
     let frame = framed(.Event { revision: contract.Revision { number }, event: event.clone() })
     for link in mut hub.links {
-        if link.standing == .Dismissed || !link.subscriptions.contains(subject) { continue }
+        if !follows(link, subject) { continue }
         match frame {
             .Some(bytes) => add_event(mut link.queue, subject, bytes)
             .None => add_snapshot(mut link.queue, subject)
@@ -192,7 +193,11 @@ priv fn answer(mut hub: Hub, reply: core.Reply) {
         hub.replies.insert(client, move replies)
     }
     let .Some(at) = link_of_client(hub, client) else { return }
-    send(mut hub, at, .Reply { request: reply.asker.request, outcome: reply.outcome.clone() })
+    let request = reply.asker.request
+    match framed(.Reply { request, outcome: reply.outcome.clone() }) {
+        .Some(frame) => add_message(mut hub.links[at].queue, frame.clone())
+        .None => send(mut hub, at, .Reply { request, outcome: .Refused(core.refusal(.Failed, "The answer is too large to send.")) })
+    }
 }
 
 priv fn send(mut hub: Hub, at: u64, move message: contract.CoreMessage) {
@@ -213,4 +218,8 @@ priv fn forget_oldest_absent(mut hub: Hub) {
     for client in absent.view_of()[..absent.len() - REMEMBERED_CLIENTS] {
         let _ = hub.replies.remove(client)
     }
+}
+
+priv fn follows(link: Link, subject: contract.Subject) -> bool {
+    link.standing != .Dismissed && link.subscriptions.contains(subject)
 }

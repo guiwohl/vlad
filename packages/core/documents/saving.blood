@@ -1,0 +1,89 @@
+namespace core.documents
+
+priv fn save_when_asked(mut text: EditedText, asker: core.Asker, preferences: Preferences) -> core.Reaction fails { contract.Refusal } {
+    if text.document.conflict() is .Some(_) {
+        fail core.refusal(.Stale, "The file was changed by another program. Choose which version to keep first.")
+    }
+    if text.save.is_some() {
+        text.waiting_to_save.push(asker)
+        return core.Reaction.none()
+    }
+    if !text.document.has_unsaved_changes() && text.on_disk != .Missing { return core.Reaction.answering(asker, .Nothing) }
+    let reaction = core.Reaction.none()
+    start_saving(mut text, mut reaction, .Some(asker), tidied(text.document.text(), preferences, []))
+    reaction
+}
+
+priv fn save_by_itself(mut text: EditedText, mut reaction: core.Reaction, preferences: Preferences) {
+    text.save_due_ms = .None
+    if text.save.is_some() || text.document.conflict() is .Some(_) || !text.document.has_unsaved_changes() { return }
+    let carets: Vec<u64> = []
+    for client in text.seat.readers {
+        for selection in text.document.selections(author(client)) { carets.push(selection.head.byte()) }
+    }
+    start_saving(mut text, mut reaction, .None, tidied(text.document.text(), preferences, carets))
+}
+
+priv fn start_saving(
+    mut text: EditedText, mut reaction: core.Reaction, asker: Option<core.Asker>, move tidying: Vec<documents.Replacement>,
+) {
+    text.save_due_ms = .None
+    tidy(mut text, mut reaction, move tidying)
+    let snapshot: Option<documents.Snapshot> = try text.document.snapshot()
+    let .Some(saved) = snapshot else { return }
+    text.save = .Some(Save { snapshot: saved, asker })
+    reaction.requests.push(.Errand(.Documents(.Write {
+        document: text.seat.id,
+        place: text.seat.place.clone(),
+        text: text.document.text().to_str(),
+        encoding: text.encoding,
+        replaced: text.on_disk.clone(),
+    })))
+}
+
+priv const NOBODY: documents.ClientId = documents.ClientId { number: 0 }
+
+priv fn tidy(mut text: EditedText, mut reaction: core.Reaction, move tidying: Vec<documents.Replacement>) {
+    let base = text.document.revision()
+    let edit: Option<documents.Edit> = try documents.Edit.new(base, tidying)
+    let .Some(wanted) = edit else { return }
+    let applied: Option<documents.Edit> = try text.document.apply(NOBODY, wanted)
+    if applied is .Some(done) && !done.is_empty() { announce_edit(mut text, mut reaction, .Disk, done) }
+}
+
+priv fn written(mut text: EditedText, version: project.Version, preferences: Preferences) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    let .Some(save) = std.mem.replace(mut text.save, .None) else { return reaction }
+    text.document.record_saved(save.snapshot)
+    text.on_disk = version.clone()
+    let is_saved = !text.document.has_unsaved_changes()
+    if is_saved {
+        tell(mut text.seat, mut reaction, .Saved)
+        settle(mut text, mut reaction)
+    }
+    if save.asker is .Some(asker) { reaction.then(core.Reaction.answering(asker, .Nothing)) }
+    let waiting = std.mem.take(mut text.waiting_to_save)
+    for asker in waiting {
+        let next = try save_when_asked(mut text, asker, preferences)
+        match move next {
+            .Ok(saving) => reaction.then(saving)
+            .Err(refusal) => reaction.then(core.Reaction.refusing(asker, refusal))
+        }
+    }
+    reaction
+}
+
+priv fn writing_refused(mut text: EditedText, refusal: contract.Refusal) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    refuse_savers(mut text, mut reaction, refusal)
+    if refusal.kind == .Stale {
+        reaction.requests.push(.Errand(.Documents(.Look { document: text.seat.id, place: text.seat.place.clone() })))
+    }
+    reaction
+}
+
+priv fn refuse_savers(mut text: EditedText, mut reaction: core.Reaction, refusal: contract.Refusal) {
+    let askers = std.mem.take(mut text.waiting_to_save)
+    if std.mem.replace(mut text.save, .None) is .Some(save) && save.asker is .Some(asker) { askers.push(asker) }
+    for asker in askers { reaction.then(core.Reaction.refusing(asker, refusal.clone())) }
+}

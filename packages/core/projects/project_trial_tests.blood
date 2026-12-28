@@ -1,0 +1,83 @@
+namespace core
+
+priv bundle ProjectInMemory = { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Process.Test }
+
+priv const SITE: contract.SpaceId = contract.SpaceId { number: 1 }
+
+priv fn write_in_site(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "/site/$path"
+    std.sys.Fs.make_dir_all(std.path.parent(place) ?? "/")?
+    std.sys.write_text(place, text)?
+}
+
+priv fn site_desk() -> Desk needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let process = Desk { served: empty_core(""), asked: 0 }
+    let _ = greet(mut process.served, FIRST, .None)
+    let place = at_top(0)
+    let create: contract.organisation.Command = .CreateSpace { name: "Site", directory: contract.Path { text: "/site" }, place }
+    let _ = ask_project(mut process, .Organisation(create))
+    process
+}
+
+priv fn work_through(mut process: Desk, move requests: Vec<Request>, now_ms: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let indexes = core.projects.Indexes.none()
+    let waiting = requests
+    while !waiting.is_empty() {
+        let request = waiting.remove(0) catch { std.NotFound {} => return }
+        match request {
+            .Errand(.Projects(errand)) => waiting.append_move(process.served.happened(.Projects(errand.run(mut indexes)), now_ms))
+            .Errand(.Documents(errand)) => waiting.append_move(process.served.happened(.Documents(errand.run(RECOVERY)), now_ms))
+            .Errand(.Observing(.Follow { watch, .. })) => {
+                waiting.append_move(process.served.happened(.Observing(.Following(watch.clone())), now_ms))
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn ask_project(mut process: Desk, command: contract.Command) -> Vec<contract.CoreMessage>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    process.asked += 1
+    let requests = ask(mut process.served, FIRST, process.asked, command, 0)
+    work_through(mut process, move requests, 0)
+    heard(mut process.served, FIRST)
+}
+
+priv fn follow_site(mut process: Desk, subject: contract.Subject) -> Vec<contract.CoreMessage>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let requests = say(mut process.served, FIRST, .Subscribe(subject), 0)
+    work_through(mut process, move requests, 0)
+    heard(mut process.served, FIRST)
+}
+
+priv fn notice(mut process: Desk, move events: Vec<project.DirectoryEvent>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let requests = process.served.happened(.Observing(.Noticed { watch: .Project("/site"), events }), 0)
+    work_through(mut process, move requests, 0)
+}
+
+priv fn in_tree(command: contract.tree.Command) -> contract.Command { .Tree { space: SITE, command: command.clone() } }
+
+priv fn at_path(text: str) -> contract.Path { contract.Path { text: text.clone() } }
+
+priv fn tree_events(messages: Vec<contract.CoreMessage>) -> Vec<contract.tree.Event> {
+    let events: Vec<contract.tree.Event> = []
+    for message in messages {
+        if message is .Event { event: .Tree { event, .. }, .. } { events.push(event.clone()) }
+    }
+    events
+}
+
+priv fn open_folders(mut process: Desk) -> Vec<str> {
+    let .Some(.Tree { snapshot, .. }) = process.served.subjects.state(.Tree(SITE)) else { return [] }
+    [open.folder.text.clone() for open in snapshot.expanded]
+}
+
+priv fn names_shown_in(mut process: Desk, folder: str) -> Vec<str> {
+    let .Some(.Tree { snapshot, .. }) = process.served.subjects.state(.Tree(SITE)) else { return [] }
+    for open in snapshot.expanded {
+        if open.folder.text == folder { return [entry.name.clone() for entry in open.entries] }
+    }
+    []
+}
