@@ -24,7 +24,6 @@ pub struct Vim {
     priv shown: Option<Highlight>
     priv adoption: Adoption
     priv registers: Map<u32, Register>
-    priv macros: Map<u32, Vec<Key>>
     priv memory: Memory
     priv queue: std.VecDeque<Key>
     priv change: Vec<Key>
@@ -33,6 +32,7 @@ pub struct Vim {
     priv recording: Option<Recording>
     priv last_macro: Option<u32>
     priv last_visual: Option<(VisualState, u64)>
+    priv resumption: Option<Resumption>
 }
 
 pub fn Vim.new() -> Vim {
@@ -43,7 +43,6 @@ pub fn Vim.new() -> Vim {
         shown: .None,
         adoption: .WholeSelection,
         registers: Map.new(),
-        macros: Map.new(),
         memory: empty_memory(),
         queue: std.VecDeque.new(),
         change: [],
@@ -52,13 +51,14 @@ pub fn Vim.new() -> Vim {
         recording: .None,
         last_macro: .None,
         last_visual: .None,
+        resumption: .None,
     }
 }
 
 pub fn Vim.press(
     mut vim: Vim, move key: Key, text: documents.Text, selection: Highlight, viewport: Viewport,
 ) -> Outcome {
-    let work = work_on(text, viewport, furthest_reached(vim, selection))
+    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop)
     adopt_selection(mut vim, work.buffer, selection)
     record_key(mut vim, key)
     vim.queue.push_back(key)
@@ -66,7 +66,7 @@ pub fn Vim.press(
 }
 
 pub fn Vim.resume(mut vim: Vim, text: documents.Text, selection: Highlight, viewport: Viewport) -> Outcome {
-    let work = work_on(text, viewport, furthest_reached(vim, selection))
+    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop)
     adopt_selection(mut vim, work.buffer, selection)
     run(mut vim, mut work)
 }
@@ -162,6 +162,8 @@ priv fn step(mut vim: Vim, mut work: Work, move key: Key) {
         vim.tracking = .Watching
     }
     vim.change.push(key.clone())
+    let leaving = vim.state is .Insert(_) && key == .Control(.O)
+    let resuming = vim.resumption.is_some()
     let edits = work.edits.len()
     match vim.state {
         .Normal | .Visual(_) => command_key(mut vim, mut work, move key),
@@ -170,9 +172,13 @@ priv fn step(mut vim: Vim, mut work: Work, move key: Key) {
     }
     let changed = work.edits.len() > edits || vim.state is .Insert(_)
     if changed && vim.tracking == .Watching { vim.tracking = .Changed }
+    if leaving && vim.resumption.is_some() {
+        if (try vim.change.pop()).ok().is_some() { vim.change.push(.Escape) }
+    }
     if vim.state is .Normal && vim.typed.is_empty() && vim.tracking == .Changed {
         vim.last_change = vim.change.clone()
     }
+    if resuming { resume_insert_when_done(mut vim, work) }
 }
 
 priv fn command_key(mut vim: Vim, mut work: Work, move key: Key) {

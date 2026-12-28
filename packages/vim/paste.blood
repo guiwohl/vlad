@@ -48,7 +48,9 @@ priv fn paste_characters(mut vim: Vim, mut work: Work, side: Side, content: str,
         vim.head
     }
     change(mut vim, mut work, at, at, written)
-    vim.head = if written.contains("\n") {
+    vim.head = if vim.resumption.is_some() {
+        at + written.len()
+    } else if written.contains("\n") {
         work.buffer.on_character(at)
     } else {
         work.buffer.previous(at + written.len())
@@ -57,11 +59,14 @@ priv fn paste_characters(mut vim: Vim, mut work: Work, side: Side, content: str,
 
 priv fn paste_block(mut vim: Vim, mut work: Work, side: Side, content: str, count: u64) {
     let empty = work.buffer.is_empty_line(vim.head)
-    let step: u64 = if side == .After && !empty { 1u64 } else { 0u64 }
-    let column = work.buffer.column(vim.head) + step
+    let under = work.buffer.cells(vim.head)
+    let column = if side == .After && !empty { under.last + 1 } else { under.first }
     let first = work.buffer.line_number(vim.head)
     let rows = content.split("\n")
     let at = work.buffer.line_offset(first)
+    let widest: u64 = 0
+    let tab_stop = vim.memory.options.tab_stop
+    for row in rows { widest = std.num.max(widest, cells_spanned(row, column, tab_stop)) }
     for index in 0..rows.len() {
         let line = first + index
         if line > work.buffer.last_line() {
@@ -70,11 +75,15 @@ priv fn paste_block(mut vim: Vim, mut work: Work, side: Side, content: str, coun
             change(mut vim, mut work, end, end, newline)
         }
         let start = work.buffer.line_offset(line)
-        let width = work.buffer.column(work.buffer.line_end(start))
-        let place = work.buffer.at_column(start, column)
+        let width = work.buffer.cells(work.buffer.line_end(start)).first
+        let place = split_tab(mut vim, mut work, start, column)
         let padding = std.text.repeat(" ", column - std.num.min(column, width))
-        let trailing = width <= column && rows[index].trim_view().is_empty()
-        let row = if trailing { "" } else { std.text.repeat(rows[index], count) }
+        let spacing = std.text.repeat(" ", widest - cells_spanned(rows[index], column, tab_stop))
+        let row = std.text.repeat("${rows[index]}${spacing}", count)
+        if place >= work.buffer.line_end(start) && !spacing.is_empty() {
+            let kept: view str = row[0..row.len() - spacing.len()]
+            row = kept.to_owned()
+        }
         change(mut vim, mut work, place, place, "${padding}${row}")
         if index == 0 { at = place + padding.len() }
     }

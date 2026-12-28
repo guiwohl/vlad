@@ -45,7 +45,7 @@ priv fn parse_substitution(rest: str) -> Option<Substitution> {
     .Some(Substitution { pattern, replacement, occurrences, case })
 }
 
-priv fn expanded(template: str, matched: str) -> str {
+priv fn expanded(template: str, line: str, found: Found) -> str {
     let written = ""
     let escaped = false
     for scalar in template.chars() {
@@ -53,13 +53,17 @@ priv fn expanded(template: str, matched: str) -> str {
             match scalar {
                 'r' | 'n' => { written.push("\n") }
                 't' => { written.push("\t") }
+                digit if digit >= '0' && digit <= '9' => {
+                    let number: u32 = digit
+                    written.push(captured(line, found, (number - '0').to_u64()))
+                }
                 _ => { written.push_char(scalar) }
             }
             escaped = false
         } else if scalar == '\\' {
             escaped = true
         } else if scalar == '&' {
-            written.push(matched)
+            written.push(captured(line, found, 0))
         } else {
             written.push_char(scalar)
         }
@@ -67,23 +71,51 @@ priv fn expanded(template: str, matched: str) -> str {
     written
 }
 
+priv fn captured(line: str, found: Found, group: u64) -> str {
+    let start = found.slots[group * 2]
+    let end = found.slots[group * 2 + 1]
+    if start == u64.MAX || end == u64.MAX || end < start { return "" }
+    let part: view str = line[start..end]
+    part.to_owned()
+}
+
 priv fn substitute(mut vim: Vim, mut work: Work, command: ExCommand) fails { Rejection } {
     let .Some(substitution) = parse_substitution(command.rest) else {
         fail Rejection.UnknownCommand { text: command.rest.clone() }
     }
-    let pattern = if !substitution.pattern.is_empty() {
-        substitution.pattern.clone()
-    } else {
-        let .Some(searched) = vim.memory.search.clone() else { fail Rejection.NoPreviousSearch }
-        searched.pattern.clone()
+    if substitution.pattern.is_empty() { substitution.pattern = last_pattern(vim)? }
+    let lines = ex_lines(vim, work.buffer, command.lines)
+    replace_in_lines(mut vim, mut work, substitution, lines)?
+}
+
+priv fn last_pattern(vim: Vim) -> str fails { Rejection } {
+    let .Some(searched) = vim.memory.search.clone() else { fail Rejection.NoPreviousSearch }
+    searched.pattern.clone()
+}
+
+priv fn substitute_again(mut vim: Vim, mut work: Work, reapply: Reapply) fails { Rejection } {
+    let .Some(substitution) = vim.memory.substitution.clone() else { fail Rejection.NoPreviousSubstitution }
+    let lines = match reapply {
+        .OnCurrentLine => {
+            ex_lines(vim, work.buffer, .None)
+        }
+        .OnEveryLine => {
+            substitution.pattern = last_pattern(vim)?
+            Lines { first: 0, last: work.buffer.last_line() }
+        }
     }
+    replace_in_lines(mut vim, mut work, substitution, lines)?
+}
+
+priv fn replace_in_lines(mut vim: Vim, mut work: Work, move substitution: Substitution, lines: Lines) fails { Rejection } {
+    let pattern = substitution.pattern.clone()
+    vim.memory.substitution = .Some(substitution.clone())
     let searched = Searched { pattern, direction: .Forward, smart: .On }
     let case = substitution.case ?? case_for(vim.memory.options, searched)
     let .Some(compiled) = compile_pattern(searched.pattern, case) else {
         fail Rejection.InvalidPattern { pattern: searched.pattern.clone() }
     }
     vim.memory.search = .Some(searched.clone())
-    let lines = ex_lines(vim, work.buffer, command.lines)
     let replacements: Vec<documents.Replacement> = []
     let line = work.buffer.line_offset(lines.first)
     for _ in lines.first..=lines.last {
@@ -112,9 +144,11 @@ priv fn substitute_line(
     mut replacements: Vec<documents.Replacement>,
 ) {
     let consumed = line
+    let content = buffer.slice(line, buffer.line_end(line))
     for found in matches_in_line(buffer, pattern, line) {
         if found.start < consumed { continue }
-        let text = expanded(substitution.replacement, buffer.slice(found.start, found.end))
+        let .Some(groups) = match_at(pattern, content, found.start - line) else { continue }
+        let text = expanded(substitution.replacement, content, groups)
         replacements.push(documents.Replacement {
             start: found.start,
             end: found.end,

@@ -1,5 +1,7 @@
 namespace vim
 
+@derive(Copy, Eq) priv enum Leaving { Escaped, ForOneCommand }
+
 @derive(Copy, Eq) priv enum Pending { Text, RegisterName }
 
 priv struct Insertion {
@@ -68,10 +70,13 @@ priv fn open_above(mut vim: Vim, mut work: Work, mut insertion: Insertion) {
 }
 
 priv fn insert_key(mut vim: Vim, mut work: Work, move key: Key) {
-    let .Insert(held) = std.mem.replace(mut vim.state, .Normal) else { return }
-    let insertion = held.clone()
+    let .Insert(insertion) = std.mem.replace(mut vim.state, .Normal) else { return }
     if key == .Escape && insertion.pending == .Text {
-        finish_insert(mut vim, mut work, move insertion)
+        finish_insert(mut vim, mut work, move insertion, .Escaped)
+        return
+    }
+    if key == .Control(.O) && insertion.pending == .Text {
+        finish_insert(mut vim, mut work, move insertion, .ForOneCommand)
         return
     }
     insertion.typed.push(key.clone())
@@ -92,7 +97,7 @@ priv fn type_key(mut vim: Vim, mut work: Work, mut insertion: Insertion, key: Ke
             let spacing = tab_at(vim, work.buffer)
             write_text(mut vim, mut work, mut insertion, spacing)
         }
-        .Enter => break_line(mut vim, mut work, mut insertion, auto_indented),
+        .Enter | .Control(.J) => break_line(mut vim, mut work, mut insertion, auto_indented),
         .Backspace | .Control(.H) => rub_out(mut vim, mut work, mut insertion),
         .Control(.W) => delete_word_back(mut vim, mut work),
         .Control(.U) => delete_to_line_start(mut vim, mut work),
@@ -224,7 +229,7 @@ priv fn delete_to_line_start(mut vim: Vim, mut work: Work) {
     vim.head = from
 }
 
-priv fn finish_insert(mut vim: Vim, mut work: Work, move insertion: Insertion) {
+priv fn finish_insert(mut vim: Vim, mut work: Work, move insertion: Insertion, leaving: Leaving) {
     let typed = insertion.typed.clone()
     for _ in 1..insertion.repeat {
         if insertion.place == .LineBelow || insertion.place == .LineAbove {
@@ -241,7 +246,12 @@ priv fn finish_insert(mut vim: Vim, mut work: Work, move insertion: Insertion) {
         if start < vim.head { change(mut vim, mut work, start, vim.head, "") }
         vim.head = start
     }
-    marked(mut vim.memory.marks, '^', vim.head)
-    if vim.head > work.buffer.line_start(vim.head) { vim.head = work.buffer.previous(vim.head) }
-    vim.memory.column = .None
+    match leaving {
+        .ForOneCommand => leave_for_one_command(mut vim, mut work),
+        .Escaped => {
+            marked(mut vim.memory.marks, '^', vim.head)
+            if vim.head > work.buffer.line_start(vim.head) { vim.head = work.buffer.previous(vim.head) }
+            vim.memory.column = .None
+        }
+    }
 }

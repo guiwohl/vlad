@@ -1,0 +1,141 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Radix { Binary, Decimal, Hexadecimal }
+
+@derive(Copy) priv struct Numeral { priv start: u64, priv digits: u64, priv end: u64, priv radix: Radix }
+
+priv fn radix_base(radix: Radix) -> u64 {
+    match radix {
+        .Binary => 2,
+        .Decimal => 10,
+        .Hexadecimal => 16,
+    }
+}
+
+priv fn digit_value(byte: u8, radix: Radix) -> Option<u64> {
+    let value: u64 = if byte >= '0' && byte <= '9' {
+        (byte - '0').to_u64()
+    } else if byte >= 'a' && byte <= 'f' {
+        (byte - 'a').to_u64() + 10
+    } else if byte >= 'A' && byte <= 'F' {
+        (byte - 'A').to_u64() + 10
+    } else {
+        return .None
+    }
+    if value < radix_base(radix) { .Some(value) } else { .None }
+}
+
+priv fn holds_digit(line: str, at: u64, radix: Radix) -> bool {
+    at < line.len() && digit_value(line.byte(at), radix).is_some()
+}
+
+priv fn prefixed_radix(line: str, at: u64) -> Option<Radix> {
+    if at + 1 >= line.len() || line.byte(at) != '0' { return .None }
+    let marker = line.byte(at + 1)
+    let radix: Radix = if marker == 'x' || marker == 'X' {
+        Radix.Hexadecimal
+    } else if marker == 'b' || marker == 'B' {
+        Radix.Binary
+    } else {
+        return .None
+    }
+    if holds_digit(line, at + 2, radix) { .Some(radix) } else { .None }
+}
+
+priv fn numeral_at(line: str, at: u64) -> Numeral {
+    let radix = Radix.Decimal
+    let digits = at
+    if prefixed_radix(line, at) is .Some(found) {
+        radix = found
+        digits = at + 2
+    }
+    let end = digits
+    while holds_digit(line, end, radix) { end += 1 }
+    let start = if radix == .Decimal && at > 0 && line.byte(at - 1) == '-' { at - 1 } else { at }
+    Numeral { start, digits, end, radix }
+}
+
+priv fn numeral_from(line: str, cursor: u64) -> Option<Numeral> {
+    let at: u64 = 0
+    while at < line.len() {
+        if !holds_digit(line, at, .Decimal) {
+            at += 1
+            continue
+        }
+        let numeral = numeral_at(line, at)
+        if numeral.end > cursor { return .Some(numeral) }
+        at = numeral.end
+    }
+    .None
+}
+
+priv fn magnitude_of(line: str, numeral: Numeral) -> u64 {
+    let total: u64 = 0
+    let base = radix_base(numeral.radix)
+    for at in numeral.digits..numeral.end {
+        let digit = digit_value(line.byte(at), numeral.radix) ?? 0
+        if total > (u64.MAX - digit) / base { return u64.MAX }
+        total = total * base + digit
+    }
+    total
+}
+
+priv fn written_in(magnitude: u64, radix: Radix, letters: str) -> str {
+    let base = radix_base(radix)
+    let digits: Vec<u8> = []
+    let rest = magnitude
+    loop {
+        digits.push(letters.byte(rest % base))
+        rest /= base
+        if rest == 0 { break }
+    }
+    let written = ""
+    for back in 1..=digits.len() {
+        let digit: u32 = digits[digits.len() - back].to_u32()
+        written.push_scalar(digit)
+    }
+    written
+}
+
+priv fn letters_of(line: str, numeral: Numeral) -> str {
+    for back in 1..=numeral.end - numeral.digits {
+        let byte = line.byte(numeral.end - back)
+        if byte >= 'A' && byte <= 'F' { return "0123456789ABCDEF" }
+        if byte >= 'a' && byte <= 'f' { break }
+    }
+    "0123456789abcdef"
+}
+
+priv fn added_to(line: str, numeral: Numeral, direction: Direction, count: u64) -> str {
+    let magnitude = magnitude_of(line, numeral)
+    let negative = numeral.radix == .Decimal && line.byte(numeral.start) == '-'
+    let grows = (direction == .Forward) != negative
+    let sign = if negative { "-" } else { "" }
+    let result = if grows {
+        magnitude + std.num.min(count, u64.MAX - magnitude)
+    } else if count <= magnitude {
+        magnitude - count
+    } else if numeral.radix == .Decimal {
+        sign = if negative { "" } else { "-" }
+        count - magnitude
+    } else {
+        u64.MAX - (count - magnitude - 1)
+    }
+    if result == 0 { sign = "" }
+    let width = numeral.end - numeral.digits
+    let digits = written_in(result, numeral.radix, letters_of(line, numeral))
+    let padded = numeral.radix != .Decimal || (line.byte(numeral.digits) == '0' && width > 1)
+    let zeros = if padded { std.text.repeat("0", width - std.num.min(width, digits.len())) } else { "" }
+    let prefix: view str = if numeral.radix == .Decimal { line[numeral.digits..numeral.digits] } else { line[numeral.digits - 2..numeral.digits] }
+    "${sign}${prefix}${zeros}${digits}"
+}
+
+priv fn add_to_number(mut vim: Vim, mut work: Work, direction: Direction, count: u64) fails { Rejection } {
+    let start = work.buffer.line_start(vim.head)
+    let line = work.buffer.slice(start, work.buffer.line_end(vim.head))
+    let .Some(numeral) = numeral_from(line, vim.head - start) else { fail Rejection.NothingThere }
+    let written = added_to(line, numeral, direction, count)
+    change(mut vim, mut work, start + numeral.start, start + numeral.end, written)
+    vim.head = start + numeral.start + written.len() - 1
+    vim.memory.column = .None
+}
