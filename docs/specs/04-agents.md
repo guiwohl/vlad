@@ -10,9 +10,9 @@ Closing the window ends nothing; closing a tab asks first when a program is stil
 
 | Status | Meaning | Shown as |
 |---|---|---|
-| Working | The agent is producing | moving mark and word |
-| Waiting | It needs an answer or a permission | strongest mark, notification |
-| Finished | Done, not yet seen | filled mark until the tab is viewed |
+| Working | The agent is producing | moving mark in quiet ink and word; only now the icon of the agent has its colour |
+| Waiting | It needs an answer or a permission | dot inside a thin ring, the only amber in the tree; the ring opens three times when the wait begins, then rests; notification |
+| Finished | Done, not yet seen | plain dot until the tab is viewed |
 | Idle | Nothing happening | quiet |
 
 Status is decided by the core from, in order: what the agent reports through its own hooks

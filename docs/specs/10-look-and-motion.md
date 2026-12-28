@@ -6,7 +6,7 @@ pleasure to look at and to use. It wins over older words about looks in the othe
 ## Principles
 
 1. Calm first. One ground, hairlines, small text, a lot of air between groups and little inside them.
-2. Colour is information. Avatars of spaces and icons of agents carry their own colour; levels carry theirs; the rest is ink.
+2. Colour is information. Avatars of spaces and icons of agents carry their own colour, in the tree and the breadcrumb only while the agent works; levels carry theirs; the rest is ink.
 3. Everything that appears comes from somewhere, and goes back there.
 4. Motion never makes a person wait. Input is accepted during every movement, and a movement can be reversed halfway.
 5. A detail nobody would miss is left out. A detail everybody feels is polished until it disappears.
@@ -41,7 +41,8 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - Everything in a panel is at rest at most 450 ms after the key, stagger included.
 - The first moving frame is on screen within one frame of the key.
 - Movements start from the present position and speed, so a second key press reverses them without a jump.
-- Selection is one shape that travels, not two rows that blink.
+- Selection is one shape that travels, not two rows that blink. Its fill is barely above the ground with a trace of the accent, and hover is quieter still. Selected text in pages and terminals has its own, stronger colour.
+- A call for attention opens a ring three times, 1.2 s each, and rests. It is not repeated for an agent that already waited when it came into view.
 - Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
 - Reduced motion turns all of it into a fade of 90 ms.
 - Nothing is drawn while nothing moves. A mark that turns without end is drawn 30 times a second, and 10 times while the window has no focus. A frame of a movement costs less than 4 ms on this machine.
