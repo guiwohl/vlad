@@ -1,0 +1,103 @@
+namespace usage
+
+@derive(Eq, Show) pub struct SessionSpending {
+    pub provider: Provider
+    pub project: Option<u32>
+    pub title: Option<str>
+    pub last_at: Moment
+    pub recorded_nanodollars: Option<u64>
+}
+
+@derive(Copy, Eq, Show) pub struct Spending {
+    pub hour: u32
+    pub provider: Provider
+    pub model: u32
+    pub project: Option<u32>
+    pub session: Option<u32>
+    pub worker: Worker
+    pub tokens: TokenCounts
+}
+
+@derive(Copy, Eq, Show) pub struct Burning {
+    pub provider: Provider
+    pub model: u32
+    pub project: Option<u32>
+    pub tokens: TokenCounts
+    pub last_at: Moment
+}
+
+@derive(Eq, Show) pub struct Detail {
+    pub offset: UtcOffset
+    pub projects: Vec<str>
+    pub models: Vec<str>
+    pub sessions: Vec<SessionSpending>
+    pub spending: Vec<Spending>
+    pub last_hour: Vec<Burning>
+}
+
+priv const SECONDS_IN_LAST_HOUR: u64 = 3_600
+
+pub fn History.unplaced_folders(history: History) -> Vec<str> {
+    [history.folders.listed[i].clone() for i in 0..history.folders.listed.len() if !history.homes.contains(i.to_u32())]
+}
+
+pub fn History.place(mut history: History, folder: str, home: str) { history.homes.insert(history.folders.place(folder), home.clone()) }
+
+pub fn History.detail(history: History, now: Moment) -> Detail {
+    let projects = Names.none()
+    let project_of = [projects.place(history.homes.get_cloned(i.to_u32()) ?? history.folders.listed[i].clone()) for i in 0..history.folders.listed.len()]
+    let sessions: Vec<SessionSpending> = []
+    let place_of: Map<u64, u32> = []
+    for key in history.sessions.keys_view() {
+        let .Some(session) = history.sessions.get_view(key) else { continue }
+        if session.last_at.unix_seconds == 0 { continue }
+        place_of.insert(key, sessions.len().to_u32())
+        sessions.push(SessionSpending {
+            provider: session.provider,
+            project: session.folder.map { move folder => project_of[folder.to_u64()] },
+            title: session.title.clone(),
+            last_at: session.last_at,
+            recorded_nanodollars: history.recorded_cost(key),
+        })
+    }
+    let spending = [Spending {
+        hour: total.tally.hour,
+        provider: total.tally.provider,
+        model: total.tally.model,
+        project: history.folder_of(total.tally).map { move folder => project_of[folder.to_u64()] },
+        session: if total.tally.session is .Some(key) { place_of.lookup(key) } else { .None },
+        worker: total.tally.worker,
+        tokens: total.tokens,
+    } for total in history.totals if total.tokens != no_tokens()]
+    spending.append_move(history.lost_since_read())
+    Detail { offset: history.offset, projects: projects.listed.clone(), models: history.models.listed.clone(), sessions, spending, last_hour: history.last_hour(project_of, now) }
+}
+
+priv fn History.lost_since_read(history: History) -> Vec<Spending> {
+    let counted: Map<DayOfModel, TokenCounts> = []
+    for day in history.counted_days() { counted.insert(day.of, day.tokens) }
+    let lost: Vec<Spending> = []
+    for before in history.read_before {
+        let still = counted.lookup(before.of) ?? no_tokens()
+        let missing = still.largest_of(before.tokens).beyond(still)
+        if missing == no_tokens() { continue }
+        lost.push(Spending { hour: before.of.day.days_since_unix_epoch * HOURS_IN_DAY, provider: before.of.provider, model: before.of.model, project: .None, session: .None, worker: .Main, tokens: missing })
+    }
+    lost
+}
+
+priv fn History.last_hour(history: History, project_of: Vec<u32>, now: Moment) -> Vec<Burning> {
+    let burning: Vec<Burning> = []
+    for counted in history.messages.values_view() {
+        if counted.sent_at.unix_seconds + SECONDS_IN_LAST_HOUR <= now.unix_seconds || counted.sent_at > now { continue }
+        let tally = history.totals[counted.total_index].tally
+        let project = history.folder_of(tally).map { move folder => project_of[folder.to_u64()] }
+        if burning.find_index({ held => held.provider == tally.provider && held.model == tally.model && held.project == project }) is .Some(at) {
+            burning[at].tokens = burning[at].tokens.plus(counted.tokens)
+            burning[at].last_at = std.num.max(burning[at].last_at, counted.sent_at)
+            continue
+        }
+        burning.push(Burning { provider: tally.provider, model: tally.model, project, tokens: counted.tokens, last_at: counted.sent_at })
+    }
+    burning
+}

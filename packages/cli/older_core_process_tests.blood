@@ -1,0 +1,88 @@
+namespace cli
+
+priv const FIRST_RELEASE: str = "d25e17f"
+
+priv const LAST_BEFORE_SECOND_CONTRACT: str = "f8e106d"
+
+priv const COUNTING_SHELL: str = """
+    #!/bin/sh
+    i=0; while [ $$i -lt 400 ]; do i=$$((i+1)); echo line $$i; sleep 0.01; done; echo all done
+    exec /bin/sh
+
+    """
+
+priv fn older_program(commit: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
+    defer std.sys.Fs.Lock.release(move one_at_a_time)
+    let folder = "build/older/$commit"
+    let program = "$folder/vlad"
+    if std.sys.Fs.exists(program)? { return program }
+    std.sys.Fs.make_dir_all(folder)?
+    prepare("git", ["archive", "-o", "$folder.tar", commit.clone()], "")?
+    prepare("tar", ["-xf", "$folder.tar", "-C", folder.clone()], "")?
+    prepare("blood", ["build", "cli.main", "--dev", "-o", "vlad"], folder)?
+    program
+}
+
+priv fn prepare(program: str, arguments: [str], folder: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let prepared = std.sys.Process.run_status(std.sys.Command { args: arguments.to_vec(), cwd: folder.clone(), ..std.sys.command(program) })?
+    assert prepared.status == .Code(0)
+}
+
+priv fn replay_of(trial: Trial, terminal: contract.TerminalId) -> str
+    needs { RemoteHost } {
+    provide { client.ByteStream.Toward(.ThisMachine("${trial.folder}/vlad/clitrial/core.sock")) } {
+        let connection = client.Connection.new()
+        connection.follow(.Terminal(terminal))
+        let seen = ""
+        let deadline = std.sys.Clock.now() + SETTLED_WITHIN_NS
+        while std.sys.Clock.now() < deadline && !seen.contains("\nall done") {
+            for change in connection.step(std.time.Instant { ns: std.sys.Clock.now() }, { => client.CoreStart.Started }) {
+                match change {
+                    .TerminalReplayed { replay, .. } => { seen = std.text.from_utf8_lossy(replay.view_of()) }
+                    .Happened(.Terminal { event: .OutputProduced { bytes, .. }, .. }) => seen.push(std.text.from_utf8_lossy(bytes.view_of()))
+                    _ => {}
+                }
+            }
+            std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        }
+        seen.replace("\r", "")
+    }
+}
+
+priv fn a_newer_command_replaces_the_core_of(commit: str) needs { RemoteHost } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let trial = built_in(folder.path())?
+    std.sys.Fs.make_dir_all("${folder.path()}/older")?
+    prepare("cp", [older_program(commit)?, "${folder.path()}/older/vlad"], "")?
+    std.sys.write_text("${folder.path()}/counting", COUNTING_SHELL)?
+    prepare("chmod", ["700", "${folder.path()}/counting"], "")?
+    let older = Trial { folder: trial.folder.clone(), program: "${folder.path()}/older/vlad" }
+    defer stop(trial)
+
+    assert vlad(older, ["space", "add", "web"], ["SHELL=${folder.path()}/counting"])?.code == 0
+    assert vlad(older, ["tab", "open", "web"], [])?.code == 0
+    let before = vlad(older, ["tab", "list"], [])?.said
+    let reported = vlad(trial, ["agent", "report", "waiting"], ["VLAD_TERMINAL=2"])?
+    assert reported.code == 0 && reported.said == ""
+    assert vlad(older, ["tab", "list"], [])?.said == before
+
+    let after = vlad(trial, ["tab", "list"], [])?
+    assert after.complained == "" && after.said == before
+    assert vlad(trial, ["core", "status"], [])?.said.contains("version ${contract.CURRENT.major}.${contract.CURRENT.minor}")
+    let seen = replay_of(trial, contract.TerminalId { number: 2 })
+    for line in 1..401 { assert seen.contains("line $line\n") }
+}
+
+@tag("processes")
+@timeout(ms: 900_000)
+test "a command of this program replaces the running core of the first release, and its terminals go on" {
+    provide { RemoteHost } { a_newer_command_replaces_the_core_of(FIRST_RELEASE)? }
+}
+
+@tag("processes")
+@timeout(ms: 900_000)
+test "a command of this program replaces a running core of the first contract, and its terminals go on" {
+    provide { RemoteHost } { a_newer_command_replaces_the_core_of(LAST_BEFORE_SECOND_CONTRACT)? }
+}

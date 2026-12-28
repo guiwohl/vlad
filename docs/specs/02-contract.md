@@ -16,7 +16,7 @@ Subjects: `organisation` (spaces and tabs), `terminal`, `document`, `tree`, `git
 ## Rules
 
 1. The first message on each side is a greeting with the contract version. A different major version
-   is refused with instructions, never guessed at.
+   is refused, never guessed at; the older side gives way.
 2. Each subject has a revision that rises by one per event. A client that sees a gap asks for a snapshot.
 3. A command names the revision it was based on when order matters. The core refuses a stale one or
    rebases it; it never silently overwrites.
@@ -52,10 +52,16 @@ keeps everything else.
 ## Order and identity
 
 - An added message raises the minor version. Each side keeps from the other what its version does not know:
-  a client does without the look of its terminals under a 1.0 core and without letters to jump by under a 1.1 one, and a 1.0 client is sent at most 8 MiB in a
-  frame, a terminal without its pictures when they do not fit. Since a version is installed, recorded messages are only added
-  to: a new kind goes at the end of its list, and a recorded structure never gains, loses or moves a field. What
-  needs more fields becomes a new kind. A changed or removed message raises the major version.
+  under a 2.0 core a client does without letters to jump by.
+  Once a major version is installed somewhere, recorded messages are only added to: a new kind goes at the end of
+  its list, and a recorded structure never gains, loses or moves a field. What needs more fields becomes a new
+  kind. A changed or removed message raises the major version, which may still change until somebody installs it.
+  `INSTALLED_MAJOR` in the lock test names the last installed one.
+- Greetings and refusals read the same in every major version, so that two majors can always tell who is older.
+- A program that meets a running core of an older major asks that core to leave and starts the new one. Terminals
+  stay, because the holder keeps them. It tries this at most six times, then says that an older program keeps
+  starting its core. Hooks of agents never replace a core. A core on another machine is updated there.
+- A program older than the running core says so; a window starts itself again from disk.
 - The core gives each client an identity that is never reused, even after the core restarts. A client
   that reconnects asks for its old one. If it receives another, it must not resend unanswered commands
   blindly.

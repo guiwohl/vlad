@@ -1,0 +1,136 @@
+namespace gui.app
+
+priv const LINK_LINE: u64 = 0
+
+priv const HELD: vt.KeyMods = vt.KeyMods { ctrl: true }
+
+priv const FREE: vt.KeyMods = vt.KeyMods {}
+
+fn Stage.showing(text: str) -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+    stage.replays(1, text)?
+    stage
+}
+
+priv fn Stage.points_at(mut stage: Stage, column: u64, held: vt.KeyMods)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let place = 8.0 * column.to_f32() + 10.0
+    stage.send(.Typed(.PointerMove { col: column, row: LINK_LINE, x_pt: place, y_pt: 12.0, mods: held }))?
+}
+
+priv fn Stage.clicks_at(mut stage: Stage, column: u64, held: vt.KeyMods)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let place = 8.0 * column.to_f32() + 10.0
+    stage.points_at(column, held)?
+    stage.send(.Typed(.PointerDown { button: .Left, col: column, row: LINK_LINE, x_pt: place, y_pt: 12.0, clicks: .Single, mods: held }))?
+    stage.send(.Typed(.PointerUp { button: .Left, col: column, row: LINK_LINE, x_pt: place, y_pt: 12.0, mods: held }))?
+}
+
+priv fn Stage.underlined(stage: Stage) -> Option<(u64, u64)> {
+    if stage.state.screen.pane.hover is .Some(link) { .Some((link.start_col, link.end_col)) } else { .None }
+}
+
+priv fn Stage.was_sent_input(stage: Stage) -> bool {
+    stage.told.any { message => message is .Command { command: .Terminal { command: .Input(_), .. }, .. } }
+}
+
+test "an address is underlined only while Ctrl is held" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("see https://example.org/a now")?
+        stage.points_at(6, FREE)?
+        assert stage.underlined() == .None
+        stage.points_at(6, HELD)?
+        assert stage.underlined() == .Some((4, 25))
+        stage.points_at(6, FREE)?
+        assert stage.underlined() == .None
+    }
+}
+
+test "Ctrl and a click open an address, a plain click does not" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("see https://example.org/a now")?
+        stage.clicks_at(6, FREE)?
+        assert !stage.effects.contains(.OpenAddress("https://example.org/a"))
+        stage.clicks_at(6, HELD)?
+        assert stage.effects.contains(.OpenAddress("https://example.org/a"))
+    }
+}
+
+test "Ctrl and a click open the address behind a named link" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("\u{1b}]8;;https://example.org/b\u{1b}\\here\u{1b}]8;;\u{1b}\\")?
+        stage.clicks_at(2, HELD)?
+        assert stage.effects.contains(.OpenAddress("https://example.org/b"))
+    }
+}
+
+test "Ctrl and a click open a link in a program that uses the mouse, and the program hears nothing of it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("\u{1b}[?1000h\u{1b}[?1006hhttps://example.org/a or words")?
+        stage.clicks_at(3, HELD)?
+        assert stage.effects.contains(.OpenAddress("https://example.org/a"))
+        assert !stage.was_sent_input()
+        stage.clicks_at(27, HELD)?
+        assert stage.was_sent_input()
+    }
+}
+
+test "a file link of a program opens in Vlad at its line" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("\u{1b}]8;;file://desk/work/vlad/my%20notes.txt#L30\u{1b}\\notes\u{1b}]8;;\u{1b}\\")?
+        stage.clicks_at(2, HELD)?
+        assert stage.asked(.OpenPath(path("/work/vlad/my notes.txt")))
+        assert !stage.effects.any { effect => effect is .OpenAddress(_) }
+    }
+}
+
+test "a path beside the folder of the space opens from there" {
+    provide { client.ByteStream.Memory } {
+        for (words, column, wanted) in [
+            ("src/main.rs:12:4: error", 7u64, "/work/vlad/src/main.rs"),
+            ("Read(docs/window.md)", 7, "/work/vlad/docs/window.md"),
+            ("./run ok", 3, "/work/vlad/run"),
+            ("../other/a.txt", 7, "/work/other/a.txt"),
+            ("~/notes/a.txt.", 7, "/home/ana/notes/a.txt"),
+            ("'/etc/hosts'", 7, "/etc/hosts"),
+            ("● é src/a.txt", 7, "/work/vlad/src/a.txt"),
+            ("\u{1b}]7;file://desk/srv/site\u{7}lib/a.js", 4, "/srv/site/lib/a.js"),
+        ] {
+            let stage = Stage.showing(words)?
+            stage.clicks_at(column, HELD)?
+            assert stage.asked(.OpenPath(path(wanted)))
+        }
+    }
+}
+
+test "words that only hold a slash are not taken for a path" {
+    provide { client.ByteStream.Memory } {
+        for words in ["read and/or write", "say /help now", "12/28/2026 again", "go // back"] {
+            let stage = Stage.showing(words)?
+            for column in 0..16 {
+                stage.points_at(column, HELD)?
+                assert stage.underlined() == .None
+            }
+        }
+    }
+}
+
+test "a file opened from a line of output shows that line" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("plan.txt:150: this one")?
+        stage.happens(.DocumentOpened(contract.organisation.OpenDocument { document: PLAN, path: path("/work/vlad/plan.txt") }))?
+        stage.send(.ReadingPlaced(ui.Size { w: 640.0, h: 200.0 }))?
+        stage.clicks_at(3, HELD)?
+        stage.answer(.Done(.DocumentOpened(PLAN)))?
+        stage.holds(PLAN, std.text.repeat("line\n", 200), .Saved)?
+        assert stage.caret() == 149 * 5
+        assert stage.first_line() > 100
+
+        stage.state.open_link(.File { path: "/work/vlad/plan.txt", line: .Some(20), col: .None })
+        stage.exchange()?
+        stage.answer(.Done(.DocumentOpened(PLAN)))?
+        assert stage.caret() == 19 * 5
+    }
+}

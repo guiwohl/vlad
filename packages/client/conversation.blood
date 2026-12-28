@@ -22,7 +22,7 @@ priv fn wait_to_retry(mut connection: Connection, now: std.time.Instant, move ex
     change_status(mut connection, .Waiting { retry_at, explanation })
 }
 
-priv fn hear(mut connection: Connection, bytes: [u8]) fails { Breach } {
+priv fn hear(mut connection: Connection, bytes: [u8]) fails { Breach, Outdated } {
     connection.frames.receive(bytes)
     while next_payload(mut connection)? is .Some(payload) {
         hear_payload(mut connection, payload)?
@@ -52,14 +52,14 @@ priv fn next_payload(mut connection: Connection) -> Option<Vec<u8>> fails { Brea
     }
 }
 
-priv fn hear_payload(mut connection: Connection, payload: [u8]) fails { Breach } {
+priv fn hear_payload(mut connection: Connection, payload: [u8]) fails { Breach, Outdated } {
     let message = try { contract.CoreMessage.decode(payload)? } catch {
         contract.FrameTooLarge { .. } | std.Malformed { .. } => return meet_the_unknown(mut connection, payload)?
     }
     hear_message(mut connection, message)?
 }
 
-priv fn hear_message(mut connection: Connection, message: contract.CoreMessage) fails { Breach } {
+priv fn hear_message(mut connection: Connection, message: contract.CoreMessage) fails { Breach, Outdated } {
     match message {
         .Greeting { version, client } => hear_greeting(mut connection, version, client)?
         .Reply { request, outcome } => {
@@ -80,7 +80,7 @@ priv fn hear_message(mut connection: Connection, message: contract.CoreMessage) 
             require_greeted(connection)?
             connection.changes.push(.Noticed(notice.clone()))
         }
-        .Refused { explanation, .. } => change_status(mut connection, .Refused(explanation.clone()))
+        .Refused { version, explanation } => hear_refusal(mut connection, version, explanation)?
         .Absent(subject) => {
             require_greeted(connection)?
             hear_absence(mut connection, subject)
@@ -117,13 +117,14 @@ priv fn hear_greeting(
     mut connection: Connection, version: contract.Version, client: contract.ClientId,
 ) fails { Breach } {
     if connection.status == .Connected { fail Breach { explanation: "The core greeted twice." } }
+    connection.core = version
     if !contract.CURRENT.speaks_with(version) {
         change_status(mut connection, .Refused(version_refusal(contract.CURRENT, version)))
         return
     }
-    connection.core = version
     if connection.us != .Some(client) { take_new_identity(mut connection, client) }
     connection.failures = 0
+    connection.replacements = 0
     change_status(mut connection, .Connected)
     for subject in connection.mirror.subjects() { subscribe(mut connection, subject) }
     let resent = [unanswered.request for unanswered in connection.requests.unanswered()]
@@ -133,9 +134,9 @@ priv fn hear_greeting(
 priv fn version_refusal(ours: contract.Version, theirs: contract.Version) -> str {
     let versions = "This program speaks version ${ours.major}.${ours.minor} and the running core speaks version ${theirs.major}.${theirs.minor}."
     if theirs.major > ours.major {
-        "$versions Update this program, then open it again."
+        "$versions This program is older: close it and open it again."
     } else {
-        "$versions The core is older: stop it when your agents can wait, then open this program again."
+        "$versions The core is older: close this program and open it again."
     }
 }
 

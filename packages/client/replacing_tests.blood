@@ -1,0 +1,49 @@
+namespace client
+
+priv const OLDER_MAJOR: contract.Version = contract.Version { major: contract.CURRENT.major - 1, minor: 1 }
+
+priv fn older_core_refuses(mut connection: Connection, at: std.time.Instant) needs { ByteStream, MemoryCore } fails { contract.FrameTooLarge } {
+    MemoryCore.listen()
+    let _ = connection.step(at) { => already_started() }
+    core_message(.Refused { version: OLDER_MAJOR, explanation: "old words" })?
+    let _ = connection.step(at) { => already_started() }
+}
+
+test "a core of an older major version is asked to leave, and the new one is started and used" {
+    provide { ByteStream.Memory } {
+        let connection = Connection.new()
+        let kept = connection.request(creating_space("a"))?
+        older_core_refuses(mut connection, NOON)?
+        assert MemoryCore.retirements() == 1 && connection.is_replacing_core()
+        assert connection.status() == Status.Waiting { retry_at: after_ms(100), explanation: "A newer core takes the place of the running one." }
+        let starts: u64 = 0
+        let _ = connection.step(after_ms(100)) { =>
+            starts += 1
+            CoreStart.Started
+        }
+        assert starts == 1
+        MemoryCore.listen()
+        let _ = connection.step(after_ms(300)) { => already_started() }
+        core_greets(US)?
+        let _ = connection.step(after_ms(300)) { => already_started() }
+        assert connection.status() == Status.Connected && !connection.is_replacing_core()
+        assert heard_by_core()?.contains(.Command { request: kept, command: creating_space("a") })
+    }
+}
+
+test "an older core that keeps coming back is said, not replaced without end" {
+    provide { ByteStream.Memory } {
+        let connection = Connection.new()
+        for minute in 0..MOST_REPLACEMENTS + 1 { older_core_refuses(mut connection, after_ms(minute * 60_000))? }
+        assert MemoryCore.retirements() == MOST_REPLACEMENTS
+        assert connection.status() == Status.Refused("An older core keeps taking the place of the new one. Update the vlad program that starts it, then open this program again.")
+    }
+}
+
+test "a client that speaks for a program leaves an older core alone" {
+    provide { ByteStream.Memory } {
+        let connection = Connection.sparing_older_cores()
+        older_core_refuses(mut connection, NOON)?
+        assert MemoryCore.retirements() == 0 && connection.status() == Status.Refused("old words")
+    }
+}
