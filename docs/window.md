@@ -84,7 +84,8 @@ off. It can never read it. A web or mail address opens outside, in a terminal as
 While Ctrl is held, the link under the pointer is underlined and a click opens it, also in a program that uses the
 mouse. A named link, a plain address, a `file://` address and a path count as links. A path opens in Vlad, at its
 line when the output gives one. A path that is not full starts from the folder the program told, else from the folder
-of the space. The machine named in a `file://` address is not compared with this one. A path without a line number
+of the space. Before a path is underlined the core is asked whether it exists (`LookAtPath`). A `file://` address that names
+another machine than that of the core is refused. A path without a line number
 that is broken over two rows is not found.
 
 ## Starting
