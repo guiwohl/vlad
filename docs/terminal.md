@@ -12,7 +12,7 @@ The prefix pressed twice reaches the program.
 
 | After the prefix | Does |
 |---|---|
-| `T` `W` `Tab` `1`-`9` | Opens, closes and selects tabs |
+| `T` `R` `W` `Tab` `1`-`9` | Opens, renames, closes and selects tabs |
 | `Q` | Switches between Agents and Editor |
 | `S` | Moves the keyboard to the list: arrows, Enter, Space for its menu, Escape to return |
 | `U` `,` | Usage and settings |
@@ -24,7 +24,8 @@ Markdown, Ctrl+B. Many terminals cannot tell some of them apart, such as Ctrl+I 
 Ctrl+Enter from Enter: use the prefix there.
 
 With `editor.vim` on, Vim is asked before the shortcuts it shares, such as Ctrl+W, and Escape belongs to Vim.
-The last line shows the mode, the command being typed and why a command was refused.
+The last line shows the mode, the command being typed and why a command was refused. Matches of a search are
+underlined until `:noh`.
 
 ## Mouse and clipboard
 
