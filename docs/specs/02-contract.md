@@ -72,11 +72,16 @@ keeps everything else.
 What a person sees on screen is never dropped because the core went away.
 
 - When the returned core holds the text the client last confirmed, waiting edits are sent as they are.
-- When it holds an earlier text of the same document, the client first restores what was lost.
+- When it holds an earlier text of the same document, or one that only lacks parts of a text the person
+  saw, the client first restores what was lost and asks nothing. This is so when the document was opened
+  with unsaved text and the core died before it kept a recovery: the disk then shows less than was seen.
 - When it holds a change made elsewhere that touches nothing typed, both stay.
 - In any other case the person's version stays whole on screen as a conflict, and nothing is sent until
   the person keeps it or takes the other one. If the core reports a conflict of its own, the person's
   version is sent and that conflict decides.
+- `Document.conflict_cause` tells why a choice is asked. `FileChanged`: the file holds another text than
+  before. `CoreLostTrack`: the core came back with a text the client cannot account for, and nobody knows
+  that the file changed, so an interface must not say that it did.
 - A document that cannot be opened again stays on screen and can be edited. The client says why, and
   tries again when it is followed again or the connection returns.
 

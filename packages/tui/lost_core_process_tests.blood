@@ -17,6 +17,16 @@ priv fn core_process(trial: Trial) -> u64 needs { std.sys.Unix, std.sys.Net } fa
     process.to_u64()
 }
 
+priv fn another_core_answers(trial: Trial, before: u64) needs { Trying, std.sys.Unix, std.sys.Net } fails { TrialError } {
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        let answering: Option<u64> = try core_process(trial)
+        if answering is .Some(process) && process != before { return }
+        if std.sys.Clock.now() > deadline { fail TrialError.TooLate { awaited: "another core" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
 priv fn Person.opens_notes(mut person: Person) needs { Trying } fails { std.sys.IoError, TrialError } {
     person.sees("[1 ")?
     person.types("\u{0}q")?
@@ -67,12 +77,19 @@ test "typing is neither lost nor sent twice when the core stops answering or die
         reader.types("again ")?
         reader.sees("again ")?
         std.sys.Process.kill(core, KILLED)?
-        reader.sees("Choose which text stays.")?
-        reader.types("\u{1b}[A\u{1b}[A\r")?
-        reader.has_lost("Choose which text stays.")?
-        assert reader.shown().contains("again unsaved first line")
+        another_core_answers(trial, core)?
         reader.types("\u{0}d")?
         assert reader.ends()?.is_success()
+        assert !reader.heard().contains("Choose which text stays.")
+        assert !reader.heard().contains("changed on disk")
+        assert std.sys.Fs.read_text("$site/notes.txt")? == "first line\n"
+
+        let witness = sit_down(trial, "exec ${trial.program} tui")?
+        defer Person.leaves(move witness)
+        witness.opens_notes()?
+        witness.sees("again unsaved first line")?
+        witness.types("\u{0}d")?
+        assert witness.ends()?.is_success()
 
         let typist = sit_down(trial, "exec ${trial.program} tui")?
         defer Person.leaves(move typist)
