@@ -1,0 +1,97 @@
+namespace core.hub
+
+pub const PENDING_LIMIT_BYTES: u64 = 1_048_576
+
+@derive(Eq, Show) priv enum Pending {
+    Message { frame: Vec<u8> }
+    Event { subject: contract.Subject, frame: Vec<u8> }
+    Snapshot { subject: contract.Subject }
+}
+
+priv struct Queue { pending: std.VecDeque<Pending>, bytes: u64 }
+
+priv fn empty_queue() -> Queue { Queue { pending: std.VecDeque.new(), bytes: 0 } }
+
+priv fn is_full(queue: Queue) -> bool { queue.bytes >= PENDING_LIMIT_BYTES }
+
+priv fn add_message(mut queue: Queue, move frame: Vec<u8>) {
+    queue.bytes += frame.len()
+    queue.pending.push_back(.Message(frame))
+}
+
+priv fn add_snapshot(mut queue: Queue, subject: contract.Subject) {
+    if awaits_snapshot(queue, subject) { return }
+    queue.pending.push_back(.Snapshot(subject))
+}
+
+priv fn add_event(mut queue: Queue, subject: contract.Subject, frame: [u8]) {
+    if awaits_snapshot(queue, subject) { return }
+    queue.bytes += frame.len()
+    queue.pending.push_back(.Event { subject, frame: frame.to_vec() })
+    if queue.bytes > PENDING_LIMIT_BYTES { collapse(mut queue) }
+}
+
+priv fn forget_subject(mut queue: Queue, subject: contract.Subject) {
+    let kept: std.VecDeque<Pending> = std.VecDeque.new()
+    let bytes: u64 = 0
+    while queue.pending.pop_front() is .Some(pending) {
+        if subject_of(pending) == .Some(subject) { continue }
+        bytes += size_of_pending(pending)
+        kept.push_back(pending)
+    }
+    queue.pending = move kept
+    queue.bytes = bytes
+}
+
+priv fn take_next(mut queue: Queue) -> Option<Pending> {
+    let .Some(next) = queue.pending.pop_front() else { return .None }
+    queue.bytes -= size_of_pending(next)
+    .Some(next)
+}
+
+priv fn awaits_snapshot(queue: Queue, subject: contract.Subject) -> bool {
+    for index in 0..queue.pending.len() {
+        if queue.pending.get(index) is .Some(.Snapshot(awaited)) && awaited == subject { return true }
+    }
+    false
+}
+
+priv fn collapse(mut queue: Queue) {
+    let subjects = subjects_pending(queue)
+    let collapsed = empty_queue()
+    while queue.pending.pop_front() is .Some(pending) {
+        match move pending {
+            .Message(frame) => add_message(mut collapsed, frame)
+            .Event { .. } | .Snapshot { .. } => {
+                for subject in subjects { add_snapshot(mut collapsed, subject) }
+            }
+        }
+    }
+    queue = move collapsed
+}
+
+priv fn subjects_pending(queue: Queue) -> Vec<contract.Subject> {
+    let subjects: Vec<contract.Subject> = []
+    for index in 0..queue.pending.len() {
+        let .Some(pending) = queue.pending.get(index) else { break }
+        let .Some(subject) = subject_of(pending) else { continue }
+        if !subjects.contains(subject) { subjects.push(subject) }
+    }
+    subjects
+}
+
+priv fn subject_of(pending: Pending) -> Option<contract.Subject> {
+    match pending {
+        .Message(_) => .None
+        .Event { subject, .. } => .Some(subject)
+        .Snapshot(subject) => .Some(subject)
+    }
+}
+
+priv fn size_of_pending(pending: Pending) -> u64 {
+    match pending {
+        .Message(frame) => frame.len()
+        .Event { frame, .. } => frame.len()
+        .Snapshot(_) => 0
+    }
+}

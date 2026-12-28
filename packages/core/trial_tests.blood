@@ -1,0 +1,117 @@
+namespace core
+
+priv const FIRST: core.hub.ConnectionId = core.hub.ConnectionId { number: 1 }
+
+priv const SECOND: core.hub.ConnectionId = core.hub.ConnectionId { number: 2 }
+
+priv fn empty_core(settings_text: str) -> Core {
+    let subjects = Subjects {
+        organisation: core.organisation.State.of(agents.Organisation.empty()),
+        settings: core.settings.State.of(settings_text),
+    }
+    Core.new(subjects, 100)
+}
+
+priv fn say(mut process: Core, connection: core.hub.ConnectionId, message: contract.ClientMessage, now_ms: u64) -> Vec<Request> {
+    process.receive(connection, message.encode(), now_ms)
+}
+
+priv fn greet(mut process: Core, connection: core.hub.ConnectionId, returning: Option<contract.ClientId>) -> contract.ClientId {
+    process.connect(connection)
+    let _ = say(mut process, connection, .Greeting { version: contract.CURRENT, returning }, 0)
+    for message in heard(mut process, connection) {
+        if message is .Greeting { client, .. } { return client }
+    }
+    contract.ClientId { number: 0 }
+}
+
+priv fn heard(mut process: Core, connection: core.hub.ConnectionId) -> Vec<contract.CoreMessage> {
+    let messages: Vec<contract.CoreMessage> = []
+    while next_message(mut process, connection) is .Some(message) { messages.push(message) }
+    messages
+}
+
+priv fn next_message(mut process: Core, connection: core.hub.ConnectionId) -> Option<contract.CoreMessage> {
+    let .Frame(frame) = process.next_outgoing(connection) else { return .None }
+    let reader = contract.FrameReader.new()
+    reader.receive(frame)
+    let payload = reader.next_payload() ?? .None
+    let .Some(bytes) = payload else { return .None }
+    let outcome = try { contract.CoreMessage.decode(bytes)? } catch { contract.FrameTooLarge { .. } | std.Malformed { .. } => return .None }
+    .Some(outcome)
+}
+
+priv fn ask(mut process: Core, connection: core.hub.ConnectionId, request: u64, command: contract.Command, now_ms: u64) -> Vec<Request> {
+    say(mut process, connection, .Command { request: contract.RequestId { number: request }, command: command.clone() }, now_ms)
+}
+
+priv fn organise(mut process: Core, request: u64, command: contract.organisation.Command) -> Vec<Request> {
+    ask(mut process, FIRST, request, .Organisation(command.clone()), 0)
+}
+
+priv fn watching(subject: contract.Subject) -> Core {
+    let process = empty_core("")
+    let _ = greet(mut process, FIRST, .None)
+    let _ = say(mut process, FIRST, .Subscribe(subject), 0)
+    let _ = heard(mut process, FIRST)
+    process
+}
+
+priv fn at_top(index: u32) -> contract.organisation.ItemPlace {
+    contract.organisation.ItemPlace { parent: .None, index }
+}
+
+priv fn space_named(name: str, place: contract.organisation.ItemPlace) -> contract.organisation.Command {
+    .CreateSpace { name: name.clone(), directory: contract.Path { text: "/work" }, place }
+}
+
+priv fn space_item(number: u64) -> contract.organisation.Item { .Space(contract.SpaceId { number }) }
+
+priv fn folder_item(number: u64) -> contract.organisation.Item { .Folder(contract.FolderId { number }) }
+
+priv fn tab(number: u64) -> contract.TabId { contract.TabId { number } }
+
+priv fn terminal(number: u64) -> contract.TerminalId { contract.TerminalId { number } }
+
+priv fn occurred(number: u64, occurrence: core.terminals.Occurrence) -> Happening {
+    .Terminal(core.terminals.Happening { terminal: terminal(number), occurrence: occurrence.clone() })
+}
+
+priv fn organisation_of(process: Core) -> contract.organisation.Snapshot {
+    match process.subjects.state(.Organisation) {
+        .Some(.Organisation(snapshot)) => snapshot.clone()
+        _ => contract.organisation.Snapshot { folders: [], spaces: [], tabs: [], documents: [] }
+    }
+}
+
+priv fn events_in(messages: Vec<contract.CoreMessage>) -> Vec<contract.organisation.Event> {
+    let events: Vec<contract.organisation.Event> = []
+    for message in messages {
+        if message is .Event { event: .Organisation(event), .. } { events.push(event.clone()) }
+    }
+    events
+}
+
+priv fn refusal_in(messages: Vec<contract.CoreMessage>) -> Option<contract.RefusalKind> {
+    for message in messages {
+        if message is .Reply { outcome: .Refused(refused), .. } { return .Some(refused.kind) }
+    }
+    .None
+}
+
+priv fn answer_in(messages: Vec<contract.CoreMessage>) -> Option<contract.Answer> {
+    for message in messages {
+        if message is .Reply { outcome: .Done(answer), .. } { return .Some(answer.clone()) }
+    }
+    .None
+}
+
+priv fn space_with_a_tab() -> Core {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    let _ = organise(mut process, 2, .CreateTab { place, program: .Agent(.Claude) })
+    let _ = process.happened(occurred(2, .Opened), 0)
+    let _ = heard(mut process, FIRST)
+    process
+}
