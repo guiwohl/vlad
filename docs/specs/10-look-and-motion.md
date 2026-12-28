@@ -1,0 +1,66 @@
+# Look and motion
+
+The owner used version 0.1 and judged it fast but without craft. This document decides how it becomes a
+pleasure to look at and to use. It wins over older words about looks in the other documents.
+
+## Principles
+
+1. Calm first. One ground, hairlines, small text, a lot of air between groups and little inside them.
+2. Colour is information. Icons of spaces and agents carry their own colour; levels carry theirs; the rest is ink.
+3. Everything that appears comes from somewhere, and goes back there.
+4. Motion never makes a person wait. Input is accepted during every movement, and a movement can be reversed halfway.
+5. A detail nobody would miss is left out. A detail everybody feels is polished until it disappears.
+
+## Scale
+
+| Thing | Value |
+|---|---|
+| Interface text | 13, secondary 12, never thin |
+| Row of a list | 24 high; compact 22 |
+| Icons | 16 in rows, 14 beside secondary words |
+| Spacing | 4, 8, 12, 16, 24, 32 |
+| Radius | 6 rows and controls, 10 cards inside a panel, 14 panels |
+| Lines | hairlines in the border colour at low strength |
+
+The sidebar and the content share the ground of the theme. A hairline divides them, not a block of gray.
+
+## Motion
+
+| Name | Used for | Character |
+|---|---|---|
+| Touch | hover, press, focus | 90 ms, ease out |
+| Move | selection sliding between rows, switches, disclosure | spring, 180 ms, no overshoot |
+| Arrive | panels, menus | spring, 260 ms, overshoot under 2 % |
+| Leave | the same things going away | 160 ms, always quicker than arriving |
+| Tell | bars, charts and figures reaching their value | 420 ms, staggered by 18 ms, once per opening |
+
+- Panels grow out of what opened them (a row, a card, a button) and return into it: position, size, corner and
+  opacity together, content fading in during the last half.
+- Movements start from the present position and speed, so a second key press reverses them without a jump.
+- Selection is one shape that travels, not two rows that blink.
+- Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
+- Reduced motion turns all of it into a fade of 90 ms.
+- Nothing is drawn while nothing moves. A frame of a movement costs less than 4 ms on this machine.
+
+## Agents
+
+- Top of the content: a breadcrumb, space icon and name, a chevron, agent icon and title. No strip of tabs. Each
+  part opens a small menu with its siblings. The same in the editor: folder, then file.
+- Top of the sidebar: the name of the view with its actions. Then the computer: processor, memory, temperature
+  and disk in one row of four, each an icon and a figure over a thin bar. Then the limit that matters most, with
+  its bar, a mark where an even pace would be, and one line that says where it is heading.
+- The tree has thin guides for depth, coloured icons for spaces and the logo of each agent.
+
+## Panels
+
+| Panel | Size | Comes from |
+|---|---|---|
+| Last file | at most 760 wide and 70 % of the height, over the terminal, the terminal stays readable around it | its row in Open files, or the breadcrumb |
+| Usage | 920 by 640 at most | the limit in the sidebar |
+| Settings | 960 by 680 at most | the button of the sidebar |
+
+Escape, the same shortcut and a click outside all return a panel to where it came from.
+
+## Proof
+
+A movement is checked as a film: its frames side by side in one picture, and the numbers of its curve in tests.
