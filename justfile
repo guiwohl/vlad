@@ -23,7 +23,7 @@ test-processes: (tagged "processes")
 pace: (tagged "pace")
 
 pictures *request:
-    {{blood}} run gui.pictures.main {{request}}
+    {{blood}} run gui.pictures.main -- {{request}}
 
 check: guard lint (test "--skip-tag" "processes" "--skip-tag" "pace") test-processes pace pictures
 
