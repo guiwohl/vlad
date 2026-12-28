@@ -1,0 +1,100 @@
+namespace gui.app
+
+priv fn Room.points_at(mut room: Room, place: ui.Rect) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let a = ((place.x + place.w / 2.0) * 16.0).to_i32()
+    let b = ((place.y + place.h / 2.0) * 16.0).to_i32()
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a, b, t_ns: now().ns })
+}
+
+priv fn Room.flicks(mut room: Room, points: f32) needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop } {
+    let last = now().ns
+    for step in 0..5 {
+        let t_ns = last - (4 - step) * 8_000_000
+        room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0, a: 0, b: (points * 16.0).to_i32(), t_ns })
+    }
+    while !room.shell.scrolling.momentum.is_gliding() && now().ns < last + 1_000_000_000 {
+        take_turn(mut room.shell) { => client.CoreStart.Started }
+    }
+}
+
+priv fn Room.shows_document(mut room: Room, core: std.os.Fd, number: u64, name: str, text: str)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let document = contract.DocumentId { number }
+    let opened = contract.organisation.OpenDocument { document, path: path(name) }
+    room.says(core, .Event { revision: contract.Revision { number: number + 1 }, event: .Organisation(.DocumentOpened(opened)) })?
+    room.shell.tell(.DocumentChosen(document))
+    room.turn(core)?
+    let content: contract.document.Content = .Text(contract.document.EditableText { text: text.clone(), standing: .Saved, selections: [] })
+    room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Document { document, snapshot: contract.document.Snapshot { path: path(name), content } } })?
+    let _ = room.rest(900)
+}
+
+priv fn Room.first_line(room: Room) -> u64 { if room.shell.state.editor.page is .Some(page) { page.surface.first_visible_line() } else { 0 } }
+
+priv fn Room.first_source(room: Room) -> u64 {
+    if room.shell.state.editor.page is .Some(page) && page.rendered is .Some(rendered) { rendered.first_source() } else { 0 }
+}
+
+@tag("processes")
+test "a flick glides over the terminal, the code and the Markdown page, stops where it ends and then draws nothing" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_scroll")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let socket = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(socket) } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let output = std.bytes.of_str(std.text.repeat("line\r\n", 2000))
+            let written = contract.terminal.Event.OutputProduced { offset: contract.terminal.OutputOffset { bytes: 19 }, bytes: output }
+            room.says(core, .Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: written } })?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(700)
+
+            room.points_at(room.shell.scene.rect_of(terminal_id()) ?? ui.Rect.zero())
+            room.flicks(30.0)
+            let by_hand = room.shell.state.screen.lines_back()
+            let _ = room.rest(3_000)
+            assert by_hand >= 4 && room.shell.state.screen.lines_back() > by_hand + 20
+            assert room.rest(400) == 0
+
+            let far_back = room.shell.state.screen.lines_back()
+            room.flicks(30.0)
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0, a: 0, b: 0, t_ns: now().ns })
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a: 0, b: 0, t_ns: now().ns })
+            assert !room.shell.scrolling.momentum.is_moving() && room.shell.state.screen.lines_back() < far_back + 20
+            room.points_at(room.shell.scene.rect_of(terminal_id()) ?? ui.Rect.zero())
+            for _ in 0..3 { room.flicks(-200.0) }
+            let _ = room.rest(1_000)
+            assert room.shell.state.screen.lines_back() == 0 && !room.shell.scrolling.momentum.is_moving()
+
+            room.shell.tell(.Pressed(.SwitchView))
+            room.shows_document(core, 71, "/work/vlad/notes.txt", std.text.repeat("words\n", 3000))?
+            room.points_at(room.shell.scene.rect_of(gui.text.text_id(room.shell.state.surface_id())) ?? ui.Rect.zero())
+            room.flicks(-30.0)
+            let first_line = room.first_line()
+            let _ = room.rest(3_000)
+            assert first_line >= 4 && room.first_line() > first_line + 20
+            assert room.rest(400) == 0
+
+            room.shows_document(core, 72, "/work/vlad/notes.md", std.text.repeat("words\n\n", 3000))?
+            room.points_at(room.shell.scene.rect_of(room.shell.state.rendered_id()) ?? ui.Rect.zero())
+            room.flicks(-30.0)
+            let first_source = room.first_source()
+            let _ = room.rest(3_000)
+            assert first_source > 0 && room.first_source() > first_source + 70
+            assert room.rest(400) == 0
+            room.flicks(200.0)
+            let _ = room.rest(500)
+            assert room.first_source() == 0 && !room.shell.scrolling.momentum.is_moving()
+            close_shell(mut room.shell)
+        }
+    }
+}

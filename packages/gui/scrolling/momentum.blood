@@ -1,0 +1,117 @@
+namespace gui.scrolling
+
+@derive(Copy, Eq, Show)
+pub enum Source { Touch, Notches }
+
+@derive(Copy, Eq, Show)
+pub enum Inertia { Gliding, Off }
+
+@derive(Copy, Eq)
+pub struct Feel { pub inertia: Inertia, pub motion: gui.tokens.MotionChoice }
+
+@derive(Copy)
+pub struct Turn { pub points: f32, pub source: Source, pub at: std.time.Instant }
+
+pub struct Momentum {
+    priv gesture: Vec<Turn>
+    priv unmoved: f32
+    priv glide: Option<Glide>
+    priv earlier: Option<Glide>
+    priv step: Option<Step>
+}
+
+pub const NOTCH_POINTS: f32 = 36.0
+
+priv const SPEED_WINDOW: u64 = 80_000_000
+
+priv const RELEASE: u64 = 30_000_000
+
+priv const CLOSEST_TURNS: u64 = 4_000_000
+
+priv const SLOWEST_FLICK: f32 = 60.0
+
+priv const FASTEST_GLIDE: f32 = 12_000.0
+
+pub fn Momentum.still() -> Momentum { Momentum { gesture: [], unmoved: 0.0, glide: .None, earlier: .None, step: .None } }
+
+pub fn Momentum.source_of(momentum: Momentum, points: f32) -> Source {
+    let notches = points / NOTCH_POINTS
+    if momentum.gesture.is_empty() && notches == std.f32.trunc(notches) { .Notches } else { .Touch }
+}
+
+pub fn Momentum.take(mut momentum: Momentum, turn: Turn, feel: Feel) {
+    if turn.source == .Notches { momentum.take_notches(turn, feel) } else { momentum.follow(turn) }
+}
+
+priv fn Momentum.take_notches(mut momentum: Momentum, turn: Turn, feel: Feel) {
+    let left = if momentum.step is .Some(step) { step.points - step.covered } else { 0.0 }
+    momentum.stop()
+    if feel.motion == .Reduced {
+        momentum.unmoved = turn.points
+        return
+    }
+    momentum.step = .Some(Step { points: turn.points + if left * turn.points > 0.0 { left } else { 0.0 }, began: turn.at, covered: 0.0 })
+}
+
+priv fn Momentum.follow(mut momentum: Momentum, turn: Turn) {
+    momentum.step = .None
+    if momentum.glide is .Some(glide) {
+        momentum.glide = .None
+        momentum.earlier = .Some(glide)
+    }
+    if momentum.earlier is .Some(glide) && glide.speed * turn.points < 0.0 { momentum.earlier = .None }
+    if momentum.gesture.any({ earlier => earlier.points * turn.points < 0.0 }) {
+        momentum.gesture.clear()
+        momentum.unmoved = 0.0
+    }
+    momentum.gesture.retain { earlier => turn.at.ns.saturating_sub(earlier.at.ns) <= SPEED_WINDOW }
+    momentum.gesture.push(turn)
+    momentum.unmoved += turn.points
+}
+
+pub fn Momentum.lift(mut momentum: Momentum, now: std.time.Instant, feel: Feel) {
+    let speed = momentum.speed()
+    let earlier = std.mem.take(mut momentum.earlier)
+    momentum.gesture.clear()
+    if feel.inertia == .Off || feel.motion == .Reduced || speed.abs() < SLOWEST_FLICK { return }
+    let kept = if earlier is .Some(glide) { glide.speed_at(now) } else { 0.0 }
+    momentum.glide = .Some(Glide { speed: std.num.clamp(speed + kept, -FASTEST_GLIDE, FASTEST_GLIDE), began: now, covered: 0.0 })
+}
+
+priv fn Momentum.speed(momentum: Momentum) -> f32 {
+    let count = momentum.gesture.len()
+    if count < 2 { return 0.0 }
+    let points: f32 = 0.0
+    for i in 1..count { points += momentum.gesture[i].points }
+    let span = momentum.gesture[count - 1].at.ns.saturating_sub(momentum.gesture[0].at.ns)
+    points / seconds(std.num.max<u64>(span, (count - 1) * CLOSEST_TURNS))
+}
+
+pub fn Momentum.advance(mut momentum: Momentum, now: std.time.Instant, feel: Feel) -> f32 {
+    if momentum.wakes_at() is .Some(moment) && now >= moment { momentum.lift(now, feel) }
+    let points = std.mem.replace(mut momentum.unmoved, 0.0)
+    if momentum.glide is .Some(glide) {
+        let reached = glide.distance_at(now)
+        points += reached - glide.covered
+        momentum.glide = if glide.ends_by(now) { .None } else { .Some(Glide { covered: reached, ..glide }) }
+    }
+    if momentum.step is .Some(step) {
+        let reached = step.distance_at(now)
+        points += reached - step.covered
+        momentum.step = if step.ends_by(now) { .None } else { .Some(Step { covered: reached, ..step }) }
+    }
+    points
+}
+
+pub fn Momentum.stop(mut momentum: Momentum) { momentum = Momentum.still() }
+
+pub fn Momentum.is_gliding(momentum: Momentum) -> bool { momentum.glide is .Some(_) }
+
+pub fn Momentum.is_moving(momentum: Momentum) -> bool {
+    momentum.unmoved != 0.0 || momentum.glide is .Some(_) || momentum.step is .Some(_)
+}
+
+pub fn Momentum.wakes_at(momentum: Momentum) -> Option<std.time.Instant> {
+    if momentum.gesture.is_empty() { return .None }
+    .Some(std.time.Instant { ns: momentum.gesture[momentum.gesture.len() - 1].at.ns + RELEASE })
+}
