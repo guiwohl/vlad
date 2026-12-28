@@ -19,6 +19,8 @@ pub struct Screen {
     priv pointed: Option<PointedLink>
     priv early_input: Vec<ui.terminal.PaneInput>
     priv retired: Vec<ui.terminal.PaneState>
+    priv cursor: Cursor
+    priv cursor_request: cursor_request.CursorRequest
 }
 
 priv const PATIENCE: u64 = 150_000_000
@@ -35,6 +37,8 @@ pub fn Screen.empty(look: Look) -> Screen {
         pointed: .None,
         early_input: [],
         retired: [],
+        cursor: look.choices.cursor,
+        cursor_request: cursor_request.CursorRequest.none(),
     }
 }
 
@@ -47,6 +51,7 @@ pub fn Screen.await_replay(mut screen: Screen, now: std.time.Instant) {
 pub fn Screen.clear(mut screen: Screen, look: Look) {
     if screen.stage == .Empty { return }
     screen.replace_pane(empty_pane(FIRST_GRID, look))
+    screen.start_cursor(look)
     screen.stage = .Empty
     screen.wheel.stop()
     screen.early_input.clear()
@@ -57,8 +62,10 @@ pub fn Screen.replay(
 ) -> Vec<ui.terminal.PaneAction> {
     let pane = empty_pane(vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64()), look)
     let echoes: Vec<ui.terminal.PaneAction> = []
-    pane.feed(replay, now.ns, mut echoes)
     screen.replace_pane(move pane)
+    screen.start_cursor(look)
+    screen.feed(replay, now, mut echoes)
+    screen.pane.flush_snapshot()
     screen.stage = .Live
     screen.fit(now)
     let actions: Vec<ui.terminal.PaneAction> = []
@@ -68,7 +75,7 @@ pub fn Screen.replay(
 
 pub fn Screen.show_output(mut screen: Screen, bytes: [u8], now: std.time.Instant) -> Vec<ui.terminal.PaneAction> {
     let actions: Vec<ui.terminal.PaneAction> = []
-    if screen.stage == .Live { screen.pane.feed_deferred(bytes, now.ns, mut actions) }
+    if screen.stage == .Live { screen.feed(bytes, now, mut actions) }
     actions
 }
 
@@ -126,7 +133,32 @@ pub fn Screen.is_late(screen: Screen, now: std.time.Instant) -> bool {
 
 pub fn Screen.dress(mut screen: Screen, look: Look, now: std.time.Instant) {
     look.dress(mut screen.pane)
+    if screen.cursor != look.choices.cursor {
+        screen.cursor = look.choices.cursor
+        if !screen.cursor_request.is_standing() { screen.show_chosen_cursor(now) }
+    }
     screen.fit(now)
+}
+
+priv fn Screen.feed(mut screen: Screen, bytes: [u8], now: std.time.Instant, mut actions: Vec<ui.terminal.PaneAction>) {
+    let from: u64 = 0
+    while screen.cursor_request.withdrawn_in(bytes, from) is .Some(end) {
+        screen.pane.feed_deferred(bytes[from..end], now.ns, mut actions)
+        screen.show_chosen_cursor(now)
+        from = end
+    }
+    screen.pane.feed_deferred(bytes[from..], now.ns, mut actions)
+}
+
+priv fn Screen.start_cursor(mut screen: Screen, look: Look) {
+    screen.cursor = look.choices.cursor
+    screen.cursor_request = cursor_request.CursorRequest.none()
+}
+
+priv fn Screen.show_chosen_cursor(mut screen: Screen, now: std.time.Instant) {
+    let echoes: Vec<ui.terminal.PaneAction> = []
+    let shape = std.bytes.of_str(screen.cursor.sequence())
+    screen.pane.feed_deferred(shape.view_of(), now.ns, mut echoes)
 }
 
 pub fn Screen.pass_time(mut screen: Screen, now: std.time.Instant) -> Vec<ui.terminal.PaneAction> {

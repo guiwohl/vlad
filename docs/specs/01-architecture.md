@@ -72,6 +72,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `markdown` | Source to blocks, and editing rules of Markdown | nothing of ours |
 | `vim` | Keys to editing commands | `documents` |
 | `usage` | Meter readings, agent limits and token history, from text to figures | nothing of ours |
+| `cursor_request` | Whether a program has asked for a cursor shape, read from its output | nothing of ours |
 | `project` | Files, watching and git of one directory | nothing of ours |
 | `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | nothing of ours |
 | `holder` | The holder process and its protocol | nothing of ours |
@@ -79,7 +80,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
-| `gui` | The desktop interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `icons`, `presenting`, `renewal` |
+| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `presenting`, `renewal` |
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
 | `window` | The entry point of `vlad-window` | `client`, `contract`, `gui` |

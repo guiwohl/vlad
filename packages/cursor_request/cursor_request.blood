@@ -1,0 +1,68 @@
+namespace cursor_request
+
+@derive(Copy, Eq, Show)
+priv enum Reading {
+    Text
+    Escape
+    Number { value: u64 }
+    NumberThenSpace { value: u64 }
+    Reset
+}
+
+priv const ESCAPE: u8 = 0x1B
+
+priv const LARGEST_SHAPE: u64 = 6
+
+@derive(Copy, Eq, Show)
+pub struct CursorRequest { priv reading: Reading, priv standing: bool }
+
+pub fn CursorRequest.none() -> CursorRequest { CursorRequest { reading: .Text, standing: false } }
+
+pub fn CursorRequest.is_standing(request: CursorRequest) -> bool { request.standing }
+
+pub fn CursorRequest.withdrawn_in(mut request: CursorRequest, output: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < output.len() {
+        if request.reading == .Text {
+            let .Some(ahead) = std.bytes.find_byte_opt(output[at..], ESCAPE) else { return .None }
+            at += ahead
+        }
+        let withdrawn = request.read(output[at])
+        at += 1
+        if withdrawn { return .Some(at) }
+    }
+    .None
+}
+
+priv fn CursorRequest.read(mut request: CursorRequest, byte: u8) -> bool {
+    let before = request.reading
+    request.reading = after(before, byte)
+    match before {
+        .Escape => if byte == 'c' { return request.withdraw() }
+        .Reset => if byte == 'p' { return request.withdraw() }
+        .NumberThenSpace { value } => if byte == 'q' {
+            if value == 0 { return request.withdraw() }
+            if value <= LARGEST_SHAPE { request.standing = true }
+        }
+        .Text | .Number { .. } => {}
+    }
+    false
+}
+
+priv fn CursorRequest.withdraw(mut request: CursorRequest) -> bool {
+    request.standing = false
+    true
+}
+
+priv fn after(reading: Reading, byte: u8) -> Reading {
+    if byte == ESCAPE { return .Escape }
+    match reading {
+        .Escape => if byte == '[' { .Number { value: 0 } } else { .Text }
+        .Number { value } => {
+            if byte >= '0' && byte <= '9' { return .Number { value: std.num.min(value * 10 + (byte - '0').to_u64(), LARGEST_SHAPE + 1) } }
+            if byte == ' ' { return .NumberThenSpace { value } }
+            if byte == '!' { .Reset } else { .Text }
+        }
+        .Text | .NumberThenSpace { .. } | .Reset => .Text
+    }
+}
