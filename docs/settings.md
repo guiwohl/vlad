@@ -14,7 +14,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `appearance.interface_font` | Interface font | `sans-serif` | the name of a font family | The font of menus, tabs and the sidebar. |
 | `appearance.interface_font_size` | Text size | `13` | a whole number from 9 to 24 | The size of text in menus, tabs and the sidebar, in points. |
 | `appearance.density` | Density | `comfortable` | one of compact, comfortable, spacious | How much room rows and tabs take. |
-| `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks the whole interface on top of the display scale. |
+| `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks everything, on top of the display scale. |
 | `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
 
 ## Terminal
@@ -25,7 +25,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.font_size` | Text size | `13` | a whole number from 6 to 72 | The size of terminal text, in points. |
 | `terminal.line_height` | Line height | `1.2` | a number from 1.0 to 2.0 in steps of 0.05 | The height of a line as a multiple of the text size. |
 | `terminal.padding` | Padding | `8` | a whole number from 0 to 32 | The empty space around the text of a terminal, in pixels. |
-| `terminal.cursor_shape` | Cursor shape | `block` | one of block, bar, underline | What the cursor looks like unless a program asks for another. |
+| `terminal.cursor_shape` | Cursor shape | `block` | one of block, bar, underline | How the cursor looks unless a program asks for another. |
 | `terminal.cursor_blink` | Blinking cursor | `true` | true or false | Whether the cursor blinks while the terminal has focus. |
 | `terminal.history_lines` | History | `10000` | a whole number from 0 to 200000 in steps of 1000 | How many lines each terminal keeps above the screen. |
 | `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. |
