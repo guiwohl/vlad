@@ -1,0 +1,139 @@
+namespace holder
+
+pub fn decode_greeting(bytes: [u8]) -> Option<u32> {
+    let reader = std.bytes.Reader.new(bytes)
+    let mark = reader.take(GREETING_MARK.len())?
+    if !std.bytes.eq(mark, GREETING_MARK) { return .None }
+    reader.u32_le()
+}
+
+pub fn decode_request(payload: [u8]) -> Request fails { Malformed } {
+    let reader = std.bytes.Reader.new(payload)
+    let .Some(request) = read_request(mut reader) else { fail Malformed {} }
+    if !reader.is_empty() { fail Malformed {} }
+    request
+}
+
+pub fn decode_event(payload: [u8]) -> Event fails { Malformed } {
+    let reader = std.bytes.Reader.new(payload)
+    let .Some(event) = read_event(mut reader) else { fail Malformed {} }
+    if !reader.is_empty() { fail Malformed {} }
+    event
+}
+
+priv fn read_request(mut reader: std.bytes.Reader) -> Option<Request> {
+    let request: Request = match reader.u8()? {
+        0 => .List,
+        1 => .Open { terminal: read_terminal(mut reader)?, command: read_command(mut reader)? },
+        2 => .Input { terminal: read_terminal(mut reader)?, bytes: read_block(mut reader)?.to_vec() },
+        3 => .Resize { terminal: read_terminal(mut reader)?, size: read_size(mut reader)? },
+        4 => .Signal { terminal: read_terminal(mut reader)?, signal: read_signal(mut reader)? },
+        5 => .Close(read_terminal(mut reader)?),
+        6 => .Attach { terminal: read_terminal(mut reader)?, offset: reader.u64_le()? },
+        _ => return .None,
+    }
+    .Some(request)
+}
+
+priv fn read_event(mut reader: std.bytes.Reader) -> Option<Event> {
+    let event: Event = match reader.u8()? {
+        0 => .Terminals(read_summaries(mut reader)?),
+        1 => .Opened { terminal: read_terminal(mut reader)?, process: reader.u32_le()? },
+        2 => .Refused { terminal: read_terminal(mut reader)?, refusal: read_refusal(mut reader)? },
+        3 => .Attached { terminal: read_terminal(mut reader)?, offset: reader.u64_le()? },
+        4 => .OutputLost { terminal: read_terminal(mut reader)?, from: reader.u64_le()?, until: reader.u64_le()? },
+        5 => .Output { terminal: read_terminal(mut reader)?, offset: reader.u64_le()?, bytes: read_block(mut reader)?.to_vec() },
+        6 => .Ended { terminal: read_terminal(mut reader)?, status: read_status(mut reader)? },
+        7 => .Closed(read_terminal(mut reader)?),
+        _ => return .None,
+    }
+    .Some(event)
+}
+
+priv fn read_terminal(mut reader: std.bytes.Reader) -> Option<TerminalId> {
+    .Some(TerminalId { number: reader.u64_le()? })
+}
+
+priv fn read_block(mut reader: std.bytes.Reader) -> Option<[u8]> {
+    let length = reader.u32_le()?.to_u64()
+    reader.take(length)
+}
+
+priv fn read_text(mut reader: std.bytes.Reader) -> Option<str> {
+    (try std.bytes.to_str(read_block(mut reader)?)).ok()
+}
+
+priv fn read_size(mut reader: std.bytes.Reader) -> Option<Size> {
+    .Some(Size {
+        rows: reader.u16_le()?,
+        columns: reader.u16_le()?,
+        pixel_width: reader.u16_le()?,
+        pixel_height: reader.u16_le()?,
+    })
+}
+
+priv fn read_command(mut reader: std.bytes.Reader) -> Option<Command> {
+    let program = read_text(mut reader)?
+    let arguments: Vec<str> = []
+    for _ in 0..reader.u32_le()?.to_u64() { arguments.push(read_text(mut reader)?) }
+    let directory = read_text(mut reader)?
+    let environment: Vec<EnvironmentVariable> = []
+    for _ in 0..reader.u32_le()?.to_u64() {
+        environment.push(EnvironmentVariable { name: read_text(mut reader)?, value: read_text(mut reader)? })
+    }
+    .Some(Command { program, arguments, directory, environment, size: read_size(mut reader)? })
+}
+
+priv fn read_signal(mut reader: std.bytes.Reader) -> Option<Signal> {
+    match reader.u8()? {
+        0 => .Some(.Hangup),
+        1 => .Some(.Interrupt),
+        2 => .Some(.Quit),
+        3 => .Some(.Terminate),
+        4 => .Some(.Kill),
+        _ => .None,
+    }
+}
+
+priv fn read_status(mut reader: std.bytes.Reader) -> Option<EndStatus> {
+    match reader.u8()? {
+        0 => .Some(.Exited(reader.u32_le()?)),
+        1 => .Some(.Killed(reader.u32_le()?)),
+        2 => .Some(.Unknown),
+        _ => .None,
+    }
+}
+
+priv fn read_state(mut reader: std.bytes.Reader) -> Option<ProgramState> {
+    match reader.u8()? {
+        0 => .Some(.Running(reader.u32_le()?)),
+        1 => .Some(.Ended(read_status(mut reader)?)),
+        _ => .None,
+    }
+}
+
+priv fn read_summaries(mut reader: std.bytes.Reader) -> Option<Vec<TerminalSummary>> {
+    let summaries: Vec<TerminalSummary> = []
+    for _ in 0..reader.u32_le()?.to_u64() {
+        summaries.push(TerminalSummary {
+            terminal: read_terminal(mut reader)?,
+            state: read_state(mut reader)?,
+            oldest: reader.u64_le()?,
+            written: reader.u64_le()?,
+        })
+    }
+    .Some(summaries)
+}
+
+priv fn read_refusal(mut reader: std.bytes.Reader) -> Option<Refusal> {
+    match reader.u8()? {
+        0 => .Some(.UnknownTerminal),
+        1 => .Some(.AlreadyOpen),
+        2 => .Some(.TooManyTerminals),
+        3 => .Some(.ProgramEnded),
+        4 => .Some(.InputFull),
+        5 => .Some(.OffsetNotWritten),
+        6 => .Some(.SystemFailure(read_text(mut reader)?)),
+        _ => .None,
+    }
+}
