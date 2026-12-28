@@ -155,6 +155,22 @@ test "a file name is never read as a pattern or an option" {
     }
 }
 
+test "files the person ignores everywhere are not changes" {
+    provide { RealGit } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-project")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path()
+        start_git(root)?
+        std.sys.Fs.make_dir_all("$root/.git/personal/git")?
+        std.sys.write_text("$root/.git/personal/git/ignore", "*.swp\n")?
+        std.sys.write_text("$root/a.swp", "")?
+        std.sys.write_text("$root/a.md", "")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "$root/.git/personal")])?) } {
+            assert [told(change) for change in repository_at(root)?.changes()?] == ["a.md: unstaged untracked"]
+        }
+    }
+}
+
 test "deletions and renames are told as such" {
     provide { RealGit } {
         let folder = std.r#test.TempDir.with_prefix("vlad-project")?
@@ -217,6 +233,28 @@ test "a linked worktree has its own branch and changes" {
         assert changes_at(root)? == []
         let commit = repository.commit("second")?
         assert repository.last_commit()? == .Some(commit)
+    }
+}
+
+test "staging and committing are heard by the watcher" {
+    provide { RealGit, std.sys.Clock.Live } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-project")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path()
+        start_git_with(root, "a.md", "old\n")?
+        git_in(root, ["checkout", "--quiet", "-b", "feat/deep"])?
+        std.sys.write_text("$root/a.md", "new\n")?
+        let watcher = Watcher.open()?
+        defer Watcher.close(move watcher)
+        let repository = repository_at(root)?
+        let part = WatchedPart { folders: [], files: [], repository: .Some(repository_at(root)?) }
+        assert watcher.follow(Directory.open(root)?, part)? == []
+        repository.stage(paths_of(["a.md"])?)?
+        assert watcher.next_events(1_000)? == [.GitIndexChanged]
+        let _ = repository.commit("second")?
+        assert watcher.next_events(1_000)?.contains(.GitHeadMoved)
+        git_in(root, ["checkout", "--quiet", "main"])?
+        assert watcher.next_events(1_000)?.contains(.GitHeadMoved)
     }
 }
 
