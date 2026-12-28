@@ -1,33 +1,75 @@
 namespace avatars
 
-pub fn show<Message>(mut v: ui.View<Message>, key: str, family: Family, name: str, size: f32, shade: Shade) {
+pub fn show<Message: std.Clone>(mut v: ui.View<Message>, key: str, family: Family, name: str, size: f32, shade: Shade) {
+    let .Some(kept) = v.begin_memo(key, stamp_of(family, name, size, shade)) else { return }
     v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
         v.decorative()
-        v.tris(painted(family, name, size, shade))
+        let hue = hue_of(name)
+        let drawing = family.drawing(name, size.to_f64())
+        let first_bar = drawing.first_bar_on_top()
+        v.tris(painted(drawing.shapes[..first_bar], hue, shade))
+        if first_bar == drawing.shapes.len() { return }
+        v.canvas_static("bars", ui.Size { w: size, h: size }) { mut c =>
+            for shape in drawing.shapes[first_bar..] { if shape.bar is .Some(bar) { paint_bar(mut c, bar, ink(shape.tone.colour(hue, shade), 1.0)) } }
+        }
     }
+    v.end_memo(move kept)
 }
 
-fn painted(family: Family, name: str, size: f32, shade: Shade) -> Vec<ui.engine.TriInst> {
-    let hue = hue_of(name)
+fn stamp_of(family: Family, name: str, size: f32, shade: Shade) -> u64 {
+    let look = ui.stamp_mix(ui.Stamp.stamp(family.slug()), ui.Stamp.stamp(if shade == .Dark { 0u64 } else { 1u64 }))
+    ui.stamp_mix(ui.stamp_mix(look, ui.Stamp.stamp(name)), (size * 1000.0).to_u64())
+}
+
+@derive(Copy)
+priv struct Paints { solid: ui.engine.TriInst, fading: ui.engine.TriInst, faded: ui.engine.TriInst }
+
+priv fn Drawing.first_bar_on_top(drawing: Drawing) -> u64 {
+    let first = drawing.shapes.len()
+    while first > 0 && drawing.shapes[first - 1].bar is .Some(_) { first -= 1 }
+    first
+}
+
+priv fn paint_bar(mut c: ui.canvas.Ctx, bar: Bar, ink: ui.Color) {
+    let width = bar.width.to_f32()
+    if bar.from == bar.to {
+        c.arc(point(bar.from), width / 4.0, 0.0, std.f32.PI * 2.0, ui.canvas.StrokeStyle { width: width / 2.0, ink, caps: ui.CAP_ROUND })
+        return
+    }
+    c.line(point(bar.from), point(bar.to), ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND })
+}
+
+priv fn point(at: Dot) -> ui.canvas.Pt { ui.canvas.Pt.new(at.x.to_f32(), at.y.to_f32()) }
+
+priv fn painted(shapes: [Shape], hue: u64, shade: Shade) -> Vec<ui.engine.TriInst> {
     let painted: Vec<ui.engine.TriInst> = []
-    for shape in family.drawing(name, size.to_f64()).shapes {
-        let colour = shape.tone.colour(hue, shade)
+    for shape in shapes {
+        let paints = Paints.of(shape.tone.colour(hue, shade))
         let mesh = mesh_of(outlines(shape.steps))
         for edge in mesh.edges {
-            painted.push(facet(edge.inner, edge.next_inner, edge.next_outer, [ink(colour, 1.0), ink(colour, 1.0), ink(colour, 0.0)]))
-            painted.push(facet(edge.inner, edge.next_outer, edge.outer, [ink(colour, 1.0), ink(colour, 0.0), ink(colour, 0.0)]))
+            painted.push(placed(paints.fading, edge.inner, edge.next_inner, edge.next_outer))
+            painted.push(placed(paints.faded, edge.inner, edge.next_outer, edge.outer))
         }
-        for part in mesh.inside { painted.push(facet(part.first, part.second, part.third, [ink(colour, 1.0), ink(colour, 1.0), ink(colour, 1.0)])) }
+        for part in mesh.inside { painted.push(placed(paints.solid, part.first, part.second, part.third)) }
     }
     painted
 }
 
-priv fn facet(first: Dot, second: Dot, third: Dot, inks: [ui.Color; 3]) -> ui.engine.TriInst {
-    ui.engine.tri_inst(
-        first.x.to_f32(), first.y.to_f32(), second.x.to_f32(), second.y.to_f32(), third.x.to_f32(), third.y.to_f32(),
-        inks[0], inks[1], inks[2], 1.0, ui.engine.NO_CLIP, 0,
-    )
+priv fn Paints.of(colour: u32) -> Paints {
+    let full = ink(colour, 1.0)
+    let clear = ink(colour, 0.0)
+    Paints { solid: unplaced(full, full, full), fading: unplaced(full, full, clear), faded: unplaced(full, clear, clear) }
 }
+
+priv fn unplaced(first: ui.Color, second: ui.Color, third: ui.Color) -> ui.engine.TriInst {
+    ui.engine.tri_inst(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, first, second, third, 1.0, ui.engine.NO_CLIP, 0)
+}
+
+priv fn placed(paint: ui.engine.TriInst, first: Dot, second: Dot, third: Dot) -> ui.engine.TriInst {
+    ui.engine.TriInst { a: corner(first), b: corner(second), c: corner(third), ..paint }
+}
+
+priv fn corner(at: Dot) -> simd<f32, 2> { std.simd.f32x2.from_array([at.x.to_f32(), at.y.to_f32()]) }
 
 priv fn ink(colour: u32, opacity: f32) -> ui.Color {
     ui.Color.srgb((colour >> 16 & 255).to_u8(), (colour >> 8 & 255).to_u8(), (colour & 255).to_u8(), opacity)
