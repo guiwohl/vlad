@@ -21,11 +21,15 @@ pub struct Screen {
     priv retired: Vec<ui.terminal.PaneState>
     priv cursor: Cursor
     priv cursor_request: cursor_request.CursorRequest
+    offset: f32
+    slid_at: std.time.Instant
+    settling: Option<Settling>
+    between: Option<Between>
 }
 
 priv const PATIENCE: u64 = 150_000_000
 
-priv const FIRST_GRID: vt.GridSize = vt.GridSize { rows: 24, cols: 80 }
+const FIRST_GRID: vt.GridSize = vt.GridSize { rows: 24, cols: 80 }
 
 pub fn Screen.empty(look: Look) -> Screen {
     Screen {
@@ -39,12 +43,17 @@ pub fn Screen.empty(look: Look) -> Screen {
         retired: [],
         cursor: look.choices.cursor,
         cursor_request: cursor_request.CursorRequest.none(),
+        offset: 0.0,
+        slid_at: std.time.Instant { ns: 0 },
+        settling: .None,
+        between: .None,
     }
 }
 
 pub fn Screen.await_replay(mut screen: Screen, now: std.time.Instant) {
     screen.stage = .Awaiting(now)
     screen.wheel.stop()
+    screen.rest_on_row()
     screen.early_input.clear()
 }
 
@@ -95,7 +104,9 @@ pub fn Screen.take_input(mut screen: Screen, input: ui.terminal.PaneInput, now: 
 }
 
 priv fn Screen.pass_on(mut screen: Screen, input: ui.terminal.PaneInput, now: std.time.Instant, mut actions: Vec<ui.terminal.PaneAction>) {
+    let lines_back = screen.lines_back()
     screen.pane.handle_input(input, now.ns, mut actions)
+    if screen.lines_back() != lines_back || input is .Key(_) | .Commit { .. } | .Paste(_) | .OpenFind { screen.rest_on_row() }
     if screen.pane.overlay is .SafePaste(_) { screen.pane.confirm_paste(mut actions) }
 }
 
@@ -137,6 +148,7 @@ pub fn Screen.dress(mut screen: Screen, look: Look, now: std.time.Instant) {
         screen.cursor = look.choices.cursor
         if !screen.cursor_request.is_standing() { screen.show_chosen_cursor(now) }
     }
+    screen.between = .None
     screen.fit(now)
 }
 
@@ -180,6 +192,7 @@ pub fn Screen.can_scroll(screen: Screen, direction: PageDirection) -> bool {
 }
 
 pub fn Screen.scroll_page(mut screen: Screen, direction: PageDirection) {
+    screen.rest_on_row()
     let rows = screen.pane.term.rows().to_i64() - 1
     screen.pane.term.scroll(.Delta(if direction == .Older { rows } else { -rows }))
     screen.pane.snap_dirty = true
@@ -188,6 +201,7 @@ pub fn Screen.scroll_page(mut screen: Screen, direction: PageDirection) {
 pub fn Screen.lines_back(screen: Screen) -> u64 { screen.pane.term.viewport_offset() }
 
 pub fn Screen.look_back(mut screen: Screen, lines: u64) {
+    screen.rest_on_row()
     screen.pane.term.scroll(.Delta(lines.to_i64()))
     screen.pane.snap_dirty = true
 }
@@ -207,16 +221,19 @@ priv fn nanoseconds_to_instant(deadline: Option<u64>) -> Option<std.time.Instant
 priv fn later_by(moment: std.time.Instant, nanoseconds: u64) -> Option<std.time.Instant> { .Some(std.time.Instant { ns: moment.ns + nanoseconds }) }
 
 priv fn Screen.replace_pane(mut screen: Screen, move pane: ui.terminal.PaneState) {
+    screen.rest_on_row()
+    screen.between = .None
     pane.focused = screen.pane.focused
     screen.retired.push(std.mem.replace(mut screen.pane, move pane))
 }
 
 priv fn Screen.stretch(mut screen: Screen, area: ui.Size, now: std.time.Instant) {
     let actions: Vec<ui.terminal.PaneAction> = []
+    screen.rest_on_row()
     screen.pane.handle_input(.Resize { width_pt: area.w, height_pt: area.h }, now.ns, mut actions)
 }
 
-priv fn empty_pane(grid: vt.GridSize, look: Look) -> ui.terminal.PaneState {
+fn empty_pane(grid: vt.GridSize, look: Look) -> ui.terminal.PaneState {
     let pane = ui.terminal.PaneState.with_scrollback(
         grid.rows, grid.cols, kind(look.theme.appearance), look.choices.history_lines, ui.terminal.HostPlatform.current(),
     )
