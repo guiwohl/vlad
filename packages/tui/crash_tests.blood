@@ -1,59 +1,12 @@
 namespace tui
 
-priv const PACKAGES: [str; 8] = ["tui", "client", "contract", "settings", "documents", "vim", "markdown", "presenting"]
-
-priv const WORKSPACE: str = "Workspace { members: [\"trial\", \"packages/*\"] }"
-
-priv const PACKAGE: str = "Package { name: \"trial\", entry: \"trial.main\", ffi: Ffi {}, deps: [Dep { name: \"tui\", caps: [.Clock, .Env, .Fs, .Net, .Process], allow_ffi: true }, Dep { name: \"client\", caps: [.Env, .Fs, .Net, .Process] }] }"
-
-priv const CRASHES_LATER: str = r"namespace trial
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock } {
-    provide { tui.Terminal } { crash_while_running() }
-}
-
-priv fn crash_while_running() -> u8 needs { tui.Terminal, std.sys.Env, std.sys.Clock } {
-    let attempts: u64 = 0
-    provide { client.ByteStream.Memory } {
-        tui.run('/', { =>
-            attempts += 1
-            assert attempts < 3
-            client.CoreStart.Failed('The trial refuses to start.')
-        }) catch { _ => return 1 }
-    }
-    0
-}
-"
-
-priv fn blood(folder: str, words: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let command = std.sys.Command { args: words.clone(), cwd: folder.clone(), ..std.sys.command("blood") }
-    let finished = std.sys.Process.run_status(command)?
-    if finished.status != .Code(0) { std.sys.Stdio.eprintln("blood ${words[0]} ended with ${finished.status}:\n${finished.stdout}${finished.stderr}") }
-    assert finished.status == .Code(0)
-}
-
-priv fn program_that_crashes(folder: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("$folder/trial")?
-    std.sys.Fs.make_dir_all("$folder/packages")?
-    std.sys.write_text("$folder/workspace.blood", WORKSPACE)?
-    std.sys.write_text("$folder/trial/package.blood", PACKAGE)?
-    std.sys.write_text("$folder/trial/main.blood", CRASHES_LATER.replace("'", "\""))?
-    for package in PACKAGES {
-        let copied = std.sys.Process.run_status(std.sys.Command { args: ["-r", "packages/$package", "$folder/packages/"], ..std.sys.command("cp") })?
-        assert copied.status == .Code(0)
-    }
-    blood(folder, ["pkg", "lock"])?
-    blood(folder, ["build", "trial.main", "--dev", "-o", "$folder/program"])?
-    "$folder/program"
-}
-
 @tag("processes")
 @timeout(ms: 600_000)
 test "a crash inside vlad gives the person their terminal back" {
     provide { TrialHost } {
         let folder = std.r#test.TempDir.new_in("/tmp", "vlad_crash")?
         defer std.r#test.TempDir.close_quiet(move folder)
-        let trial = Trial { folder: folder.path(), program: program_that_crashes(folder.path())? }
+        let trial = built_in(folder.path(), "crash_trial.main")?
 
         let person = sit_down(trial, BETWEEN_MODES.replace("$0", trial.program).replace("; echo;", "; echo code=$?;"))?
         defer Person.leaves(move person)
