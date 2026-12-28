@@ -78,7 +78,9 @@ Changes made here:
 | `file.container` | `Containers` |
 | `file.package` | `Package` |
 | `file.difference` | `FileDiff` |
-| `format.heading` | `Heading1` |
+| `format.heading_1` | `Heading1` |
+| `format.heading_2` | `Heading2` |
+| `format.heading_3` | `Heading3` |
 | `format.bold` | `Bold` |
 | `format.italic` | `Italic` |
 | `format.strikethrough` | `Strikethrough` |
@@ -170,3 +172,12 @@ Changes made here:
 
 `space.sun` follows the measures of the cpui-icons `Sun`. `agent.claude` and `agent.codex` are simple
 sketches that identify those products; their marks belong to Anthropic and OpenAI.
+
+Three drawings come from Winc 0.1.970, file `crates/winc-app/src/icons/writing.rs`, licensed under the
+Apache License, Version 2.0. They are translated from Rust to Blood and scaled to the grid used here.
+
+| Vlad | Winc |
+|---|---|
+| `format.formula` | `WritingGlyph::InlineMath` |
+| `format.details` | `WritingGlyph::Details` |
+| `format.date` | `WritingGlyph::Date` |

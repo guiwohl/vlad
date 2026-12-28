@@ -11,5 +11,8 @@ Everything here is Apache 2.0. Winc is v0.1.970 (Apache 2.0). The numbers live i
 | `inlines.blood` | `winc-preview/src/markdown/live.rs` | Same rule for which marks appear; it asks the tree instead of scanning the text |
 | `caret.blood`, `movement.blood`, `pointer.blood` | `winc-app/src/app/preview/markdown*` | Same caret box and movement by the lines on screen |
 | `slash.blood`, `bar.blood`, `tools.blood`, `margin.blood`, `view.blood` | `winc-app/src/app/preview/markdown*`, `winc-app/src/view/preview/markdown.rs` | Same menus, bars, numbers and places; drawn with our theme and icons |
+| `flowchart.blood`, numbers in `tokens/diagram.blood` | `winc-typeset/src/diagram.rs` | Same shapes, strokes, heads and gaps around words; Blood's `mermaid` places the nodes, so a diamond is a little taller |
+| `outline_marks.blood` | `winc-app/src/view/preview/markdown*` | Same marks and card; no pin and no fade |
+| `details.blood`, `contents.blood` | `winc-typeset/src/block.rs`, `winc-preview/src/markdown.rs` | Same indent, arrow, gap and nesting |
 
 `arrangement.blood`, `scrolling.blood`, `page.blood`, `diagram.blood` and `formula.blood` are ours: the page is held by the block at the top of the window, so an edit above never moves what is on screen.
