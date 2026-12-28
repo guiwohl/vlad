@@ -76,12 +76,17 @@ fn State.learn_loaded(mut state: State, subject: contract.Subject) {
         }
         .Git(_) => state.settle_side()
         .Usage | .UsageDetail => state.tell_dashboard()
-        .Organisation | .Terminal(_) | .Meters | .Jumping => ()
+        .Organisation => state.return_to_tab()
+        .Terminal(_) | .Meters | .Jumping => ()
     }
 }
 
 fn State.learn_status(mut state: State) {
-    if state.connection.status() != .Connected { return }
+    if state.connection.status() != .Connected {
+        state.alone_since = .Some(state.alone_since ?? state.now)
+        return
+    }
+    state.alone_since = .None
     state.start_failure = .None
     if std.mem.take(mut state.wanted_path) is .Some(path) { state.open_whatever_is_at(path) }
     state.attach()
@@ -120,6 +125,7 @@ fn State.hear(mut state: State, event: contract.Event) {
 fn State.hear_organisation(mut state: State, event: contract.organisation.Event) {
     match event {
         .TabStatusChanged { tab, status } => state.announce(tab, status)
+        .TabNotified { tab, text } => state.pass_to_desktop(tab, text)
         .TabClosed(tab) => {
             state.withdraw_news_of(tab)
             if state.panel == .Closing(tab) { state.panel = .Closed }
@@ -162,6 +168,13 @@ fn State.announce(mut state: State, tab: contract.TabId, status: contract.agent.
     let kind: gui.notifications.Kind = if status == .Waiting { .AgentWaiting(agent) } else { .AgentFinished(agent) }
     state.tell(gui.notifications.Card { kind, title, detail: space, click: .ShowTab(tab) })
     if state.preferences.announcement_sound == .Notify { state.effects.push(.RingBell) }
+}
+
+priv fn State.pass_to_desktop(mut state: State, tab: contract.TabId, text: str) {
+    if state.preferences.when_notified == .Silent || state.focus == .Focused { return }
+    let .Some(organisation) = state.organisation() else { return }
+    let .Some(held) = presenting.spaces.tab_of(organisation, tab) else { return }
+    state.effects.push(.AnnounceNews(AgentNews { tab, title: held.name.clone(), text: text.clone(), sound: .Silent }))
 }
 
 fn State.open_news(mut state: State, tab: contract.TabId) {
@@ -213,7 +226,12 @@ fn State.end_request(mut state: State, request: contract.RequestId, fate: client
     match fate {
         .Answered(.Done(answer)) => state.take_answer(asked, answer)
         .Answered(.Refused(refusal)) => state.take_refusal(asked, refusal)
-        .CoreIsOlder => if asked is .LinkLookedAt(target) { state.screen.settle_link(target, .There) } else if asked != .Other { state.tell_older_core() }
+        .CoreIsOlder => match asked {
+            .LinkLookedAt(target) => state.screen.settle_link(target, .There)
+            .ConnectingClaude => state.dashboard.settle_connecting(.ByHand)
+            .Other => ()
+            _ => state.tell_older_core()
+        }
         .Unknown => match asked {
             .PagePicture { document, address } => state.take_page_picture(document, address, .None)
             .Typing => state.tell(gui.notifications.Card {
@@ -221,6 +239,10 @@ fn State.end_request(mut state: State, request: contract.RequestId, fate: client
             })
             .Other => ()
             .LinkLookedAt(target) => state.screen.settle_link(target, .Missing)
+            .ConnectingClaude => {
+                state.dashboard.settle_connecting(.Unasked)
+                state.tell_broken_connection(asked)
+            }
             _ => state.tell_broken_connection(asked)
         }
     }
@@ -238,6 +260,7 @@ fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answer) {
         (.OpenPath { .. }, .SpaceCreated(space)) => state.show_space_in_editor(space)
         (.OpenPath { .. }, .Nothing) => if std.mem.take(mut state.space_opened) is .Some(space) { state.show_space_in_editor(space) }
         (.LinkLookedAt(target), .Nothing) => state.screen.settle_link(target, .There)
+        (.ConnectingClaude, .Nothing) => state.dashboard.settle_connecting(.Connected)
         (.FileToOpen { path, line }, .Nothing) => state.open_at_line(path, line)
         (.FilesFor(query), .FilesFound(paths)) => state.editor.palette.answer(query, paths.clone())
         (.Difference { path, area }, .Difference(difference)) => state.show_difference(path, area, difference)
@@ -257,6 +280,10 @@ fn State.take_refusal(mut state: State, asked: Asked, refusal: contract.Refusal)
         .LinkLookedAt(target) => state.screen.settle_link(target, .Missing)
         .Other | .Typing => if refusal.kind != .Missing && refusal.kind != .Stale { state.refuse(asked, refusal.explanation) }
         .OnDocument(document) => state.take_document_refusal(document, refusal)
+        .ConnectingClaude => {
+            state.dashboard.settle_connecting(.Unasked)
+            state.refuse(asked, refusal.explanation)
+        }
         .Setting(key) => state.settings_page.take_refusal(key, refusal.explanation)
         .Difference { .. } => {
             state.editor.comparison = .None

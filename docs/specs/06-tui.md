@@ -8,3 +8,5 @@
 - It degrades on purpose: 256 colours, no mouse and 80 columns stay usable.
 
 GUI and TUI may be open together. Content is the same in both; each chooses its own tab.
+
+`vlad tui` does not open inside a terminal of Vlad (`VLAD_TERMINAL` is set there), unless it shows another machine.

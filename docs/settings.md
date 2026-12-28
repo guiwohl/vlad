@@ -16,6 +16,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `appearance.density` | Density | `comfortable` | one of compact, comfortable, spacious | How much room rows and tabs take. |
 | `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks everything, on top of the display scale. |
 | `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
+| `appearance.scroll_inertia` | Scroll inertia | `true` | true or false | A flick on the touchpad keeps scrolling and slows down by itself. Reduced motion turns it off too. |
 
 ## Terminal
 
@@ -33,6 +34,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.programs_may_copy` | Programs may copy | `true` | true or false | Programs in a terminal may write the clipboard. They can never read it. |
 | `terminal.shell` | Shell | empty | text of at most 1024 bytes | What a new terminal runs. Empty uses your login shell. |
 | `terminal.bell` | Bell | `visual` | one of none, visual, sound | What happens when a program rings the bell. |
+| `terminal.notifications` | Program notifications | `true` | true or false | Shows on the desktop what a program notifies while the window is not in front. Its tab is marked either way. |
 
 ## Agents
 

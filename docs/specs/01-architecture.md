@@ -26,8 +26,11 @@ so it almost never needs an update.
 - A restarted core lists the holder's terminals and rebuilds each screen from the kept output. So does a
   core that lost its connection: only a program the holder no longer has is shown as ended.
 - Stopping the core ends its programs and tells the holder to leave once it holds nothing.
-- An update replaces the core while agents run. A holder with another protocol version keeps serving
-  its terminals until they end.
+- An update replaces the core while agents run. A core that finds another program where its own was
+  installed waits until the file is whole and the new program answers, waits for a pause in typing,
+  saves, and executes it in its own process. A program that does not work is noted in the log and not
+  used. A window or command that knows more than the running core asks it to leave and starts its own.
+- A holder with another protocol version keeps serving its terminals until they end.
 
 ## Two programs
 

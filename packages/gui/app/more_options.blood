@@ -1,0 +1,122 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+priv enum MoreChoice { TurnSidebar, Usage, LastFile, FindSession, Settings, KeyboardShortcuts }
+
+pub struct MoreOptions { menu: gui.parts.Menu, choices: Vec<Option<MoreChoice>>, keyboard: Keyboard, focused: Option<ui.Id> }
+
+priv const SMALLEST_SCALE: f32 = 0.85
+
+fn options_button_id(state: State) -> ui.Id {
+    if state.sidebar_shown == .Hidden { return view_id(state.view).child("place").child("top").child("lead").child(gui.sidebar.options_key()) }
+    let title = if state.view == .Agents { sidebar_id().child("parts") } else { view_id(.Editor).child("side").child("sidebar").child("content") }
+    title.child("title").child(gui.sidebar.options_key())
+}
+
+priv fn more_menu_id() -> ui.Id { ui.key("window").child("more options").child("grown").child("menu") }
+
+fn more_row_id(index: u64) -> ui.Id { more_menu_id().child("place").child("panel").index(index) }
+
+priv fn State.more_choices(state: State) -> Vec<Option<MoreChoice>> {
+    let choices: Vec<Option<MoreChoice>> = [.Some(.TurnSidebar), .Some(.Usage)]
+    if state.view == .Agents && state.document is .Some(_) { choices.push(.Some(.LastFile)) }
+    if state.organisation() is .Some(organisation) && !organisation.tabs.is_empty() { choices.push(.Some(.FindSession)) }
+    choices.append_move([.None, .Some(.Settings), .Some(.KeyboardShortcuts)])
+    choices
+}
+
+priv fn State.more_item(state: State, choice: MoreChoice) -> gui.parts.MenuItem {
+    match choice {
+        .TurnSidebar => {
+            let is_shown = state.sidebar_shown == .Visible
+            let icon: icons.Name = if is_shown { .View(.HideSidebar) } else { .View(.Sidebar) }
+            .Choice { icon, label: if is_shown { "Hide sidebar" } else { "Show sidebar" }, shortcut: state.chord_shown(.ToggleSidebar) }
+        }
+        .Usage => .Choice { icon: .Meter(.Usage), label: "Usage", shortcut: state.chord_shown(.TurnPage(.Usage)) }
+        .LastFile => .Choice { icon: .Action(.History), label: "Last file", shortcut: state.chord_shown(.LastFile) }
+        .FindSession => .Choice { icon: .Action(.Search), label: "Find a session", shortcut: state.search_keys() }
+        .Settings => .Choice { icon: .Action(.Settings), label: "Settings", shortcut: state.chord_shown(.TurnPage(.Settings)) }
+        .KeyboardShortcuts => .Choice { icon: .Action(.Keyboard), label: "Keyboard shortcuts" }
+    }
+}
+
+priv fn State.chord_shown(state: State, action: Action) -> str { state.preferences.shortcuts.chord_of(action) ?? "" }
+
+priv fn State.search_keys(state: State) -> str {
+    let prefix = state.preferences.jump_prefix
+    if prefix.is_empty() { "" } else { "$prefix /" }
+}
+
+fn State.turn_more_options(mut state: State) {
+    if state.more is .Some(_) { return state.leave_more_options() }
+    let choices = state.more_choices()
+    let items: Vec<gui.parts.MenuItem> = []
+    for choice in choices { items.push(if choice is .Some(chosen) { state.more_item(chosen) } else { .Separator }) }
+    let button = state.origins.options
+    let menu = gui.parts.Menu.open(ui.canvas.Pt.new(button.x, button.y + button.h + gui.tokens.SPACE_TIGHT), items)
+    let _ = menu.on(.First)
+    let keyboard: Keyboard = if state.keyboard == .Sidebar { .Sidebar } else { .Work }
+    state.more = .Some(MoreOptions { menu, choices, keyboard, focused: state.origins.focused })
+    state.keyboard = .Options
+    state.focus_more_option()
+}
+
+priv fn State.focus_more_option(mut state: State) {
+    if state.more is .Some(open) && open.menu.highlighted() is .Some(index) { state.effects.push(.FocusOn(more_row_id(index))) }
+}
+
+priv fn State.leave_more_options(mut state: State) {
+    let .Some(open) = std.mem.take(mut state.more) else { return }
+    state.keyboard = open.keyboard
+    if open.focused is .Some(before) { state.effects.push(.FocusOn(before)) } else if state.view == .Editor { state.focus_text() }
+}
+
+fn State.use_more_options(mut state: State, event: gui.parts.MenuEvent) {
+    let .Some(open) = std.mem.take(mut state.more) else { return }
+    let walked = open
+    let outcome = walked.menu.on(event)
+    let choices = walked.choices.clone()
+    state.more = .Some(walked)
+    match outcome {
+        .StillOpen => state.focus_more_option()
+        .Dismissed => state.leave_more_options()
+        .Picked(index) => if index < choices.len() && choices[index] is .Some(choice) {
+            state.more = .None
+            state.keyboard = .Work
+            state.take_more_option(choice)
+        }
+    }
+}
+
+priv fn State.take_more_option(mut state: State, choice: MoreChoice) {
+    match choice {
+        .TurnSidebar => {
+            state.act(.ToggleSidebar)
+            if state.view == .Editor { state.focus_text() }
+        }
+        .Usage => state.turn_page(.Usage)
+        .LastFile => state.turn_last_file()
+        .FindSession => state.jump(.Search)
+        .Settings => state.turn_page(.Settings)
+        .KeyboardShortcuts => {
+            state.use_settings(.SectionPicked(.Keys))
+            state.turn_page(.Settings)
+        }
+    }
+}
+
+fn show_more_options(state: State, mut v: ui.View<Message>) {
+    let openness = gui.motion.presence(mut v, "more options openness", if state.more is .Some(_) { .Here } else { .Away })
+    let .Some(open) = state.more else { return }
+    let look = state.parts_look()
+    let button = state.origins.options
+    let window = v.vp()
+    let scale = if look.motion == .Full { gui.motion.between(SMALLEST_SCALE, 1.0, ui.clamp01(openness)) } else { 1.0 }
+    let grown = ui.Style { overlay: true, scale, anchor_x: (button.x + button.w / 2.0) / window.w, anchor_y: (button.y + button.h) / window.h }
+    v.scope("more options", { move event: gui.parts.MenuEvent => Message.MoreOptionsUsed(event) }) { mut v =>
+        v.stack("grown", ui.Box { h: .Fill, style: v.style(grown) }) { mut v =>
+            v.key(.Tab, ui.Mods {}, gui.parts.MenuEvent.Dismiss)
+            gui.parts.menu(mut v, "menu", open.menu, look, { event => event })
+        }
+    }
+}

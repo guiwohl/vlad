@@ -1,0 +1,53 @@
+namespace core.renewing
+
+priv fn program(length: u64) -> Candidate {
+    Candidate { path: "/bin/vlad", identity: "$length", length, modified_ns: 7 }
+}
+
+priv fn watching() -> State {
+    let state = State.unwatched()
+    state.begin()
+    state
+}
+
+priv fn settled_on(mut state: State, candidate: Candidate) -> core.Reaction {
+    let _ = state.happened(.Seen(.Some(candidate.clone())), 0)
+    state.happened(.Seen(.Some(candidate.clone())), LOOKED_EVERY_MS)
+}
+
+test "a program that is still being written is not tried" {
+    let state = watching()
+    assert state.time_passed(0).requests == [.Errand(.Renewing(.Look(.None)))]
+    assert state.happened(.Seen(.Some(program(10))), 0).requests.is_empty()
+    assert state.next_deadline() == .Some(LOOKED_EVERY_MS)
+    assert state.happened(.Seen(.Some(program(20))), 0).requests.is_empty()
+    assert state.happened(.Seen(.Some(program(20))), 0).requests == [.Errand(.Renewing(.Rehearse(program(20))))]
+}
+
+test "a new program that works is given way to at once when nobody types" {
+    let state = watching()
+    let _ = settled_on(mut state, program(10))
+    let _ = state.happened(.Rehearsed(program(10)), 5_000)
+    assert state.next_deadline() == .Some(5_000) && state.time_passed(5_000).requests == [.GiveWay("/bin/vlad")]
+    assert state.next_deadline().is_none()
+}
+
+test "a new program waits for a pause in typing, but not for ever" {
+    let state = watching()
+    let _ = settled_on(mut state, program(10))
+    state.heard_typing(4_900)
+    let _ = state.happened(.Rehearsed(program(10)), 5_000)
+    assert state.time_passed(5_000).requests.is_empty()
+    assert state.time_passed(4_900 + QUIET_FOR_MS).requests == [.GiveWay("/bin/vlad")]
+    let _ = state.happened(.Rehearsed(program(10)), 10_000)
+    state.heard_typing(10_000 + QUIET_AWAITED_FOR_MS)
+    assert state.time_passed(10_000 + QUIET_AWAITED_FOR_MS).requests == [.GiveWay("/bin/vlad")]
+}
+
+test "a new program that does not work is said once and not tried again until it changes" {
+    let state = watching()
+    let _ = settled_on(mut state, program(10))
+    assert state.happened(.Unfit { candidate: program(10), explanation: "no" }, 5_000).requests.len() == 1
+    assert state.happened(.Seen(.Some(program(10))), 7_000).requests.is_empty()
+    assert settled_on(mut state, program(20)).requests == [.Errand(.Renewing(.Rehearse(program(20))))]
+}

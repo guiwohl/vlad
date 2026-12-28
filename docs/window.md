@@ -45,6 +45,11 @@ space, folders and file in the editor. Folders in the middle give way first when
 | Left, Right | Go to the list of the part before or after |
 | Middle press on a tab or an open file | Closes it, through the same question as its shortcut |
 
+The three dots at the top of the sidebar open what concerns the whole window: the sidebar itself, the usage, the last
+file, the search of sessions, the settings and their shortcuts. With the sidebar hidden they stand before the breadcrumb,
+so there is always a way back. The settings grow out of them. Only what can be done now is listed, with the keys in use.
+Escape returns the keyboard and the focus to where they were.
+
 Tabs are put in order in the tree of the sidebar: by dragging, or with Alt and the arrows.
 
 A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the
@@ -66,6 +71,17 @@ Agents and Editor change as one movement of 28 px. The view that leaves is gone 
 It stays drawn, unseen, until the movement ends: rows removed earlier would fade over the new view.
 
 After something the person did, moving frames follow the display for 0.7 s. Otherwise they come every 16 ms.
+
+## Becoming new
+
+A window whose core speaks a later contract executes the installed program in its own place. `SavedPlace` goes along as
+words after `--return`: view, size, sidebar, space, tab, lines scrolled back, file, first line and caret. Words that a
+version does not know are skipped. Text needs no word: the core holds it, saved or not.
+
+The last picture stays while this happens. When the new program is not installed yet, or cannot be executed, the
+window says so in one sentence and tries again every 2 s.
+
+A lost core is spoken of only after a second. What is typed in the meantime is kept and sent when it returns.
 
 ## Questions
 
@@ -171,7 +187,7 @@ the clipboard is read and four times a second while a notification stays open. N
 | Errand | Program |
 |---|---|
 | A picture on the clipboard: first the kinds offered, then the best one | `wl-paste` |
-| A notification; opening it shows its tab | `notify-send` |
+| A notification; opening it shows its tab, at most three open for one tab | `notify-send` |
 
 ## Pictures
 

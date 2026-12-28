@@ -2,7 +2,49 @@ namespace gui.app
 
 priv const MILLISECOND: u64 = 1_000_000
 
-priv struct Take { moments: Vec<u64>, shapes: Vec<ui.Rect> }
+priv struct Take { moments: Vec<u64>, seconds: Vec<f32>, shapes: Vec<ui.Rect> }
+
+priv struct Travel { smallest: f32, widest: f32 }
+
+priv const SCANNED: u64 = 200
+
+priv const LONGEST_ARRIVAL: f32 = 0.2
+
+priv const UNEVENNESS: f32 = 0.03
+
+priv fn Travel.pose_at(travel: Travel, width: f32) -> motion.Pose {
+    let reached = (width / travel.widest - travel.smallest) / (1.0 - travel.smallest)
+    let nearest = motion.sample(gui.motion.Gesture.Arrive.spring(), 0.0, 0.0, 1.0, 0.0)
+    for step in 1..SCANNED {
+        let pose = motion.sample(gui.motion.Gesture.Arrive.spring(), 0.0, 0.0, 1.0, LONGEST_ARRIVAL * step.to_f32() / SCANNED.to_f32())
+        if (pose.x - reached).abs() < (nearest.x - reached).abs() { nearest = pose }
+    }
+    nearest
+}
+
+priv fn Travel.width(travel: Travel, openness: f32) -> f32 { travel.widest * gui.motion.between(travel.smallest, 1.0, openness) }
+
+priv fn Travel.goes_on(travel: Travel, from: f32, to: f32, seconds: f32) -> bool {
+    let start = travel.pose_at(from)
+    let expected = travel.width(motion.sample(gui.motion.Gesture.Arrive.spring(), start.x, start.v, 1.0, seconds).x)
+    (to - expected).abs() <= travel.widest * UNEVENNESS
+}
+
+priv fn Travel.turns_back(travel: Travel, from: f32, to: f32, seconds: f32) -> bool {
+    let start = travel.pose_at(from)
+    let least = std.f32.MAX
+    let most: f32 = 0.0
+    for step in 0..SCANNED + 1 {
+        let onward = seconds * step.to_f32() / SCANNED.to_f32()
+        let turned = motion.sample(gui.motion.Gesture.Arrive.spring(), start.x, start.v, 1.0, onward)
+        let back = motion.sample(gui.motion.Gesture.Leave.spring(), turned.x, turned.v, 0.0, seconds - onward)
+        let width = travel.width(std.num.max<f32>(back.x, 0.0))
+        least = std.num.min<f32>(least, width)
+        most = std.num.max<f32>(most, width)
+    }
+    let slack = travel.widest * UNEVENNESS
+    to >= least - slack && to <= most + slack
+}
 
 fn Room.orders_with(mut room: Room, key: i32) -> std.time.Instant needs { ui.WindowHost, std.sys.Clock, Desktop } {
     let pressed = now()
@@ -11,12 +53,16 @@ fn Room.orders_with(mut room: Room, key: i32) -> std.time.Instant needs { ui.Win
 }
 
 priv fn Room.films(mut room: Room, shape: ui.Id, pressed: std.time.Instant, frames: u64) -> Take needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop } {
-    let take = Take { moments: [], shapes: [] }
+    let take = Take { moments: [], seconds: [], shapes: [] }
     let shown_at = room.shell.framed_at
+    let shown_before = shown_at
     while take.moments.len() < frames {
         take_turn(mut room.shell) { => client.CoreStart.Started }
         if room.shell.framed_at == shown_at { continue }
         shown_at = room.shell.framed_at
+        let since = if shown_before is .Some(last) && shown_at is .Some(shown) { (shown.ns - last.ns).to_f32() / 1_000_000_000.0 } else { 0.0 }
+        shown_before = shown_at
+        take.seconds.push(since)
         take.moments.push(now().ns - pressed.ns)
         take.shapes.push(room.shell.scene.rect_of(shape) ?? ui.Rect.zero())
     }
@@ -24,7 +70,7 @@ priv fn Room.films(mut room: Room, shape: ui.Id, pressed: std.time.Instant, fram
 }
 
 priv fn Take.tell(take: Take, name: str) needs { std.sys.Stdio } {
-    for i in 0..take.moments.len() { std.sys.Stdio.eprintln("$name ${take.moments[i] / 1000} us x ${take.shapes[i].x} w ${take.shapes[i].w}") }
+    for i in 0..take.moments.len() { std.sys.Stdio.eprintln("$name ${take.moments[i] / 1000} us x ${take.shapes[i].x} w ${take.shapes[i].w} after ${take.seconds[i]} s") }
 }
 
 @tag("processes")
@@ -48,17 +94,20 @@ test "a movement begins one frame after its key however long the window rested, 
 
             let terminal = room.shell.state.screen.area
             let terminal_size = room.shell.state.screen.size_for_area()
-            let button = room.shell.scene.rect_of(settings_button_id(.Agents)) ?? ui.Rect.zero()
+            let button = room.shell.scene.rect_of(options_button_id(room.shell.state)) ?? ui.Rect.zero()
             assert button.h > 0.0
-            let opening = room.films(page_id(.Settings), room.orders_with(','), 3)
+            let opening = room.films(page_id(.Settings), room.orders_with(','), 7)
             opening.tell("settings")
             assert opening.shapes[0].w > 0.0 && opening.shapes[0].h <= button.h * 1.5
-            assert opening.shapes[1].w > opening.shapes[0].w && opening.shapes[1].w < 600.0
+            let rest = WindowPage.Settings.size(WINDOW).within(WINDOW)
+            let travel = Travel { smallest: button.h / rest.h, widest: rest.w }
+            for i in 1..7 { assert travel.goes_on(opening.shapes[i - 1].w, opening.shapes[i].w, opening.seconds[i]) }
             assert opening.moments[1] < 200 * MILLISECOND
 
             let turning = room.films(page_id(.Settings), room.orders_with(','), 2)
             turning.tell("settings turned back")
-            assert (turning.shapes[0].w - opening.shapes[2].w).abs() < 220.0 && turning.shapes[0].w > 0.0
+            assert travel.turns_back(opening.shapes[6].w, turning.shapes[0].w, turning.seconds[0])
+            assert travel.turns_back(opening.shapes[6].w, turning.shapes[1].w, turning.seconds[0] + turning.seconds[1])
             let _ = room.rest(700)
             assert room.shell.scene.rect_of(page_id(.Settings)) is .None
 
@@ -83,6 +132,32 @@ test "a movement begins one frame after its key however long the window rested, 
             let _ = room.rest(900)
             assert room.rest(500) == 0
             assert room.shell.state.screen.area == terminal
+            close_shell(mut room.shell)
+        }
+    }
+}
+
+@tag("processes")
+test "with the sidebar hidden the origin of the last file is the breadcrumb" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_origin")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path) } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.tell(.Pressed(.ToggleSidebar))
+            let _ = room.rest(700)
+            room.hits(core, 1, ',')?
+            let origin = room.shell.state.origins.from_file(.None)
+            assert origin.w > 0.0 && origin.y < 60.0 && origin.x < WINDOW.w / 2.0
             close_shell(mut room.shell)
         }
     }

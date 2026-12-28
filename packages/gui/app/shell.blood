@@ -1,7 +1,7 @@
 namespace gui.app
 
 @derive(Copy, Eq, Show)
-priv enum Ground { Chrome, Terminal }
+enum Ground { Chrome, Terminal }
 
 priv struct Line { descriptor: i32, wake: ui.FdWake }
 
@@ -20,6 +20,7 @@ struct Shell {
     keys: ui.terminal.InputTracker
     line: Option<Line>
     pointer: ui.canvas.Pt
+    scrolling: Scrolling
     hovered: Ground
     terminal_pointer: Option<ui.PointerCursor>
     grip: Option<Ground>
@@ -31,10 +32,12 @@ struct Shell {
     theme_text: Option<str>
     theme_checked_at: Option<std.time.Instant>
     field_to_focus: Option<ui.Id>
+    scroll_due: Option<DueScroll>
     focus_to_return: Option<ui.Id>
     closing: bool
     orders: Vec<Order>
     errands_due: Option<std.time.Instant>
+    renewed_at: Option<std.time.Instant>
 }
 
 priv const SMALLEST_WINDOW: ui.Size = ui.Size { w: 640.0, h: 400.0 }
@@ -45,7 +48,7 @@ priv const REST_PER_DRAWING: u64 = 3
 
 priv const MOVING_FRAME_TIME: u64 = 16_000_000
 
-priv const FOLLOWING_FRAME_TIME: u64 = 2_000_000
+const FOLLOWING_FRAME_TIME: u64 = 2_000_000
 
 priv const LONGEST_ANSWER: u64 = 700_000_000
 
@@ -78,6 +81,7 @@ priv fn open_shell(home_directory: str, size: ui.Size, surface: Surface) -> Shel
         keys: ui.terminal.InputTracker.new(),
         line: .None,
         pointer: ui.canvas.Pt { x: -1.0, y: -1.0 },
+        scrolling: Scrolling.still(),
         hovered: .Chrome,
         terminal_pointer: .None,
         grip: .None,
@@ -89,10 +93,12 @@ priv fn open_shell(home_directory: str, size: ui.Size, surface: Surface) -> Shel
         theme_text: .None,
         theme_checked_at: .None,
         field_to_focus: .None,
+        scroll_due: .None,
         focus_to_return: .None,
         closing: false,
         orders: [],
         errands_due: .None,
+        renewed_at: .None,
     }
 }
 
@@ -118,6 +124,7 @@ priv fn take_turn(mut shell: Shell, start_core: || -> client.CoreStart from { st
     let room = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, EVENTS_AT_ONCE)
     let count = shell.window.poll(shell.patience(now()), mut room)
     for i in 0..count { shell.take_event(room[i]) }
+    shell.scroll_on()
     shell.hear_core(start_core)
     if shell.state.wakes_at() is .Some(moment) && now() >= moment { shell.tell(.TimePassed) }
     shell.check_theme()
@@ -137,8 +144,8 @@ fn Shell.tell(mut shell: Shell, message: Message) needs { ui.WindowHost, std.sys
 priv fn Shell.patience(shell: Shell, now: std.time.Instant) -> u64 {
     if shell.haste == .Now || !shell.orders.is_empty() || shell.awaits_submission() { return 0 }
     let wake = gui.terminal.earliest(shell.state.wakes_at(), shell.frame_due(now))
-    wake = gui.terminal.earliest(wake, .Some(shell.theme_due(now)))
-    wake = gui.terminal.earliest(wake, shell.errands_due)
+    wake = gui.terminal.earliest(wake, gui.terminal.earliest(shell.scrolls_at(now), .Some(shell.theme_due(now))))
+    wake = gui.terminal.earliest(wake, gui.terminal.earliest(shell.errands_due, shell.renews_at()))
     if shell.state.connection.has_unsent_bytes() { wake = gui.terminal.earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
     let .Some(moment) = wake else { return std.u32.MAX.to_u64() }
     (moment.ns.saturating_sub(now.ns) + 999_999) / 1_000_000
@@ -160,7 +167,7 @@ priv fn Shell.frame_time(shell: Shell, now: std.time.Instant) -> u64 {
     std.num.max<u64>(FRAME_TIME, shell.drawing_time * REST_PER_DRAWING)
 }
 
-priv fn Shell.awaits_submission(shell: Shell) -> bool {
+fn Shell.awaits_submission(shell: Shell) -> bool {
     shell.surface == .OnDesktop && shell.window.has_pending_submit()
 }
 
@@ -251,9 +258,10 @@ priv fn Shell.draw_frame(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock,
     shell.mind_question()
     shell.mind_cards()
     shell.focus_field()
+    shell.scroll_when_drawn()
     shell.place_terminal()
     shell.place_editor()
-    for part in [ScrolledPart.Spaces, .Usage, .Settings] { shell.place_scroll(part) }
+    for part in [ScrolledPart.Spaces, .Settings] { shell.place_scroll(part) }
 }
 
 priv fn Shell.place_scroll(mut shell: Shell, part: ScrolledPart) needs { ui.WindowHost, std.sys.Clock, Desktop } {
@@ -308,7 +316,6 @@ priv fn Shell.place_terminal(mut shell: Shell) needs { ui.WindowHost, std.sys.Cl
 priv fn Shell.is_growing(shell: Shell, part: ScrolledPart) -> bool {
     let page: WindowPage = match part {
         .Spaces => return false
-        .Usage => .Usage
         .Settings => .Settings
     }
     let .Some(shown) = shell.scene.rect_of(page_id(page)) else { return false }
@@ -316,7 +323,7 @@ priv fn Shell.is_growing(shell: Shell, part: ScrolledPart) -> bool {
     shown.w != page.size(window).within(window).w
 }
 
-priv fn Shell.window_size(shell: Shell) -> ui.Size {
+fn Shell.window_size(shell: Shell) -> ui.Size {
     let .Some(window) = shell.scene.rect_of(ui.key("window")) else { return ui.Size { w: 0.0, h: 0.0 } }
     ui.Size { w: window.w, h: window.h }
 }

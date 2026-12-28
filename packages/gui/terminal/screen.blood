@@ -62,7 +62,7 @@ pub fn Screen.replay(
     screen.stage = .Live
     screen.fit(now)
     let actions: Vec<ui.terminal.PaneAction> = []
-    for input in std.mem.take(mut screen.early_input) { screen.pane.handle_input(input, now.ns, mut actions) }
+    for input in std.mem.take(mut screen.early_input) { screen.pass_on(input, now, mut actions) }
     actions
 }
 
@@ -76,7 +76,7 @@ pub fn Screen.take_input(mut screen: Screen, input: ui.terminal.PaneInput, now: 
     let actions: Vec<ui.terminal.PaneAction> = []
     if screen.stage == .Live {
         if screen.follow_link(input, now, mut actions) { return actions }
-        screen.pane.handle_input(input, now.ns, mut actions)
+        screen.pass_on(input, now, mut actions)
         if input is .PointerMove { col, row, mods, .. } { screen.point_at_link(col, row, mods) }
         if input is .Focus(false) { screen.forget_link() }
     } else if input is .Focus(focused) {
@@ -85,6 +85,11 @@ pub fn Screen.take_input(mut screen: Screen, input: ui.terminal.PaneInput, now: 
         screen.early_input.push(input.clone())
     }
     actions
+}
+
+priv fn Screen.pass_on(mut screen: Screen, input: ui.terminal.PaneInput, now: std.time.Instant, mut actions: Vec<ui.terminal.PaneAction>) {
+    screen.pane.handle_input(input, now.ns, mut actions)
+    if screen.pane.overlay is .SafePaste(_) { screen.pane.confirm_paste(mut actions) }
 }
 
 pub fn Screen.place(mut screen: Screen, area: ui.Size, now: std.time.Instant) {
@@ -133,16 +138,25 @@ pub fn Screen.pass_time(mut screen: Screen, now: std.time.Instant) -> Vec<ui.ter
 pub fn Screen.wakes_at(screen: Screen, now: std.time.Instant) -> Option<std.time.Instant> {
     let pane = nanoseconds_to_instant(screen.pane.next_tick_deadline_ns(now.ns))
     let patience: Option<std.time.Instant> = if screen.stage is .Awaiting(since) && !screen.is_late(now) { later_by(since, PATIENCE) } else { .None }
-    earliest(earliest(pane, screen.wheel.moves_at()), patience)
+    earliest(pane, patience)
 }
 
-pub fn Screen.wheel_is_due(screen: Screen, now: std.time.Instant) -> bool {
-    screen.wheel.moves_at() is .Some(moment) && now >= moment
+pub fn Screen.can_scroll(screen: Screen, direction: PageDirection) -> bool {
+    let modes = screen.pane.term.modes()
+    if screen.pane.term.is_alt_screen() { return modes.alt_scroll }
+    if direction == .Older { screen.lines_back() < screen.pane.term.scrollback_len() } else { screen.lines_back() > 0 }
 }
 
 pub fn Screen.scroll_page(mut screen: Screen, direction: PageDirection) {
     let rows = screen.pane.term.rows().to_i64() - 1
     screen.pane.term.scroll(.Delta(if direction == .Older { rows } else { -rows }))
+    screen.pane.snap_dirty = true
+}
+
+pub fn Screen.lines_back(screen: Screen) -> u64 { screen.pane.term.viewport_offset() }
+
+pub fn Screen.look_back(mut screen: Screen, lines: u64) {
+    screen.pane.term.scroll(.Delta(lines.to_i64()))
     screen.pane.snap_dirty = true
 }
 
@@ -158,7 +172,7 @@ priv fn nanoseconds_to_instant(deadline: Option<u64>) -> Option<std.time.Instant
     if deadline is .Some(ns) { .Some(std.time.Instant { ns }) } else { .None }
 }
 
-priv fn later_by(moment: std.time.Instant, nanoseconds: u64) -> Option<std.time.Instant> { .Some(later(moment, nanoseconds)) }
+priv fn later_by(moment: std.time.Instant, nanoseconds: u64) -> Option<std.time.Instant> { .Some(std.time.Instant { ns: moment.ns + nanoseconds }) }
 
 priv fn Screen.replace_pane(mut screen: Screen, move pane: ui.terminal.PaneState) {
     pane.focused = screen.pane.focused

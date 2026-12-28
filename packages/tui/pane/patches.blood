@@ -1,0 +1,67 @@
+namespace tui.pane
+
+@derive(Copy, Eq, Show)
+enum Depth { AboveText, BeneathText }
+
+@derive(Copy, Eq, Show)
+struct Hanging { picture: u32, made: u64, columns: u32, rows: u32 }
+
+@derive(Copy, Eq, Show)
+struct Patch { hanging: Hanging, row: u64, column: u64, width: u64, picture_row: u64, picture_column: u64, depth: Depth }
+
+fn Pane.patches(pane: Pane, height: u64) -> Vec<Patch> {
+    let patches = pane.patches_in_text()
+    for placement in pane.screen.kitty_placements_sorted(pane.screen.is_alt_screen()) {
+        if placement.anchor is .Absolute { abs_row, col, .. } { pane.push_moored(mut patches, placement, abs_row, col.to_u64()) }
+    }
+    patches.retain { patch => patch.row < height }
+    patches
+}
+
+priv fn Pane.patches_in_text(pane: Pane) -> Vec<Patch> {
+    let patches: Vec<Patch> = []
+    for run in pane.screen.kitty_viewport_placeholders() {
+        let made: u64 = if pane.hanging(run.image_id, 0, 0) is .Some(known) { known.made } else { 0 }
+        let (columns, rows) = pane.grid_of(run)
+        for below in 0..run.height_rows {
+            patches.push(Patch {
+                hanging: Hanging { picture: run.image_id, made, columns, rows }, row: run.row + below.to_u64(), column: run.col, width: run.width_cols.to_u64(),
+                picture_row: (run.src_row + below).to_u64(), picture_column: run.src_col.to_u64(), depth: .AboveText,
+            })
+        }
+    }
+    patches
+}
+
+priv fn Pane.grid_of(pane: Pane, run: vt.KittyVirtualRun) -> (u32, u32) {
+    for placement in pane.screen.sink.kitty.placements {
+        let is_named = placement.image_id == run.image_id && placement.anchor is .Virtual
+        if is_named && (run.placement_id == 0 || run.placement_id == placement.placement_id) { return (placement.cols, placement.rows) }
+    }
+    (0, 0)
+}
+
+priv fn Pane.push_moored(pane: Pane, mut patches: Vec<Patch>, placement: vt.KittyPlacement, top: u64, column: u64) {
+    let .Some(hanging) = pane.hanging(placement.image_id, placement.cols, placement.rows) else { return }
+    let first_row = if pane.screen.is_alt_screen() { 0 } else { pane.screen.primary.evicted_rows + pane.screen.scrollback_len() - pane.screen.viewport_offset() }
+    for down in 0..placement.rows.to_u64() {
+        if top + down < first_row { continue }
+        patches.push(Patch {
+            hanging, row: top + down - first_row, column, width: placement.cols.to_u64(), picture_row: down, picture_column: 0,
+            depth: if placement.z_index < 0 { .BeneathText } else { .AboveText },
+        })
+    }
+}
+
+fn Pane.holds(pane: Pane, hanging: Hanging) -> bool { pane.picture(hanging) is .Some(_) }
+
+fn Pane.picture(pane: Pane, hanging: Hanging) -> Option<view vt.KittyImage> {
+    let at = pane.screen.sink.kitty.get_image(hanging.picture)?
+    if pane.screen.sink.kitty.images[at].root_gen != hanging.made { return .None }
+    .Some(pane.screen.sink.kitty.images[at])
+}
+
+priv fn Pane.hanging(pane: Pane, picture: u32, columns: u32, rows: u32) -> Option<Hanging> {
+    let at = pane.screen.sink.kitty.get_image(picture)?
+    .Some(Hanging { picture, made: pane.screen.sink.kitty.images[at].root_gen, columns, rows })
+}

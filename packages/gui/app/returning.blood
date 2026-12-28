@@ -1,0 +1,55 @@
+namespace gui.app
+
+fn State.saved_place(state: State, size: ui.Size) -> SavedPlace {
+    if state.organisation() is .None && state.returning is .Some(place) { return SavedPlace { size, ..place.clone() } }
+    SavedPlace {
+        view: state.view, sidebar: state.sidebar_shown, size, space: state.current_space(), tab: state.current_tab_id(),
+        lines_back: state.screen.lines_back(),
+        file: if state.document is .Some(document) { state.document_path(document) } else { .None },
+        first_line: if state.editor.page is .Some(page) { page.surface.first_visible_line() } else { 0 },
+        caret: state.caret_byte(),
+    }
+}
+
+priv fn State.caret_byte(state: State) -> u64 {
+    let .Some(document) = state.document else { return 0 }
+    let .Some(text) = gui.app.editor.written(state.connection, document) else { return 0 }
+    let selections = text.selections()
+    if selections.is_empty() { 0 } else { selections[selections.len() - 1].head_byte }
+}
+
+fn State.return_to(mut state: State, place: SavedPlace) {
+    state.sidebar_shown = place.sidebar
+    state.returning = .Some(place.clone())
+}
+
+fn State.return_to_tab(mut state: State) {
+    let .Some(place) = std.mem.take(mut state.returning) else { return }
+    if place.space is .Some(space) { state.desk.choose_space(space) }
+    if place.tab is .Some(tab) {
+        state.choose_tab(tab)
+        state.lines_wanted = .Some(LinesWanted { tab, lines: place.lines_back })
+    }
+    state.view = place.view
+    for held in state.documents() {
+        if place.file != .Some(held.path.clone()) { continue }
+        state.document = .Some(held.document)
+        state.editor.first_lines.insert(held.document, place.first_line)
+        state.editor.caret_wanted = .Some(CaretWanted { document: held.document, byte: place.caret })
+    }
+}
+
+fn State.return_to_caret(mut state: State, document: contract.DocumentId) {
+    let .Some(wanted) = state.editor.caret_wanted else { return }
+    if wanted.document != document { return }
+    state.editor.caret_wanted = .None
+    let placed: Option<()> = try state.connection.select(document, [contract.document.Selection { anchor_byte: wanted.byte, head_byte: wanted.byte }])
+    if placed is .None { let _ = state.editor.first_lines.remove(document) }
+}
+
+fn State.return_to_lines(mut state: State) {
+    let .Some(wanted) = state.lines_wanted else { return }
+    if state.current_tab_id() != .Some(wanted.tab) { return }
+    state.lines_wanted = .None
+    state.screen.look_back(wanted.lines)
+}
