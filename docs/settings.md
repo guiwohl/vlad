@@ -131,6 +131,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.next_tab` | Next tab | `Ctrl+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the next tab. |
 | `keys.previous_tab` | Previous tab | `Ctrl+Shift+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the previous tab. |
 | `keys.new_terminal` | New terminal | `Ctrl+Shift+T` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Opens a terminal in a new tab. |
+| `keys.rename_tab` | Rename tab | `Ctrl+Shift+R` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Lets you type a new name for the selected tab. |
 | `keys.close_terminal` | Close terminal | `Ctrl+Shift+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Closes the selected terminal. |
 | `keys.last_file` | Last file | `Ctrl+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows the last file, or minimises it again. |
 | `keys.toggle_sidebar` | Sidebar | `Ctrl+Shift+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or hides the sidebar. |
