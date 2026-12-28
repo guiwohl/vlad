@@ -1,0 +1,55 @@
+namespace core.edges
+
+priv const COUNTS_ITS_STARTS: str = "echo started >> \"$$HOME/starts\"\n"
+
+priv const KEEPS_TRYING: str = "vlad keeps trying"
+
+priv fn claim_of_holder(trial: Trial) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError, holder.ResidenceError } {
+    .Some(std.sys.Fs.lock_path(holder.Residence.under(trial.folder, "trial")?.claim_path())?)
+}
+
+priv fn give_up_claim(move claim: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if move claim is .Some(held) { std.sys.Fs.Lock.release(move held) }
+}
+
+priv fn end_core_and_holder(trial: Trial, mut child: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let _ = end_with(9, mut child)?
+    end_holder(trial)
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a core whose holder does not answer serves at once and says why, and starts its programs once when it does" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        trial.environment.push("ENV=${trial.folder}/counting")
+        std.sys.write_text("${trial.folder}/counting", COUNTS_ITS_STARTS)?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let before = call_core(trial)?
+        defer hang_up(move before)
+        let terminal = open_shell(mut before)?
+        await_words("${trial.folder}/starts", "started")?
+        await_file(organisation_file(trial))?
+        end_core_and_holder(trial, mut child)?
+        let claim = claim_of_holder(trial)?
+        defer give_up_claim(move claim)
+        let next = serve_in(trial)?
+        defer std.sys.IoChild.abort(move next)
+        let after = call_core(trial)?
+        defer hang_up(move after)
+        let seen = look_at(mut after, terminal)?
+        assert ask_core(mut after, create_space("Shop"))? is .Done(_)
+        watch_until(mut after, mut seen, KEEPS_TRYING)?
+        assert ask_core(mut after, rename_first("Office"))? == .Done(.Nothing)
+        give_up_claim(std.mem.replace(mut claim, .None))
+        watch_until(mut after, mut seen, ">")?
+        type_text(mut after, terminal, "echo typed $$((40+2))\n")?
+        watch_until(mut after, mut seen, "typed 42")?
+        assert std.sys.Fs.read_text("${trial.folder}/starts")? == "started\nstarted\n"
+    }
+}
