@@ -4,6 +4,7 @@ namespace core
     Terminal { request: core.terminals.Request }
     Errand { errand: Errand }
     Note { text: str }
+    GiveWay { program: str }
     Stop
 }
 
@@ -20,6 +21,7 @@ namespace core
     Usage { errand: core.usage.Errand }
     Pictures { errand: core.pictures.Errand }
     Pasts { errand: core.pasts.Errand }
+    Renewing { errand: core.renewing.Errand }
 }
 
 @derive(Eq, Show) pub enum Happening {
@@ -37,6 +39,7 @@ namespace core
     Usage { happening: core.usage.Happening }
     Pictures { happening: core.pictures.Happening }
     Pasts { happening: core.pasts.Happening }
+    Renewing { happening: core.renewing.Happening }
     Nothing
 }
 
@@ -55,7 +58,7 @@ pub fn Errand.lane(errand: Errand) -> u64 {
         }
         .Meters { .. } => 7
         .Usage { .. } => 8
-        .FindForeground { .. } | .Pictures { .. } => 9
+        .FindForeground { .. } | .Pictures { .. } | .Renewing { .. } => 9
     }
 }
 
@@ -68,10 +71,12 @@ pub struct Subjects {
     pub meters: core.meters.State
     pub usage: core.usage.State
     pub returning: ReturnQueue
+    pub renewing: core.renewing.State
     pub audience: core.hub.Audience
 }
 
 pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: Asker, now_ms: u64) -> Reaction {
+    if is_typing(command) { subjects.renewing.heard_typing(now_ms) }
     match command {
         .Organisation(change) => {
             let reaction = subjects.organisation.obey(change, asker, start_commands(subjects.settings), now_ms)
@@ -96,6 +101,13 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
         .Git { space, command: wish } => subjects.projects.obey_git(space, wish, asker)
         .RefreshUsage => subjects.usage.refresh(core.usage.wanted_providers(subjects.settings), asker)
         .ReportStatusLine(document) => Reaction.asking(.Errand(.Usage(.HearClaude { asker, document: document.clone() })))
+    }
+}
+
+priv fn is_typing(command: contract.Command) -> bool {
+    match command {
+        .Terminal { command: .Input(_), .. } | .Terminal { command: .Paste(_), .. } | .Document(.Act { .. }) => true
+        _ => false
     }
 }
 
@@ -134,6 +146,7 @@ pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u
         }
         .Pictures(picture) => picture_happened(mut subjects, picture, now_ms)
         .Pasts(past) => subjects.past_happened(past, now_ms)
+        .Renewing(noticed) => subjects.renewing.happened(noticed, now_ms)
         .Nothing => Reaction.none()
     }
 }
@@ -183,6 +196,7 @@ pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
     for deadline in [
         subjects.terminals.next_deadline(),
         subjects.returning.deadline(),
+        subjects.renewing.next_deadline(),
         subjects.documents.next_deadline(),
         subjects.projects.next_deadline(),
         subjects.meters.next_deadline(),
@@ -195,6 +209,7 @@ pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     let reaction = subjects.organisation.time_passed(now_ms)
     reaction.then(subjects.terminals.time_passed(now_ms))
     reaction.then(subjects.go_on_returning(now_ms))
+    reaction.then(subjects.renewing.time_passed(now_ms))
     reaction.then(subjects.settings.time_passed(now_ms))
     reaction.then(subjects.documents.time_passed(core.documents.Preferences.chosen(subjects.settings), now_ms))
     reaction.then(subjects.projects.time_passed(now_ms))
@@ -248,6 +263,7 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
         }
         .Pictures(change) => .Pictures(core.pictures.run(change, locations))
         .Pasts(work) => .Pasts(core.pasts.run(work, locations))
+        .Renewing(work) => .Renewing(core.renewing.run(work))
         .FindForeground { terminal, process } => match core.edges.look_at_foreground(process) {
             .Some(sighting) => .Terminal(core.terminals.Happening { terminal, occurrence: .Seen(sighting) })
             .None => .Nothing
