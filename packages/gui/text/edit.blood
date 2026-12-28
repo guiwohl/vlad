@@ -1,0 +1,111 @@
+namespace gui.text
+
+@derive(Eq, Show)
+pub struct Edit {
+    pub replacements: Vec<contract.document.Replacement>
+    pub selections: Vec<contract.document.Selection>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Backward, Forward }
+
+@derive(Copy, Eq, Show)
+pub enum Reach { Character, Word, Line }
+
+priv fn at_byte(byte: u64) -> contract.document.Selection { contract.document.Selection { anchor_byte: byte, head_byte: byte } }
+
+priv fn first_byte(selection: contract.document.Selection) -> u64 { std.num.min(selection.anchor_byte, selection.head_byte) }
+
+priv fn last_byte(selection: contract.document.Selection) -> u64 { std.num.max(selection.anchor_byte, selection.head_byte) }
+
+priv fn is_caret(selection: contract.document.Selection) -> bool { selection.anchor_byte == selection.head_byte }
+
+priv fn replacing(start_byte: u64, end_byte: u64, move text: str) -> contract.document.Replacement {
+    contract.document.Replacement { range: contract.document.Range { start_byte, byte_count: end_byte - start_byte }, text }
+}
+
+pub fn merged(selections: [contract.document.Selection]) -> Vec<contract.document.Selection> {
+    let ordered = selections.to_vec()
+    ordered.sort_by { a, b => first_byte(a).cmp(first_byte(b)) }
+    let result: Vec<contract.document.Selection> = []
+    for selection in ordered {
+        let last = result.len()
+        if last == 0 || !touches(result[last - 1], selection) {
+            result.push(selection)
+            continue
+        }
+        let start = first_byte(result[last - 1])
+        let end = std.num.max(last_byte(result[last - 1]), last_byte(selection))
+        let forward = result[last - 1].anchor_byte <= result[last - 1].head_byte
+        result[last - 1] = if forward {
+            contract.document.Selection { anchor_byte: start, head_byte: end }
+        } else {
+            contract.document.Selection { anchor_byte: end, head_byte: start }
+        }
+    }
+    result
+}
+
+priv fn touches(earlier: contract.document.Selection, later: contract.document.Selection) -> bool {
+    let end = last_byte(earlier)
+    first_byte(later) < end || (first_byte(later) == end && (is_caret(earlier) || is_caret(later)))
+}
+
+priv fn replacing_each(spans: [(u64, u64)], text: str) -> Edit {
+    let edit = Edit { replacements: [], selections: [] }
+    let removed: u64 = 0
+    let added: u64 = 0
+    let reached: u64 = 0
+    for (wanted_start, end) in spans {
+        let start = std.num.max(wanted_start, reached)
+        if start > end { continue }
+        added += text.len()
+        edit.selections.push(at_byte(start + added - removed))
+        removed += end - start
+        reached = end
+        if end > start || !text.is_empty() { edit.replacements.push(replacing(start, end, text.clone())) }
+    }
+    edit
+}
+
+pub fn insertion(selections: [contract.document.Selection], text: str) -> Edit {
+    let spans = [(first_byte(selection), last_byte(selection)) for selection in merged(selections)]
+    replacing_each(spans, text)
+}
+
+pub fn erasure(text: str, selections: [contract.document.Selection], direction: Direction, reach: Reach) -> Edit {
+    let spans: Vec<(u64, u64)> = []
+    for selection in merged(selections) {
+        let start = first_byte(selection)
+        let end = last_byte(selection)
+        if start < end {
+            spans.push((start, end))
+            continue
+        }
+        match direction {
+            .Backward => spans.push((place_before(text, start, reach), start))
+            .Forward => spans.push((start, place_after(text, start, reach)))
+        }
+    }
+    replacing_each(spans, "")
+}
+
+priv fn carried(selections: [contract.document.Selection], replacements: [contract.document.Replacement]) -> Vec<contract.document.Selection> {
+    [contract.document.Selection {
+        anchor_byte: carried_byte(selection.anchor_byte, replacements), head_byte: carried_byte(selection.head_byte, replacements),
+    } for selection in selections]
+}
+
+priv fn carried_byte(byte: u64, replacements: [contract.document.Replacement]) -> u64 {
+    let removed: u64 = 0
+    let added: u64 = 0
+    for replacement in replacements {
+        let start = replacement.range.start_byte
+        if start > byte { break }
+        let end = start + replacement.range.byte_count
+        if byte < end { return start + added - removed + std.num.min(byte - start, replacement.text.len()) }
+        removed += replacement.range.byte_count
+        added += replacement.text.len()
+    }
+    byte + added - removed
+}

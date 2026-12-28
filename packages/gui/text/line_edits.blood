@@ -1,0 +1,191 @@
+namespace gui.text
+
+@derive(Copy, Eq, Show)
+pub enum IndentUnit { Spaces, Tabs }
+
+@derive(Copy, Eq, Show)
+pub struct Indentation { pub unit: IndentUnit, pub width: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Way { Up, Down }
+
+@derive(Copy)
+priv struct Block { priv first: u64, priv last: u64 }
+
+pub fn Indentation.of(text: str, preferred: Indentation) -> Indentation {
+    let from: u64 = 0
+    for _ in 0..200u64 {
+        if from >= text.len() { return preferred }
+        let end = line_end_after(text, from)
+        let line: view str = text[from..end]
+        if line.starts_with("\t") { return Indentation { unit: .Tabs, ..preferred } }
+        let spaces = indentation_end(line)
+        if spaces >= 2 && spaces < line.len() && spaces <= 8 { return Indentation { unit: .Spaces, width: spaces } }
+        from = if end < text.len() { character_after(text, end) } else { text.len() }
+    }
+    preferred
+}
+
+priv fn Indentation.level(indentation: Indentation) -> str {
+    match indentation.unit {
+        .Tabs => "\t"
+        .Spaces => std.text.repeat(" ", indentation.width)
+    }
+}
+
+pub fn new_line(text: str, selections: [contract.document.Selection], indentation: Indentation) -> Edit {
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let edit = Edit { replacements: [], selections: [] }
+    let removed: u64 = 0
+    let added: u64 = 0
+    for selection in merged(selections) {
+        let start = first_byte(selection)
+        let end = last_byte(selection)
+        let line_start = line_start_before(text, start)
+        let line: view str = text[line_start..start]
+        let base = line[..indentation_end(line)].clone()
+        let opens = line.ends_with("{") || line.ends_with("[") || line.ends_with("(")
+        let closes = end < text.len() && (text.byte(end) == '}' || text.byte(end) == ']' || text.byte(end) == ')')
+        let before = if opens { "$ending$base${indentation.level()}" } else { "$ending$base" }
+        edit.selections.push(at_byte(start + added - removed + before.len()))
+        let inserted = if opens && closes { "$before$ending$base" } else { before.clone() }
+        added += inserted.len()
+        removed += end - start
+        edit.replacements.push(replacing(start, end, inserted))
+    }
+    edit
+}
+
+pub fn indented(text: str, lines: Lines, selections: [contract.document.Selection], indentation: Indentation) -> Edit {
+    let ordered = merged(selections)
+    if ordered.all({ selection => lines.line_at(first_byte(selection)) == lines.line_at(last_byte(selection)) }) {
+        return tab_inserted(text, ordered, indentation)
+    }
+    let replacements: Vec<contract.document.Replacement> = []
+    for block in blocks(lines, ordered) {
+        for line in block.first..block.last + 1 {
+            let start = lines.start(line)
+            if !text[start..lines.end(line)].trim().is_empty() { replacements.push(replacing(start, start, indentation.level())) }
+        }
+    }
+    let selections = carried(ordered, replacements)
+    Edit { replacements, selections }
+}
+
+priv fn tab_inserted(text: str, selections: [contract.document.Selection], indentation: Indentation) -> Edit {
+    if indentation.unit == .Tabs || selections.is_empty() { return insertion(selections, "\t") }
+    let start = first_byte(selections[0])
+    let line_start = line_start_before(text, start)
+    let column = column_at(text[line_start..start], start - line_start, indentation.width)
+    insertion(selections, std.text.repeat(" ", indentation.width - column % indentation.width))
+}
+
+pub fn outdented(text: str, lines: Lines, selections: [contract.document.Selection], indentation: Indentation) -> Edit {
+    let ordered = merged(selections)
+    let replacements: Vec<contract.document.Replacement> = []
+    for block in blocks(lines, ordered) {
+        for line in block.first..block.last + 1 {
+            let start = lines.start(line)
+            let end = start
+            while end < lines.end(line) && end - start < indentation.width && text.byte(end) == ' ' { end += 1 }
+            if end == start && end < lines.end(line) && text.byte(end) == '\t' { end += 1 }
+            if end > start { replacements.push(replacing(start, end, "")) }
+        }
+    }
+    let selections = carried(ordered, replacements)
+    Edit { replacements, selections }
+}
+
+pub fn comment_toggled(text: str, lines: Lines, selections: [contract.document.Selection], comment: str) -> Edit {
+    let ordered = merged(selections)
+    let replacements: Vec<contract.document.Replacement> = []
+    for block in blocks(lines, ordered) { toggle_block(text, lines, block, comment, mut replacements) }
+    let selections = carried(ordered, replacements)
+    Edit { replacements, selections }
+}
+
+priv fn toggle_block(text: str, lines: Lines, block: Block, comment: str, mut replacements: Vec<contract.document.Replacement>) {
+    let written: Vec<(u64, u64)> = []
+    let shallowest = std.u64.MAX
+    let every_commented = true
+    for line in block.first..block.last + 1 {
+        let start = lines.start(line)
+        let content: view str = text[start..lines.end(line)]
+        let depth = indentation_end(content)
+        if content.trim().is_empty() { continue }
+        written.push((start, depth))
+        shallowest = std.num.min(shallowest, depth)
+        if !content[depth..].starts_with(comment) { every_commented = false }
+    }
+    for (start, depth) in written {
+        if every_commented {
+            let from = start + depth
+            let end = from + comment.len()
+            replacements.push(replacing(from, if end < text.len() && text.byte(end) == ' ' { end + 1 } else { end }, ""))
+        } else {
+            replacements.push(replacing(start + shallowest, start + shallowest, "$comment "))
+        }
+    }
+}
+
+pub fn duplicated(text: str, lines: Lines, selections: [contract.document.Selection]) -> Edit {
+    let ordered = merged(selections)
+    let edit = Edit { replacements: [], selections: [] }
+    let added: u64 = 0
+    for block in blocks(lines, ordered) {
+        let start = lines.start(block.first)
+        let end = lines.end(block.last)
+        let copy = "\n${text[start..end]}"
+        for selection in ordered {
+            if first_byte(selection) < start || first_byte(selection) > end { continue }
+            edit.selections.push(contract.document.Selection {
+                anchor_byte: selection.anchor_byte + added + copy.len(), head_byte: selection.head_byte + added + copy.len(),
+            })
+        }
+        added += copy.len()
+        edit.replacements.push(replacing(end, end, copy))
+    }
+    edit
+}
+
+pub fn lines_moved(text: str, lines: Lines, selections: [contract.document.Selection], way: Way) -> Edit {
+    let ordered = merged(selections)
+    let still = Edit { replacements: [], selections: ordered.clone() }
+    let moving = blocks(lines, ordered)
+    if moving.len() != 1 { return still }
+    let block = moving[0]
+    if way == .Up && block.first == 0 { return still }
+    if way == .Down && block.last + 1 == lines.count() { return still }
+    let start = lines.start(block.first)
+    let end = lines.end(block.last)
+    let neighbour = if way == .Up { block.first - 1 } else { block.last + 1 }
+    let beside = text[lines.start(neighbour)..lines.end(neighbour)].clone()
+    let moved = text[start..end].clone()
+    let distance = beside.len() + 1
+    match way {
+        .Up => Edit {
+            replacements: [replacing(lines.start(neighbour), end, "$moved\n$beside")],
+            selections: [contract.document.Selection { anchor_byte: held.anchor_byte - distance, head_byte: held.head_byte - distance } for held in ordered],
+        }
+        .Down => Edit {
+            replacements: [replacing(start, lines.end(neighbour), "$beside\n$moved")],
+            selections: [contract.document.Selection { anchor_byte: held.anchor_byte + distance, head_byte: held.head_byte + distance } for held in ordered],
+        }
+    }
+}
+
+priv fn blocks(lines: Lines, selections: [contract.document.Selection]) -> Vec<Block> {
+    let result: Vec<Block> = []
+    for selection in selections {
+        let first = lines.line_at(first_byte(selection))
+        let last = lines.line_at(last_byte(selection))
+        if last > first && lines.start(last) == last_byte(selection) { last -= 1 }
+        let held = result.len()
+        if held > 0 && first <= result[held - 1].last + 1 {
+            result[held - 1].last = std.num.max(result[held - 1].last, last)
+        } else {
+            result.push(Block { first, last })
+        }
+    }
+    result
+}
