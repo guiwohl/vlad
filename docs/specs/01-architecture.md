@@ -60,7 +60,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `project` |
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
-| `gui` | The desktop interface | `client`, `contract`, `settings`, `markdown`, `icons` |
+| `gui` | The desktop interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `icons` |
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `markdown` |
 | `cli` | Commands, and the entry point that starts the rest | all of the above |
 | `guard` | The repository's own rules, as a program | nothing of ours |

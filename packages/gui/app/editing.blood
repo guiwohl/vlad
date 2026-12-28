@@ -1,0 +1,168 @@
+namespace gui.app
+
+fn State.shows_document(state: State) -> bool { state.view == .Editor || state.panel == .LastFile }
+
+fn State.follow_document(mut state: State) {
+    let wanted = if state.shows_document() { state.document } else { Option<contract.DocumentId>.None }
+    if wanted == state.watched_document { return }
+    if state.watched_document is .Some(old) { state.leave_document(old) }
+    if wanted is .Some(document) { state.connection.follow(.Document(document)) }
+    state.watched_document = wanted
+}
+
+priv fn State.leave_document(mut state: State, document: contract.DocumentId) {
+    if state.editor.page is .Some(page) {
+        let line = page.surface.first_visible_line()
+        state.editor.first_lines.insert(document, line)
+    }
+    state.editor.page = .None
+    state.release_picture()
+    state.connection.unfollow(.Document(document))
+}
+
+priv fn State.release_picture(mut state: State) {
+    if state.editor.picture is .Some(shown) && shown.picture is .Some(picture) { state.effects.push(.ReleasePicture(picture.image)) }
+    state.editor.picture = .None
+}
+
+fn State.load_document(mut state: State, document: contract.DocumentId) {
+    if state.watched_document != .Some(document) { return }
+    if gui.app.editor.written(state.connection, document) is .Some(_) {
+        state.open_page(document)
+        return
+    }
+    let is_picture = state.connection.mirror().document(document) is .Some(held) && held.body() is .Image(_)
+    if is_picture { state.effects.push(.LoadPicture(document)) }
+}
+
+fn State.open_page(mut state: State, document: contract.DocumentId) {
+    let first_line = state.editor.first_lines.get_cloned(document) ?? 0
+    let is_new = true
+    if state.editor.page is .Some(page) {
+        first_line = page.surface.first_visible_line()
+        is_new = false
+    }
+    let sheet = gui.app.editor.Sheet { size: state.editor.reading_area, cell: state.editor.cell, first_line }
+    state.editor.page = gui.app.editor.Page.open(mut state.connection, document, state.preferences.editing, sheet)
+    if state.preferences.editing.key_style == .Vim { state.effects.push(.OfferClipboard) }
+    if is_new && (state.panel == .Closed || state.panel == .LastFile) { state.focus_text() }
+}
+
+fn State.edit_as_preferred(mut state: State) {
+    state.editor.tree.list_hidden(state.preferences.editing.hidden)
+    let shown: Option<contract.DocumentId> = if state.editor.page is .Some(page) { .Some(page.document) } else { .None }
+    if shown is .Some(document) { state.open_page(document) }
+}
+
+fn State.focus_text(mut state: State) { state.effects.push(.FocusOn(gui.text.text_id(state.surface_id()))) }
+
+fn State.take_picture(mut state: State, document: contract.DocumentId, picture: Option<gui.code.Picture>) {
+    if state.watched_document != .Some(document) {
+        if picture is .Some(unwanted) { state.effects.push(.ReleasePicture(unwanted.image)) }
+        return
+    }
+    state.release_picture()
+    state.editor.picture = .Some(ShownPicture { document, picture })
+}
+
+fn State.follow_text(mut state: State, document: contract.DocumentId, replacements: [contract.document.Replacement]) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    if page.document == document { page.follow(state.connection, replacements) }
+    state.editor.page = .Some(page)
+}
+
+fn State.use_text(mut state: State, message: gui.text.Message) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    let wishes = page.hear(mut state.connection, message)
+    state.editor.page = .Some(page)
+    state.grant(wishes)
+}
+
+fn State.paste_into_text(mut state: State, text: str) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    let wishes = page.paste(mut state.connection, text)
+    state.editor.page = .Some(page)
+    state.grant(wishes)
+}
+
+fn State.offer_clipboard(mut state: State, text: str) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    page.offer_clipboard(text)
+    state.editor.page = .Some(page)
+}
+
+fn State.catch_up_text(mut state: State) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    page.work(state.connection)
+    state.editor.page = .Some(page)
+}
+
+priv fn State.grant(mut state: State, wishes: [gui.app.editor.Wish]) {
+    for wish in wishes {
+        match wish {
+            .Copy(text) => {
+                state.effects.push(.WriteClipboard(text.clone()))
+                state.offer_clipboard(text)
+            }
+            .Paste => state.effects.push(.ReadClipboard)
+            .FocusSearch => state.effects.push(.FocusOn(gui.text.bar_id(state.surface_id(), .Find)))
+            .FocusLineNumber => state.effects.push(.FocusOn(gui.text.bar_id(state.surface_id(), .GoToLine)))
+            .FocusText => state.focus_text()
+            .OpenNamed(path) => state.open_path(state.path_in_project(path))
+            .Say(words) => state.tell(words)
+        }
+    }
+}
+
+priv fn State.path_in_project(state: State, path: str) -> contract.Path {
+    if path.starts_with("/") { return contract.Path { text: path.clone() } }
+    gui.code.child_path(state.project_root().text, path)
+}
+
+fn State.place_reading(mut state: State, area: ui.Size) {
+    state.editor.reading_area = area
+    if std.mem.take(mut state.editor.page) is .Some(held) {
+        let page = held
+        page.resize(state.connection, area, state.editor.cell)
+        state.editor.page = .Some(page)
+    }
+    state.resize_comparison()
+}
+
+fn State.measure_text(mut state: State, cell: gui.text.Cell) {
+    if state.editor.cell == cell { return }
+    state.editor.cell = cell
+    let area = state.editor.reading_area
+    state.place_reading(area)
+}
+
+fn State.hear_acted(mut state: State, document: contract.DocumentId, action: contract.document.Action, fate: client.Fate) {
+    if action == .Undo || action == .Redo { state.continue_vim(document) }
+    match fate {
+        .Answered(.Done(_)) => ()
+        .Answered(.Refused(refusal)) => state.take_document_refusal(document, refusal)
+        .Unknown => if action == .Save { state.tell("The connection broke while saving. Save again to be sure.") }
+    }
+}
+
+priv fn State.continue_vim(mut state: State, document: contract.DocumentId) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    let wishes: Vec<gui.app.editor.Wish> = if page.document == document { page.history_moved(mut state.connection) } else { [] }
+    state.editor.page = .Some(page)
+    state.grant(wishes)
+}
+
+fn State.take_document_refusal(mut state: State, document: contract.DocumentId, refusal: contract.Refusal) {
+    if refusal.kind != .UnsavedText {
+        state.tell(refusal.explanation)
+        return
+    }
+    state.panel = .Discarding(document)
+    state.effects.push(.FocusOn(keep_open_button()))
+}

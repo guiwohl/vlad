@@ -11,7 +11,7 @@ pub fn State.update(mut state: State, message: Message, now: std.time.Instant) -
         .WheelTurned { points, pointer, held } => state.turn_wheel(points, pointer, held)
         .TerminalPlaced(area) => state.place_terminal(area)
         .TerminalMeasured(cell) => state.measure_terminal(cell)
-        .TextPasted(text) => state.type_into_terminal(.Paste(text.clone()))
+        .TextPasted(text) => if state.keyboard_reach() == .Editor { state.paste_into_text(text) } else { state.type_into_terminal(.Paste(text.clone())) }
         .DesktopThemeRead(palette) => state.repaint(palette)
         .DesktopThemeUnreadable => {
             state.tell("The desktop theme has colours Vlad cannot read.")
@@ -22,7 +22,26 @@ pub fn State.update(mut state: State, message: Message, now: std.time.Instant) -
         .TimePassed => state.pass_time()
         .StripUsed(used) => state.use_strip(used)
         .SpaceChosen(space) => state.desk.choose_space(space)
-        .DocumentChosen(document) => state.document = .Some(document)
+        .DocumentChosen(document) => state.show_document(document)
+        .DocumentCloseAsked(document) => state.close_document(document)
+        .DocumentsShifted(tabs) => state.shift_documents(tabs)
+        .DocumentsTurned(points) => state.turn_documents(points)
+        .DiscardingAnswered(answer) => state.answer_discarding(answer)
+        .TextUsed(used) => state.use_text(used)
+        .TextMeasured(cell) => state.measure_text(cell)
+        .ClipboardOffered(text) => state.offer_clipboard(text)
+        .ConflictAnswered(.Resolve(resolution)) => if state.document is .Some(document) { state.act_on(document, .ResolveConflict(resolution)) }
+        .PictureRead { document, picture } => state.take_picture(document, picture)
+        .OpenedOutside(document) => if state.document_path(document) is .Some(path) { state.effects.push(.OpenAddress(path.text.clone())) }
+        .ReadingPlaced(area) => state.place_reading(area)
+        .SidePlaced(area) => state.place_side(area)
+        .SideChosen(side) => state.editor.side = side
+        .TreeUsed(used) => state.use_tree(used)
+        .ChangesUsed(used) => state.use_changes(used)
+        .PaletteUsed(used) => state.use_palette(used)
+        .DifferenceUsed(used) => state.use_difference(used)
+        .ComparisonLeft => state.leave_comparison()
+        .ComparedFileOpened => state.open_compared_file()
         .NewSpaceAsked => state.ask_for_space()
         .NewSpaceTyped(directory) => state.panel = .NewSpace(directory.clone())
         .NewSpaceKept => state.create_space()
@@ -59,6 +78,8 @@ fn State.act(mut state: State, action: Action) {
         .Paste => state.effects.push(.ReadClipboard)
         .SearchHistory => state.type_into_terminal(.OpenFind)
         .ScrollPage(direction) => state.scroll_page(direction)
+        .FindFile => state.find_file()
+        .CloseFile => state.close_shown_file()
     }
 }
 
@@ -90,19 +111,21 @@ fn State.measure_terminal(mut state: State, cell: ui.terminal.CellMetrics) {
 fn State.move_focus(mut state: State, focus: WindowFocus) {
     state.focus = focus
     state.type_into_terminal(.Focus(focus == .Focused))
+    if focus == .Focused && state.preferences.editing.key_style == .Vim && state.editor.page is .Some(_) { state.effects.push(.OfferClipboard) }
 }
 
 fn State.pass_time(mut state: State) {
     if state.notice is .Some(notice) && state.now >= notice.until { state.notice = .None }
     if state.flash_until is .Some(end) && state.now >= end { state.flash_until = .None }
     state.pass_terminal_time()
+    state.catch_up_text()
     state.see_finished_tab()
 }
 
-fn State.ask(mut state: State, command: contract.Command, asked: Asked) {
+fn State.ask(mut state: State, command: contract.Command, move asked: Asked) {
     match (try state.connection.request(command)) {
         .Ok(request) => {
-            let _ = state.asked.insert(request, asked.clone())
+            let _ = state.asked.insert(request, asked)
         }
         .Err(_) => state.tell("That is too large to send at once.")
     }

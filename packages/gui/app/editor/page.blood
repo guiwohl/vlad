@@ -1,0 +1,149 @@
+namespace gui.app.editor
+
+@derive(Copy, Eq, Show)
+pub enum KeyStyle { Plain, Vim }
+
+@derive(Eq)
+pub struct Choices { pub options: gui.text.Options, pub shortcuts: gui.text.Shortcuts, pub key_style: KeyStyle, pub hidden: gui.code.HiddenEntries }
+
+@derive(Eq, Show)
+pub enum Wish {
+    Copy { text: str }
+    Paste
+    FocusSearch
+    FocusLineNumber
+    FocusText
+    OpenNamed { path: str }
+    Say { words: str }
+}
+
+pub struct Page {
+    pub document: contract.DocumentId
+    pub surface: gui.text.Surface
+    pub progress: gui.text.Progress
+    priv keys: Option<VimKeys>
+    priv cell: gui.text.Cell
+    priv shortcuts: gui.text.Shortcuts
+}
+
+@derive(Copy)
+pub struct Sheet { pub size: ui.Size, pub cell: gui.text.Cell, pub first_line: u64 }
+
+priv const WORK_AT_ONCE: u64 = 262_144
+
+pub fn written(connection: client.Connection, document: contract.DocumentId) -> Option<view client.WorkingText> {
+    let .Some(held) = connection.mirror().document(document) else { return .None }
+    match held.body() {
+        .Text(text) => .Some(text)
+        .Image(_) | .Binary(_) | .TooLarge(_) => .None
+    }
+}
+
+pub fn Page.open(mut connection: client.Connection, document: contract.DocumentId, choices: Choices, sheet: Sheet) -> Option<Page> {
+    place_first_caret(mut connection, document)
+    let .Some(held) = connection.mirror().document(document) else { return .None }
+    let .Some(text) = written(connection, document) else { return .None }
+    let surface = gui.text.Surface.open(held.path(), text, choices.options)
+    surface.resize(sheet.size, sheet.cell)
+    surface.shorten(choices.shortcuts.clone())
+    let keys: Option<VimKeys> = if choices.key_style == .Vim { .Some(VimKeys.over(text.text())) } else { .None }
+    surface.shape_caret(if keys is .Some(_) { .Block } else { .Bar })
+    let page = Page { document, surface, progress: .Behind, keys, cell: sheet.cell, shortcuts: choices.shortcuts.clone() }
+    page.return_to_line(connection, sheet.first_line)
+    .Some(page)
+}
+
+priv fn place_first_caret(mut connection: client.Connection, document: contract.DocumentId) {
+    let .Some(text) = written(connection, document) else { return }
+    if !text.selections().is_empty() { return }
+    let placed: Option<()> = try connection.select(document, [contract.document.Selection { anchor_byte: 0, head_byte: 0 }])
+    assert placed is .Some(_)
+}
+
+pub fn Page.resize(mut page: Page, connection: client.Connection, size: ui.Size, cell: gui.text.Cell) {
+    page.cell = cell
+    page.surface.resize(size, cell)
+    if written(connection, page.document) is .Some(text) { page.surface.settle(text) }
+}
+
+pub fn Page.return_to_line(mut page: Page, connection: client.Connection, line: u64) {
+    page.scroll_lines(connection, line.to_i64() - page.surface.first_visible_line().to_i64())
+}
+
+pub fn Page.work(mut page: Page, connection: client.Connection) {
+    let .Some(text) = written(connection, page.document) else { return }
+    page.progress = page.surface.work(text, WORK_AT_ONCE)
+}
+
+pub fn Page.follow(mut page: Page, connection: client.Connection, replacements: [contract.document.Replacement]) {
+    let .Some(text) = written(connection, page.document) else { return }
+    page.surface.follow(text, replacements)
+    page.surface.settle(text)
+    page.progress = .Behind
+    if std.mem.take(mut page.keys) is .Some(keys) {
+        let following = keys
+        following.follow(replacements)
+        page.keys = .Some(following)
+    }
+}
+
+pub fn Page.hear(mut page: Page, mut connection: client.Connection, message: gui.text.Message) -> Vec<Wish> {
+    if page.keys is .Some(_) && vim_keys(message) is .Some(pressed) { return page.press(mut connection, pressed) }
+    page.use_surface(mut connection, message)
+}
+
+pub fn Page.paste(mut page: Page, mut connection: client.Connection, text: str) -> Vec<Wish> {
+    page.use_surface(mut connection, .Typed(text.clone()))
+}
+
+priv fn Page.use_surface(mut page: Page, mut connection: client.Connection, message: gui.text.Message) -> Vec<Wish> {
+    let .Some(text) = written(connection, page.document) else { return [] }
+    let requests = page.surface.update(text, message)
+    let wishes = page.perform(mut connection, requests)
+    if page.opens_line_number(message) { for wish in mut wishes { if wish == .FocusSearch { wish = .FocusLineNumber } } }
+    wishes
+}
+
+priv fn Page.opens_line_number(page: Page, message: gui.text.Message) -> bool {
+    match message {
+        .Keyed(keystroke) => page.shortcuts.command(keystroke) == .Some(.OpenGoToLine)
+        .Chosen(command) => command == .OpenGoToLine
+        _ => false
+    }
+}
+
+fn Page.perform(mut page: Page, mut connection: client.Connection, requests: [gui.text.Request]) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    for request in requests {
+        match request {
+            .Edit(replacements) => page.edit(mut connection, replacements, mut wishes)
+            .Select(selections) => page.select(mut connection, selections, mut wishes)
+            .Act(action) => page.act(mut connection, action, mut wishes)
+            .Copy(text) => wishes.push(.Copy(text.clone()))
+            .Paste => wishes.push(.Paste)
+            .FocusBar => wishes.push(.FocusSearch)
+            .FocusText => wishes.push(.FocusText)
+        }
+    }
+    if written(connection, page.document) is .Some(text) { page.surface.settle(text) }
+    wishes
+}
+
+fn Page.edit(mut page: Page, mut connection: client.Connection, replacements: [contract.document.Replacement], mut wishes: Vec<Wish>) {
+    let made: Option<()> = try connection.edit(page.document, replacements)
+    if made is .Some(_) { page.follow(connection, replacements) } else { wishes.push(.Say("This change could not be made. The file is as it was.")) }
+}
+
+fn Page.select(mut page: Page, mut connection: client.Connection, selections: [contract.document.Selection], mut wishes: Vec<Wish>) {
+    let moved: Option<()> = try connection.select(page.document, selections)
+    if moved is .None { wishes.push(.Say("The cursor could not be moved there.")) }
+}
+
+fn Page.act(mut page: Page, mut connection: client.Connection, action: contract.document.Action, mut wishes: Vec<Wish>) {
+    if (try connection.act(page.document, action)).is_err() { wishes.push(.Say("The file is still being opened.")) }
+}
+
+fn Page.scroll_lines(mut page: Page, connection: client.Connection, lines: i64) {
+    let .Some(text) = written(connection, page.document) else { return }
+    let _ = page.surface.update(text, .Scrolled { across: 0.0, down: lines.to_f32() * page.cell.height })
+}

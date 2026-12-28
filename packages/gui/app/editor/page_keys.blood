@@ -1,0 +1,187 @@
+namespace gui.app.editor
+
+@derive(Eq, Show)
+pub struct KeyStatus { pub mode: str, pub words: str }
+
+pub fn Page.key_status(page: Page) -> Option<KeyStatus> {
+    let .Some(keys) = page.keys else { return .None }
+    let words = keys.engine.command_line() ?? keys.note.clone()
+    if words.is_empty() && keys.engine.recording_register() is .Some(register) { words = "Recording into $register" }
+    .Some(KeyStatus { mode: mode_name(keys.engine.mode()), words })
+}
+
+pub fn Page.offer_clipboard(mut page: Page, text: str) {
+    let .Some(held) = std.mem.take(mut page.keys) else { return }
+    let keys = held
+    keys.engine.set_clipboard(text)
+    page.keys = .Some(keys)
+}
+
+pub fn Page.uses_vim(page: Page) -> bool { page.keys is .Some(_) }
+
+fn Page.press(mut page: Page, mut connection: client.Connection, pressed: [vim.Key]) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    for key in pressed {
+        let .Some(held) = std.mem.take(mut page.keys) else { return wishes }
+        let keys = held
+        keys.note = ""
+        let outcome = keys.engine.press(key.clone(), keys.text, page.highlight(connection), page.viewport())
+        keys.replay = outcome.replay
+        page.keys = .Some(keys)
+        page.obey(mut connection, outcome, mut wishes)
+        page.resume_when_ready(mut connection, mut wishes)
+    }
+    wishes
+}
+
+pub fn Page.history_moved(mut page: Page, mut connection: client.Connection) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    let .Some(held) = std.mem.take(mut page.keys) else { return wishes }
+    let keys = held
+    keys.unanswered = keys.unanswered.saturating_sub(1)
+    page.keys = .Some(keys)
+    page.resume_when_ready(mut connection, mut wishes)
+    wishes
+}
+
+priv fn Page.resume_when_ready(mut page: Page, mut connection: client.Connection, mut wishes: Vec<Wish>) {
+    loop {
+        let .Some(held) = std.mem.take(mut page.keys) else { return }
+        let keys = held
+        if keys.replay == .Finished || keys.unanswered > 0 {
+            page.keys = .Some(keys)
+            return
+        }
+        let outcome = keys.engine.resume(keys.text, page.highlight(connection), page.viewport())
+        keys.replay = outcome.replay
+        page.keys = .Some(keys)
+        page.obey(mut connection, outcome, mut wishes)
+    }
+}
+
+priv fn Page.highlight(page: Page, connection: client.Connection) -> vim.Highlight {
+    let .Some(text) = written(connection, page.document) else { return vim.Highlight { anchor: 0, head: 0 } }
+    let selections = text.selections()
+    if selections.is_empty() { return vim.Highlight { anchor: 0, head: 0 } }
+    vim.Highlight { anchor: selections[0].anchor_byte, head: selections[0].head_byte }
+}
+
+priv fn Page.viewport(page: Page) -> vim.Viewport {
+    vim.Viewport { first_line: page.surface.first_visible_line(), height: std.num.max<u64>(1, page.surface.visible_rows()) }
+}
+
+priv fn Page.obey(mut page: Page, mut connection: client.Connection, outcome: vim.Outcome, mut wishes: Vec<Wish>) {
+    if !outcome.edits.is_empty() { page.edit(mut connection, one_change(connection, page.document, outcome.edits), mut wishes) }
+    let selections = [contract.document.Selection { anchor_byte: highlight.anchor, head_byte: highlight.head } for highlight in outcome.selections]
+    if !selections.is_empty() { page.select(mut connection, selections, mut wishes) }
+    page.surface.shape_caret(caret_shape(outcome.mode))
+    page.reveal_caret(connection)
+    for request in outcome.requests { page.grant(mut connection, request, mut wishes) }
+}
+
+priv fn one_change(connection: client.Connection, document: contract.DocumentId, batches: [vim.Batch]) -> Vec<contract.document.Replacement> {
+    if batches.len() == 1 { return [shared(replacement) for replacement in batches[0].replacements] }
+    let .Some(text) = written(connection, document) else { return [] }
+    let before = text.text().to_owned()
+    let after = before.clone()
+    for batch in batches { after = client.edited(after, [shared(replacement) for replacement in batch.replacements]) }
+    client.difference(before, after)
+}
+
+priv fn Page.reveal_caret(mut page: Page, connection: client.Connection) {
+    let .Some(text) = written(connection, page.document) else { return }
+    let _ = page.surface.command(text, .Move(.CharacterAfter))
+    page.surface.settle(text)
+}
+
+priv fn Page.grant(mut page: Page, mut connection: client.Connection, request: vim.Request, mut wishes: Vec<Wish>) {
+    match request {
+        .Save { path: .None } => page.act(mut connection, .Save, mut wishes)
+        .Save { path: .Some(_) } => page.note("Saving under another name is not possible yet.")
+        .SaveAndQuit => {
+            page.act(mut connection, .Save, mut wishes)
+            page.act(mut connection, .Close(.KeepAndRefuse), mut wishes)
+        }
+        .Quit(unsaved) => page.act(mut connection, .Close(if unsaved == .Discard { .Discard } else { .KeepAndRefuse }), mut wishes)
+        .Open { path: .Some(path), .. } => wishes.push(.OpenNamed(path.clone()))
+        .Open { path: .None, .. } => page.note("This file already follows the disk.")
+        .Undo { count } => page.move_through_history(mut connection, .Undo, count, mut wishes)
+        .Redo { count } => page.move_through_history(mut connection, .Redo, count, mut wishes)
+        .Scroll(.Lines { direction, count }) => page.scroll_lines(connection, if direction == .Forward { count.to_i64() } else { -count.to_i64() })
+        .Scroll(.CursorLine(placement)) => page.place_cursor_line(connection, placement)
+        .MoveByDisplayLines { direction, count } => {
+            for _ in 0..count {
+                let .Some(text) = written(connection, page.document) else { return }
+                let moved = page.surface.command(text, .Move(if direction == .Forward { .RowBelow } else { .RowAbove }))
+                wishes.append_move(page.perform(mut connection, moved))
+            }
+        }
+        .SetClipboard { content } => wishes.push(.Copy(content.clone()))
+        .HighlightSearch { .. } | .ClearSearchHighlight => ()
+        .Rejected(rejection) => page.note(rejection_words(rejection))
+    }
+}
+
+priv fn Page.move_through_history(
+    mut page: Page, mut connection: client.Connection, action: contract.document.Action, count: u64, mut wishes: Vec<Wish>,
+) {
+    let .Some(held) = std.mem.take(mut page.keys) else { return }
+    let keys = held
+    keys.unanswered += count
+    page.keys = .Some(keys)
+    for _ in 0..count { page.act(mut connection, action, mut wishes) }
+}
+
+priv fn Page.place_cursor_line(mut page: Page, connection: client.Connection, placement: vim.Placement) {
+    let .Some(keys) = page.keys else { return }
+    let .Ok(position) = (try keys.text.position(page.highlight(connection).head)) else { return }
+    let above = match placement {
+        .Top => 0u64
+        .Center => page.surface.visible_rows() / 2
+        .Bottom => page.surface.visible_rows().saturating_sub(1)
+    }
+    page.return_to_line(connection, keys.text.line_of(position).saturating_sub(above))
+}
+
+priv fn Page.note(mut page: Page, words: str) {
+    let .Some(held) = std.mem.take(mut page.keys) else { return }
+    let keys = held
+    keys.note = words.clone()
+    page.keys = .Some(keys)
+}
+
+priv fn caret_shape(mode: vim.Mode) -> gui.text.CaretShape {
+    match mode {
+        .Insert | .CommandLine => .Bar
+        .Replace | .OperatorPending => .Underline
+        .Normal | .Visual | .VisualLine | .VisualBlock => .Block
+    }
+}
+
+priv fn mode_name(mode: vim.Mode) -> str {
+    match mode {
+        .Normal | .OperatorPending => "Normal"
+        .Insert => "Insert"
+        .Replace => "Replace"
+        .Visual => "Visual"
+        .VisualLine => "Visual line"
+        .VisualBlock => "Visual block"
+        .CommandLine => "Command"
+    }
+}
+
+priv fn rejection_words(rejection: vim.Rejection) -> str {
+    match rejection {
+        .UnknownCommand { text } => "Vim keys do not know “$text”."
+        .NothingThere => "There is nothing there."
+        .PatternNotFound { pattern } => "“$pattern” was not found."
+        .InvalidPattern { pattern } => "“$pattern” is not a valid pattern."
+        .NoPreviousSearch => "There is no earlier search."
+        .NoPreviousSubstitution => "There is no earlier replacement."
+        .MarkNotSet { name } => "The mark $name is not set."
+        .EmptyRegister { name } => "The register $name is empty."
+        .UnsupportedOption { name } => "The option $name is not supported."
+        .InvalidRange { text } => "“$text” is not a valid range."
+        .ReplayTooLong => "The recording repeats itself without end."
+    }
+}

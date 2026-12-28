@@ -1,0 +1,83 @@
+namespace gui.app
+
+priv fn Stage.with_vim(text: str) -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_files([setting("editor.vim", .Switch(true))])?
+    stage.holds(NOTES, text, .Saved)?
+    stage
+}
+
+priv fn Stage.mode(stage: Stage) -> str {
+    let .Some(page) = stage.state.editor.page else { return "" }
+    if page.key_status() is .Some(status) { status.mode } else { "" }
+}
+
+test "Vim keys change the text and name their mode" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("one two")?
+        assert stage.mode() == "Normal"
+        stage.types("dwix")?
+        assert stage.text() == "xtwo"
+        assert stage.mode() == "Insert"
+    }
+}
+
+test "one Vim command is one change for the core" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("a\nb\nc\nd")?
+        stage.types("3dd")?
+        assert stage.text() == "d"
+        assert stage.acts(NOTES).len() == 1
+    }
+}
+
+test "moving with Vim keys brings the cursor into view" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim(std.text.repeat("line\n", 200))?
+        stage.types("G")?
+        assert stage.caret() > 900
+        assert stage.first_line() > 100
+    }
+}
+
+test "a counted Vim undo asks the core once for each step" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("abc")?
+        stage.types("2u")?
+        for _ in 0..3 { stage.answer(.Done(.Nothing))? }
+        assert stage.acts(NOTES) == [contract.document.Action.Undo, contract.document.Action.Undo]
+    }
+}
+
+test "text copied elsewhere can be put with Vim keys" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("ab")?
+        stage.send(.ClipboardOffered("X"))?
+        stage.types("\"+P")?
+        assert stage.text() == "Xab"
+    }
+}
+
+test "a Vim command that is not known says so" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("ab")?
+        stage.types(":nonsense")?
+        stage.send(.TextUsed(.Keyed(gui.text.Keystroke { key: .Enter, mods: ui.Mods {} })))?
+        let .Some(page) = stage.state.editor.page else { assert false }
+        let .Some(status) = page.key_status() else { assert false }
+        assert status.words.contains("nonsense")
+    }
+}
+
+test "changes made by another window keep Vim in step" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("one two")?
+        stage.types("wma0")?
+        let replacement = contract.document.Replacement { range: contract.document.Range { start_byte: 0, byte_count: 0 }, text: "new " }
+        let edited: contract.document.Event = .Edited { cause: .Disk, replacements: [replacement] }
+        stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: .Document { document: NOTES, event: edited } })?
+        stage.types("`a")?
+        assert stage.caret() == 8
+        stage.types("0dw")?
+        assert stage.text() == "one two"
+    }
+}

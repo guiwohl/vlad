@@ -1,0 +1,172 @@
+namespace gui.app
+
+fn State.current_space(state: State) -> Option<contract.SpaceId> {
+    let .Some(organisation) = state.organisation() else { return .None }
+    state.desk.current_space(organisation)
+}
+
+fn State.project_root(state: State) -> contract.Path {
+    let .Some(space) = state.current_space() else { return contract.Path { text: state.home_directory.clone() } }
+    if state.connection.mirror().tree(space) is .Some(files) { return files.root.clone() }
+    let .Some(organisation) = state.organisation() else { return contract.Path { text: state.home_directory.clone() } }
+    for held in organisation.spaces { if held.space == space { return held.directory.clone() } }
+    contract.Path { text: state.home_directory.clone() }
+}
+
+fn State.follow_project(mut state: State) {
+    let wanted = if state.view == .Editor { state.current_space() } else { Option<contract.SpaceId>.None }
+    if wanted == state.editor.watched_project { return }
+    if state.editor.watched_project is .Some(old) {
+        state.connection.unfollow(.Tree(old))
+        state.connection.unfollow(.Git(old))
+    }
+    state.editor.watched_project = wanted
+    let .Some(space) = wanted else { return }
+    if state.editor.project != wanted { state.enter_project(space) }
+    state.connection.follow(.Tree(space))
+    state.connection.follow(.Git(space))
+}
+
+priv fn State.enter_project(mut state: State, space: contract.SpaceId) {
+    state.editor.project = .Some(space)
+    state.editor.tree = gui.code.Tree.new()
+    state.editor.tree.list_hidden(state.preferences.editing.hidden)
+    state.editor.changes = gui.code.Changes.new()
+    state.editor.comparison = .None
+}
+
+fn State.place_side(mut state: State, area: ui.Size) {
+    state.editor.side_area = area
+    state.settle_side()
+}
+
+fn State.settle_side(mut state: State) {
+    let .Some(space) = state.editor.watched_project else { return }
+    let area = state.editor.side_area
+    if state.connection.mirror().tree(space) is .Some(files) { state.editor.tree.resize(area, files) }
+    if state.connection.mirror().git(space) is .Some(snapshot) { state.editor.changes.resize(area, snapshot) }
+}
+
+fn State.reveal_in_tree(mut state: State) {
+    let .Some(space) = state.editor.watched_project else { return }
+    let .Some(document) = state.document else { return }
+    let .Some(path) = state.document_path(document) else { return }
+    let .Some(files) = state.connection.mirror().tree(space) else { return }
+    if !path.text.starts_with("${files.root.text}/") { return }
+    let requests = state.editor.tree.reveal(files, path)
+    state.grant_tree(space, requests)
+}
+
+fn State.use_tree(mut state: State, message: gui.code.TreeMessage) {
+    let .Some(space) = state.editor.watched_project else { return }
+    let .Some(files) = state.connection.mirror().tree(space) else { return }
+    let requests = state.editor.tree.update(files, message)
+    state.grant_tree(space, requests)
+}
+
+priv fn State.grant_tree(mut state: State, space: contract.SpaceId, requests: [gui.code.TreeRequest]) {
+    for request in requests {
+        match request {
+            .Ask(command) => state.ask(.Tree { space, command: command.clone() }, .Request)
+            .Open(path) => state.open_path(path)
+            .FocusName => state.effects.push(.FocusOn(gui.code.name_field_id(tree_id())))
+            .FocusTree => state.effects.push(.FocusOn(gui.code.rows_id(tree_id())))
+        }
+    }
+}
+
+fn State.use_changes(mut state: State, message: gui.code.ChangesMessage) {
+    let .Some(space) = state.editor.watched_project else { return }
+    let .Some(snapshot) = state.connection.mirror().git(space) else { return }
+    let requests = state.editor.changes.update(snapshot, message)
+    for request in requests {
+        let .Ask(command) = request
+        match command {
+            .RequestDifference { path, area } => state.compare(path, area)
+            .Commit { .. } => state.ask(.Git { space, command: command.clone() }, .Commit)
+            .Stage { .. } | .Unstage { .. } => state.ask(.Git { space, command: command.clone() }, .Request)
+        }
+    }
+}
+
+priv fn State.compare(mut state: State, path: contract.Path, area: contract.git.Area) {
+    state.editor.comparison = .Some(Comparison { path: path.clone(), area, difference: .None, page: .None })
+    state.compare_again()
+}
+
+fn State.compare_again(mut state: State) {
+    let .Some(space) = state.editor.watched_project else { return }
+    let .Some(comparison) = state.editor.comparison else { return }
+    let path = comparison.path.clone()
+    let area = comparison.area
+    state.ask(.Git { space, command: .RequestDifference { path: path.clone(), area } }, .Difference { path, area })
+}
+
+fn State.show_difference(mut state: State, path: contract.Path, area: contract.git.Area, difference: contract.git.Difference) {
+    let .Some(comparison) = state.editor.comparison else { return }
+    if comparison.path != path || comparison.area != area || comparison.difference == .Some(difference.clone()) { return }
+    let page = gui.code.DifferencePage.of(path, difference, state.editor.cell)
+    state.editor.comparison = .Some(Comparison { path: path.clone(), area, difference: .Some(difference.clone()), page: .Some(page) })
+    state.resize_comparison()
+}
+
+fn State.resize_comparison(mut state: State) {
+    let area = state.editor.reading_area
+    state.change_comparison { mut page => page.resize(area) }
+}
+
+fn State.use_difference(mut state: State, message: gui.code.DifferenceMessage) {
+    state.change_comparison { mut page => page.update(message) }
+}
+
+priv fn State.change_comparison(mut state: State, change: (mut gui.code.DifferencePage) -> ()) {
+    let .Some(held) = std.mem.take(mut state.editor.comparison) else { return }
+    let comparison = held
+    if std.mem.take(mut comparison.page) is .Some(shown) {
+        let page = shown
+        change(mut page)
+        comparison.page = .Some(page)
+    }
+    state.editor.comparison = .Some(comparison)
+}
+
+fn State.leave_comparison(mut state: State) {
+    state.editor.comparison = .None
+    state.focus_text()
+}
+
+fn State.open_compared_file(mut state: State) {
+    let .Some(comparison) = state.editor.comparison else { return }
+    state.open_path(comparison.path.clone())
+}
+
+fn State.find_file(mut state: State) {
+    if state.panel == .FindingFile {
+        state.panel = .Closed
+        return
+    }
+    state.editor.palette = gui.code.Palette.new()
+    state.panel = .FindingFile
+    state.effects.push(.FocusOn(gui.code.query_id(palette_id())))
+}
+
+fn State.use_palette(mut state: State, message: gui.code.PaletteMessage) {
+    let .Some(space) = state.current_space() else { return }
+    let requests = state.editor.palette.update(message)
+    for request in requests {
+        match request {
+            .Ask(command) => {
+                let query = if command is .FindFiles { query, .. } { query.clone() } else { "" }
+                state.ask(.Tree { space, command: command.clone() }, .FilesFor(query))
+            }
+            .Open(path) => {
+                state.panel = .Closed
+                state.open_path(path)
+            }
+            .Close => {
+                state.panel = .Closed
+                state.focus_text()
+            }
+        }
+    }
+}

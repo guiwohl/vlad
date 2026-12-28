@@ -3,11 +3,25 @@ namespace gui.app
 fn State.learn(mut state: State, change: client.Change) {
     match change {
         .StatusChanged => state.learn_status()
-        .Loaded(subject) => if subject == .Settings { state.reread_preferences() }
+        .Loaded(subject) => state.learn_loaded(subject)
         .TerminalReplayed { terminal, replay } => state.replay_terminal(terminal, replay)
         .Happened(event) => state.hear(event)
         .CommandEnded { request, fate } => state.end_request(request, fate)
-        .TextChanged { .. } | .DocumentActed { .. } => ()
+        .TextChanged { document, replacements } => state.follow_text(document, replacements)
+        .DocumentActed { document, action, fate } => state.hear_acted(document, action, fate)
+    }
+}
+
+fn State.learn_loaded(mut state: State, subject: contract.Subject) {
+    match subject {
+        .Settings => state.reread_preferences()
+        .Document(document) => state.load_document(document)
+        .Tree(_) => {
+            state.settle_side()
+            state.reveal_in_tree()
+        }
+        .Git(_) => state.settle_side()
+        .Organisation | .Terminal(_) | .Meters | .Usage => ()
     }
 }
 
@@ -21,8 +35,10 @@ fn State.reread_preferences(mut state: State) {
     let .Some(snapshot) = state.connection.mirror().settings() else { return }
     let next = Preferences.chosen(snapshot.settings)
     if next == state.preferences { return }
+    let edits_differently = next.editing != state.preferences.editing
     state.preferences = next
     state.restyle()
+    if edits_differently { state.edit_as_preferred() }
     state.effects.push(.Measure)
 }
 
@@ -31,7 +47,12 @@ fn State.hear(mut state: State, event: contract.Event) {
         .Organisation(happened) => state.hear_organisation(happened)
         .Terminal { terminal, event: happened } => state.hear_terminal(terminal, happened)
         .Settings(_) => state.reread_preferences()
-        .Document { .. } | .Tree { .. } | .Git { .. } | .Meters(_) | .Usage(_) => ()
+        .Tree { .. } => state.settle_side()
+        .Git { event: happened, .. } => {
+            state.settle_side()
+            if happened is .ChangesUpdated { .. } { state.compare_again() }
+        }
+        .Document { .. } | .Meters(_) | .Usage(_) => ()
     }
 }
 
@@ -41,7 +62,7 @@ fn State.hear_organisation(mut state: State, event: contract.organisation.Event)
         .TabStatusChanged { tab, status } => state.announce(tab, status)
         .TabClosed(tab) => if state.panel == .Closing(tab) { state.panel = .Closed }
         .DocumentOpened(document) => state.document = .Some(document.document)
-        .DocumentClosed(document) => if state.document == .Some(document) { state.document = .None }
+        .DocumentClosed(document) => state.forget_document(document)
         .PathOpened(destination) => state.open_destination(destination)
         _ => ()
     }
@@ -49,10 +70,7 @@ fn State.hear_organisation(mut state: State, event: contract.organisation.Event)
 
 fn State.open_destination(mut state: State, destination: contract.organisation.Destination) {
     match destination {
-        .Document(document) => {
-            state.document = .Some(document)
-            if state.view == .Agents { state.panel = .LastFile }
-        }
+        .Document(document) => state.show_document(document)
         .Space(space) => {
             state.desk.choose_space(space)
             state.view = .Editor
@@ -131,6 +149,10 @@ fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answer) {
             state.desk.choose_space(space)
             state.panel = .Closed
         }
+        (.OpenFile, .DocumentOpened(document)) => state.show_document(document)
+        (.FilesFor(query), .FilesFound(paths)) => state.editor.palette.answer(query, paths.clone())
+        (.Difference { path, area }, .Difference(difference)) => state.show_difference(path, area, difference)
+        (.Commit, _) => state.editor.changes.committed()
         _ => ()
     }
 }
@@ -140,6 +162,11 @@ fn State.take_refusal(mut state: State, asked: Asked, refusal: contract.Refusal)
     match asked {
         .Closing(tab) => if refusal.kind == .Occupied { state.ask_to_close(tab) } else { state.tell(refusal.explanation) }
         .Other => if refusal.kind != .Missing && refusal.kind != .Stale { state.tell(refusal.explanation) }
-        .NewTab | .ReplacementFor(_) | .NewSpace | .Request => state.tell(refusal.explanation)
+        .OnDocument(document) => state.take_document_refusal(document, refusal)
+        .Difference { .. } => {
+            state.editor.comparison = .None
+            state.tell(refusal.explanation)
+        }
+        .NewTab | .ReplacementFor(_) | .NewSpace | .OpenFile | .FilesFor(_) | .Commit | .Request => state.tell(refusal.explanation)
     }
 }

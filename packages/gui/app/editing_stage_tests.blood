@@ -1,0 +1,76 @@
+namespace gui.app
+
+const NOTES: contract.DocumentId = contract.DocumentId { number: 5 }
+
+const PLAN: contract.DocumentId = contract.DocumentId { number: 6 }
+
+fn path(text: str) -> contract.Path { contract.Path { text: text.clone() } }
+
+fn setting(name: str, value: contract.settings.Value) -> contract.settings.Setting {
+    contract.settings.Setting { key: contract.settings.Key { name: name.clone() }, value: value.clone(), source: .Chosen }
+}
+
+fn Stage.with_files(preferred: [contract.settings.Setting]) -> Stage
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+    stage.shows_state(.Settings(contract.settings.Snapshot { settings: preferred.to_vec(), problems: [] }))?
+    for (document, name) in [(NOTES, "/work/vlad/notes.txt"), (PLAN, "/work/vlad/plan.txt")] {
+        stage.happens(.DocumentOpened(contract.organisation.OpenDocument { document, path: path(name) }))?
+    }
+    stage.send(.ReadingPlaced(ui.Size { w: 640.0, h: 200.0 }))?
+    stage.send(.SidePlaced(ui.Size { w: 240.0, h: 400.0 }))?
+    stage.send(.DocumentChosen(NOTES))?
+    stage.state.panel = .Closed
+    stage.send(.Pressed(.SwitchView))?
+    stage
+}
+
+fn Stage.shows_state(mut stage: Stage, state: contract.State)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: state.clone() })?
+}
+
+fn Stage.holds(mut stage: Stage, document: contract.DocumentId, text: str, standing: contract.document.Standing)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let place = if document == NOTES { "/work/vlad/notes.txt" } else { "/work/vlad/plan.txt" }
+    let content: contract.document.Content = .Text(contract.document.EditableText { text: text.clone(), standing: standing.clone(), selections: [] })
+    stage.shows_state(.Document { document, snapshot: contract.document.Snapshot { path: path(place), content } })?
+    stage.answer(.Done(.Nothing))?
+}
+
+fn Stage.text(stage: Stage) -> str {
+    let .Some(document) = stage.state.document else { return "" }
+    let .Some(written) = gui.app.editor.written(stage.state.connection, document) else { return "" }
+    written.text().to_owned()
+}
+
+fn Stage.caret(stage: Stage) -> u64 {
+    let .Some(document) = stage.state.document else { assert false }
+    let .Some(written) = gui.app.editor.written(stage.state.connection, document) else { assert false }
+    let selections = written.selections()
+    if selections.is_empty() { 0 } else { selections[0].head_byte }
+}
+
+fn Stage.types(mut stage: Stage, letters: str)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    for letter in letters.chars() { stage.send(.TextUsed(.Keyed(gui.text.Keystroke { key: .Char { ch: letter }, mods: ui.Mods {} })))? }
+}
+
+fn Stage.acts(stage: Stage, document: contract.DocumentId) -> Vec<contract.document.Action> {
+    let acts: Vec<contract.document.Action> = []
+    for message in stage.told {
+        if message is .Command { command: .Document(.Act { document: asked, action }), .. } && asked == document && !(action is .MoveSelections { .. }) {
+            acts.push(action.clone())
+        }
+    }
+    acts
+}
+
+fn Stage.first_line(stage: Stage) -> u64 {
+    let .Some(page) = stage.state.editor.page else { assert false }
+    page.surface.first_visible_line()
+}
