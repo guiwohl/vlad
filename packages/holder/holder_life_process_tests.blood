@@ -54,14 +54,16 @@ test "the socket a killed holder left behind is recovered" {
 }
 
 @tag("processes")
-test "only the user can reach the socket and its folder" {
+test "only the user can reach the socket, the lock and their folder" {
     provide { HolderHost, TrialSys, std.sys.SystemEnv } {
         let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let trial = begin_trial(folder, Limits {})?
         defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
         assert std.sys.Fs.lstat(trial.residence.directory())?.mode & 0o777 == 0o700
-        assert std.sys.Fs.lstat(trial.residence.socket_path())?.mode & 0o777 == 0o600
+        for path in [trial.residence.socket_path(), trial.residence.lock_path(), trial.residence.log_path()] {
+            assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600
+        }
     }
 }
 
@@ -168,6 +170,25 @@ test "requests that cannot be met are refused with the reason" {
         assert next_refusal(mut core)? == .Some(.ProgramEnded)
         core.send(.Open { terminal: AGENT, command: shell("") })?
         assert next_refusal(mut core)? == .Some(.AlreadyOpen)
+    }
+}
+
+@tag("processes")
+test "what a program says right before it ends is kept" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        for number in 100..130 {
+            let terminal = TerminalId { number }
+            let heard = opened(mut core, terminal, shell("printf %03000d 7"))?
+            listen_until(mut core, mut heard, "never said")?
+            assert heard.ended == .Some(.Exited(0))
+            assert heard.text.len() == 3000
+        }
     }
 }
 

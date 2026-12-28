@@ -1,7 +1,7 @@
 namespace holder
 
 priv const PRIVATE_FOLDER: u32 = 0o700
-priv const PRIVATE_SOCKET: u32 = 0o600
+priv const PRIVATE_FILE: u32 = 0o600
 priv const LISTEN_BACKLOG: i32 = 8
 priv const READY: str = "ready"
 priv const OCCUPIED: str = "occupied"
@@ -92,9 +92,11 @@ priv fn serve_claim(residence: Residence, limits: Limits, move claim: Claim) -> 
 priv fn settle_in(residence: Residence) -> Option<Claim> needs { HolderHost } fails { std.sys.IoError } {
     leave_starter()?
     make_private_folder(residence)?
+    make_private_file(residence.lock_path())?
     let .Some(lock) = std.sys.Fs.try_lock_path(residence.claim_path())? else { return .None }
     errdefer std.sys.Fs.Lock.release(move lock)
     remove_stale_socket(residence.socket_path())?
+    make_private_file(residence.log_path())?
     speak_only_to_log(residence.log_path())?
     let listener = listen_privately(residence.socket_path())?
     .Some(Claim { lock: move lock, listener: move listener })
@@ -121,6 +123,13 @@ priv fn make_private_folder(residence: Residence) needs { std.sys.Fs } fails { s
     }
 }
 
+priv fn make_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    let restricted = try std.sys.set_file_mode(file, PRIVATE_FILE)
+    std.sys.Fs.close_quiet(move file)
+    restricted?
+}
+
 priv fn remove_stale_socket(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.remove(path) catch {
         std.sys.IoError { kind, path: at } => if !(kind is .NotFound) { fail std.sys.IoError { kind, path: at } },
@@ -128,7 +137,7 @@ priv fn remove_stale_socket(path: str) needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 priv fn listen_privately(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
-    let listener = std.os.unix_listen_with_mode(path, LISTEN_BACKLOG, PRIVATE_SOCKET) catch {
+    let listener = std.os.unix_listen_with_mode(path, LISTEN_BACKLOG, PRIVATE_FILE) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
     }
     std.os.set_nonblocking(listener) catch {
