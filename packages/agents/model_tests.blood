@@ -1,0 +1,117 @@
+namespace agents
+
+priv struct Expected {
+    folders: Set<u64>
+    spaces: Set<u64>
+    tabs: Set<u64>
+}
+
+priv fn any_id(mut tape: std.Tape, known: Set<u64>) -> u64 {
+    let listed = known.items_view()
+    if listed.len() == 0 || tape.pick(8) == 0 { return tape.pick(40) }
+    listed[tape.pick(listed.len())]
+}
+
+priv fn any_folder(mut tape: std.Tape, expected: Expected) -> FolderId {
+    FolderId { number: any_id(mut tape, expected.folders) }
+}
+
+priv fn any_space(mut tape: std.Tape, expected: Expected) -> SpaceId {
+    SpaceId { number: any_id(mut tape, expected.spaces) }
+}
+
+priv fn any_tab(mut tape: std.Tape, expected: Expected) -> TabId {
+    TabId { number: any_id(mut tape, expected.tabs) }
+}
+
+priv fn any_place(mut tape: std.Tape, expected: Expected) -> Place {
+    let folder: Option<FolderId> = if tape.pick(2) == 0 { .None } else { .Some(any_folder(mut tape, expected)) }
+    Place { folder, index: tape.pick(4) }
+}
+
+priv fn any_node(mut tape: std.Tape, expected: Expected) -> Node {
+    if tape.pick(2) == 0 { .Folder(any_folder(mut tape, expected)) } else { .Space(any_space(mut tape, expected)) }
+}
+
+priv fn any_fate(mut tape: std.Tape, expected: Expected) -> Option<TabsFate> {
+    match tape.pick(3) {
+        0 => .None
+        1 => .Some(.Closed)
+        _ => .Some(.MovedTo(any_space(mut tape, expected)))
+    }
+}
+
+priv fn any_change(mut tape: std.Tape, expected: Expected) -> Change fails { Blank } {
+    match tape.pick(12) {
+        0 => .CreateFolder { name: Name.from(" Folder ")?, at: any_place(mut tape, expected) }
+        1 => .CreateSpace { profile: profile("Space")?, at: any_place(mut tape, expected) }
+        2 => .RenameFolder { folder: any_folder(mut tape, expected), name: Name.from("Renamed")? }
+        3 => .DeleteFolder(any_folder(mut tape, expected))
+        4 => .EditSpace { space: any_space(mut tape, expected), profile: profile("Edited")? }
+        5 => .DeleteSpace { space: any_space(mut tape, expected), tabs: any_fate(mut tape, expected) }
+        6 => .Move { node: any_node(mut tape, expected), to: any_place(mut tape, expected) }
+        7 => .MoveTab { tab: any_tab(mut tape, expected), space: any_space(mut tape, expected), index: tape.pick(4) }
+        8 => .CloseTab(any_tab(mut tape, expected))
+        _ => .OpenTab { space: any_space(mut tape, expected), index: tape.pick(4) }
+    }
+}
+
+priv fn record(mut expected: Expected, facts: Vec<Fact>) {
+    for fact in facts {
+        match fact {
+            .FolderCreated(folder) => { let _ = expected.folders.insert(folder.number) }
+            .FolderDeleted(folder) => { let _ = expected.folders.remove(folder.number) }
+            .SpaceCreated(space) => { let _ = expected.spaces.insert(space.number) }
+            .SpaceDeleted(space) => { let _ = expected.spaces.remove(space.number) }
+            .TabOpened { tab, space: _ } => { let _ = expected.tabs.insert(tab.number) }
+            .TabClosed { tab, neighbour: _ } => { let _ = expected.tabs.remove(tab.number) }
+            .FolderRenamed(_) => {}
+            .SpaceEdited(_) => {}
+            .NodeMoved(_) => {}
+            .TabMoved { tab: _, space: _ } => {}
+        }
+    }
+}
+
+priv fn holds_exactly(organisation: Organisation, expected: Expected) -> bool {
+    let saved = organisation.to_saved()
+    let folders: u64 = 0
+    let spaces: u64 = 0
+    for entry in saved.entries {
+        match entry.space {
+            .Some(_) => {
+                if !expected.spaces.contains(entry.id) { return false }
+                spaces += 1
+            }
+            .None => {
+                if !expected.folders.contains(entry.id) { return false }
+                folders += 1
+            }
+        }
+    }
+    let tabs = organisation.tabs()
+    for tab in tabs {
+        if !expected.tabs.contains(tab.number) { return false }
+    }
+    folders == expected.folders.len() && spaces == expected.spaces.len() && tabs.len() == expected.tabs.len()
+}
+
+test "any sequence of changes keeps every folder, space and tab exactly once" (seed: u64, mut tape: std.Tape) {
+    let organisation = Organisation.empty()
+    let expected = Expected { folders: [], spaces: [], tabs: [] }
+    for _ in 0..60 {
+        let change = any_change(mut tape, expected)?
+        let outcome = try organisation.apply(change)
+        match move outcome {
+            .Ok(applied) => {
+                record(mut expected, applied.facts)
+                let Applied { organisation: next, facts: _ } = move applied
+                organisation = next
+            }
+            .Err(_) => {}
+        }
+        assert holds_exactly(organisation, expected)
+        let restored = Organisation.restore(organisation.to_saved())?
+        assert restored.to_saved() == organisation.to_saved()
+    }
+}

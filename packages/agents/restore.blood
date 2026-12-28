@@ -1,0 +1,77 @@
+namespace agents
+
+@derive(Copy, Eq, Show) pub enum Corruption {
+    UnsupportedVersion(u64)
+    RepeatedId(u64)
+    UnissuedId(u64)
+    MissingFolder { entry: u64, folder: u64 }
+    BlankText(u64)
+}
+
+pub fn Organisation.restore(saved: SavedOrganisation) -> Organisation fails { Corruption } {
+    if saved.version != SAVED_VERSION { fail Corruption.UnsupportedVersion(saved.version) }
+    let organisation = Organisation { last_id: saved.last_id, entries: [] }
+    let seen: Set<u64> = []
+    for entry in saved.entries {
+        claim_ids(entry, saved.last_id, mut seen)?
+        append_restored(mut organisation, entry)?
+    }
+    organisation
+}
+
+priv fn claim_ids(entry: SavedEntry, last_id: u64, mut seen: Set<u64>) fails { Corruption } {
+    claim_id(entry.id, last_id, mut seen)?
+    match entry.space {
+        .Some(space) => {
+            for tab in space.tabs { claim_id(tab, last_id, mut seen)? }
+        }
+        .None => {}
+    }
+}
+
+priv fn claim_id(id: u64, last_id: u64, mut seen: Set<u64>) fails { Corruption } {
+    if id == 0 || id > last_id { fail Corruption.UnissuedId(id) }
+    if !seen.insert(id) { fail Corruption.RepeatedId(id) }
+}
+
+priv fn append_restored(mut organisation: Organisation, saved: SavedEntry) fails { Corruption } {
+    let folder = saved.parent.map { move number => FolderId { number } }
+    let .Some(index) = child_count(organisation.entries, folder) else {
+        fail Corruption.MissingFolder { entry: saved.id, folder: saved.parent ?? 0 }
+    }
+    let restored = restored_entry(saved)?
+    put(mut organisation, Place { folder, index }, [move restored])
+}
+
+priv fn restored_entry(saved: SavedEntry) -> Entry fails { Corruption } {
+    let name = restored_name(saved.name, saved.id)?
+    match saved.space {
+        .None => .Folder(Folder { id: FolderId { number: saved.id }, name, entries: [] })
+        .Some(space) => {
+            let profile = SpaceProfile {
+                name,
+                icon: restored_name(space.icon, saved.id)?,
+                colour: space.colour,
+                directory: restored_directory(space.directory, saved.id)?,
+            }
+            let tabs = [TabId { number } for number in space.tabs]
+            .Space(Space { id: SpaceId { number: saved.id }, profile, tabs })
+        }
+    }
+}
+
+priv fn restored_name(text: str, id: u64) -> Name fails { Corruption } {
+    let outcome = try Name.from(text)
+    match move outcome {
+        .Ok(name) => name
+        .Err(_) => fail Corruption.BlankText(id)
+    }
+}
+
+priv fn restored_directory(path: str, id: u64) -> Directory fails { Corruption } {
+    let outcome = try Directory.from(path)
+    match move outcome {
+        .Ok(directory) => directory
+        .Err(_) => fail Corruption.BlankText(id)
+    }
+}
