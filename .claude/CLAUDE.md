@@ -54,6 +54,7 @@ Use the recipes of the `justfile`; `just` alone lists them.
 | Test what a change affects | `just test` |
 | Test a package, folder or file | `just test packages/gui/app` |
 | Tests that start real processes | `just test-processes` |
+| Tests that compare drawn pixels | `just test-pictures` |
 | Time of typing and drawing | `just pace` |
 | Rules of the repository | `just guard` |
 | Compiler and lint | `just lint` |

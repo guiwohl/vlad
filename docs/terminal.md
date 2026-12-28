@@ -41,10 +41,10 @@ Copied text is handed to the terminal (OSC 52), so it arrives on the machine in 
 A program in the tab in use may write the clipboard the same way (OSC 52), unless `terminal.programs_may_copy` is off.
 It is refused while its tab is hidden or the terminal around `vlad tui` has lost the focus, and it can never read it.
 
-## Icons and colours of spaces
+## Icons and colours of folders
 
-The menu of a space or a folder chooses both. The list shows the colour on the mark before the name; the icon is
-chosen by name and seen in the window.
+The menu of a folder chooses both. The list shows the colour on the mark before the name; the icon is chosen by name
+and seen in the window. A space has neither: in the window its name gives it an avatar, here its name is enough.
 
 ## Leaving
 

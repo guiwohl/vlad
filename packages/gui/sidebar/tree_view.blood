@@ -1,7 +1,5 @@
 namespace gui.sidebar
 
-priv const GUIDE_LEFT: f32 = (gui.tokens.ICON_SMALL - gui.tokens.BORDER_WIDTH) / 2.0
-
 fn tree_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32, look: gui.parts.Look) {
     let .Some(organisation) = contents.organisation else {
         return v.row("loading", ui.Box { pad: ui.Insets.xy(CONTENT_MARGIN, gui.tokens.SPACE_TIGHT) }) { mut v => gui.parts.words(mut v, "words", "Loading spaces…", .Body, look.theme.quiet_text, look.theme.measure) }
@@ -33,10 +31,15 @@ priv fn moving_rows(mut v: ui.View<Event>, organisation: contract.organisation.S
     let lines: Vec<TreeLine> = []
     for row in rows { lines.push(TreeLine { depth: row.depth, unfolded: if contents.letters is .Some(_) { fold_goal(row) } else { unfolded_share(mut v, row) } }) }
     let heights = heights_shown(lines, look.theme.measure.row())
-    for i in 0..rows.len() {
-        if heights[i] <= 0.0 { continue }
+    let shown = [i for i in 0..rows.len() if heights[i] > 0.0]
+    let guides = presenting.spaces.guides_of([rows[i].depth for i in shown])
+    let shares = GuideShares {}
+    for at in 0..shown.len() {
+        let i = shown[at]
+        let above = shares.enter(lines[i])
         let style = v.style(ui.Style { clip_children: heights[i] < look.theme.measure.row() })
-        v.col(row_key(rows[i].node()), ui.Box { h: .Fixed(heights[i]), style }) { mut v =>
+        v.stack(row_key(rows[i].node()), ui.Box { h: .Fixed(heights[i]), style }) { mut v =>
+            if rows[i].depth > 0 { guide_lines(mut v, guides[at], above, if rows[i].subject is .Tab(_) && contents.letters is .None { REACH_OF_ICON } else { REACH_OF_ARROW }, look) }
             tree_row(mut v, rows[i], lines[i].unfolded, if cursor == .Some(rows[i].node()) { .Some(tree) } else { .None }, state, contents, width - 2.0 * LIST_MARGIN, look)
         }
     }
@@ -124,30 +127,24 @@ priv fn tree_row(mut v: ui.View<Event>, row: presenting.spaces.Row, unfolded: f3
     let style = v.style(row_style(row, focus_owner, state, contents, look))
     v.row("row", ui.Box { h: .Fixed(look.theme.measure.row()), align: .Center, style }) { mut v =>
         v.describe(if is_selected(row, contents) { ui.SELECTED } else { 0 }, description(row))
-        for level in 0..row.depth { guide(mut v, level, look) }
+        if row.depth > 0 { v.spacer("inset", .Fixed(row.depth.to_f32() * gui.tokens.INDENT), .Hug) }
         v.row("content", ui.Box { h: .Fill, align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
-            let room = width + 2.0 * LIST_MARGIN - CONTENT_MARGIN - row_inset(row.depth) - gui.tokens.ICON_SMALL - gui.tokens.ICON_MEDIUM - 2.0 * gui.tokens.SPACE_TIGHT
+            let room = width + 2.0 * LIST_MARGIN - CONTENT_MARGIN - row_inset(row.depth) - gui.tokens.ICON_SMALL - gui.tokens.ICON_MEDIUM - 2.0 * gui.tokens.SPACE_TIGHT - gui.tokens.SPACE_HAIR
             match row.subject {
                 .Folder { folder, attention } => {
                     fold_mark(mut v, unfolded, look)
                     icons.show(mut v, "icon", folder_icon(folder, unfolded), gui.tokens.ICON_MEDIUM, icons.Brush { ink: space_ink(folder.colour, look.theme).ink() })
-                    holder_name(mut v, row, state, totals_shown(attention, unfolded), room, look)
+                    holder_name(mut v, row, state, attention, unfolded, room, look)
                 }
                 .Space { space, attention } => {
                     fold_mark(mut v, unfolded, look)
-                    space_mark(mut v, "icon", space.name, space.icon, space.colour, gui.tokens.ICON_MEDIUM, look.theme)
-                    holder_name(mut v, row, state, totals_shown(attention, unfolded), room, look)
+                    space_mark(mut v, "icon", space.name, contents.space_avatars, gui.tokens.ICON_MEDIUM, look.theme)
+                    holder_name(mut v, row, state, attention, unfolded, room, look)
                 }
                 .Tab(tab) => tab_part(mut v, row, tab, state, letter_of(contents.letters ?? [], tab.tab), room, look),
             }
             if is_hovered(row, state) { more_mark(mut v, look) }
         }
-    }
-}
-
-priv fn guide(mut v: ui.View<Event>, level: u64, look: gui.parts.Look) {
-    v.row_ix(level, ui.Box { w: .Fixed(gui.tokens.INDENT), h: .Fill, pad: ui.Insets { left: GUIDE_LEFT } }) { mut v =>
-        v.rect("line", ui.Box { w: .Fixed(gui.tokens.BORDER_WIDTH), h: .Fill, style: v.style(ui.Style { bg: .Some(look.theme.press_ink()) }) })
     }
 }
 
@@ -176,10 +173,12 @@ priv fn fold_mark(mut v: ui.View<Event>, unfolded: f32, look: gui.parts.Look) {
     icons.show(mut v, "fold", .View(.Right), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink(), turned_degrees: QUARTER_TURN * ui.clamp01(unfolded) })
 }
 
-priv fn holder_name(mut v: ui.View<Event>, row: presenting.spaces.Row, state: State, totals: presenting.spaces.Attention, room: f32, look: gui.parts.Look) {
+priv fn holder_name(mut v: ui.View<Event>, row: presenting.spaces.Row, state: State, attention: presenting.spaces.Attention, unfolded: f32, room: f32, look: gui.parts.Look) {
+    let opening = opening_of_call(mut v, if attention.waiting > 0 { .Waiting } else { .Idle }, look.motion)
+    let totals = totals_shown(attention, unfolded)
     let marks = std.num.max(totals_width(mut v, totals, look.theme.measure), if is_hovered(row, state) { END_MARK } else { 0.0 })
     name_or_field(mut v, row, state, room - marks, .Body, look)
-    if !is_hovered(row, state) { totals_mark(mut v, totals, look) }
+    if !is_hovered(row, state) { totals_mark(mut v, totals, opening, look) }
 }
 
 priv fn totals_width(mut v: ui.View<Event>, totals: presenting.spaces.Attention, measure: gui.tokens.Measure) -> f32 {
@@ -190,14 +189,14 @@ priv fn totals_width(mut v: ui.View<Event>, totals: presenting.spaces.Attention,
     width
 }
 
-priv fn totals_mark(mut v: ui.View<Event>, totals: presenting.spaces.Attention, look: gui.parts.Look) {
-    if totals.waiting > 0 { counted_mark(mut v, "waiting", .Agent(.Waiting), totals.waiting, look.theme.waiting, look) }
-    if totals.finished > 0 { counted_mark(mut v, "finished", .Agent(.Finished), totals.finished, look.theme.finished, look) }
+priv fn totals_mark(mut v: ui.View<Event>, totals: presenting.spaces.Attention, opening: f32, look: gui.parts.Look) {
+    if totals.waiting > 0 { counted_mark(mut v, "waiting", totals.waiting, look) { mut v => waiting_mark(mut v, "icon", gui.tokens.ICON_SMALL, opening, look.theme) } }
+    if totals.finished > 0 { counted_mark(mut v, "finished", totals.finished, look) { mut v => icons.show(mut v, "icon", .Agent(.Finished), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.finished.ink() }) } }
 }
 
-priv fn counted_mark(mut v: ui.View<Event>, key: str, icon: icons.Name, count: u64, ink: gui.theme.Rgb, look: gui.parts.Look) {
+priv fn counted_mark(mut v: ui.View<Event>, key: str, count: u64, look: gui.parts.Look, mark: |mut ui.View<Event>| -> ()) {
     v.row(key, ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_HAIR }) { mut v =>
-        icons.show(mut v, "icon", icon, gui.tokens.ICON_SMALL, icons.Brush { ink: ink.ink() })
+        mark(mut v)
         gui.parts.words(mut v, "count", "$count", .Caption, look.theme.quiet_text, look.theme.measure)
     }
 }
@@ -210,7 +209,7 @@ priv fn name_or_field(mut v: ui.View<Event>, row: presenting.spaces.Row, state: 
     }
     let name = row.name()
     let fitted = gui.parts.fit_words(mut v, name, role, room, look.theme.measure)
-    v.stack("name", ui.Box { h: .Fixed(look.theme.measure.row()) }) { mut v =>
+    v.stack("name", ui.Box { h: .Fixed(look.theme.measure.row()), pad: ui.Insets { left: gui.tokens.SPACE_HAIR } }) { mut v =>
         v.row("words", ui.Box { h: .Fill, align: .Center }) { mut v => gui.parts.words(mut v, "text", fitted.shown(name), role, look.theme.text, look.theme.measure) }
         if fitted is .Shortened { .. } { gui.parts.cued_hint(mut v, if is_hovered(row, state) { .Wanted } else { .Unwanted }, name, .Start, look) }
     }
@@ -222,15 +221,16 @@ priv const END_MARK: f32 = gui.tokens.ICON_MEDIUM + gui.tokens.SPACE_TIGHT
 
 priv fn tab_part(mut v: ui.View<Event>, row: presenting.spaces.Row, tab: contract.organisation.Tab, state: State, letter: Option<presenting.jumping.Letter>, room: f32, look: gui.parts.Look) {
     let calls = tab.status == .Waiting || tab.status == .Finished
+    let opening = opening_of_call(mut v, tab.status, look.motion)
     if letter is .Some(known) {
         code_mark(mut v, known, look)
     } else {
         v.spacer("no fold", .Fixed(gui.tokens.ICON_SMALL), .Hug)
-        icons.show(mut v, "icon", program_icon(tab.program), gui.tokens.ICON_MEDIUM, icons.Brush { ink: program_ink(tab.program, look.theme).ink() })
+        icons.show(mut v, "icon", program_icon(tab.program), gui.tokens.ICON_MEDIUM, icons.Brush { ink: agent_ink(tab.program, tab.status, look.theme).ink() })
     }
     let has_mark = is_hovered(row, state) || tab.status != .Idle
     name_or_field(mut v, row, state, room - if has_mark { END_MARK } else { 0.0 }, if calls { .Label } else { .Body }, look)
-    if !is_hovered(row, state) { status_mark(mut v, tab, look) }
+    if !is_hovered(row, state) { status_mark(mut v, tab, opening, look) }
 }
 
 fn program_icon(program: contract.organisation.Program) -> icons.Name {
@@ -241,10 +241,10 @@ fn program_icon(program: contract.organisation.Program) -> icons.Name {
     }
 }
 
-priv fn status_mark(mut v: ui.View<Event>, tab: contract.organisation.Tab, look: gui.parts.Look) {
+priv fn status_mark(mut v: ui.View<Event>, tab: contract.organisation.Tab, opening: f32, look: gui.parts.Look) {
     let (icon, ink, movement) = match tab.status {
-        .Waiting => (icons.Name.Agent(.Waiting), look.theme.waiting, icons.Movement.Still),
-        .Working => (icons.Name.Agent(.Working), look.theme.working, gui.tokens.working_movement(look.motion)),
+        .Waiting => return waiting_mark(mut v, "status", gui.tokens.ICON_MEDIUM, opening, look.theme),
+        .Working => (icons.Name.Agent(.Working), look.theme.quiet_text, gui.tokens.working_movement(look.motion)),
         .Finished => (icons.Name.Agent(.Finished), look.theme.finished, icons.Movement.Still),
         .Idle => return,
     }

@@ -2,17 +2,17 @@
 
 ## Organisation
 
-Spaces hold tabs; folders hold spaces and nest. A tab is one terminal. Spaces have a name, an icon, a
-colour and a working directory. Everything can be reordered by dragging and by keyboard.
+Spaces hold tabs; folders hold spaces and nest. A tab is one terminal. Spaces have a name and a
+working directory, and their name decides their avatar. Folders have a name, an icon and a colour. Everything can be reordered by dragging and by keyboard.
 Closing the window ends nothing; closing a tab asks first when a program is still working.
 
 ## Status
 
 | Status | Meaning | Shown as |
 |---|---|---|
-| Working | The agent is producing | moving mark and word |
-| Waiting | It needs an answer or a permission | strongest mark, notification |
-| Finished | Done, not yet seen | filled mark until the tab is viewed |
+| Working | The agent is producing | moving mark in quiet ink and word; only now the icon of the agent has its colour |
+| Waiting | It needs an answer or a permission | dot inside a thin ring, the only amber in the tree; the ring opens three times when the wait begins, then rests; notification |
+| Finished | Done, not yet seen | plain dot until the tab is viewed |
 | Idle | Nothing happening | quiet |
 
 Status is decided by the core from, in order: what the agent reports through its own hooks

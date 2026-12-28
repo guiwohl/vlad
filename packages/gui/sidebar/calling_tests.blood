@@ -1,0 +1,84 @@
+namespace gui.sidebar
+
+@derive(Copy)
+priv struct Caller { status: contract.agent.Status, motion: gui.tokens.MotionChoice }
+
+priv const FRAME: u64 = 16_000_000
+
+priv const FRAMES_OF_THREE_OPENINGS: u64 = 380
+
+priv fn draw_caller(caller: Caller, mut v: ui.View<Event>) {
+    v.col("stage", ui.Box {}) { mut v =>
+        let opening = opening_of_call(mut v, caller.status, caller.motion)
+        v.rect("opening", ui.Box { w: .Fixed(opening * 100.0), h: .Fixed(1.0) })
+        waiting_mark(mut v, "mark", gui.tokens.ICON_MEDIUM, opening, gui.theme.Theme.dark())
+    }
+}
+
+priv struct CallTrial { scene: ui.Scene<Event>, caller: Caller, now: u64 }
+
+priv fn CallTrial.of(status: contract.agent.Status, motion_choice: gui.tokens.MotionChoice) -> CallTrial {
+    let trial = CallTrial { scene: ui.Scene.open<Event>(512, 200.0, 200.0), caller: Caller { status, motion: motion_choice }, now: 1_000_000_000 }
+    trial.pass_frame()
+    trial
+}
+
+priv fn CallTrial.turn(mut trial: CallTrial, status: contract.agent.Status) {
+    trial.caller.status = status
+    trial.scene.invalidate()
+    trial.pass_frame()
+}
+
+priv fn CallTrial.pass_frame(mut trial: CallTrial) {
+    trial.now += FRAME
+    let shell = ui.FakeShell {}
+    trial.scene.input_with(mut trial.caller, .Tick { now_ns: trial.now }, draw_caller, { mut _, move _, move commands => commands })
+    let _ = trial.scene.step_with(trial.caller, mut shell, ui.OutlineText {}, draw_caller)
+}
+
+priv fn CallTrial.opening(trial: CallTrial) -> f32 {
+    if trial.scene.rect_of(ui.key("stage").child("opening")) is .Some(shown) { shown.w } else { 0.0 }
+}
+
+priv fn CallTrial.openings_seen(mut trial: CallTrial) -> u64 {
+    let begun: u64 = 0
+    let before: f32 = 100.0
+    for _ in 0..FRAMES_OF_THREE_OPENINGS {
+        let now = trial.opening()
+        if now < 50.0 && before >= 50.0 { begun += 1 }
+        before = now
+        trial.pass_frame()
+    }
+    begun
+}
+
+test "a call opens its ring three times and then nothing is drawn any more" {
+    let trial = CallTrial.of(.Working, .Full)
+    assert !trial.scene.wants_frame()
+    trial.turn(.Waiting)
+    assert trial.scene.wants_frame()
+    assert trial.openings_seen() == 3
+    assert trial.opening() == 100.0 && !trial.scene.wants_frame()
+}
+
+test "an agent that already waited when it is first shown rests" {
+    let trial = CallTrial.of(.Waiting, .Full)
+    assert trial.opening() == 100.0 && !trial.scene.wants_frame()
+}
+
+test "with reduced motion a call is still from the start" {
+    let trial = CallTrial.of(.Working, .Reduced)
+    trial.turn(.Waiting)
+    assert trial.opening() == 100.0 && !trial.scene.wants_frame()
+}
+
+test "an agent that waits again after an answer calls again" {
+    let trial = CallTrial.of(.Working, .Full)
+    trial.turn(.Waiting)
+    let _ = trial.openings_seen()
+    trial.turn(.Working)
+    for _ in 0..10 { trial.pass_frame() }
+    assert !trial.scene.wants_frame()
+    trial.turn(.Waiting)
+    assert trial.openings_seen() == 3
+}

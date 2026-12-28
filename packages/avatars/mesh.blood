@@ -1,0 +1,146 @@
+namespace avatars
+
+priv const HALF_EDGE: f64 = 0.25
+
+priv const OVERLAP: f64 = 0.8
+
+priv const SAME_HEIGHT: f64 = 0.0001
+
+priv const LONGEST_CORNER: f64 = 2.0
+
+@derive(Copy)
+struct Triangle { first: Dot, second: Dot, third: Dot }
+
+@derive(Copy)
+struct Fade { inner: Dot, next_inner: Dot, next_outer: Dot, outer: Dot }
+
+struct Mesh { edges: Vec<Fade>, inside: Vec<Triangle> }
+
+@derive(Copy)
+priv struct Slope { top: f64, foot: f64, across: f64, lean: f64 }
+
+@derive(Copy)
+priv struct Crossing { top: f64, foot: f64 }
+
+fn mesh_of(outlines: [Vec<Dot>]) -> Mesh {
+    let edges: Vec<Fade> = []
+    let cores: Vec<Vec<Dot>> = []
+    for outline in outlines {
+        let inward = inward_corners(outline, outlines)
+        for at in 0..outline.len() {
+            let next = (at + 1) % outline.len()
+            edges.push(Fade {
+                inner: outline[at].moved(inward[at].scaled(HALF_EDGE)),
+                next_inner: outline[next].moved(inward[next].scaled(HALF_EDGE)),
+                next_outer: outline[next].moved(inward[next].scaled(0.0 - HALF_EDGE)),
+                outer: outline[at].moved(inward[at].scaled(0.0 - HALF_EDGE)),
+            })
+        }
+        cores.push([outline[at].moved(inward[at].scaled(HALF_EDGE * OVERLAP)) for at in 0..outline.len()])
+    }
+    Mesh { edges, inside: if cores.len() == 1 && is_convex(cores[0]) { fanned(cores[0]) } else { filled(cores) } }
+}
+
+priv fn inward_corners(outline: [Dot], outlines: [Vec<Dot>]) -> Vec<Dot> {
+    let normals = [normal_of(outline[at], outline[(at + 1) % outline.len]) for at in 0..outline.len]
+    let middle = outline[0].moved(outline[1]).scaled(0.5)
+    let side = if is_inside(middle.moved(normals[0].scaled(SAME_HEIGHT * 10.0)), outlines) { 1.0 } else { -1.0 }
+    let corners: Vec<Dot> = []
+    for at in 0..outline.len {
+        let before = normals[(at + outline.len - 1) % outline.len]
+        let after = normals[at]
+        let turn = std.num.max(1.0 + before.x * after.x + before.y * after.y, 2.0 / (LONGEST_CORNER * LONGEST_CORNER))
+        corners.push(before.moved(after).scaled(side / turn))
+    }
+    corners
+}
+
+priv fn normal_of(from: Dot, to: Dot) -> Dot {
+    let across = to.x - from.x
+    let down = to.y - from.y
+    let length = (across * across + down * down).sqrt()
+    dot((0.0 - down) / length, across / length)
+}
+
+fn is_inside(at: Dot, outlines: [Vec<Dot>]) -> bool {
+    let inside = false
+    for outline in outlines {
+        for corner in 0..outline.len() {
+            let from = outline[corner]
+            let to = outline[(corner + 1) % outline.len()]
+            if (from.y > at.y) == (to.y > at.y) { continue }
+            if from.x + (to.x - from.x) * (at.y - from.y) / (to.y - from.y) > at.x { inside = !inside }
+        }
+    }
+    inside
+}
+
+priv fn is_convex(outline: [Dot]) -> bool {
+    let bends_left = false
+    let bends_right = false
+    for at in 0..outline.len {
+        let here = outline[at]
+        let next = outline[(at + 1) % outline.len]
+        let after = outline[(at + 2) % outline.len]
+        let bend = (next.x - here.x) * (after.y - next.y) - (next.y - here.y) * (after.x - next.x)
+        if bend > 0.0 { bends_left = true }
+        if bend < 0.0 { bends_right = true }
+    }
+    !(bends_left && bends_right)
+}
+
+priv fn fanned(outline: [Dot]) -> Vec<Triangle> {
+    [Triangle { first: outline[0], second: outline[at], third: outline[at + 1] } for at in 1..outline.len - 1]
+}
+
+priv fn filled(outlines: [Vec<Dot>]) -> Vec<Triangle> {
+    let slopes = slopes_of(outlines)
+    let heights: Vec<f64> = []
+    for outline in outlines { for corner in outline { heights.push(corner.y) } }
+    heights.sort_by({ a, b => ascending(a, b) })
+    let triangles: Vec<Triangle> = []
+    let crossings: Vec<Crossing> = []
+    for at in 1..heights.len() {
+        let top = heights[at - 1]
+        let foot = heights[at]
+        if foot - top < SAME_HEIGHT { continue }
+        crossings.clear()
+        for slope in slopes { slope.cross(top, foot, mut crossings) }
+        for pair in 0..crossings.len() / 2 {
+            let left = crossings[pair * 2]
+            let right = crossings[pair * 2 + 1]
+            triangles.push(Triangle { first: dot(left.top, top), second: dot(right.top, top), third: dot(right.foot, foot) })
+            triangles.push(Triangle { first: dot(left.top, top), second: dot(right.foot, foot), third: dot(left.foot, foot) })
+        }
+    }
+    triangles
+}
+
+priv fn slopes_of(outlines: [Vec<Dot>]) -> Vec<Slope> {
+    let slopes: Vec<Slope> = []
+    for outline in outlines {
+        for at in 0..outline.len() {
+            let from = outline[at]
+            let to = outline[if at + 1 == outline.len() { 0 } else { at + 1 }]
+            if from.y == to.y { continue }
+            let (upper, lower) = if from.y < to.y { (from, to) } else { (to, from) }
+            slopes.push(Slope { top: upper.y, foot: lower.y, across: upper.x, lean: (lower.x - upper.x) / (lower.y - upper.y) })
+        }
+    }
+    slopes
+}
+
+priv fn Slope.cross(slope: Slope, top: f64, foot: f64, mut crossings: Vec<Crossing>) {
+    let middle = (top + foot) / 2.0
+    if slope.top > middle || slope.foot <= middle { return }
+    let crossing = Crossing { top: slope.across + slope.lean * (top - slope.top), foot: slope.across + slope.lean * (foot - slope.top) }
+    crossings.push(crossing)
+    let at = crossings.len() - 1
+    while at > 0 && crossings[at - 1].top + crossings[at - 1].foot > crossing.top + crossing.foot {
+        crossings[at] = crossings[at - 1]
+        at -= 1
+    }
+    crossings[at] = crossing
+}
+
+priv fn ascending(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

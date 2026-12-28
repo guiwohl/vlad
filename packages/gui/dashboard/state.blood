@@ -14,6 +14,7 @@ struct Stories {
     limits: Vec<presenting.figures.ProviderLimits>,
     weeks: Vec<presenting.spending.WeekStory>,
     burning: presenting.spending.BurningStory,
+    whole: Vec<presenting.spending.SpanStory>,
     spans: Vec<presenting.spending.SpanStory>,
     year: presenting.spending.YearStory,
     hue_names: Vec<str>,
@@ -27,6 +28,9 @@ pub struct State {
     priv stories: Option<Stories>,
     priv awaiting: Awaiting,
     connecting: Connecting,
+    folded: Vec<contract.usage.Provider>,
+    filter: Option<u32>,
+    revision: u64,
     priv hues: presenting.spending.Hues,
     priv naming: presenting.spending.Naming,
     priv span: presenting.spending.Span,
@@ -64,6 +68,9 @@ pub enum Event {
     NamesTurned,
     RefreshAsked,
     ConnectAsked,
+    ModelsTurned { provider: contract.usage.Provider },
+    ProjectPressed { project: u32 },
+    FilterLeft,
     PagePicked { page: Page },
 }
 
@@ -75,7 +82,7 @@ pub enum Request { Refresh, ConnectClaude }
 
 pub fn State.new() -> State {
     State {
-        page: .Limits, contents: .None, stories: .None, awaiting: .Answer, connecting: .Unasked, hues: .none(), naming: .Shown,
+        page: .Limits, contents: .None, stories: .None, awaiting: .Answer, connecting: .Unasked, folded: [], filter: .None, revision: 0, hues: .none(), naming: .Shown,
         span: .Week, span_before: .Week, turns: 0,
         pointed_hue: .None, pointed_bar: .None, pointed_day: .None, pointed_moment: .None,
     }
@@ -95,19 +102,46 @@ pub fn State.go_unanswered(mut state: State) { state.awaiting = .Nothing }
 pub fn State.settle_connecting(mut state: State, connecting: Connecting) { state.connecting = connecting }
 
 priv fn State.retell(mut state: State) {
+    state.revision += 1
     let .Some(contents) = state.contents else { return }
     let .Some(usage) = contents.usage else { state.stories = .None; return }
     let .Some(detail) = contents.detail else { state.stories = .None; return }
     let weeks = presenting.spending.week_stories(detail, usage, contents.choices, state.hues, contents.now)
+    let whole = state.period_stories(detail, contents.now)
+    let spans = if state.filter is .Some(project) { state.period_stories(presenting.spending.narrowed_to_project(detail, project), contents.now) } else { whole.clone() }
+    let limits = presenting.figures.provider_limits(.Some(usage.clone()), contents.choices, contents.now)
     state.stories = .Some(Stories {
-        limits: presenting.figures.provider_limits(.Some(usage.clone()), contents.choices, contents.now),
+        limits: [told.clone() for told in limits if has_ruler(told, whole[presenting.spending.Span.Month.position()])],
         burning: presenting.spending.burning_story(detail, weeks, state.hues, state.naming, contents.now),
-        spans: [presenting.spending.span_story(detail, span, state.hues, state.naming, contents.now) for span in presenting.spending.SPANS],
+        whole,
+        spans,
         year: presenting.spending.year_story(detail, contents.now),
         hue_names: state.hues.names(detail, state.naming),
         is_reading: detail.progress == .Reading,
         weeks,
     })
+}
+
+priv fn State.period_stories(state: State, detail: contract.usage.Detail, now: contract.Timestamp) -> Vec<presenting.spending.SpanStory> {
+    [presenting.spending.span_story(detail, span, state.hues, state.naming, now) for span in presenting.spending.SPANS]
+}
+
+fn State.filtered_name(state: State) -> Option<str> {
+    let .Some(stories) = state.stories else { return .None }
+    if state.filter is .None { return .None }
+    let .Some(line) = stories.whole[presenting.spending.Span.Everything.position()].projects.find({ line => line.project == state.filter }) else { return .None }
+    .Some(line.name.name.clone())
+}
+
+priv fn State.filter_by(mut state: State, project: Option<u32>) {
+    state.filter = if project == state.filter { .None } else { project }
+    state.pointed_bar = .None
+    state.pointed_hue = .None
+    state.retell()
+}
+
+priv fn has_ruler(limits: presenting.figures.ProviderLimits, month: presenting.spending.SpanStory) -> bool {
+    limits.provider == .Claude || limits.reading is .Known { .. } || month.models.any({ group => group.provider == limits.provider })
 }
 
 pub fn State.receive(mut state: State, event: Event) -> Vec<Request> {
@@ -133,6 +167,9 @@ pub fn State.receive(mut state: State, event: Event) -> Vec<Request> {
             state.retell()
         }
         .RefreshAsked => return [.Refresh],
+        .ModelsTurned { provider } => if state.folded.contains(provider) { state.folded.retain { held => held != provider } } else { state.folded.push(provider) }
+        .ProjectPressed { project } => state.filter_by(.Some(project)),
+        .FilterLeft => state.filter_by(.None),
         .ConnectAsked => {
             if state.connecting == .Asked { return [] }
             state.connecting = .Asked

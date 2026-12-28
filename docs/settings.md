@@ -14,6 +14,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `appearance.interface_font` | Interface font | `sans-serif` | the name of a font family | The font of menus, tabs and the sidebar. |
 | `appearance.interface_font_size` | Text size | `13` | a whole number from 9 to 24 | The size of text in menus, tabs and the sidebar, in points. |
 | `appearance.density` | Density | `comfortable` | one of compact, comfortable, spacious | How much room rows and tabs take. |
+| `appearance.space_avatars` | Space avatars | `creatures` | one of creatures, cuts, petals, tiles, pills, gems, folds, crests, horizons | The family of drawings that marks each space. The name of a space decides its drawing and its colour. |
 | `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks everything, on top of the display scale. |
 | `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
 | `appearance.scroll_inertia` | Scroll inertia | `true` | true or false | A flick on the touchpad keeps scrolling and slows down by itself. Reduced motion turns it off too. |
@@ -29,7 +30,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.cursor_shape` | Cursor shape | `block` | one of block, bar, underline | How the cursor looks unless a program asks for another. |
 | `terminal.cursor_blink` | Blinking cursor | `true` | true or false | Whether the cursor blinks while the terminal has focus. |
 | `terminal.history_lines` | History | `10000` | a whole number from 0 to 200000 in steps of 1000 | How many lines each terminal keeps above the screen. |
-| `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. |
+| `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. A touchpad scrolls faster or slower with it. |
 | `terminal.copy_on_select` | Copy on select | `false` | true or false | Puts selected text on the clipboard without a shortcut. |
 | `terminal.programs_may_copy` | Programs may copy | `true` | true or false | Programs in a terminal may write the clipboard. They can never read it. |
 | `terminal.shell` | Shell | empty | text of at most 1024 bytes | What a new terminal runs. Empty uses your login shell. |

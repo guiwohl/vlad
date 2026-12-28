@@ -17,7 +17,10 @@ that was already open has to be opened again. A core older than contract 2.2 can
 
 The panel never scrolls. `gui.dashboard.arrangement` divides the size it has into cells, and `heights.blood` holds the
 height each part needs. A list shows the rows that fit whole and ends with the sum of the others. When the room is small
-the year and the sessions give way first; below that the limits and the spending become two pages.
+the year gives way first, then the machines and the sessions; below that the limits and the spending become two pages.
+
+An agent has a ruler when it tells its limits or was used in the last 30 days; Claude always has one. The names in the
+chart are placed by `chart_labels.blood` beside their own line, clear of every line and of each other.
 
 | Key | Does |
 |---|---|
@@ -25,6 +28,7 @@ the year and the sessions give way first; below that the limits and the spending
 | `1` to `4` | 24 hours, 7 days, 30 days, all |
 | `H` | Hides or shows the names of the projects |
 | `R` | Reads again |
+| `Esc` | Shows every project again when one was pressed, otherwise closes |
 
 `dashboard_fit_tests.blood` lays the panel out at every size of window and text and fails when a part needs more room
 than its cell.

@@ -52,9 +52,11 @@ Escape returns the keyboard and the focus to where they were.
 
 Tabs are put in order in the tree of the sidebar: by dragging, or with Alt and the arrows.
 
-A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the
-movement ends. The sidebar warns in words as well as in colour. The core gives a new space the colour least in use, so
-the first seven differ, and nothing changes it afterwards but the person.
+A click anywhere on a folder or a space folds and unfolds it; a space without tabs is opened instead. Enter goes to
+the space, as does "Go to space" in its menu. A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the
+movement ends. The sidebar warns in words as well as in colour. Each space is known by
+its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. Only folders have an icon
+and a colour to choose.
 
 ## Panels
 
@@ -117,7 +119,7 @@ goes ahead comes last. A new question needs a test in `question_tests.blood`, wh
 
 ## Notifications
 
-What the window has to say by itself is a card at the bottom left (`gui.notifications`). The newest is whole, two more
+What the window has to say by itself is a card at the bottom right (`gui.notifications`). The newest is whole, two more
 show an edge, the rest are counted. The pointer or the keyboard focus on them spreads them all. They cover what lies
 under them, never move it, and never take the keyboard. Dialogs stay above them.
 

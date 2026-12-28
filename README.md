@@ -1,33 +1,40 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/cover-dark.svg">
-    <img src="docs/pictures/cover-light.svg" alt="Vlad" width="600">
+    <img src="docs/pictures/cover-light.svg" alt="Vlad" width="480">
   </picture>
 </p>
 
-A manager for coding agents, with a Markdown editor, for Linux.
+<p align="center">
+  Vlad is an agents manager and code editor for Linux<br>
+  Written in <a href="https://github.com/anomalyco/blood">blood</a>
+</p>
 
-- **Agents do not end with the window.** Close it, or let Vlad's core crash: they go on.
-- **One core, three ways in.** The window, the terminal and the command line show the same sessions.
-- **Two keys to any session.** Press `=`, then its letter.
+<h1></h1>
+
+- **Your agents outlive the window.** They also survive a crash of Vlad and an update of it.
+- **You see who needs you.** A mark in the sidebar and a notification, the moment an agent stops to ask.
+- **Any session is two keys away.** Press `=`, then its letter.
+- **It works in a terminal too.** `vlad tui` shows the same sessions, over SSH as well.
+- **Markdown is edited on the finished page.** Or beside its source, with Vim keys if you like.
+- **Your limits stay in sight.** So do the tokens each project spent.
+- **It is small.** A native program of 25 MB, with no browser inside.
 
 ## Install
 
-Version 0.1, built from source. It needs [Blood](https://github.com/anomalyco/blood) 0.0.26,
-[just](https://just.systems), a C compiler and wgpu-native 29 in `~/.local/wgpu-native`.
-
 ```sh
-just install   # puts vlad and vlad-window in ~/.local/bin
-vlad doctor    # says what is missing
+git clone https://github.com/guiwohl/vlad && cd vlad && just install
 ```
 
-## First five minutes
+There is no package yet, so this builds it. [What the build needs](docs/install.md).
+
+## Use
 
 ```sh
-vlad agent hooks install               # lets Claude and Codex tell what they are doing
-vlad space add notes ~/notes           # a space is a folder with its sessions
-vlad tab open notes --agent claude     # or codex, opencode; without --agent, a shell
-vlad                                   # opens the window
+vlad agent hooks install              # agents tell Vlad when they need you
+vlad space add notes ~/notes          # a space is a folder and its sessions
+vlad tab open notes --agent claude    # or codex, opencode
+vlad                                  # open the window
 ```
 
 | Keys | |
@@ -35,53 +42,22 @@ vlad                                   # opens the window
 | `=` then a letter | Go to that session |
 | `=` `Space` | Go to the next agent that needs you |
 | `Ctrl+Shift+T` | New terminal |
-| `Ctrl+E` | Show the last file, hide it again |
+| `Ctrl+E` | Show or hide the last file |
 | `Ctrl+Q` | Switch between agents and editor |
 
-## How it works
+## Before you try it
 
-```mermaid
-flowchart TD
-    window["<b>vlad-window</b><br/>the window"]
-    subgraph vlad["vlad"]
-        tui["vlad tui<br/>in a terminal"]
-        command["vlad ...<br/>one command"]
-        core["<b>core</b><br/>every rule, all state"]
-        holder["<b>holder</b><br/>keeps the terminals open"]
-    end
-    agents["claude, codex, opencode, shells"]
+This is version 0.1. It runs on Linux only and has no plugins, on purpose. If you want
+panes you can split any way you like, tmux is still the better choice.
 
-    window <-->|"local socket"| core
-    tui <-->|"local socket"| core
-    command <-->|"local socket"| core
-    core <-->|"local socket"| holder
-    holder <-->|"keys and output"| agents
-```
+## Learn more
 
-There are two programs, `vlad` and `vlad-window`. The core and the holder are `vlad` running in the background.
-The core decides and remembers; the others show and ask. The holder only keeps terminals open, so the core can
-crash or be updated while your agents work. [How Vlad works](docs/how-it-works.md) tells the rest.
+[How it works](docs/how-it-works.md) ·
+[Commands](docs/commands.md) ·
+[Settings](docs/settings.md) ·
+[In a terminal](docs/terminal.md) ·
+[Usage](docs/usage.md) ·
+[The window](docs/window.md) ·
+[Design](docs/specs)
 
-## Find your answer
-
-| I want to... | |
-|---|---|
-| do it from a script | [Commands](docs/commands.md) |
-| change a key, a colour or a behaviour | [Settings](docs/settings.md) |
-| use it over `ssh` or inside tmux | [The terminal interface](docs/terminal.md) |
-| reach the sessions of another machine | [Remote](docs/specs/01-architecture.md#remote) |
-| know where the usage numbers come from | [Usage](docs/usage.md) |
-
-| How does... | |
-|---|---|
-| an agent survive a crash, an update, a power cut? | [How Vlad works](docs/how-it-works.md) |
-| Vlad know that an agent waits for me? | [Agents](docs/specs/04-agents.md#status) |
-| each session get its letter? | [Jumping](docs/specs/12-jumping.md) |
-| the window work inside? | [The window](docs/window.md) |
-| the code stay in separate parts? | [Architecture](docs/specs/01-architecture.md) |
-
-What is not proven yet: [the plan](docs/specs/08-plan.md#status). Every design document: [docs/specs](docs/specs).
-
-## Licence
-
-Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+[Apache 2.0](LICENSE), with [notices](NOTICE).
