@@ -1,0 +1,110 @@
+namespace gui.app
+
+fn State.view_of(state: State, document: contract.DocumentId) -> gui.markdown.View {
+    state.editor.views.get_cloned(document) ?? state.preferences.editing.prose.view
+}
+
+fn State.use_rendered(mut state: State, message: gui.markdown.Message) {
+    state.with_page { mut page, mut connection => page.hear_rendered(mut connection, message) }
+}
+
+fn State.use_page_search(mut state: State, event: gui.app.editor.PageSearchEvent) {
+    state.with_page { mut page, mut connection => page.hear_search(mut connection, event) }
+}
+
+fn State.obey_page_order(mut state: State, order: gui.app.editor.PageOrder) {
+    state.with_page { mut page, mut connection => page.obey_order(mut connection, order) }
+}
+
+fn State.fit_rendered(mut state: State, window: ui.Window) needs { ui.WindowHost } {
+    if !state.shows_document() || state.page is .Some(_) { return }
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    let wishes = page.fit(mut state.connection, window)
+    state.editor.page = .Some(page)
+    state.grant(wishes)
+}
+
+fn State.change_page_view(mut state: State) {
+    if state.shows_prose() { state.obey_page_order(.Write(.ChangeView)) }
+}
+
+fn State.turn_outline(mut state: State) {
+    if !state.shows_prose() { return }
+    if state.editor.page is .Some(page) && page.view() == .Source { state.show_page_as(.Live) }
+    state.obey_page_order(.Write(.ToggleOutline))
+}
+
+fn State.shows_prose(state: State) -> bool { state.editor.page is .Some(page) && page.is_prose() && state.editor.comparison is .None }
+
+fn State.show_page_as(mut state: State, view: gui.markdown.View) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    page.show_as(state.connection, view)
+    let _ = state.editor.views.insert(page.document, view)
+    state.editor.page = .Some(page)
+    state.focus_text()
+}
+
+fn State.follow_link(mut state: State, address: str) {
+    if leads_outside(address) {
+        state.effects.push(.OpenAddress(address.clone()))
+    } else if state.path_beside_document(address) is .Some(path) {
+        state.open_path(path)
+    }
+}
+
+fn State.want_page_picture(mut state: State, address: str) {
+    let place: Option<contract.Path> = if leads_outside(address) { .None } else { state.path_beside_document(address) }
+    let .Some(document) = state.watched_document else { return }
+    if place is .Some(path) {
+        state.effects.push(.LoadPagePicture { document, address: address.clone(), path })
+    } else {
+        state.give_page_picture(address, .Missing)
+    }
+}
+
+fn State.take_page_picture(mut state: State, document: contract.DocumentId, address: str, picture: Option<gui.code.Picture>) {
+    let .Some(shown) = picture else { return state.give_page_picture(address, .Missing) }
+    if state.watched_document != .Some(document) {
+        state.effects.push(.ReleasePicture(shown.image))
+        return
+    }
+    state.editor.page_pictures.push(shown.image)
+    state.give_page_picture(address, .Ready { image: shown.image, width: shown.size.w, height: shown.size.h })
+}
+
+fn State.release_page_pictures(mut state: State) {
+    let pictures = std.mem.take(mut state.editor.page_pictures)
+    for image in pictures { state.effects.push(.ReleasePicture(image)) }
+}
+
+fn State.dress_page(mut state: State) {
+    let look = state.preferences.editing.prose.look
+    let theme = state.theme
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    page.dress(look, theme)
+    state.editor.page = .Some(page)
+}
+
+priv fn State.give_page_picture(mut state: State, address: str, picture: gui.markdown.Picture) {
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    page.take_picture(address, picture)
+    state.editor.page = .Some(page)
+}
+
+priv fn leads_outside(address: str) -> bool {
+    address.contains("://") || address.starts_with("mailto:") || address.starts_with("data:") || address.starts_with("//")
+}
+
+priv fn State.path_beside_document(state: State, address: str) -> Option<contract.Path> {
+    let .Some(document) = state.watched_document else { return .None }
+    let .Some(path) = state.document_path(document) else { return .None }
+    let end = std.text.find_byte_from(address, 0, { byte => byte == '#' || byte == '?' }) ?? address.len()
+    let place = ""
+    let read: Option<()> = try std.url.decode_component(address[..end], mut place)
+    if read is .None || place.is_empty() { return .None }
+    .Some(contract.Path { text: std.path.normalize(std.path.join(gui.code.parent_of(path.text), place)) })
+}

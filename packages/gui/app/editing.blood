@@ -17,6 +17,7 @@ priv fn State.leave_document(mut state: State, document: contract.DocumentId) {
     }
     state.editor.page = .None
     state.release_picture()
+    state.release_page_pictures()
     state.connection.unfollow(.Document(document))
 }
 
@@ -42,7 +43,10 @@ fn State.open_page(mut state: State, document: contract.DocumentId) {
         first_line = page.surface.first_visible_line()
         is_new = false
     }
-    let sheet = gui.app.editor.Sheet { size: state.editor.reading_area, cell: state.editor.cell, first_line }
+    state.release_page_pictures()
+    let sheet = gui.app.editor.Sheet {
+        size: state.editor.reading_area, cell: state.editor.cell, first_line, theme: state.theme, view: state.view_of(document),
+    }
     state.editor.page = gui.app.editor.Page.open(mut state.connection, document, state.preferences.editing, sheet)
     if state.preferences.editing.key_style == .Vim { state.effects.push(.OfferClipboard) }
     if is_new && (state.panel == .Closed || state.panel == .LastFile) { state.focus_text() }
@@ -54,7 +58,7 @@ fn State.edit_as_preferred(mut state: State) {
     if shown is .Some(document) { state.open_page(document) }
 }
 
-fn State.focus_text(mut state: State) { state.effects.push(.FocusOn(gui.text.text_id(state.surface_id()))) }
+fn State.focus_text(mut state: State) { state.effects.push(.FocusOn(state.writing_id())) }
 
 fn State.take_picture(mut state: State, document: contract.DocumentId, picture: Option<gui.code.Picture>) {
     if state.watched_document != .Some(document) {
@@ -73,19 +77,19 @@ fn State.follow_text(mut state: State, document: contract.DocumentId, replacemen
 }
 
 fn State.use_text(mut state: State, message: gui.text.Message) {
+    state.with_page { mut page, mut connection => page.hear(mut connection, message) }
+}
+
+fn State.with_page(mut state: State, use: (mut gui.app.editor.Page, mut client.Connection) -> Vec<gui.app.editor.Wish>) {
     let .Some(held) = std.mem.take(mut state.editor.page) else { return }
     let page = held
-    let wishes = page.hear(mut state.connection, message)
+    let wishes = use(mut page, mut state.connection)
     state.editor.page = .Some(page)
     state.grant(wishes)
 }
 
 fn State.paste_into_text(mut state: State, text: str) {
-    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
-    let page = held
-    let wishes = page.paste(mut state.connection, text)
-    state.editor.page = .Some(page)
-    state.grant(wishes)
+    state.with_page { mut page, mut connection => page.paste(mut connection, text) }
 }
 
 fn State.offer_clipboard(mut state: State, text: str) {
@@ -102,7 +106,7 @@ fn State.catch_up_text(mut state: State) {
     state.editor.page = .Some(page)
 }
 
-priv fn State.grant(mut state: State, wishes: [gui.app.editor.Wish]) {
+fn State.grant(mut state: State, wishes: [gui.app.editor.Wish]) {
     for wish in wishes {
         match wish {
             .Copy(text) => {
@@ -115,6 +119,10 @@ priv fn State.grant(mut state: State, wishes: [gui.app.editor.Wish]) {
             .FocusText => state.focus_text()
             .OpenNamed(path) => state.open_path(state.path_in_project(path))
             .Say(words) => state.tell(words)
+            .Follow(address) => state.follow_link(address)
+            .LoadPicture(address) => state.want_page_picture(address)
+            .ShowAs(view) => state.show_page_as(view)
+            .FocusPageSearch => state.effects.push(.FocusOn(state.page_search_id()))
         }
     }
 }
