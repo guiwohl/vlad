@@ -19,6 +19,17 @@ Status is decided by the core from, in order: what the agent reports through its
 (`vlad agent report`), terminal notifications and titles, then the foreground process and its output.
 Colour never carries a status alone.
 
+## What a terminal shows again
+
+The core keeps one screen per terminal, so a client that arrives, or a core that restarts, shows the
+same text, colours, modes and palette as before. Two things are not repeated: pictures drawn in the
+terminal (Kitty graphics, Sixel) and custom tab stops. Pictures would have to be sent again whole, many
+megabytes each; the program draws them again when it repaints. A program started again in an ended tab
+begins on a blank screen.
+
+A picture pasted into a terminal becomes a private file under `$XDG_RUNTIME_DIR/vlad/<instance>/pictures`
+and its path is typed for the program. The latest 16 of each terminal are kept until its tab closes.
+
 ## Around the terminals
 
 - Meters at the top of the sidebar: processor, graphics, memory and temperature.

@@ -2,29 +2,55 @@ namespace core.terminals
 
 priv const OUT_OF_REACH: str = "This program is still running in an older vlad holder, which this version cannot reach.\r\nIt goes on undisturbed. Close this tab, or end the program, to start a new one here.\r\n"
 
+priv const NEVER_STARTED: contract.terminal.Ending = .Exited { code: 127 }
+
 pub struct State {
     priv held: Vec<Held>
     priv directories: Map<contract.TerminalId, str>
     priv history_lines: u64
+    priv older_holder: OlderHolder
     priv saving: core.Saving
 }
 
 pub fn State.empty(history_lines: u64) -> State {
-    State { held: [], directories: Map.new(), history_lines, saving: .Settled }
+    State { held: [], directories: Map.new(), history_lines, older_holder: .Absent, saving: .Settled }
 }
 
-pub fn State.recover(mut state: State, survivors: [Survivor], saved: SavedTerminals) -> core.Reaction {
+pub fn State.recover(mut state: State, survivors: Survivors, saved: SavedTerminals) -> core.Reaction {
     let reaction = core.Reaction.none()
     for terminal in saved.terminals {
         let id = contract.TerminalId { number: terminal.terminal }
         if terminal.directory is .Some(directory) { state.directories.insert(id, directory.clone()) }
     }
-    for survivor in survivors {
+    state.older_holder = survivors.older_holder
+    for survivor in survivors.found {
         let held = held_since(survivor, sizes_of(saved, survivor.terminal), state.history_lines)
         reaction.requests.push(request_to(held, .Follow(survivor.oldest)))
         state.held.push(held)
     }
     reaction
+}
+
+pub fn State.standing_notice(state: State) -> Option<contract.Notice> {
+    if state.older_holder == .StillServing { .Some(.OlderHolderServing) } else { .None }
+}
+
+pub fn State.expect(mut state: State, terminal: contract.TerminalId) {
+    if state.place_of(terminal).is_none() { state.held.push(held_from_start(terminal, state.history_lines)) }
+}
+
+pub fn State.start_again(mut state: State, terminal: contract.TerminalId, move launch: Launch) -> core.Reaction {
+    let heard = unheard()
+    let .Some(at) = state.place_of(terminal) else { return core.Reaction.none() }
+    start_afresh(mut state.held[at], mut heard)
+    let directory = state.directory_of(terminal) ?? launch.directory
+    heard.reaction.requests.push(request_to(state.held[at], .StartAgain(Launch { directory, ..launch })))
+    move heard.reaction
+}
+
+pub fn State.has_ended(state: State, terminal: contract.TerminalId) -> bool {
+    let .Some(at) = state.place_of(terminal) else { return false }
+    state.held[at].condition is .Ended(_)
 }
 
 pub fn State.leave_out_of_reach(mut state: State, terminal: contract.TerminalId) {
@@ -54,12 +80,17 @@ pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> He
     let terminal = happening.terminal
     match happening.occurrence {
         .Opened(process) => state.opened(terminal, process)
-        .OpeningFailed(explanation) => state.failed_to_open(terminal, explanation, now_ms)
+        .OpeningFailed(explanation) => state.failed_to_open(terminal, explanation)
         .Gone => {
             state.forget(terminal, now_ms)
             unheard()
         }
         .ForegroundChanged(_) => unheard()
+        .InputDropped => {
+            let heard = unheard()
+            if state.place_of(terminal) is .Some(at) { drop_input(mut state.held[at], mut heard, now_ms) }
+            heard
+        }
         .OutputProduced { offset, bytes } => state.heard_output(terminal, offset, bytes, now_ms)
         .Ended(ending) => state.ended(terminal, ending)
     }
@@ -124,26 +155,21 @@ priv fn State.saved_text(state: State) -> str {
 
 priv fn State.opened(mut state: State, terminal: contract.TerminalId, process: u32) -> Heard {
     let heard = unheard()
-    let at = state.place_of(terminal) ?? state.held.len()
-    if at == state.held.len() { state.held.push(held_from_start(terminal, state.history_lines)) }
+    state.expect(terminal)
+    let .Some(at) = state.place_of(terminal) else { return heard }
+    await_program(mut state.held[at], .Some(process))
     let size = size_of(state.held[at])
-    state.held[at].process = .Some(process)
-    state.held[at].condition = .Live
-    state.held[at].heard_until = 0
-    state.held[at].already_answered_until = 0
-    state.held[at].sizes = [SizeSince { offset: 0, size }]
     if size != SIZE_BEFORE_ATTACHING { heard.reaction.requests.push(request_to(state.held[at], .Resize(size))) }
     heard
 }
 
-priv fn State.failed_to_open(mut state: State, terminal: contract.TerminalId, explanation: str, now_ms: u64) -> Heard {
+priv fn State.failed_to_open(mut state: State, terminal: contract.TerminalId, explanation: str) -> Heard {
     let heard = unheard()
-    let held = held_from_start(terminal, state.history_lines)
-    write_down(mut held, mut heard, 0, std.bytes.of_str("The program could not be started: $explanation\r\n"), now_ms)
-    held.condition = .Ended(.Exited(127))
-    heard.signals.clear()
-    state.held.retain { other => other.terminal != terminal }
-    state.held.push(held)
+    state.expect(terminal)
+    let .Some(at) = state.place_of(terminal) else { return heard }
+    say_in(mut state.held[at], mut heard, "The program could not be started: $explanation\r\n")
+    state.held[at].condition = .Ended(NEVER_STARTED)
+    heard.reaction.events.push(event_of(state.held[at], .Ended(NEVER_STARTED)))
     heard
 }
 
