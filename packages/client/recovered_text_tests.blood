@@ -1,0 +1,98 @@
+namespace client
+
+priv fn unique_letter(typed: u64) -> str fails { std.Malformed } {
+    let bytes: Vec<u8> = [0xE4, (0xB8 + typed / 64).to_u8(), (0x80 + typed % 64).to_u8()]
+    bytes.to_str()?
+}
+
+priv fn type_letter(mut t: std.Tape, mut connection: Connection, mut letters: Vec<str>) -> str fails { NotLoaded, UnusableEdit, std.Malformed } {
+    let before = shown_text(connection)
+    let .Some(open) = notes_of(connection) else { return before }
+    let letter = unique_letter(letters.len())?
+    let edit = [typed(drawn_position(mut t, before, 0), letter)]
+    connection.edit(open, edit)?
+    letters.push(letter)
+    edited(before, edit)
+}
+
+test "every letter typed is in the final text once, whenever the core dies and whatever it recovers" (seed: u64, mut t: std.Tape) {
+    let core = model_core("shared text", .Rebased, 1)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    let letters: Vec<str> = []
+    let expected = "shared text"
+    for _ in 0..80 {
+        if t.pick(2) == 0 { expected = type_letter(mut t, mut connections[0], mut letters)? }
+        write_out(mut core, 0, mut connections[0])
+        carry_some(mut t, mut core, 0, mut connections[0])?
+        if t.pick(10) == 0 {
+            die_and_recover(mut core, mut t)
+            cut_and_return(mut core, 0, mut connections[0])
+        }
+        assert shown_text(connections[0]) == expected
+    }
+    finish(mut core, mut connections)?
+    assert core.text == expected
+    for letter in letters { assert core.text.count(letter) == 1 }
+    assert connections[0].is_settled()
+}
+
+test "what a person changed or removed stays so, whenever the core dies and whatever it recovers" (seed: u64, mut t: std.Tape) {
+    let core = model_core("shared text", .Rebased, 1)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    let expected = "shared text"
+    for _ in 0..60 {
+        if t.pick(2) == 0 {
+            let _ = type_something(mut t, mut connections[0])?
+            expected = shown_text(connections[0])
+        }
+        write_out(mut core, 0, mut connections[0])
+        carry_some(mut t, mut core, 0, mut connections[0])?
+        if t.pick(8) == 0 {
+            die_and_recover(mut core, mut t)
+            cut_and_return(mut core, 0, mut connections[0])
+        }
+        assert shown_text(connections[0]) == expected
+    }
+    finish(mut core, mut connections)?
+    assert core.text == expected
+}
+
+test "two windows on one document bring back what the core lost only once" {
+    let core = model_core("shared text", .Rebased, 2)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    connections.push(joined_client(mut core, 1)?)
+    connections[0].edit(NOTES, [typed(7, "lost ")])?
+    finish(mut core, mut connections)?
+    connections[1].edit(NOTES, [typed(0, "typed ")])?
+    restart(mut core)
+    core.text = "shared text"
+    cut_and_return(mut core, 0, mut connections[0])
+    cut_and_return(mut core, 1, mut connections[1])
+    finish(mut core, mut connections)?
+    assert core.text == "typed shared lost text"
+    assert shown_text(connections[0]) == core.text
+    assert shown_text(connections[1]) == core.text
+}
+
+test "what two people typed is on the screen or in the core, and never twice, when the core returns under new numbers" (seed: u64, mut t: std.Tape) {
+    let core = model_core("shared text", .Rebased, 2)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    connections.push(joined_client(mut core, 1)?)
+    let letters: Vec<str> = []
+    for _ in 0..60 {
+        let at = t.pick(2)
+        if t.pick(3) == 0 { let _ = type_letter(mut t, mut connections[at], mut letters)? }
+        write_out(mut core, at, mut connections[at])
+        carry_some(mut t, mut core, at, mut connections[at])?
+        if t.pick(15) == 0 {
+            restart(mut core)
+            for each in 0..2 { cut_and_return(mut core, each, mut connections[each]) }
+        }
+    }
+    finish(mut core, mut connections)?
+    for letter in letters {
+        assert core.text.count(letter) <= 1
+        assert core.text.contains(letter) || connections.any({ connection => shown_text(connection).contains(letter) })
+    }
+    for connection in connections { assert shown_text(connection) == core.text || !connection.is_settled() }
+}
