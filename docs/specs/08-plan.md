@@ -30,12 +30,24 @@
 |---|---|
 | Does Blood draw a window here? | Yes, off screen, on the real graphics card |
 | Does its terminal widget draw a real program? | Yes: colours, accents, Powerline shapes |
-| Accents through dead keys | Present in the Linux host; to be confirmed by hand |
-| CJK, emoji and symbol glyphs | **Missing**: no fallback font on Linux. Must be solved in stage 2 |
+| Accents through dead keys | Blood composes them through xkb; to be confirmed by hand |
+| CJK, emoji and symbol glyphs | Drawn through fallback fonts; emoji are gray |
 | Input methods on Wayland | **Not available** in this Blood version |
-| Agents surviving the core | To be proven in stage 1 |
-| Markdown close enough to the reference | To be proven before stage 5 starts |
+| Agents surviving the core | Yes: the core was killed with `kill -9` and the same program went on |
+| Markdown close enough to the reference | Yes, compared picture by picture; colours follow the theme |
 
 ## Status
 
-Stage 0 finished in part. Stage 1 in progress.
+All eight stages are built. The findings of an independent review of the interfaces are being fixed.
+
+Not proven yet, because no test can or should do it alone:
+
+- A long day of use in a real window: motion, dragging, accents, notifications.
+- Real Claude and Codex sessions with their hooks installed.
+- A real machine at the other end of `VLAD_HOST`.
+
+Left out of version 1, knowingly:
+
+- Input methods on Wayland, coloured emoji, ligatures and Gantt drawings: Blood does not offer them.
+- Spell check, pictures from the web, language servers and plugins.
+- Pictures and the split page in the terminal interface.

@@ -5,9 +5,47 @@ A manager for coding agents, with a Markdown editor, written in [Blood](https://
 One background process owns everything: terminals, spaces, documents, settings. The desktop app, the
 terminal app and the command line are views of it. Closing a window never ends an agent.
 
-Linux only. Under construction: see [the plan](docs/specs/08-plan.md) for what works today.
+Linux only. Version 0.1: see [the plan](docs/specs/08-plan.md) for what works today and what does not.
 
-## Documents
+## What it does
+
+- **Agents:** spaces and tabs for Claude, Codex, OpenCode or any shell. Their state, their limits and the
+  load of the machine stay in sight.
+- **Nothing dies:** close the window, or lose the core itself, and the programs go on.
+- **Files:** the tree of the project, code with its colours, and git changes.
+- **Markdown:** you write on the finished page, or beside its source.
+- **Three ways in:** the window, `vlad tui` in a terminal, and the command line. All show the same core.
+- **Yours:** almost everything is a setting, changed in any of the three. Vim keys are one of them.
+
+## Install
+
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.25, [just](https://just.systems), a C compiler and
+wgpu-native 29 in `~/.local/wgpu-native`.
+
+```sh
+just install
+```
+
+It puts `vlad` and `vlad-window` in `~/.local/bin`, and Vlad among your applications. `just uninstall`
+takes them out. `vlad doctor` says what is missing.
+
+```sh
+vlad                     # opens the window
+vlad notes.md            # opens a file
+vlad tui                 # the same inside this terminal
+vlad agent hooks install # lets Claude and Codex tell their state
+```
+
+## Use
+
+| Guide | About |
+|---|---|
+| [Commands](docs/commands.md) | The command line |
+| [Settings](docs/settings.md) | Every setting and its default |
+| [The window](docs/window.md) | How the window works |
+| [The terminal interface](docs/terminal.md) | Keys, and what is left to the window |
+
+## Design
 
 | Document | Answers |
 |---|---|

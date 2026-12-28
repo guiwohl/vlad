@@ -32,6 +32,12 @@ build:
 install: build
     install -Dm755 build/vlad "$HOME/.local/bin/vlad"
     install -Dm755 build/vlad-window "$HOME/.local/bin/vlad-window"
+    install -Dm644 packaging/vlad.desktop "$HOME/.local/share/applications/vlad.desktop"
+    install -Dm644 packaging/vlad.svg "$HOME/.local/share/icons/hicolor/scalable/apps/vlad.svg"
+
+uninstall:
+    rm -f "$HOME/.local/bin/vlad" "$HOME/.local/bin/vlad-window"
+    rm -f "$HOME/.local/share/applications/vlad.desktop" "$HOME/.local/share/icons/hicolor/scalable/apps/vlad.svg"
 
 clean:
     rm -rf build .blood
