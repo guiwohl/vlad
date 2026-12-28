@@ -1,0 +1,72 @@
+namespace core.terminals
+
+priv const SMALL: contract.terminal.Size = contract.terminal.Size { columns: 20, rows: 6 }
+
+priv const LINES: u64 = 100
+
+priv const PIECES: [str; 30] = [
+    "hello", "\r\n", "\n\n", "a longer line that has to wrap around", "\x1b[31mred", "\x1b[1;4;38;2;10;20;30mstyled", "\x1b[0m",
+    "\x1b[2J", "\x1b[H", "\x1b[3;5H", "\x1b[K", "\x1b[2;4r", "\x1b[r", "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l",
+    "\x1b[?2004h", "\x1b[?1h", "\x1b[?25l", "\x1b[?25h", "\x1b]2;a title\x07", "é", "日本", "\t", "\x1b[2A", "\x1b[3L", "\x1b[2M",
+    "\x1b[?1006h\x1b[?1002h", "\x1b[>1u",
+]
+
+priv fn drawn(mut tape: std.Tape, count: u64) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    for _ in 0..tape.uint_span(0, count) { output.push_str(PIECES[tape.uint_span(0, PIECES.len() - 1)]) }
+    output
+}
+
+priv fn everything_seen(mut screen: Screen) -> (Vec<u8>, vt.Modes, vt.Cursor) {
+    (screen.replay(LINES), screen.emulator.modes(), screen.emulator.cursor())
+}
+
+test "a replay followed by the rest of the output is the same screen"(seed: u64, mut t: std.Tape) {
+    let output = drawn(mut t, 40)
+    let cut = t.uint_span(0, output.len())
+    let original = Screen.blank(SMALL, LINES)
+    let _ = original.show(output.view_range(0, cut))
+    let copy = Screen.blank(SMALL, LINES)
+    let _ = copy.show(original.replay(LINES))
+    let _ = original.show(output.view_range(cut, output.len()))
+    let _ = copy.show(output.view_range(cut, output.len()))
+    let (seen, modes, cursor) = everything_seen(mut original)
+    let (copied, copied_modes, copied_cursor) = everything_seen(mut copy)
+    assert std.text.from_utf8_lossy(copied) == std.text.from_utf8_lossy(seen)
+    assert copied_modes == modes
+    assert copied_cursor == cursor
+}
+
+test "a screen tells of titles, bells and notifications, and answers questions" {
+    let screen = Screen.blank(SMALL, LINES)
+    let news = screen.show(std.bytes.of_str("\x1b]2;building\x07\x07\x1b]777;notify;Claude;needs you\x07\x1b[6n"))
+    assert news == [.Title("building"), .Bell, .Notification("Claude: needs you"), .Answer(std.bytes.of_str("\x1b[1;1R"))]
+    assert screen.title() == .Some("building")
+}
+
+test "a screen knows the working directory its shell reports" {
+    let screen = Screen.blank(SMALL, LINES)
+    assert screen.directory().is_none()
+    let _ = screen.show(std.bytes.of_str("\x1b]7;file://host/home/ana/my%20site\x07"))
+    assert screen.directory() == .Some("/home/ana/my site")
+}
+
+test "text pasted into a program that asked for it is marked as pasted" {
+    let screen = Screen.blank(SMALL, LINES)
+    assert screen.pasted("ls") == std.bytes.of_str("ls")
+    let _ = screen.show(std.bytes.of_str("\x1b[?2004h"))
+    assert screen.pasted("ls") == std.bytes.of_str("\x1b[200~ls\x1b[201~")
+}
+
+test "a replay never exceeds what a frame may carry" {
+    let screen = Screen.blank(contract.terminal.Size { columns: 200, rows: 50 }, 40_000)
+    for _ in 0..40_000 { let _ = screen.show(std.bytes.of_str("${std.text.repeat("x", 199)}\r\n")) }
+    assert screen.replay(40_000).len() <= REPLAY_LIMIT_BYTES
+}
+
+test "history is given back whole however long ago it was printed" {
+    let screen = Screen.blank(SMALL, 5_000)
+    for line in 0..5_000 { let _ = screen.show(std.bytes.of_str("line $line and more\r\n")) }
+    let history = std.text.from_utf8_lossy(screen.replay(5_000))
+    for line in [10u64, 700, 2_500, 4_999] { assert history.contains("line $line and more") }
+}

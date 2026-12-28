@@ -1,0 +1,117 @@
+namespace core.terminals
+
+priv const RECENT_LIMIT_BYTES: u64 = 262_144
+
+priv const PACKED_EVERY_BYTES: u64 = 65_536
+
+priv const PAGES_PACKED_AT_ONCE: u64 = 64
+
+priv const UNFINISHED_LIMIT_BYTES: u64 = 1_048_576
+
+pub struct Screen {
+    priv emulator: vt.Terminal
+    priv recent: std.bytes.Bytes
+    priv unpacked: u64
+    priv size: contract.terminal.Size
+}
+
+@derive(Eq, Show) pub enum News {
+    Title { text: str }
+    Bell
+    Notification { text: str }
+    Answer { bytes: Vec<u8> }
+}
+
+pub fn Screen.blank(size: contract.terminal.Size, history_lines: u64) -> Screen {
+    let grid = vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64())
+    let config = vt.Config { size: grid, scrollback: .Lines(history_lines), color_scheme: .Dark }
+    Screen { emulator: vt.Terminal.with_config(config), recent: std.bytes.Bytes.new(), unpacked: 0, size }
+}
+
+pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
+    screen.emulator.feed(output)
+    if is_between_sequences(screen.emulator) {
+        screen.recent.clear()
+    } else {
+        screen.recent.push_bytes(output)
+        if screen.recent.len() > RECENT_LIMIT_BYTES { forget_finished(mut screen) }
+    }
+    pack_history(mut screen, output.len())
+    let events: Vec<vt.Event> = []
+    screen.emulator.drain_events(mut events)
+    let news: Vec<News> = []
+    for event in events {
+        if news_in(event) is .Some(item) { news.push(item) }
+    }
+    news
+}
+
+pub fn Screen.resize(mut screen: Screen, size: contract.terminal.Size) {
+    screen.size = size
+    screen.emulator.resize(size.rows.to_u64(), size.columns.to_u64())
+}
+
+pub fn Screen.size(screen: Screen) -> contract.terminal.Size { screen.size }
+
+pub fn Screen.title(screen: Screen) -> Option<str> {
+    let title = screen.emulator.title()
+    if title.is_empty() { .None } else { .Some(title.clone()) }
+}
+
+pub fn Screen.directory(screen: Screen) -> Option<str> { local_path(screen.emulator.cwd()) }
+
+pub fn Screen.pasted(screen: Screen, text: str) -> Vec<u8> { screen.emulator.encode_paste(text).view_of().to_vec() }
+
+priv fn is_between_sequences(emulator: vt.Terminal) -> bool {
+    emulator.parser.state is .Ground && emulator.parser.utf8_need == 0
+}
+
+priv fn pack_history(mut screen: Screen, shown: u64) {
+    screen.unpacked += shown
+    if screen.unpacked < PACKED_EVERY_BYTES { return }
+    screen.unpacked = 0
+    let _ = screen.emulator.compress_cold_scrollback(PAGES_PACKED_AT_ONCE)
+}
+
+priv fn forget_finished(mut screen: Screen) {
+    let unfinished = unfinished_part(screen.recent.view_of())
+    screen.recent.clear()
+    if unfinished.len() <= UNFINISHED_LIMIT_BYTES { screen.recent.push_bytes(unfinished) }
+}
+
+priv fn unfinished_part(recent: [u8]) -> Vec<u8> {
+    let probe = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(2, 2), scrollback: .Disabled, color_scheme: .Dark })
+    let finished: u64 = 0
+    for at in 0..recent.len() {
+        probe.feed(recent[at..at + 1])
+        if is_between_sequences(probe) { finished = at + 1 }
+    }
+    recent[finished..].to_vec()
+}
+
+priv fn news_in(event: vt.Event) -> Option<News> {
+    match event {
+        .Bell => .Some(.Bell)
+        .Title(text) => .Some(.Title(text.clone()))
+        .Reply(bytes) => .Some(.Answer(bytes.view_of().to_vec()))
+        .OscExt(.Notification { title, body }) => .Some(.Notification(joined(title, body)))
+        .OscExt(.KittyNotification { notification, .. }) => .Some(.Notification(notification.payload.clone()))
+        _ => .None
+    }
+}
+
+priv fn joined(title: str, body: str) -> str {
+    if title.is_empty() { return body.clone() }
+    if body.is_empty() { return title.clone() }
+    "$title: $body"
+}
+
+priv fn local_path(address: str) -> Option<str> {
+    if address.starts_with("/") { return .Some(address.clone()) }
+    let after_scheme: Option<str> = try address.strip_prefix("file://")
+    let host_and_path = after_scheme?
+    let slash: Option<u64> = try host_and_path.find("/")
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, host_and_path[slash?..].clone())
+    .Some(path)
+}
