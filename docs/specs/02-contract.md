@@ -58,6 +58,14 @@ keeps everything else.
 - Subscribing to a subject that does not exist is answered with its absence, and the client stops
   following it. A document that is still shown is the exception: the client opens it again by its path,
   follows its new number and carries over what the person sees.
+- A notice tells every client something no subject carries: dropped input, a lost or older holder, an
+  unreadable settings file. A client that is not reading keeps one of each. The lasting ones are also told to whoever connects later.
+- All ranges in one edit refer to the text before it, sorted and apart. Insertions at one place keep
+  their order.
+- An index is the place after the moved item was lifted out. Folders and spaces share one numbering.
+- Deleting a folder moves its content to where the folder was, announced as moves before the deletion.
+  Deleting a space ends or keeps its tabs as the command says. Open documents always stay open.
+- Taking the version on disk makes the text that version, saved. Keeping the edited one leaves it unsaved.
 
 ## Text that outlives the core
 
@@ -74,11 +82,21 @@ What a person sees on screen is never dropped because the core went away.
 
 The rules for carrying an edit over another exist twice, in `packages/documents` and
 `packages/client`. Both are tested against `docs/specs/rebasing-cases.txt`.
-- A notice tells every client something no subject carries: dropped input, a lost or older holder, an
-  unreadable settings file. A client that is not reading keeps one of each. The lasting ones are also told to whoever connects later.
-- All ranges in one edit refer to the text before it, sorted and apart. Insertions at one place keep
-  their order.
-- An index is the place after the moved item was lifted out. Folders and spaces share one numbering.
-- Deleting a folder moves its content to where the folder was, announced as moves before the deletion.
-  Deleting a space ends or keeps its tabs as the command says. Open documents always stay open.
-- Taking the version on disk makes the text that version, saved. Keeping the edited one leaves it unsaved.
+
+## What a step of the client tells
+
+What a step returns about the text of a document always describes exactly the text it is delivered with.
+
+- A document has at most one text change per step: all of them combined in order, measured in the text
+  the interface had before the step. When the document was loaded, `Loaded` stands alone and the text is
+  read again. Either comes before anything else told about that document, or right after its new number.
+- Between steps only the person's own edits change the text. A choice between two versions and text too
+  large to send take effect in the next step, which `wake_at` asks for at once.
+
+## Leaving safely
+
+An interface may leave when `Connection.is_settled` is true. It is true only when the core answered every
+command, confirmed every edit of every document, also of those being left, and no choice between two
+versions is awaited. Unsaved text confirmed by a core that went away counts again only when a core shows
+that it holds it. A refused edit is told as `DocumentActed` and no longer counts. Moving a caret never
+holds the leaving back. `has_unsent_bytes` says only that bytes wait: bytes sent are not yet confirmed.

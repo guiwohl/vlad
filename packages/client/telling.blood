@@ -1,0 +1,93 @@
+namespace client
+
+priv struct News { document: contract.DocumentId, is_loaded: bool, edits: Vec<Vec<contract.document.Replacement>> }
+
+priv fn take_changes(mut connection: Connection) -> Vec<Change> {
+    let changes = std.mem.take(mut connection.changes)
+    let renumberings = [change.clone() for change in changes if change is .DocumentRenumbered { .. }]
+    let news = news_of_texts(changes, renumberings)
+    let told: Vec<Change> = []
+    for change in changes {
+        let place = place_of_news(renumberings, change)
+        if change is .DocumentRenumbered { .. } { told.push(change.clone()) }
+        if place is .Some(document) { tell_news(connection.mirror, mut news, document, mut told) }
+        match change {
+            .DocumentRenumbered { .. } | .TextChanged { .. } | .Loaded(.Document(_)) => {}
+            .Happened(.Document { document, event: .SelectionsMoved(moved) }) => {
+                if shown_selections_of(connection.mirror, document, moved.client) is .Some(selections) {
+                    let shown = contract.document.ClientSelections { client: moved.client, selections }
+                    told.push(.Happened(.Document { document, event: .SelectionsMoved(shown) }))
+                }
+            }
+            _ => told.push(change.clone())
+        }
+    }
+    told
+}
+
+priv fn news_of_texts(changes: [Change], renumberings: [Change]) -> Vec<News> {
+    let news: Vec<News> = []
+    for change in changes {
+        let .Some(document) = document_of(change) else { continue }
+        let at = news_about(mut news, number_now(renumberings, document))
+        match change {
+            .Loaded(_) => {
+                news[at].is_loaded = true
+                news[at].edits = []
+            }
+            .TextChanged { replacements, .. } if !news[at].is_loaded => news[at].edits.push(replacements.clone())
+            _ => {}
+        }
+    }
+    news
+}
+
+priv fn news_about(mut news: Vec<News>, document: contract.DocumentId) -> u64 {
+    for at in 0..news.len() { if news[at].document == document { return at } }
+    news.push(News { document, is_loaded: false, edits: [] })
+    news.len() - 1
+}
+
+priv fn tell_news(mirror: Mirror, mut news: Vec<News>, document: contract.DocumentId, mut told: Vec<Change>) {
+    let at = news_about(mut news, document)
+    let edits = std.mem.take(mut news[at].edits)
+    let is_loaded = std.mem.replace(mut news[at].is_loaded, false)
+    if mirror.document(document) is .None { return }
+    if is_loaded { told.push(.Loaded(.Document(document))) } else { told.append_move(text_changed(document, combined(edits))) }
+}
+
+priv fn place_of_news(renumberings: [Change], change: Change) -> Option<contract.DocumentId> {
+    if change is .DocumentRenumbered { now, .. } { return if number_now(renumberings, now) == now { .Some(now) } else { .None } }
+    let .Some(document) = document_of(change) else { return .None }
+    if takes_another_number(renumberings, document) || is_taken_over(renumberings, document) { .None } else { .Some(document) }
+}
+
+priv fn takes_another_number(renumberings: [Change], document: contract.DocumentId) -> bool {
+    number_now(renumberings, document) != document
+}
+
+priv fn is_taken_over(renumberings: [Change], document: contract.DocumentId) -> bool {
+    renumberings.any { change => change is .DocumentRenumbered { now, .. } && now == document }
+}
+
+priv fn number_now(renumberings: [Change], document: contract.DocumentId) -> contract.DocumentId {
+    let number = document
+    for change in renumberings { if change is .DocumentRenumbered { before, now } && before == number { number = now } }
+    number
+}
+
+priv fn document_of(change: Change) -> Option<contract.DocumentId> {
+    match change {
+        .Loaded(.Document(document)) | .Happened(.Document { document, .. }) => .Some(document)
+        .TextChanged { document, .. } | .DocumentActed { document, .. } | .DocumentUnreachable { document, .. } => .Some(document)
+        _ => .None
+    }
+}
+
+priv fn shown_selections_of(
+    mirror: Mirror, document: contract.DocumentId, client: contract.ClientId,
+) -> Option<Vec<contract.document.Selection>> {
+    let .Some(held) = mirror.document(document) else { return .None }
+    let .Text(text) = held.body() else { return .None }
+    if client == held.us { .Some(text.selections().to_vec()) } else { selections_of(text.other_selections(), client) }
+}
