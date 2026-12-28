@@ -1,0 +1,79 @@
+namespace vim
+
+priv fn pressed_on(mut vim: Vim, text: documents.Text, keys: str) -> Outcome {
+    let selection = Highlight { anchor: 0, head: 0 }
+    let typed = keys_of_text(keys)
+    for index in 0..typed.len() - 1 {
+        let _ = vim.press(typed[index].clone(), text, selection, Viewport { first_line: 0, height: 10 })
+    }
+    vim.press(typed[typed.len() - 1].clone(), text, selection, Viewport { first_line: 0, height: 10 })
+}
+
+priv fn refused_as_too_costly(outcome: Outcome) -> bool {
+    outcome.requests == [Request.Rejected(.TooCostly)] && outcome.edits.is_empty()
+}
+
+test "the edits of one key press arrive as one batch" {
+    let vim = Vim.new()
+    let text = documents.Text.new("one\ntwo\nthree\nfour")
+    let outcome = pressed_on(mut vim, text, "qqA;\u{1b}jq3@q")
+    assert outcome.edits.len() == 1
+}
+
+test "a paste too large for one key press is refused and nothing changes" {
+    let vim = Vim.new()
+    let text = documents.Text.new("uma linha com algum texto para repetir muitas vezes\n")
+    assert refused_as_too_costly(pressed_on(mut vim, text, "yy999999p"))
+}
+
+test "a macro too long for one key press is refused and nothing changes" {
+    let vim = Vim.new()
+    let text = documents.Text.new(std.text.repeat("palavra ", 20000))
+    assert refused_as_too_costly(pressed_on(mut vim, text, "qqA;\u{1b}0q99999@q"))
+}
+
+test "a search that gives up says it was too costly, never that nothing was found" {
+    let vim = Vim.new()
+    let text = documents.Text.new(std.text.repeat("a", 20000))
+    assert refused_as_too_costly(pressed_on(mut vim, text, "/.*x\r"))
+}
+
+test "a walk through a huge text is refused instead of freezing" {
+    let vim = Vim.new()
+    let text = documents.Text.new("(${std.text.repeat("a ", 2000000)}")
+    assert refused_as_too_costly(pressed_on(mut vim, text, "%"))
+}
+
+test "a repeated search is refused instead of going around for ever" {
+    let vim = Vim.new()
+    let text = documents.Text.new("um dois um dois")
+    assert refused_as_too_costly(pressed_on(mut vim, text, "/um\r999999n"))
+}
+
+test "more undo steps than one key press may ask for are refused" {
+    let vim = Vim.new()
+    let text = documents.Text.new("abc")
+    assert refused_as_too_costly(pressed_on(mut vim, text, "999999u"))
+}
+
+test "an ordinary number of undo steps is still asked for" {
+    let vim = Vim.new()
+    let text = documents.Text.new("abc")
+    assert pressed_on(mut vim, text, "999u").requests == [Request.Undo { count: 999 }]
+}
+
+test "a pattern that would grow without bound is not a valid pattern" {
+    assert compile_pattern("\\(\\(a\\{100}\\)\\{100}\\)\\{100}", .Exact).is_none()
+}
+
+test "a refused key press leaves the keys usable" {
+    let editor = editor("|abc")
+    type_keys(mut editor, "999999ux")
+    assert content_of(editor) == "bc"
+}
+
+test "a replay longer than one press allows says so instead of stopping quietly" {
+    let vim = Vim.new()
+    let outcome = pressed_on(mut vim, documents.Text.new("abc"), "qqlhlhlhlq99999@q")
+    assert outcome.requests == [Request.Rejected(.ReplayTooLong)]
+}

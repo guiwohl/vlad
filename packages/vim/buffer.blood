@@ -21,17 +21,24 @@ struct Buffer {
     length: u64
     terminator: u64
     tab_stop: u64
+    meter: Meter
 }
 
-priv fn buffer_over(text: documents.Text, tab_stop: u64) -> Buffer from { text } {
+priv fn buffer_over(text: documents.Text, tab_stop: u64, move meter: Meter) -> Buffer from { text } {
+    let pieces = whole_of(text)
+    let length = text.len()
+    let buffer = Buffer { text, added: std.bytes.Bytes.new(), pieces, length, terminator: 0, tab_stop, meter }
+    buffer.terminator = terminator_of(buffer)
+    buffer
+}
+
+priv fn whole_of(text: documents.Text) -> Vec<Piece> {
     let pieces: Vec<Piece> = []
     let length = text.len()
     if length > 0 {
         pieces.push(Piece { origin: .Original, start: 0, length, at: 0, line: 0, breaks: text.line_count() - 1 })
     }
-    let buffer = Buffer { text, added: std.bytes.Bytes.new(), pieces, length, terminator: 0, tab_stop }
-    buffer.terminator = terminator_of(buffer)
-    buffer
+    pieces
 }
 
 priv fn terminator_of(buffer: Buffer) -> u64 {
@@ -63,6 +70,7 @@ priv fn stored(buffer: Buffer, origin: Origin, from: u64) -> [u8] {
 
 fn Buffer.from(buffer: Buffer, at: u64) -> [u8] {
     if at >= buffer.length { return "" }
+    buffer.meter.charge(1)
     let piece = buffer.pieces[piece_holding(buffer.pieces, at)]
     let inside = at - piece.at
     let stretch = stored(buffer, piece.origin, piece.start + inside)
@@ -71,6 +79,7 @@ fn Buffer.from(buffer: Buffer, at: u64) -> [u8] {
 
 fn Buffer.before(buffer: Buffer, at: u64) -> [u8] {
     if at == 0 || at > buffer.length { return "" }
+    buffer.meter.charge(1)
     let piece = buffer.pieces[piece_holding(buffer.pieces, at - 1)]
     let inside = at - piece.at
     match piece.origin {
@@ -88,6 +97,8 @@ fn Buffer.before(buffer: Buffer, at: u64) -> [u8] {
 fn Buffer.byte(buffer: Buffer, at: u64) -> u8 { buffer.from(at)[0] }
 
 fn Buffer.gather(buffer: Buffer, start: u64, end: u64) -> std.bytes.Bytes {
+    if end <= start { return std.bytes.Bytes.new() }
+    buffer.meter.charge((end - start) / 32)
     let gathered = std.bytes.Bytes.with_capacity(end - start)
     let at = start
     while at < end {
@@ -127,6 +138,22 @@ fn Buffer.boundary_at_or_before(buffer: Buffer, at: u64) -> u64 {
     found
 }
 
+fn Buffer.settled(buffer: Buffer, at: u64) -> u64 {
+    buffer.boundary_at_or_before(std.num.min(at, buffer.end()))
+}
+
+fn Buffer.repeated(buffer: Buffer, content: str, count: u64) -> str {
+    if content.len() == 0 { return "" }
+    let most = u64.MAX / content.len()
+    let work = content.len() * std.num.min(count, most) / 8 + 1
+    if count > most || !buffer.meter.can_afford(work) {
+        buffer.meter.exhaust()
+        return ""
+    }
+    buffer.meter.charge(work)
+    std.text.repeat(content, count)
+}
+
 fn Buffer.is_break(buffer: Buffer, at: u64) -> bool {
     if at >= buffer.end() { return false }
     let byte = buffer.byte(at)
@@ -136,7 +163,7 @@ fn Buffer.is_break(buffer: Buffer, at: u64) -> bool {
 
 fn Buffer.next(buffer: Buffer, at: u64) -> u64 {
     let end = buffer.end()
-    if at >= end { return end }
+    if at >= end || buffer.meter.is_spent() { return end }
     let lead = buffer.byte(at)
     if at + 1 >= buffer.length { return at + 1 }
     let following = buffer.byte(at + 1)
@@ -154,7 +181,7 @@ fn Buffer.next(buffer: Buffer, at: u64) -> u64 {
 }
 
 fn Buffer.previous(buffer: Buffer, at: u64) -> u64 {
-    if at == 0 { return 0 }
+    if at == 0 || buffer.meter.is_spent() { return 0 }
     let last = buffer.byte(at - 1)
     if at == 1 { return 0 }
     let earlier = buffer.byte(at - 2)

@@ -28,27 +28,51 @@ priv enum Step {
 priv struct Pattern { priv steps: Vec<Step>, priv case: Case, priv literal: str }
 
 priv const CAPTURE_SLOTS: u64 = 20
-priv const MOST_STEPS: u64 = 200000
 
-priv fn match_end(pattern: Pattern, line: str, at: u64) -> Option<u64> {
-    let .Some(found) = match_at(pattern, line, at) else { return .None }
+priv fn match_end(pattern: Pattern, line: str, at: u64, meter: Meter) -> Option<u64> {
+    let .Some(found) = match_at(pattern, line, at, meter) else { return .None }
     .Some(found.end)
 }
 
 priv struct Found { priv end: u64, priv slots: Vec<u64> }
 
-priv struct Thread { priv step: u64, priv at: u64, priv slots: Vec<u64> }
+@derive(Copy) priv enum Resume {
+    Branch { step: u64, at: u64 }
+    Restore { slot: u64, value: u64 }
+}
 
-priv fn match_at(pattern: Pattern, line: str, at: u64) -> Option<Found> {
-    let waiting: Vec<Thread> = [Thread { step: 0, at, slots: Vec.filled(CAPTURE_SLOTS + pattern.steps.len(), u64.MAX) }]
-    waiting[0].slots[0] = at
+priv const STEPS_BETWEEN_CHARGES: u64 = 1024
+
+priv fn cannot_begin(pattern: Pattern, line: str, at: u64) -> bool {
+    let .Consume(expected) = pattern.steps[0] else { return false }
+    at >= line.len() || !fits(expected, std.text.scalar_at(line, at), pattern.case)
+}
+
+priv fn match_at(pattern: Pattern, line: str, at: u64, meter: Meter) -> Option<Found> {
+    if cannot_begin(pattern, line, at) { return .None }
+    let slots = Vec.filled(CAPTURE_SLOTS + pattern.steps.len(), u64.MAX)
+    slots[0] = at
+    let waiting: Vec<Resume> = [.Branch { step: 0, at }]
     let taken: u64 = 0
-    while (try waiting.pop()).ok() is .Some(thread) {
-        let step = thread.step
-        let here = thread.at
-        let slots = thread.slots.clone()
-        while taken < MOST_STEPS {
+    while (try waiting.pop()).ok() is .Some(resume) {
+        let step: u64 = 0
+        let here: u64 = 0
+        match resume {
+            .Restore { slot, value } => {
+                slots[slot] = value
+                continue
+            }
+            .Branch { step: resumed, at: from } => {
+                step = resumed
+                here = from
+            }
+        }
+        loop {
             taken += 1
+            if taken % STEPS_BETWEEN_CHARGES == 0 {
+                meter.charge(STEPS_BETWEEN_CHARGES / 4)
+                if meter.is_spent() { return .None }
+            }
             match pattern.steps[step] {
                 .Consume(expected) => {
                     if here >= line.len() || !fits(expected, std.text.scalar_at(line, here), pattern.case) { break }
@@ -60,11 +84,12 @@ priv fn match_at(pattern: Pattern, line: str, at: u64) -> Option<Found> {
                     step += 1
                 }
                 .Split { other } => {
-                    waiting.push(Thread { step: step + other, at: here, slots: slots.clone() })
+                    waiting.push(.Branch { step: step + other, at: here })
                     step += 1
                 }
                 .Skip { over } => { step += over }
                 .Mark(slot) => {
+                    waiting.push(.Restore { slot, value: slots[slot] })
                     slots[slot] = here
                     step += 1
                 }
@@ -72,12 +97,14 @@ priv fn match_at(pattern: Pattern, line: str, at: u64) -> Option<Found> {
                     if slots[slot] == here { step += 1 } else { step -= back }
                 }
                 .Accept => {
+                    meter.charge(taken % STEPS_BETWEEN_CHARGES / 4 + 1)
                     slots[1] = here
                     return .Some(Found { end: here, slots })
                 }
             }
         }
     }
+    meter.charge(taken % STEPS_BETWEEN_CHARGES / 4 + 1)
     .None
 }
 
