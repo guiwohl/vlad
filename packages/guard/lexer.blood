@@ -1,0 +1,165 @@
+namespace guard
+
+@derive(Copy, Eq, Show)
+pub enum LexemeKind {
+    Comment,
+    Word,
+    Text,
+    Punct,
+}
+
+pub struct Lexeme {
+    pub kind: LexemeKind,
+    pub text: str,
+    pub line: u64,
+}
+
+pub fn lex(source: str) -> Vec<Lexeme> {
+    let lexer = Lexer { source: source.clone(), at: 0, line: 1, lexemes: [] }
+    lexer.code(.EndOfSource)
+    lexer.lexemes
+}
+
+struct Lexer {
+    source: str,
+    at: u64,
+    line: u64,
+    lexemes: Vec<Lexeme>,
+}
+
+@derive(Copy, Eq)
+enum CodeEnd {
+    EndOfSource,
+    ClosingBrace,
+}
+
+@derive(Copy, Eq)
+enum Quoted {
+    Line,
+    Block,
+}
+
+fn Lexer.code(mut lexer: Lexer, end: CodeEnd) {
+    let depth: u64 = 0
+    while lexer.at < lexer.source.len() {
+        let byte = lexer.source.byte(lexer.at)
+        if lexer.sees("//") {
+            lexer.comment()
+        } else if lexer.sees(r#"""""#) {
+            lexer.string(.Block)
+        } else if byte == '"' {
+            lexer.string(.Line)
+        } else if byte == '\'' {
+            lexer.move_to(lexer.after_escaped(lexer.at + 1, '\''))
+        } else if is_word_byte(byte) {
+            lexer.word()
+        } else if byte == '}' && depth == 0 && end == .ClosingBrace {
+            lexer.move_to(lexer.at + 1)
+            return
+        } else {
+            if byte == '{' { depth += 1 }
+            if byte == '}' && depth > 0 { depth -= 1 }
+            lexer.punctuation(byte)
+        }
+    }
+}
+
+fn Lexer.comment(mut lexer: Lexer) {
+    let end = lexer.at
+    while end < lexer.source.len() && lexer.source.byte(end) != '\n' { end += 1 }
+    lexer.emit(.Comment, lexer.at, end, lexer.line)
+    lexer.move_to(end)
+}
+
+fn Lexer.word(mut lexer: Lexer) {
+    if lexer.sees(r#"b""#) || lexer.sees(r#"c""#) {
+        lexer.move_to(lexer.after_escaped(lexer.at + 2, '"'))
+        return
+    }
+    if lexer.raw_string() { return }
+    let end = lexer.at
+    while end < lexer.source.len() && is_word_byte(lexer.source.byte(end)) { end += 1 }
+    lexer.emit(.Word, lexer.at, end, lexer.line)
+    lexer.move_to(end)
+}
+
+fn Lexer.raw_string(mut lexer: Lexer) -> bool {
+    if lexer.source.byte(lexer.at) != 'r' { return false }
+    let quote = lexer.at + 1
+    while quote < lexer.source.len() && lexer.source.byte(quote) == '#' { quote += 1 }
+    if quote >= lexer.source.len() || lexer.source.byte(quote) != '"' { return false }
+    let hashes = quote - lexer.at - 1
+    let line = lexer.line
+    let end = quote + 1
+    while end < lexer.source.len() && !lexer.closes_raw(end, hashes) { end += 1 }
+    lexer.emit(.Text, quote + 1, end, line)
+    lexer.move_to(end + 1 + hashes)
+    true
+}
+
+fn Lexer.closes_raw(lexer: Lexer, at: u64, hashes: u64) -> bool {
+    if lexer.source.byte(at) != '"' || at + hashes >= lexer.source.len() { return false }
+    for offset in 1..=hashes {
+        if lexer.source.byte(at + offset) != '#' { return false }
+    }
+    true
+}
+
+fn Lexer.string(mut lexer: Lexer, quoted: Quoted) {
+    let closing = match quoted {
+        .Line => r#"""#,
+        .Block => r#"""""#,
+    }
+    let line = lexer.line
+    let start = lexer.at + closing.len()
+    lexer.move_to(start)
+    while lexer.at < lexer.source.len() && !lexer.sees(closing) {
+        if lexer.sees(r"\") || lexer.sees(r"$$") {
+            lexer.move_to(lexer.at + 2)
+        } else if lexer.sees(r"${") {
+            lexer.move_to(lexer.at + 2)
+            lexer.code(.ClosingBrace)
+        } else {
+            lexer.move_to(lexer.at + 1)
+        }
+    }
+    lexer.emit(.Text, start, lexer.at, line)
+    lexer.move_to(lexer.at + closing.len())
+}
+
+fn Lexer.after_escaped(lexer: Lexer, from: u64, closing: u8) -> u64 {
+    let at = from
+    while at < lexer.source.len() && lexer.source.byte(at) != closing && lexer.source.byte(at) != '\n' {
+        at += if lexer.source.byte(at) == '\\' { 2 } else { 1 }
+    }
+    at + 1
+}
+
+fn Lexer.punctuation(mut lexer: Lexer, byte: u8) {
+    if byte < 128 && byte != ' ' && byte != '\n' && byte != '\t' && byte != '\r' {
+        lexer.emit(.Punct, lexer.at, lexer.at + 1, lexer.line)
+    }
+    lexer.move_to(lexer.at + 1)
+}
+
+fn Lexer.sees(lexer: Lexer, literal: str) -> bool {
+    if lexer.at + literal.len() > lexer.source.len() { return false }
+    for offset in 0..literal.len() {
+        if lexer.source.byte(lexer.at + offset) != literal.byte(offset) { return false }
+    }
+    true
+}
+
+fn Lexer.move_to(mut lexer: Lexer, target: u64) {
+    let end = std.num.min(target, lexer.source.len())
+    for index in lexer.at..end {
+        if lexer.source.byte(index) == '\n' { lexer.line += 1 }
+    }
+    lexer.at = end
+}
+
+fn Lexer.emit(mut lexer: Lexer, kind: LexemeKind, from: u64, to: u64, line: u64) {
+    let end = std.num.min(to, lexer.source.len())
+    let start = std.num.min(from, end)
+    lexer.lexemes.push(Lexeme { kind, text: lexer.source[start..end].clone(), line })
+}
