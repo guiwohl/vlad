@@ -7,6 +7,9 @@ contract.Answer
     TabCreated { tab: contract.TabId, terminal: contract.TerminalId }
     DocumentOpened { document: contract.DocumentId }
     Difference { difference: contract.git.Difference }
+    ImageSaved { relative_path: contract.Path }
+    ImageRead { bytes: std.Vec<u8> }
+    FilesFound { ranked_paths: std.Vec<contract.Path> }
 contract.BasisPoints = u16 where self <= 10000
 contract.ClientId { number: u64 }
 contract.ClientMessage
@@ -24,6 +27,7 @@ contract.Command
     Settings { command: contract.settings.Command }
     Agent { command: contract.agent.Command }
     OpenPath { path: contract.Path }
+    StopCore { working_agents: contract.WorkingAgents }
 contract.CoreMessage
     Greeting { version: contract.Version, client: contract.ClientId }
     Reply { request: contract.RequestId, outcome: contract.Outcome }
@@ -41,6 +45,13 @@ contract.Event
     Usage { event: contract.usage.Event }
 contract.FolderId { number: u64 }
 contract.Fraction { basis_points: BasisPoints }
+contract.ImageFormat
+    Png
+    Jpeg
+    Gif
+    WebP
+    Bmp
+    Svg
 contract.Outcome
     Done { answer: contract.Answer }
     Refused { refusal: contract.Refusal }
@@ -51,6 +62,8 @@ contract.RefusalKind
     Missing
     Invalid
     Failed
+    UnsavedText
+    Occupied
 contract.RequestId { number: u64 }
 contract.Revision { number: u64 }
 contract.SpaceId { number: u64 }
@@ -76,21 +89,31 @@ contract.TabId { number: u64 }
 contract.TerminalId { number: u64 }
 contract.Timestamp { unix_milliseconds: u64 }
 contract.Version { major: u64, minor: u64 }
+contract.WorkingAgents
+    KeepAndRefuse
+    StopAnyway
 contract.agent.Command
     Report { terminal: contract.TerminalId, status: contract.agent.Status }
+contract.agent.Kind
+    Claude
+    Codex
+    OpenCode
+    Other { name: str }
 contract.agent.Status
     Working
     Waiting
     Finished
     Idle
 contract.document.Action
-    Edit { base: contract.Revision, replacement: contract.document.Replacement }
+    Edit { base: contract.Revision, replacements: std.Vec<contract.document.Replacement> }
     MoveSelections { base: contract.Revision, selections: std.Vec<contract.document.Selection> }
     Undo
     Redo
     Save
-    Close
+    Close { unsaved_text: contract.document.UnsavedText }
     ResolveConflict { resolution: contract.document.Resolution }
+    PasteImage { bytes: std.Vec<u8>, format: contract.ImageFormat }
+    ReadImage { reference: str }
 contract.document.Cause
     Client { client: contract.ClientId, request: contract.RequestId }
     Disk
@@ -122,6 +145,9 @@ contract.document.Standing
     Saved
     Unsaved
     Conflicted { disk_text: str }
+contract.document.UnsavedText
+    KeepAndRefuse
+    Discard
 contract.git.Area
     Staged
     Unstaged
@@ -177,7 +203,7 @@ contract.organisation.Command
     CreateFolder { name: str, place: contract.organisation.ItemPlace }
     Rename { item: contract.organisation.Item, name: str }
     Move { item: contract.organisation.Item, place: contract.organisation.ItemPlace }
-    Delete { item: contract.organisation.Item }
+    Delete { item: contract.organisation.Item, running_tabs: contract.organisation.RunningTabs }
     SetIcon { item: contract.organisation.Item, icon: contract.organisation.Icon }
     SetColour { item: contract.organisation.Item, colour: contract.organisation.Colour }
     SetDirectory { space: contract.SpaceId, directory: contract.Path }
@@ -185,7 +211,7 @@ contract.organisation.Command
     CreateTab { place: contract.organisation.TabPlace, program: contract.organisation.Program }
     RenameTab { tab: contract.TabId, name: str }
     MoveTab { tab: contract.TabId, place: contract.organisation.TabPlace }
-    CloseTab { tab: contract.TabId }
+    CloseTab { tab: contract.TabId, ongoing_work: contract.organisation.OngoingWork }
     MarkTabSeen { tab: contract.TabId }
 contract.organisation.Destination
     Document { document: contract.DocumentId }
@@ -204,6 +230,7 @@ contract.organisation.Event
     TabRenamed { tab: contract.TabId, name: str }
     TabMoved { tab: contract.TabId, place: contract.organisation.TabPlace }
     TabClosed { tab: contract.TabId }
+    TabProgramChanged { tab: contract.TabId, program: contract.organisation.Program }
     TabStatusChanged { tab: contract.TabId, status: contract.agent.Status }
     DocumentOpened { document: contract.organisation.OpenDocument }
     DocumentClosed { document: contract.DocumentId }
@@ -217,13 +244,19 @@ contract.organisation.Item
     Space { space: contract.SpaceId }
     Folder { folder: contract.FolderId }
 contract.organisation.ItemPlace { parent: std.Option<contract.FolderId>, index: u32 }
+contract.organisation.OngoingWork
+    KeepAndRefuse
+    End
 contract.organisation.OpenDocument { document: contract.DocumentId, path: contract.Path }
 contract.organisation.Program
     Shell
-    Agent { name: str }
+    Agent { kind: contract.agent.Kind }
+contract.organisation.RunningTabs
+    KeepAndRefuse
+    End
 contract.organisation.Snapshot { folders: std.Vec<contract.organisation.Folder>, spaces: std.Vec<contract.organisation.Space>, tabs: std.Vec<contract.organisation.Tab>, documents: std.Vec<contract.organisation.OpenDocument> }
 contract.organisation.Space { space: contract.SpaceId, place: contract.organisation.ItemPlace, name: str, icon: contract.organisation.Icon, colour: contract.organisation.Colour, directory: contract.Path, fold: contract.organisation.Fold }
-contract.organisation.Tab { tab: contract.TabId, terminal: contract.TerminalId, place: contract.organisation.TabPlace, name: str, status: contract.agent.Status }
+contract.organisation.Tab { tab: contract.TabId, terminal: contract.TerminalId, place: contract.organisation.TabPlace, name: str, program: contract.organisation.Program, status: contract.agent.Status }
 contract.organisation.TabPlace { space: contract.SpaceId, index: u32 }
 contract.settings.Command
     Set { key: contract.settings.Key, value: contract.settings.Value }
@@ -248,6 +281,7 @@ contract.terminal.CellCount = u16 where self > 0
 contract.terminal.Command
     Input { bytes: std.Vec<u8> }
     Paste { text: str }
+    PasteImage { bytes: std.Vec<u8>, format: contract.ImageFormat }
     Resize { size: contract.terminal.Size }
     Attach { size: contract.terminal.Size }
     Detach
@@ -274,7 +308,8 @@ contract.tree.Command
     Rename { path: contract.Path, name: str }
     Move { path: contract.Path, folder: contract.Path }
     Trash { path: contract.Path }
-contract.tree.Entry { name: str, kind: contract.tree.EntryKind }
+    FindFiles { query: str, limit: u32 }
+contract.tree.Entry { name: str, kind: contract.tree.EntryKind, visibility: contract.tree.Visibility, git_attention: contract.tree.GitAttention }
 contract.tree.EntryKind
     File
     Folder
@@ -283,15 +318,25 @@ contract.tree.Event
     Expanded { expanded: contract.tree.ExpandedFolder }
     Collapsed { folder: contract.Path }
     Created { folder: contract.Path, entry: contract.tree.Entry }
+    EntryChanged { folder: contract.Path, entry: contract.tree.Entry }
     Moved { from: contract.Path, to: contract.Path }
     Removed { path: contract.Path }
 contract.tree.ExpandedFolder { folder: contract.Path, entries: std.Vec<contract.tree.Entry> }
+contract.tree.GitAttention
+    Considered
+    Ignored
 contract.tree.NewEntry
     File
     Folder
 contract.tree.Snapshot { root: contract.Path, expanded: std.Vec<contract.tree.ExpandedFolder> }
+contract.tree.Visibility
+    Shown
+    Hidden
+contract.usage.DailyUsage { day: contract.usage.Day, provider: contract.usage.Provider, model: str, tokens: contract.usage.TokenCounts }
+contract.usage.Day { days_since_unix_epoch: u32 }
 contract.usage.Event
     Measured { usage: contract.usage.ProviderUsage }
+    HistoryUpdated { updated: std.Vec<contract.usage.DailyUsage> }
 contract.usage.Provider
     Claude
     Codex
@@ -299,7 +344,8 @@ contract.usage.ProviderUsage { provider: contract.usage.Provider, reading: contr
 contract.usage.Reading
     Known { windows: std.Vec<contract.usage.WindowUsage>, measured_at: contract.Timestamp }
     Unavailable { explanation: str }
-contract.usage.Snapshot { providers: std.Vec<contract.usage.ProviderUsage> }
+contract.usage.Snapshot { providers: std.Vec<contract.usage.ProviderUsage>, history: std.Vec<contract.usage.DailyUsage> }
+contract.usage.TokenCounts { input: u64, output: u64, cache_read: u64, cache_write: u64 }
 contract.usage.Window
     Session
     Week
