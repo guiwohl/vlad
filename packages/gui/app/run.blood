@@ -1,0 +1,37 @@
+namespace gui.app
+
+priv const FIRST_SIZE: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
+
+pub struct Visit { pub home_directory: str, pub doorbell: str, pub first_path: Option<contract.Path> }
+
+pub fn run(visit: Visit, start_core: || -> client.CoreStart from { start_core }) -> Opening
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, client.ByteStream, Desktop } fails { WindowError }
+{
+    let hung = hang_doorbell(visit.doorbell) catch { problem => fail WindowError.NoDoorbell("$problem") }
+    let .Some(doorbell) = move hung else {
+        ring_doorbell(visit.doorbell) catch { problem => fail WindowError.NoDoorbell("$problem") }
+        return .AlreadyOpen
+    }
+    defer take_down(move doorbell, visit.doorbell)
+    let shell = open_shell(visit.home_directory, FIRST_SIZE, .OnDesktop)?
+    shell.state.first_path = visit.first_path.clone()
+    attend(mut shell, doorbell, start_core)
+    close_shell(mut shell)
+    .Closed
+}
+
+priv fn attend(mut shell: Shell, doorbell: Doorbell, start_core: || -> client.CoreStart from { start_core })
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, client.ByteStream, Desktop }
+{
+    let wake = shell.window.watch_fd(doorbell.listener.borrow().raw_fd())
+    while shell.is_running() {
+        take_turn(mut shell, start_core)
+        if doorbell.answer() == .Quiet { continue }
+        Desktop.raise_window()
+        if wake is .Some(watch) { let _ = watch.rearm() }
+    }
+    if wake is .Some(watch) {
+        let ending = watch
+        ending.close()
+    }
+}

@@ -1,0 +1,158 @@
+namespace gui.app
+
+pub fn State.update(mut state: State, message: Message, now: std.time.Instant) -> Vec<Effect> {
+    state.now = now
+    match message {
+        .CoreChanged(change) => state.learn(change)
+        .CoreStartFailed(explanation) => state.start_failure = .Some(explanation.clone())
+        .Pressed(action) => state.act(action)
+        .LineBroken => state.type_bytes(std.bytes.of_str("\n").view_of())
+        .Typed(input) => state.type_into_terminal(input)
+        .WheelTurned { points, pointer, held } => state.turn_wheel(points, pointer, held)
+        .TerminalPlaced(area) => state.place_terminal(area)
+        .TerminalMeasured(cell) => state.measure_terminal(cell)
+        .TextPasted(text) => if state.keyboard_reach() == .Editor { state.paste_into_text(text) } else { state.type_into_terminal(.Paste(text.clone())) }
+        .DesktopThemeRead(palette) => state.repaint(palette)
+        .DesktopThemeUnreadable => {
+            state.tell("The desktop theme has colours Vlad cannot read.")
+            state.repaint(.None)
+        }
+        .FontMissing(source) => state.tell("The font $source is not installed. The last one stays.")
+        .FocusMoved(focus) => state.move_focus(focus)
+        .TimePassed => state.pass_time()
+        .StripUsed(used) => state.use_strip(used)
+        .DocumentChosen(document) => state.show_document(document)
+        .DocumentCloseAsked(document) => state.close_document(document)
+        .DocumentsShifted(tabs) => state.shift_documents(tabs)
+        .DocumentsTurned(points) => state.turn_documents(points)
+        .DiscardingAnswered(answer) => state.answer_discarding(answer)
+        .TextUsed(used) => state.use_text(used)
+        .RenderedUsed(used) => state.use_rendered(used)
+        .PageSearchUsed(event) => state.use_page_search(event)
+        .PageOrdered(order) => state.obey_page_order(order)
+        .PagePictureRead { document, address, picture } => state.take_page_picture(document, address, picture)
+        .TextMeasured(cell) => state.measure_text(cell)
+        .ClipboardOffered(text) => state.offer_clipboard(text)
+        .ConflictAnswered(.Resolve(resolution)) => if state.document is .Some(document) { state.act_on(document, .ResolveConflict(resolution)) }
+        .PictureRead { document, picture } => state.take_picture(document, picture)
+        .OpenedOutside(document) => if state.document_path(document) is .Some(path) { state.effects.push(.OpenAddress(path.text.clone())) }
+        .ReadingPlaced(area) => state.place_reading(area)
+        .SidePlaced(area) => state.place_side(area)
+        .SideChosen(side) => state.editor.side = side
+        .TreeUsed(used) => state.use_tree(used)
+        .ChangesUsed(used) => state.use_changes(used)
+        .PaletteUsed(used) => state.use_palette(used)
+        .DifferenceUsed(used) => state.use_difference(used)
+        .ComparisonLeft => state.leave_comparison()
+        .ComparedFileOpened => state.open_compared_file()
+        .NewSpaceAsked => state.ask_for_space()
+        .SidebarUsed(event) => state.use_sidebar(event)
+        .DashboardUsed(event) => state.use_dashboard(event)
+        .SettingsUsed(event) => state.use_settings(event)
+        .PageTurned(page) => state.turn_page(page)
+        .PageLeft => state.leave_page()
+        .KeyboardReturned => state.keyboard = .Work
+        .ScrollPlaceMoved { part, place } => state.take_scroll_place(part, place)
+        .ProgramRestarted => state.restart_program()
+        .ClosingAnswered(answer) => state.answer_closing(answer)
+        .Dismissed => state.panel = .Closed
+        .WindowClosed => state.effects.push(.CloseWindow)
+    }
+    state.follow_what_is_shown()
+    std.mem.take(mut state.effects)
+}
+
+fn hear(mut state: State, move message: Message, move commands: ui.Cmds<Message>) -> ui.Cmds<Message> {
+    let now = state.now
+    let effects = state.update(message, now)
+    state.effects = effects
+    commands
+}
+
+fn State.take_effects(mut state: State) -> Vec<Effect> { std.mem.take(mut state.effects) }
+
+fn State.act(mut state: State, action: Action) {
+    match action {
+        .SwitchView => state.switch_view()
+        .GoToTab(position) => state.go_to_tab(position)
+        .GoToNeighbour(direction) => state.go_to_neighbour(direction)
+        .NewTerminal => state.open_tab(.Shell)
+        .CloseTerminal => if state.current_tab_id() is .Some(tab) { state.close_tab(tab) }
+        .LastFile => state.turn_last_file()
+        .ToggleSidebar => {
+            state.keyboard = .Work
+            state.sidebar_shown = if state.sidebar_shown == .Visible { .Hidden } else { .Visible }
+        }
+        .FocusSidebar => state.focus_sidebar()
+        .TurnPage(page) => state.turn_page(page)
+        .LargerText => state.resize_text(1)
+        .SmallerText => state.resize_text(-1)
+        .Copy => state.type_into_terminal(.Copy)
+        .Paste => state.effects.push(.ReadClipboard)
+        .SearchHistory => state.type_into_terminal(.OpenFind)
+        .ScrollPage(direction) => state.scroll_page(direction)
+        .FindFile => state.find_file()
+        .CloseFile => state.close_shown_file()
+        .ChangePageView => state.change_page_view()
+        .TurnOutline => state.turn_outline()
+    }
+}
+
+fn State.switch_view(mut state: State) {
+    state.panel = .Closed
+    state.page = .None
+    state.keyboard = .Work
+    state.view = if state.view == .Agents { .Editor } else { .Agents }
+}
+
+fn State.turn_last_file(mut state: State) {
+    if state.view == .Editor { return }
+    state.panel = if state.panel == .LastFile { .Closed } else { .LastFile }
+}
+
+fn State.repaint(mut state: State, palette: Option<gui.theme.Palette>) {
+    state.desktop_palette = palette
+    state.restyle()
+}
+
+fn State.restyle(mut state: State) {
+    state.theme = theme_for(state.preferences, state.desktop_palette)
+    state.screen.dress(state.look(), state.now)
+    state.dress_page()
+}
+
+fn State.measure_terminal(mut state: State, cell: ui.terminal.CellMetrics) {
+    state.cell = cell
+    state.restyle()
+}
+
+fn State.move_focus(mut state: State, focus: WindowFocus) {
+    state.focus = focus
+    state.type_into_terminal(.Focus(focus == .Focused))
+    if focus == .Elsewhere { state.ask(.WindowLostFocus, .Other) }
+    if focus == .Focused && state.preferences.editing.key_style == .Vim && state.editor.page is .Some(_) { state.effects.push(.OfferClipboard) }
+}
+
+fn State.pass_time(mut state: State) {
+    if state.notice is .Some(notice) && state.now >= notice.until { state.notice = .None }
+    if state.flash_until is .Some(end) && state.now >= end { state.flash_until = .None }
+    state.pass_terminal_time()
+    state.catch_up_text()
+    state.continue_page()
+    state.see_finished_tab()
+}
+
+fn State.ask(mut state: State, command: contract.Command, move asked: Asked) {
+    match (try state.connection.request(command)) {
+        .Ok(request) => {
+            let _ = state.asked.insert(request, asked)
+        }
+        .Err(_) => state.tell("That is too large to send at once.")
+    }
+}
+
+priv const NOTICE_TIME: u64 = 6_000_000_000
+
+fn State.tell(mut state: State, text: str) {
+    state.notice = .Some(Notice { text: text.clone(), until: std.time.Instant { ns: state.now.ns + NOTICE_TIME } })
+}

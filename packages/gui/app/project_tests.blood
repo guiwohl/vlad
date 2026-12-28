@@ -1,0 +1,59 @@
+namespace gui.app
+
+priv fn changed(name: str) -> contract.git.Snapshot {
+    let change = contract.git.Change { path: path(name), area: .Unstaged, kind: .Modified }
+    .Repository { head: .Branch { name: "main" }, changes: [change] }
+}
+
+priv fn difference(text: str) -> contract.git.Difference {
+    .Text { hunks: [contract.git.Hunk { old_first_line: 1, new_first_line: 1, lines: [contract.git.Line { kind: .Added, text: text.clone() }] }] }
+}
+
+priv fn Stage.compares(mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.shows_state(.Git { space: WORK, snapshot: changed("/work/vlad/plan.txt") })?
+    stage.send(.ChangesUsed(.Keyed(gui.text.Keystroke { key: .Enter, mods: ui.Mods {} })))?
+}
+
+test "the files of a space are followed only while the editor is shown" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        assert stage.told.contains(.Subscribe(.Tree(WORK)))
+        assert stage.told.contains(.Subscribe(.Git(WORK)))
+        stage.send(.Pressed(.SwitchView))?
+        assert stage.told.contains(.Unsubscribe(.Tree(WORK)))
+        assert stage.told.contains(.Unsubscribe(.Git(WORK)))
+    }
+}
+
+test "a changed file shows its difference until a file is chosen" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.compares()?
+        assert stage.asked(.Git { space: WORK, command: .RequestDifference { path: path("/work/vlad/plan.txt"), area: .Unstaged } })
+        stage.answer(.Done(.Difference(difference("new"))))?
+        assert stage.state.editor.comparison is .Some(comparison) && comparison.page is .Some(_)
+        stage.send(.DocumentChosen(PLAN))?
+        assert stage.state.editor.comparison is .None
+    }
+}
+
+test "a shown difference is read again when the changes move" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.compares()?
+        stage.answer(.Done(.Difference(difference("new"))))?
+        stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: .Git { space: WORK, event: .ChangesUpdated([]) } })?
+        stage.answer(.Done(.Difference(difference("newer"))))?
+        assert stage.state.editor.comparison is .Some(comparison) && comparison.difference == .Some(difference("newer"))
+    }
+}
+
+test "a difference that arrives after leaving the comparison is dropped" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.compares()?
+        stage.send(.ComparisonLeft)?
+        stage.answer(.Done(.Difference(difference("late"))))?
+        assert stage.state.editor.comparison is .None
+    }
+}

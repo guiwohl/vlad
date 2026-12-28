@@ -1,0 +1,144 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+pub enum Keyboard { Work, Sidebar, Recorder }
+
+fn sidebar_id() -> ui.Id {
+    ui.key("window").child("views").child("agents").child("side").child("sidebar").child("content").child("spaces").child("sidebar")
+}
+
+fn over_id() -> ui.Id { ui.key("window").child("sidebar over").child("over") }
+
+fn sidebar_choices(chosen: [contract.settings.Setting]) -> gui.sidebar.Choices {
+    let read = try gui.sidebar.Choices.read(contract.settings.Snapshot { settings: chosen.to_vec(), problems: [] })
+    if read is .Ok(choices) { return choices.clone() }
+    let standard = try gui.sidebar.Choices.read(contract.settings.Snapshot { settings: [], problems: [] })
+    let .Ok(choices) = standard else { assert false }
+    choices
+}
+
+fn State.parts_look(state: State) -> gui.parts.Look { gui.parts.Look { theme: state.theme, motion: state.preferences.motion } }
+
+fn State.sidebar_width(state: State) -> f32 { state.sidebar.width(state.preferences.sidebar) }
+
+fn State.held_usage(state: State) -> Option<contract.usage.Snapshot> {
+    let .Some(snapshot) = state.connection.mirror().usage() else { return .None }
+    .Some(snapshot.to_owned())
+}
+
+fn State.sidebar_contents(state: State) -> gui.sidebar.Contents {
+    let organisation: Option<contract.organisation.Snapshot> = if state.organisation() is .Some(held) { .Some(held.to_owned()) } else { .None }
+    let meters: Option<contract.meters.Snapshot> = if state.connection.mirror().meters() is .Some(held) { .Some(held.to_owned()) } else { .None }
+    gui.sidebar.Contents {
+        choices: state.preferences.sidebar.clone(),
+        organisation,
+        meters,
+        usage: state.held_usage(),
+        selected_space: state.current_space(),
+        selected_tab: state.current_tab_id(),
+        home: contract.Path { text: state.home_directory.clone() },
+        now: state.clock,
+    }
+}
+
+fn State.follow_readings(mut state: State) {
+    let parts = state.preferences.sidebar.parts.clone()
+    let is_shown = state.sidebar_shown == .Visible
+    state.watch(.Meters, is_shown && parts.contains(.Meters))
+    state.watch(.Usage, (is_shown && parts.contains(.Usage)) || state.page == .Some(.Usage))
+}
+
+priv fn State.watch(mut state: State, subject: contract.Subject, wanted: bool) {
+    let is_watched = state.connection.mirror().subjects().contains(subject)
+    if wanted && !is_watched { state.connection.follow(subject) }
+    if !wanted && is_watched { state.connection.unfollow(subject) }
+}
+
+fn State.focus_sidebar(mut state: State) {
+    if state.keyboard == .Sidebar {
+        state.keyboard = .Work
+        return
+    }
+    state.page = .None
+    state.view = .Agents
+    state.panel = .Closed
+    state.sidebar_shown = .Visible
+    state.give_keyboard_to_sidebar(.Tree)
+}
+
+priv fn State.give_keyboard_to_sidebar(mut state: State, target: gui.sidebar.FocusTarget) {
+    state.keyboard = .Sidebar
+    state.effects.push(.FocusOn(target.id(state.sidebar, sidebar_id(), over_id())))
+}
+
+fn State.ask_for_space(mut state: State) { state.use_sidebar(.Began(.NewSpace)) }
+
+fn State.use_sidebar(mut state: State, event: gui.sidebar.Event) {
+    if takes_keyboard(event) { state.keyboard = .Sidebar }
+    let contents = state.sidebar_contents()
+    let requests = state.sidebar.receive(event.clone(), contents)
+    for request in requests { state.grant_sidebar(request) }
+}
+
+priv fn takes_keyboard(event: gui.sidebar.Event) -> bool {
+    match event {
+        .Tree(.PointerMoved(_)) | .Tree(.PointerLeft) | .Tree(.Abandoned) => false
+        .WidthDragged(_) | .WidthSettled | .WidthStepped(_) | .TreeScrolled(_) | .DashboardAsked | .DocumentAsked(_) => false
+        _ => true
+    }
+}
+
+priv fn State.grant_sidebar(mut state: State, request: gui.sidebar.Request) {
+    match request {
+        .Organise(command) => state.ask(.Organisation(command.clone()), asked_by(command))
+        .SelectSpace(space) => state.choose_space(space)
+        .SelectTab(tab) => state.select_tab(tab)
+        .OpenDashboard => state.turn_page(.Usage)
+        .OpenDocument(document) => state.show_document(document.document)
+        .SetWidth(width) => {
+            let key = contract.settings.Key { name: "sidebar.width" }
+            state.ask(.Settings(.Set { key, value: .Whole(width) }), .Request)
+        }
+        .ScrollTree(offset) => state.scroll_to(.Spaces, offset)
+        .Focus(target) => state.give_keyboard_to_sidebar(target)
+    }
+}
+
+priv fn asked_by(command: contract.organisation.Command) -> Asked {
+    match command {
+        .CreateTab { .. } => .NewTab
+        .CreateSpace { .. } => .NewSpace
+        .CloseTab { tab, .. } => .Closing(tab)
+        _ => .Request
+    }
+}
+
+fn State.choose_space(mut state: State, space: contract.SpaceId) {
+    state.desk.choose_space(space)
+    state.page = .None
+    state.view = .Agents
+    state.keyboard = .Work
+}
+
+fn show_spaces(state: State, mut v: ui.View<Message>) {
+    v.scope("spaces", { move event: gui.sidebar.Event => Message.SidebarUsed(event) }) { mut v =>
+        gui.sidebar.sidebar(mut v, "sidebar", state.sidebar, state.sidebar_contents(), state.parts_look())
+    }
+    if state.keyboard == .Sidebar { v.key(.Escape, ui.Mods {}, Message.KeyboardReturned) }
+}
+
+fn show_over_sidebar(state: State, mut v: ui.View<Message>) {
+    v.scope("sidebar over", { move event: gui.sidebar.Event => Message.SidebarUsed(event) }) { mut v =>
+        gui.sidebar.over(mut v, "over", state.sidebar, state.sidebar_contents(), state.parts_look())
+    }
+}
+
+fn show_quiet_entries(state: State, mut v: ui.View<Message>) {
+    let look = state.parts_look()
+    v.col("entries", ui.Box { gap: gui.tokens.SPACE_HAIR, pad: ui.Insets.all(gui.tokens.SPACE_TIGHT) }) { mut v =>
+        if !state.preferences.sidebar.parts.contains(.Usage) {
+            gui.parts.button_with_icon(mut v, "usage", "Usage", .Meter(.Usage), .Quiet, look, Message.PageTurned(.Usage))
+        }
+        gui.parts.button_with_icon(mut v, "settings", "Settings", .Action(.Settings), .Quiet, look, Message.PageTurned(.Settings))
+    }
+}

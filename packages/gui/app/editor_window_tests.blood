@@ -1,0 +1,60 @@
+namespace gui.app
+
+priv fn Room.strikes(mut room: Room, letter: i32) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: CONTROL, a: letter, b: 0, t_ns: now().ns })
+}
+
+priv fn Room.open_notes(mut room: Room, core: std.os.Fd, preferred: [contract.settings.Setting])
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let one = contract.Revision { number: 1 }
+    let chosen = contract.settings.Snapshot { settings: preferred.to_vec(), problems: [] }
+    room.says(core, .Snapshot { revision: one, state: .Settings(chosen) })?
+    let opened = contract.organisation.OpenDocument { document: NOTES, path: path("/work/vlad/notes.txt") }
+    room.says(core, .Event { revision: contract.Revision { number: 2 }, event: .Organisation(.DocumentOpened(opened)) })?
+    room.strikes('q')
+    room.turn(core)?
+    let content: contract.document.Content = .Text(contract.document.EditableText { text: "hello", standing: .Saved, selections: [] })
+    let snapshot = contract.document.Snapshot { path: path("/work/vlad/notes.txt"), content }
+    room.says(core, .Snapshot { revision: one, state: .Document { document: NOTES, snapshot } })?
+    room.turn(core)?
+    for message in room.told.clone() {
+        if message is .Command { request, .. } { room.says(core, .Reply { request, outcome: .Done(.Nothing) })? }
+    }
+}
+
+priv fn asks_to_close(preferred: [contract.settings.Setting]) -> bool
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed, WindowError }
+{
+    let folder = std.r#test.TempDir.new_in("/tmp", "vlad_editor")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let socket = folder.join("core.sock")?
+    let listener = std.sys.Unix.listen(socket, 1)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { client.ByteStream.UnixSocket(socket), Desktop.Silent } {
+        let shell = open_shell("/home/ana", WINDOW, .Offscreen)?
+        take_turn(mut shell) { => client.CoreStart.Started }
+        let core = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move core)
+        std.sys.Net.set_nonblocking(core, true)?
+        let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+        room.settle(core)?
+        room.open_notes(core, preferred)?
+        assert room.shell.scene.focused() == gui.text.text_id(room.shell.state.surface_id())
+        assert room.shell.state.editor.reading_area.w > 0.0
+        assert room.shell.state.editor.side_area.h > 0.0
+        room.strikes('w')
+        room.turn(core)?
+        let asked = room.told.any { message => message is .Command { command: .Document(.Act { action: .Close(_), .. }), .. } }
+        close_shell(mut room.shell)
+        asked
+    }
+}
+
+@tag("processes")
+test "Ctrl+W closes the file, and belongs to Vim while Vim keys are on" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, ui.WindowHost } {
+        assert asks_to_close([])?
+        assert !asks_to_close([setting("editor.vim", .Switch(true))])?
+    }
+}

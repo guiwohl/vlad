@@ -1,0 +1,129 @@
+namespace gui.app
+
+priv const UNSAVED: contract.Outcome = .Refused(contract.Refusal { kind: .UnsavedText, explanation: "Unsaved." })
+
+test "typing in an open file shows at once and reaches the core" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, "bc", .Saved)?
+        stage.send(.TextUsed(.Typed("a")))?
+        assert stage.text() == "abc"
+        assert stage.acts(NOTES).any({ act => act is .Edit { .. } })
+    }
+}
+
+test "pasted text goes into the file that is being edited" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, "", .Saved)?
+        stage.send(.TextPasted("from elsewhere"))?
+        assert stage.text() == "from elsewhere"
+    }
+}
+
+test "a file found by name opens in front" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.send(.Pressed(.FindFile))?
+        assert stage.state.panel == .FindingFile
+        stage.send(.PaletteUsed(.QueryTyped("pla")))?
+        stage.answer(.Done(.FilesFound([path("/work/vlad/plan.txt")])))?
+        stage.send(.PaletteUsed(.Confirmed))?
+        assert stage.asked(.Document(.Open(path("/work/vlad/plan.txt"))))
+        stage.answer(.Done(.DocumentOpened(PLAN)))?
+        assert stage.state.panel == .Closed
+        assert stage.state.document == .Some(PLAN)
+    }
+}
+
+test "a file with unsaved changes is closed only after a choice" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, "draft", .Unsaved)?
+        stage.send(.Pressed(.CloseFile))?
+        stage.answer(UNSAVED)?
+        assert stage.state.panel == .Discarding(NOTES)
+        stage.send(.DiscardingAnswered(.SaveAndClose))?
+        stage.answer(.Done(.Nothing))?
+        let acts = stage.acts(NOTES)
+        assert acts[acts.len() - 2] == .Save
+        assert acts[acts.len() - 1] == .Close(.KeepAndRefuse)
+    }
+}
+
+test "a file that is not on screen also asks before its changes are lost" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.send(.DocumentCloseAsked(PLAN))?
+        stage.answer(UNSAVED)?
+        assert stage.state.panel == .Discarding(PLAN)
+        stage.send(.DiscardingAnswered(.Discard))?
+        assert stage.acts(PLAN).contains(.Close(.Discard))
+    }
+}
+
+test "closing the shown file shows another open one" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.happens(.DocumentClosed(NOTES))?
+        assert stage.state.document == .Some(PLAN)
+    }
+}
+
+test "a file returns to the line where it was left" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        let lines = std.text.repeat("line\n", 200)
+        stage.holds(NOTES, lines, .Saved)?
+        stage.send(.TextUsed(.Scrolled { across: 0.0, down: 1000.0 }))?
+        let left_at = stage.first_line()
+        assert left_at > 0
+        stage.send(.DocumentChosen(PLAN))?
+        stage.holds(PLAN, "short", .Saved)?
+        stage.send(.DocumentChosen(NOTES))?
+        stage.holds(NOTES, lines, .Saved)?
+        assert stage.first_line() == left_at
+    }
+}
+
+test "the choice made about a conflict reaches the core" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, "mine", .Conflicted { disk_text: "theirs" })?
+        stage.send(.ConflictAnswered(.Resolve(.TakeDisk)))?
+        assert stage.acts(NOTES).contains(.ResolveConflict(.TakeDisk))
+    }
+}
+
+test "a shortcut changed in the settings works in the text" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([setting("keys.save", .Text("Ctrl+Shift+S"))])?
+        stage.holds(NOTES, "a", .Saved)?
+        stage.send(.TextUsed(.Keyed(gui.text.Keystroke { key: .Char { ch: 's' }, mods: ui.Mods { cmd: true, shift: true } })))?
+        assert stage.acts(NOTES).contains(.Save)
+    }
+}
+
+test "changing a text setting keeps the reading place" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, std.text.repeat("line\n", 200), .Saved)?
+        stage.send(.TextUsed(.Scrolled { across: 0.0, down: 1000.0 }))?
+        let left_at = stage.first_line()
+        stage.shows_state(.Settings(contract.settings.Snapshot { settings: [setting("editor.tab_width", .Whole(2))], problems: [] }))?
+        assert stage.state.preferences.editing.options.indentation.width == 2
+        assert stage.first_line() == left_at
+    }
+}
+
+test "the file popup is edited like the editor" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.send(.Pressed(.SwitchView))?
+        stage.send(.Pressed(.LastFile))?
+        stage.holds(NOTES, "", .Saved)?
+        assert stage.state.keyboard_reach() == .Editor
+        stage.send(.TextPasted("x"))?
+        assert stage.text() == "x"
+    }
+}

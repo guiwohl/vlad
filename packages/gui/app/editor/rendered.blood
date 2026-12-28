@@ -1,0 +1,204 @@
+namespace gui.app.editor
+
+@derive(Copy, Eq, Show)
+pub enum EnterKey { ContinuesLists, BreaksLine }
+
+@derive(Copy, Eq, Show)
+pub enum Side { Source, Rendered }
+
+@derive(Eq)
+pub struct Prose {
+    pub look: gui.markdown.Look
+    pub view: gui.markdown.View
+    pub enter: EnterKey
+    pub orders: Map<str, PageOrder>
+}
+
+@derive(Eq, Show)
+pub enum PageOrder {
+    Write { command: gui.markdown.Command }
+    InSource { command: gui.text.Command }
+    Save
+    Find
+    FindAgain { step: Step }
+}
+
+fn render(path: contract.Path, text: client.WorkingText, look: gui.markdown.Look, sheet: Sheet) -> Option<gui.markdown.Page> {
+    if gui.text.Language.of(gui.code.name_of(path.text)) != .Markdown { return .None }
+    let page = gui.markdown.Page.open(text.text().to_owned(), look, sheet.theme, sheet.view)
+    let selections = text.selections()
+    if !selections.is_empty() { page.select(shared_selection(selections[selections.len() - 1])) }
+    .Some(page)
+}
+
+priv fn shared_selection(selection: contract.document.Selection) -> markdown.Selection {
+    markdown.Selection { anchor: selection.anchor_byte, head: selection.head_byte }
+}
+
+priv fn shared_range(range: markdown.Range) -> contract.document.Range { contract.document.Range { start_byte: range.start, byte_count: range.length() } }
+
+fn Page.selection(page: Page, connection: client.Connection) -> markdown.Selection {
+    let .Some(text) = written(connection, page.document) else { return markdown.Selection.caret(0) }
+    let selections = text.selections()
+    if selections.is_empty() { markdown.Selection.caret(0) } else { shared_selection(selections[selections.len() - 1]) }
+}
+
+pub fn Page.view(page: Page) -> gui.markdown.View { if page.rendered is .Some(rendered) { rendered.view() } else { .Source } }
+
+fn home_of(view: gui.markdown.View) -> Side { if view is .Live | .Reading { .Rendered } else { .Source } }
+
+pub fn Page.is_prose(page: Page) -> bool { page.rendered is .Some(_) }
+
+fn Page.source_size(page: Page) -> ui.Size {
+    if page.view() != .Split { return page.area }
+    ui.Size { w: page.area.w - gui.markdown.View.Split.page_room(page.area).w - gui.tokens.BORDER_WIDTH, h: page.area.h }
+}
+
+fn Page.change_rendered(mut page: Page, change: (mut gui.markdown.Page) -> ()) {
+    let .Some(held) = std.mem.take(mut page.rendered) else { return }
+    let rendered = held
+    change(mut rendered)
+    page.rendered = .Some(rendered)
+}
+
+pub fn Page.show_as(mut page: Page, connection: client.Connection, view: gui.markdown.View) {
+    page.change_rendered { mut rendered => rendered.show(view) }
+    if view == .Source { page.leave_search() }
+    page.typing_in = home_of(view)
+    let area = page.area
+    let cell = page.cell
+    page.resize(connection, area, cell)
+    page.scroll_rendered_along(connection)
+}
+
+pub fn Page.dress(mut page: Page, look: gui.markdown.Look, theme: gui.theme.Theme) {
+    page.change_rendered { mut rendered => rendered.dress(look, theme) }
+}
+
+pub fn Page.know_today(mut page: Page, today: std.time.Date) {
+    page.change_rendered { mut rendered => rendered.know_today(today) }
+}
+
+pub fn Page.take_picture(mut page: Page, address: str, picture: gui.markdown.Picture) {
+    page.change_rendered { mut rendered => rendered.picture_arrived(address, picture) }
+}
+
+pub fn Page.fit(mut page: Page, mut connection: client.Connection, window: ui.Window) -> Vec<Wish> needs { ui.WindowHost } {
+    if page.view() == .Source { return [] }
+    let .Some(held) = std.mem.take(mut page.rendered) else { return [] }
+    let rendered = held
+    let requests = rendered.fit(window, rendered.view().page_room(page.area))
+    page.rendered = .Some(rendered)
+    page.serve(mut connection, requests)
+}
+
+pub fn Page.hear_rendered(mut page: Page, mut connection: client.Connection, message: gui.markdown.Message) -> Vec<Wish> {
+    let .Some(held) = std.mem.take(mut page.rendered) else { return [] }
+    let rendered = held
+    let breaks_plainly = page.enter == .BreaksLine && message is .Keyed { key: .Enter, mods } && mods == ui.Mods {} && rendered.menu() is .None
+    if message == .Focused { page.typing_in = .Rendered }
+    let requests = rendered.update(if breaks_plainly { gui.markdown.Message.Typed("\n") } else { message.clone() })
+    page.rendered = .Some(rendered)
+    if message is .Scrolled { .. } { page.scroll_source_along(connection) }
+    page.serve(mut connection, requests)
+}
+
+priv fn Page.serve(mut page: Page, mut connection: client.Connection, requests: [gui.markdown.Request]) -> Vec<Wish> {
+    let wishes: Vec<Wish> = []
+    for request in requests {
+        match request {
+            .Edit(edit) => page.write(mut connection, edit, mut wishes)
+            .Select(selection) => page.choose(mut connection, selection, mut wishes)
+            .Open { address } => wishes.push(.Follow(address.clone()))
+            .LoadPicture { address } => wishes.push(.LoadPicture(address.clone()))
+            .SavePicture => wishes.push(.Say("Pictures cannot be pasted yet. Write their address instead."))
+            .Copy(text) => wishes.push(.Copy(text.clone()))
+            .Paste => wishes.push(.Paste)
+            .Undo => page.act(mut connection, .Undo, mut wishes)
+            .Redo => page.act(mut connection, .Redo, mut wishes)
+            .Show(view) => wishes.push(.ShowAs(view))
+            .ReadOn => wishes.push(.ReadOn)
+            .Rest => wishes.push(.Rest)
+        }
+    }
+    wishes
+}
+
+priv fn Page.write(mut page: Page, mut connection: client.Connection, edit: markdown.Edit, mut wishes: Vec<Wish>) {
+    let replacements = [contract.document.Replacement { range: shared_range(replacement.range), text: replacement.text.clone() } for replacement in edit.replacements]
+    let made: Option<()> = try connection.edit(page.document, replacements)
+    if made is .None {
+        wishes.push(.Say(UNCHANGED))
+        return
+    }
+    page.follow_source(connection, replacements)
+    page.follow_rendered(connection, replacements, edit.selection)
+    page.choose(mut connection, edit.selection, mut wishes)
+}
+
+priv fn Page.choose(mut page: Page, mut connection: client.Connection, selection: markdown.Selection, mut wishes: Vec<Wish>) {
+    page.select(mut connection, [contract.document.Selection { anchor_byte: selection.anchor, head_byte: selection.head }], mut wishes)
+}
+
+fn Page.select_rendered(mut page: Page, selection: markdown.Selection) {
+    page.change_rendered { mut rendered => rendered.select(selection) }
+}
+
+fn Page.follow_rendered(mut page: Page, connection: client.Connection, replacements: [contract.document.Replacement], selection: markdown.Selection) {
+    let changes = [
+        markdown.Replacement { range: markdown.Range { start: replacement.range.start_byte, end: replacement.range.start_byte + replacement.range.byte_count }, text: replacement.text.clone() }
+        for replacement in replacements
+    ]
+    page.change_rendered { mut rendered =>
+        let followed: Option<()> = try rendered.follow(changes, selection)
+        assert followed is .Some(_)
+    }
+    if page.search is .Some(_) { page.search_again(connection) }
+}
+
+pub fn Page.obey_order(mut page: Page, mut connection: client.Connection, order: PageOrder) -> Vec<Wish> {
+    match order {
+        .Write(command) => page.hear_rendered(mut connection, .Chosen(command.clone()))
+        .InSource(command) => {
+            page.show_as(connection, .Split)
+            let wishes: Vec<Wish> = [.ShowAs(.Split)]
+            wishes.append_move(page.hear(mut connection, .Chosen(command)))
+            wishes
+        }
+        .Save => {
+            let wishes: Vec<Wish> = []
+            page.act(mut connection, .Save, mut wishes)
+            wishes
+        }
+        .Find => page.open_search()
+        .FindAgain(step) => page.find_again(mut connection, step)
+    }
+}
+
+fn Page.scroll_rendered_along(mut page: Page, connection: client.Connection) {
+    if page.view() != .Split { return }
+    let .Some(text) = written(connection, page.document) else { return }
+    let start = start_of_line(text.text(), page.surface.first_visible_line())
+    page.change_rendered { mut rendered => rendered.show_source(start) }
+}
+
+priv fn Page.scroll_source_along(mut page: Page, connection: client.Connection) {
+    if page.view() != .Split { return }
+    let .Some(rendered) = page.rendered else { return }
+    page.return_to_line(connection, line_breaks(rendered.source()[..rendered.first_source()]))
+}
+
+priv fn start_of_line(text: str, line: u64) -> u64 {
+    loop (passed: u64 = 0, start: u64 = 0) {
+        if passed == line { break start }
+        let next: Option<u64> = try std.text.find_from(text, "\n", start)
+        let .Some(at) = next else { break start }
+        continue(passed + 1, at + 1)
+    }
+}
+
+priv fn line_breaks(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '\n' { count += 1 } }
+    count
+}

@@ -5,8 +5,8 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 
 | Command | Does |
 |---|---|
-| `vlad` | Opens the window, or focuses it when open (not built yet) |
-| `vlad PATH` | Opens a file in the running window, or a folder in the editor |
+| `vlad` | Opens the window, or focuses it when open |
+| `vlad PATH` | Opens a file in the window, or a folder in the editor; opens the window first when none is open |
 | `vlad tui` | The terminal interface (not built yet) |
 | `vlad core run\|start\|status` | Runs the core here, starts it in the background, says whether it runs |
 | `vlad core stop [--stop-working-agents]` | Stops the core |

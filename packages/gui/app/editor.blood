@@ -1,0 +1,138 @@
+namespace gui.app
+
+priv fn beside_side_id() -> ui.Id { ui.key("window").child("views").child("editor") }
+
+fn State.reading_id(state: State) -> ui.Id {
+    let parent = if state.panel == .LastFile { last_file_id() } else { beside_side_id().child("place") }
+    parent.child("document").child("reading")
+}
+
+fn State.surface_id(state: State) -> ui.Id {
+    let place = if state.page_view() == .Split { state.reading_id().child("source and page").child("source") } else { state.reading_id() }
+    place.child("text").child("surface")
+}
+
+fn State.rendered_id(state: State) -> ui.Id {
+    let place = if state.page_view() == .Split { state.reading_id().child("source and page").child("page") } else { state.reading_id() }
+    place.child("markdown page")
+}
+
+fn State.writing_id(state: State) -> ui.Id {
+    if state.page_view() is .Live | .Reading { state.rendered_id() } else { gui.text.text_id(state.surface_id()) }
+}
+
+fn State.page_view(state: State) -> gui.markdown.View { if state.editor.page is .Some(page) { page.view() } else { .Source } }
+
+fn side_id() -> ui.Id { beside_side_id().child("side").child("sidebar").child("content").child("project") }
+
+fn tree_id() -> ui.Id { side_id().child("files").child("tree") }
+
+fn show_editor(state: State, mut v: ui.View<Message>, width: f32) {
+    show_beside_sidebar(state, mut v, width, { mut v => show_project(state, mut v) }, { mut v, room =>
+        show_document_strip(state, mut v, room)
+        if state.editor.comparison is .Some(comparison) {
+            show_comparison(state, mut v, comparison)
+        } else {
+            show_document(state, mut v)
+        }
+    })
+}
+
+fn document_name(state: State) -> str {
+    let .Some(document) = state.document else { return "No file" }
+    let .Some(path) = state.document_path(document) else { return "" }
+    gui.code.name_of(path.text)
+}
+
+fn show_document(state: State, mut v: ui.View<Message>) {
+    v.col("document", ui.Box { h: .Fill }) { mut v =>
+        if state.has_conflict() {
+            v.scope("conflict", { move choice: gui.text.Choice => Message.ConflictAnswered(choice) }) { mut v =>
+                gui.text.show_conflict(mut v, "notice", state.theme)
+            }
+        }
+        v.stack("reading", ui.Box { h: .Fill }) { mut v => show_reading(state, mut v) }
+        if state.editor.page is .Some(page) && page.view() is .Source | .Split && page.key_status() is .Some(status) { show_key_status(state, mut v, status) }
+    }
+}
+
+priv fn State.has_conflict(state: State) -> bool {
+    let .Some(document) = state.document else { return false }
+    state.connection.mirror().document(document) is .Some(held) && held.standing() is .Conflicted { .. }
+}
+
+priv fn show_reading(state: State, mut v: ui.View<Message>) {
+    let .Some(document) = state.document else {
+        show_nothing_open(state, mut v)
+        return
+    }
+    let .Some(held) = state.connection.mirror().document(document) else {
+        show_opening(state, mut v)
+        return
+    }
+    match held.body() {
+        .Text(text) => if state.editor.page is .Some(page) { show_page_text(state, mut v, page, text) }
+        .Image(bytes) => show_image(state, mut v, document, bytes.len())
+        .Binary(byte_count) => show_unshowable(state, mut v, document, .Binary { byte_count })
+        .TooLarge(byte_count) => show_unshowable(state, mut v, document, .TooLarge { byte_count })
+    }
+}
+
+priv fn show_image(state: State, mut v: ui.View<Message>, document: contract.DocumentId, byte_count: u64) {
+    let .Some(shown) = state.editor.picture else {
+        show_opening(state, mut v)
+        return
+    }
+    let .Some(picture) = shown.picture else {
+        show_unshowable(state, mut v, document, .DamagedPicture { byte_count })
+        return
+    }
+    gui.code.show_picture(mut v, "picture", picture, document_name(state), state.editor.reading_area, state.theme)
+}
+
+priv fn show_unshowable(state: State, mut v: ui.View<Message>, document: contract.DocumentId, reason: gui.code.Unshowable) {
+    v.scope("viewer", { move _: gui.code.ViewerMessage => Message.OpenedOutside(document) }) { mut v =>
+        gui.code.show_unshowable(mut v, "unshowable", reason, state.theme)
+    }
+}
+
+priv fn show_opening(state: State, mut v: ui.View<Message>) {
+    let opening = gui.agents.Situation { icon: .Agent(.Working), title: "Opening the file", text: "" }
+    gui.agents.show_situation(mut v, state.theme, state.preferences.motion, opening) { mut _ => () }
+}
+
+priv fn show_nothing_open(state: State, mut v: ui.View<Message>) {
+    let nothing = gui.agents.Situation { icon: .File(.Document), title: "No file is open", text: "Choose one in the list on the left, or find it by name." }
+    gui.agents.show_situation(mut v, state.theme, state.preferences.motion, nothing) { mut v =>
+        gui.agents.button(mut v, "find", state.theme, "Find a file", .Primary, Message.Pressed(.FindFile))
+    }
+}
+
+priv fn show_key_status(state: State, mut v: ui.View<Message>, status: gui.app.editor.KeyStatus) {
+    let style = v.style(ui.Style { bg: .Some(state.theme.raised.ink()), pad: ui.Insets.xy(gui.tokens.SPACE_LARGE, 0.0) })
+    v.row("keys", ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), gap: gui.tokens.SPACE_LARGE, align: .Center, style }) { mut v =>
+        v.row("mode", ui.Box { w: .Hug }) { mut v => gui.parts.words(mut v, "words", status.mode, .Label, state.theme.text) }
+        v.row("line", ui.Box {}) { mut v => gui.parts.words(mut v, "words", status.words, .Code, state.theme.quiet_text) }
+        v.describe_live_polite()
+    }
+}
+
+priv fn show_comparison(state: State, mut v: ui.View<Message>, comparison: Comparison) {
+    let theme = state.theme
+    v.col("document", ui.Box { h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Message.ComparisonLeft)
+        let pad = ui.Insets { left: gui.tokens.SPACE_LARGE, top: gui.tokens.SPACE_TIGHT, right: gui.tokens.SPACE_SMALL, bottom: gui.tokens.SPACE_TIGHT }
+        v.row("compared", ui.Box { gap: gui.tokens.SPACE_SMALL, align: .Center, pad }) { mut v =>
+            v.row("name", ui.Box { w: .Hug }) { mut v => gui.parts.words(mut v, "words", gui.code.name_of(comparison.path.text), .Label, theme.text) }
+            let area = if comparison.area == .Staged { "Staged changes" } else { "Changes not staged" }
+            v.row("area", ui.Box {}) { mut v => gui.parts.words(mut v, "words", area, .Label, theme.quiet_text) }
+            gui.agents.button(mut v, "open", theme, "Open the file", .Quiet, Message.ComparedFileOpened)
+            gui.agents.icon_button(mut v, "close", theme, .Action(.Close), "Close the comparison", Message.ComparisonLeft)
+        }
+        v.col("reading", ui.Box { h: .Fill }) { mut v =>
+            v.scope("difference", { move used: gui.code.DifferenceMessage => Message.DifferenceUsed(used) }) { mut v =>
+                gui.code.show_difference(mut v, "page", comparison.page, theme)
+            }
+        }
+    }
+}

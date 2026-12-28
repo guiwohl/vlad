@@ -1,0 +1,70 @@
+namespace gui.app
+
+priv const NOTES_AGAIN: contract.DocumentId = contract.DocumentId { number: 9 }
+
+priv const LINES: str = "one\ntwo\nthree\n"
+
+priv fn Stage.loses_its_core(mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    client.MemoryCore.cut()
+    stage.exchange()?
+    stage.clock += 60_000
+    stage.exchange()?
+    stage.told.clear()
+    stage.core_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 8 } })?
+    stage.core_says(.Absent(.Document(NOTES)))?
+}
+
+priv fn Stage.answers_opening(mut stage: Stage, outcome: contract.Outcome) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let opening = contract.Command.Document(.Open(path("/work/vlad/notes.txt")))
+    let request: Option<contract.RequestId> = .None
+    for message in stage.told { if message is .Command { request: asked, command } && command == opening { request = .Some(asked) } }
+    let .Some(asked) = request else { assert false }
+    stage.core_says(.Reply { request: asked, outcome: outcome.clone() })?
+}
+
+test "a file keeps its tab, text, caret and view when the core returns with another number for it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, LINES, .Saved)?
+        for _ in 0..5 { stage.send(.TextUsed(.Chosen(.Move(.CharacterAfter))))? }
+        let caret = stage.caret()
+        stage.state.editor.views.insert(NOTES, .Split)
+        stage.loses_its_core()?
+        stage.answers_opening(.Done(.DocumentOpened(NOTES_AGAIN)))?
+        assert stage.state.document == .Some(NOTES_AGAIN)
+        assert stage.text() == LINES
+        assert stage.state.view_of(NOTES_AGAIN) == .Split
+        assert stage.state.editor.page is .Some(page) && page.document == NOTES_AGAIN
+        assert !stage.told.contains(.Unsubscribe(.Document(NOTES_AGAIN)))
+        let content: contract.document.Content = .Text(contract.document.EditableText { text: LINES, standing: .Saved, selections: [] })
+        stage.shows_state(.Document { document: NOTES_AGAIN, snapshot: contract.document.Snapshot { path: path("/work/vlad/notes.txt"), content } })?
+        assert caret == 5
+        assert stage.caret() == caret
+        stage.send(.TextUsed(.Typed("x")))?
+        assert stage.text() == "one\ntxwo\nthree\n"
+    }
+}
+
+test "a question about unsaved text follows its file to the new number" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, LINES, .Unsaved)?
+        stage.state.panel = .Discarding(NOTES)
+        stage.loses_its_core()?
+        stage.answers_opening(.Done(.DocumentOpened(NOTES_AGAIN)))?
+        assert stage.state.panel == .Discarding(NOTES_AGAIN)
+    }
+}
+
+test "text stays on screen with a notice when its file cannot be opened again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, LINES, .Saved)?
+        stage.loses_its_core()?
+        stage.answers_opening(.Refused(contract.Refusal { kind: .Missing, explanation: "The file is gone." }))?
+        assert stage.text() == LINES
+        assert stage.state.document == .Some(NOTES)
+        let .Some(notice) = stage.state.notice else { assert false }
+        assert notice.text == "notes.txt cannot be reached. What you see stays here. The file is gone."
+    }
+}

@@ -1,0 +1,292 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+priv enum Ground { Chrome, Terminal }
+
+priv struct Line { descriptor: i32, wake: ui.FdWake }
+
+@derive(Copy, Eq, Show)
+priv enum Haste { None, WhenPaced, Now }
+
+@derive(Copy, Eq, Show)
+enum Surface { OnDesktop, Offscreen }
+
+struct Shell {
+    pub window: ui.Window
+    pub scene: ui.Scene<Message>
+    pub state: State
+    surface: Surface
+    keys: ui.terminal.InputTracker
+    line: Option<Line>
+    pointer: ui.canvas.Pt
+    hovered: Ground
+    grip: Option<Ground>
+    haste: Haste
+    framed_at: Option<std.time.Instant>
+    drawing_time: u64
+    painted: Option<gui.theme.Appearance>
+    theme_text: Option<str>
+    theme_checked_at: Option<std.time.Instant>
+    field_to_focus: Option<ui.Id>
+    closing: bool
+}
+
+priv const SMALLEST_WINDOW: ui.Size = ui.Size { w: 640.0, h: 400.0 }
+
+priv const FRAME_TIME: u64 = 8_000_000
+
+priv const REST_PER_DRAWING: u64 = 3
+
+priv const MOVING_FRAME_TIME: u64 = 16_000_000
+
+priv const UNSENT_PAUSE: u64 = 4_000_000
+
+priv const THEME_CHECK_PAUSE: u64 = 1_000_000_000
+
+fn now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+fn after(moment: std.time.Instant, nanoseconds: u64) -> std.time.Instant { std.time.Instant { ns: moment.ns + nanoseconds } }
+
+priv fn open_shell(home_directory: str, size: ui.Size, surface: Surface) -> Shell needs { ui.WindowHost, std.sys.Clock, Desktop } fails { WindowError } {
+    let mode = match surface {
+        .OnDesktop => ui.SurfaceMode.Standard { start_hidden: true }
+        .Offscreen => ui.SurfaceMode.Headless { scale: .Retina2x }
+    }
+    let window = ui.Window.open(size.w, size.h, "Vlad", .Dark, mode)
+    if !window.is_open() { fail WindowError.NoWindow }
+    let _ = window.set_min_size(SMALLEST_WINDOW.w, SMALLEST_WINDOW.h)
+    let preferences = Preferences.standard()
+    load_fonts(mut window, preferences.fonts)?
+    let start = Start { home_directory: home_directory.clone(), cell: preferences.terminal.cell(window), code_cell: code_cell(window, preferences) }
+    Shell {
+        window,
+        scene: ui.Scene.new<Message>(size.w, size.h),
+        state: State.starting(start, now()),
+        surface,
+        keys: ui.terminal.InputTracker.new(),
+        line: .None,
+        pointer: ui.canvas.Pt { x: -1.0, y: -1.0 },
+        hovered: .Chrome,
+        grip: .None,
+        haste: .Now,
+        framed_at: .None,
+        drawing_time: 0,
+        painted: .None,
+        theme_text: .None,
+        theme_checked_at: .None,
+        field_to_focus: .None,
+        closing: false,
+    }
+}
+
+fn code_cell(window: ui.Window, preferences: Preferences) -> gui.text.Cell needs { ui.WindowHost } {
+    gui.text.Cell.measured(window, preferences.editing.options.font_size)
+}
+
+fn Shell.is_running(shell: Shell) -> bool { shell.window.is_open() && !shell.closing }
+
+priv fn close_shell(mut shell: Shell) needs { ui.WindowHost } {
+    shell.forget_line()
+    shell.release_retired()
+    if shell.state.editor.picture is .Some(shown) && shown.picture is .Some(picture) { shell.window.release_image(picture.image) }
+    for image in shell.state.editor.page_pictures { shell.window.release_image(image) }
+    shell.state.screen.pane.release_gpu_media(mut shell.window)
+    shell.window.close()
+}
+
+priv fn take_turn(mut shell: Shell, start_core: || -> client.CoreStart from { start_core })
+    needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop }
+{
+    let events = std.buf.filled<ui.engine.HostEvent>(EVENTS_AT_ONCE, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let room = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, EVENTS_AT_ONCE)
+    let count = shell.window.poll(shell.patience(now()), mut room)
+    for i in 0..count { shell.take_event(room[i]) }
+    shell.hear_core(start_core)
+    if shell.state.wakes_at() is .Some(moment) && now() >= moment { shell.tell(.TimePassed) }
+    shell.check_theme()
+    shell.draw_frame()
+}
+
+priv const EVENTS_AT_ONCE: u64 = 32
+
+fn Shell.tell(mut shell: Shell, message: Message) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    shell.read_clocks()
+    let moment = shell.state.now
+    let effects = shell.state.update(message, moment)
+    shell.haste = if message is .CoreChanged(.Happened { .. }) && shell.haste != .Now { .WhenPaced } else { .Now }
+    shell.perform(effects)
+}
+
+priv fn Shell.patience(shell: Shell, now: std.time.Instant) -> u64 {
+    if shell.haste == .Now || shell.awaits_submission() { return 0 }
+    let wake = gui.terminal.earliest(shell.state.wakes_at(), shell.frame_due(now))
+    wake = gui.terminal.earliest(wake, .Some(shell.theme_due(now)))
+    if shell.state.connection.has_unsent_bytes() { wake = gui.terminal.earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
+    let .Some(moment) = wake else { return std.u32.MAX.to_u64() }
+    (moment.ns.saturating_sub(now.ns) + 999_999) / 1_000_000
+}
+
+priv fn Shell.frame_due(shell: Shell, now: std.time.Instant) -> Option<std.time.Instant> {
+    let last = shell.framed_at ?? now
+    if shell.haste == .WhenPaced || shell.pane_changed() { return .Some(after(last, shell.frame_time())) }
+    if shell.scene.wants_frame() { return .Some(after(last, MOVING_FRAME_TIME)) }
+    if shell.scene.next_deadline_ns() is .Some(ns) { .Some(std.time.Instant { ns }) } else { .None }
+}
+
+priv fn Shell.frame_time(shell: Shell) -> u64 {
+    if shell.haste != .WhenPaced { return FRAME_TIME }
+    std.num.max<u64>(FRAME_TIME, shell.drawing_time * REST_PER_DRAWING)
+}
+
+priv fn Shell.awaits_submission(shell: Shell) -> bool {
+    shell.surface == .OnDesktop && shell.window.has_pending_submit()
+}
+
+priv fn Shell.pane_changed(shell: Shell) -> bool {
+    let pane = shell.state.screen.pane
+    pane.dirty || pane.has_pending_snapshot() || pane.has_pending_media_sync()
+}
+
+priv fn Shell.theme_due(shell: Shell, now: std.time.Instant) -> std.time.Instant {
+    if shell.theme_checked_at is .Some(checked) { after(checked, THEME_CHECK_PAUSE) } else { now }
+}
+
+priv fn Shell.check_theme(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let moment = now()
+    if moment < shell.theme_due(moment) { return }
+    shell.theme_checked_at = .Some(moment)
+    shell.check_date()
+    let text = Desktop.theme_text()
+    if text == shell.theme_text { return }
+    shell.theme_text = text.clone()
+    let .Some(colours) = text else {
+        shell.tell(.DesktopThemeRead(.None))
+        return
+    }
+    match (try gui.theme.Palette.from_omarchy(colours)) {
+        .Ok(palette) => shell.tell(.DesktopThemeRead(.Some(palette)))
+        .Err(_) => shell.tell(.DesktopThemeUnreadable)
+    }
+}
+
+priv fn Shell.check_date(mut shell: Shell) needs { std.sys.Clock } {
+    let read: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })
+    if read is .Some(moment) { shell.state.learn_date(moment.date) }
+}
+
+priv fn Shell.hear_core(mut shell: Shell, start_core: || -> client.CoreStart from { start_core })
+    needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop }
+{
+    let failure: Option<str> = .None
+    let changes = shell.state.connection.step(now()) { =>
+        let start = start_core()
+        if start is .Failed(explanation) { failure = .Some(explanation.clone()) }
+        start
+    }
+    if failure is .Some(explanation) { shell.tell(.CoreStartFailed(explanation.clone())) }
+    let line_changed = false
+    for change in changes {
+        if change is .StatusChanged { line_changed = true }
+        shell.tell(.CoreChanged(change.clone()))
+    }
+    if line_changed { shell.forget_line() }
+    shell.watch_line()
+}
+
+priv fn Shell.watch_line(mut shell: Shell) needs { ui.WindowHost, client.ByteStream } {
+    let descriptor = client.ByteStream.descriptor()
+    if shell.line is .Some(line) && descriptor == .Some(line.descriptor) && line.wake.rearm() { return }
+    shell.forget_line()
+    let .Some(number) = descriptor else { return }
+    if shell.window.watch_fd(number) is .Some(wake) { shell.line = .Some(Line { descriptor: number, wake }) }
+}
+
+fn Shell.forget_line(mut shell: Shell) needs { ui.WindowHost } {
+    if std.mem.replace(mut shell.line, .None) is .Some(line) {
+        let wake = line.wake
+        wake.close()
+    }
+}
+
+priv fn Shell.draw_frame(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let moment = now()
+    let is_early = shell.framed_at is .Some(last) && moment < after(last, shell.frame_time())
+    if shell.haste != .Now && is_early && !shell.awaits_submission() { return }
+    shell.prepare_pane()
+    shell.state.fit_rendered(shell.window)
+    shell.perform(shell.state.take_effects())
+    if shell.scene.wants_frame() || shell.scene.next_deadline_ns() is .Some(_) { shell.pass_scene_time(moment) }
+    if shell.haste != .None || shell.state.screen.pane.dirty { shell.scene.invalidate() }
+    shell.state.screen.pane.dirty = false
+    shell.haste = .None
+    let kind = shell.scene.step_host_with(shell.state, mut shell.window) { state, mut v => draw(state, mut v) }
+    if kind != .Idle || shell.awaits_submission() {
+        shell.present(kind, moment)
+        shell.drawing_time = now().ns - moment.ns
+    }
+    shell.focus_field()
+    shell.place_terminal()
+    shell.place_editor()
+    for part in [ScrolledPart.Spaces, .Usage, .Settings] { shell.place_scroll(part) }
+}
+
+priv fn Shell.place_scroll(mut shell: Shell, part: ScrolledPart) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let area = shell.state.scroll_area(part)
+    if shell.scene.rect_of(area) is .None { return }
+    let place = gui.parts.ScrollPlace.read(shell.scene, area)
+    if shell.state.scroll_place(part) != place { shell.tell(.ScrollPlaceMoved { part, place }) }
+}
+
+fn Shell.read_clocks(mut shell: Shell) needs { std.sys.Clock } {
+    shell.state.now = now()
+    shell.state.clock = contract.Timestamp { unix_milliseconds: (std.time.wall_ns() / 1_000_000).to_u64() }
+}
+
+priv fn Shell.pass_scene_time(mut shell: Shell, moment: std.time.Instant) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    shell.give_to_scene(ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: moment.ns })
+}
+
+priv fn Shell.release_retired(mut shell: Shell) needs { ui.WindowHost } {
+    let retired = shell.state.screen.take_retired()
+    for pane in mut retired { pane.release_gpu_media(mut shell.window) }
+}
+
+priv fn Shell.prepare_pane(mut shell: Shell) needs { ui.WindowHost } {
+    if shell.painted != .Some(shell.state.theme.appearance) {
+        shell.painted = .Some(shell.state.theme.appearance)
+        let _ = shell.window.set_theme(if shell.state.theme.appearance == .Dark { .Dark } else { .Light })
+    }
+    shell.release_retired()
+    if shell.state.screen.pane.has_pending_snapshot() { shell.state.screen.pane.flush_snapshot() }
+    if shell.state.screen.pane.has_pending_media_sync() { shell.state.screen.pane.sync_gpu_media(mut shell.window) }
+}
+
+priv fn Shell.present(mut shell: Shell, kind: ui.engine.FrameKind, moment: std.time.Instant) needs { ui.WindowHost } {
+    let is_first = shell.framed_at is .None
+    match shell.surface {
+        .Offscreen => { let _ = shell.window.present_offscreen(mut shell.scene, kind, false) }
+        .OnDesktop => { let _ = shell.window.present(mut shell.scene, kind, shell.scene.wants_frame()) }
+    }
+    shell.framed_at = .Some(moment)
+    if !shell.awaits_submission() { shell.state.screen.pane.mark_presented() }
+    if is_first && shell.surface == .OnDesktop { shell.window.set_visible(true) }
+}
+
+priv fn Shell.place_terminal(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    if shell.state.view != .Agents { return }
+    let .Some(place) = shell.scene.rect_of(terminal_id()) else { return }
+    let area = ui.Size { w: place.w, h: place.h }
+    if shell.state.screen.area != .Some(area) { shell.tell(.TerminalPlaced(area)) }
+}
+
+priv fn Shell.place_editor(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    if !shell.state.shows_document() { return }
+    if shell.scene.rect_of(shell.state.reading_id()) is .Some(place) {
+        let area = ui.Size { w: place.w, h: place.h }
+        if shell.state.editor.reading_area != area { shell.tell(.ReadingPlaced(area)) }
+    }
+    if shell.scene.rect_of(side_id()) is .Some(place) {
+        let area = ui.Size { w: place.w, h: place.h }
+        if shell.state.editor.side_area != area { shell.tell(.SidePlaced(area)) }
+    }
+}

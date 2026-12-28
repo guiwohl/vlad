@@ -1,0 +1,80 @@
+namespace gui.app.editor
+
+@derive(Copy, Eq, Show)
+pub enum Step { Next, Previous }
+
+@derive(Eq, Show)
+pub enum PageSearchEvent {
+    QueryTyped { query: str }
+    Stepped { step: Step }
+    Left
+}
+
+@derive(Eq, Show)
+pub struct PageSearch { pub query: str, pub places: Vec<u64>, pub shown: Option<u64> }
+
+fn Page.open_search(mut page: Page) -> Vec<Wish> {
+    if page.search is .None { page.search = .Some(PageSearch { query: "", places: [], shown: .None }) }
+    [.FocusPageSearch]
+}
+
+fn Page.leave_search(mut page: Page) {
+    page.search = .None
+    page.change_rendered { mut rendered => rendered.clear_matches() }
+}
+
+pub fn Page.hear_search(mut page: Page, mut connection: client.Connection, event: PageSearchEvent) -> Vec<Wish> {
+    match event {
+        .QueryTyped(query) => page.search_for(mut connection, query)
+        .Stepped(step) => page.find_again(mut connection, step)
+        .Left => {
+            page.leave_search()
+            [.FocusText]
+        }
+    }
+}
+
+priv fn Page.search_for(mut page: Page, mut connection: client.Connection, query: str) -> Vec<Wish> {
+    let places = page.places_of(connection, query)
+    let from = page.selection(connection).range().start
+    let ahead = places.find_index({ place => place >= from })
+    let shown: Option<u64> = if places.is_empty() { .None } else { .Some(ahead ?? 0) }
+    page.search = .Some(PageSearch { query: query.clone(), places, shown })
+    page.show_match(mut connection)
+}
+
+fn Page.find_again(mut page: Page, mut connection: client.Connection, step: Step) -> Vec<Wish> {
+    let .Some(held) = std.mem.take(mut page.search) else { return page.open_search() }
+    let search = held
+    let count = search.places.len()
+    if count > 0 {
+        let at = search.shown ?? 0
+        search.shown = .Some(if step == .Next { (at + 1) % count } else { (at + count - 1) % count })
+    }
+    page.search = .Some(search)
+    page.show_match(mut connection)
+}
+
+fn Page.search_again(mut page: Page, connection: client.Connection) {
+    let .Some(held) = std.mem.take(mut page.search) else { return }
+    let search = held
+    search.places = page.places_of(connection, search.query)
+    search.shown = .None
+    page.search = .Some(search)
+}
+
+priv fn Page.places_of(page: Page, connection: client.Connection, query: str) -> Vec<u64> {
+    let .Some(text) = written(connection, page.document) else { return [] }
+    gui.text.matches_in(text.text(), query, 0, text.text().len(), .AnyCase)
+}
+
+priv fn Page.show_match(mut page: Page, mut connection: client.Connection) -> Vec<Wish> {
+    let .Some(search) = page.search else { return [] }
+    let length = search.query.len()
+    let matches = [markdown.Range { start: place, end: place + length } for place in search.places]
+    let shown = search.shown
+    page.change_rendered { mut rendered => rendered.mark_matches(matches, shown) }
+    let wishes: Vec<Wish> = []
+    if shown is .Some(at) { page.select(mut connection, [contract.document.Selection { anchor_byte: matches[at].start, head_byte: matches[at].end }], mut wishes) }
+    wishes
+}

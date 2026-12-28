@@ -1,0 +1,117 @@
+namespace gui.terminal
+
+@derive(Copy, Eq, Show)
+priv enum Source { Notches, Touch }
+
+@derive(Copy, Eq, Show)
+priv struct Turn { points: f32, at: std.time.Instant }
+
+@derive(Copy, Eq, Show)
+priv struct Glide { points_per_second: f32, moved_at: std.time.Instant }
+
+@derive(Eq, Show)
+pub struct Wheel {
+    priv source: Source
+    priv recent: Vec<Turn>
+    priv unspent_points: f32
+    priv glide: Option<Glide>
+}
+
+@derive(Copy, Eq, Show)
+pub struct WheelPace { pub line_height: f32, pub lines_per_notch: f32 }
+
+priv const NOTCH_POINTS: f32 = 36.0
+
+priv const LARGEST_TOUCH_START: f32 = 20.0
+
+priv const SAME_GESTURE: u64 = 100_000_000
+
+priv const SPEED_WINDOW: u64 = 80_000_000
+
+priv const RELEASE: u64 = 30_000_000
+
+priv const GLIDE_STEP: u64 = 8_000_000
+
+priv const SLOWEST_START: f32 = 200.0
+
+priv const SLOWEST_GLIDE: f32 = 24.0
+
+priv const FRICTION_SECONDS: f32 = 0.325
+
+pub fn Wheel.still() -> Wheel { Wheel { source: .Notches, recent: [], unspent_points: 0.0, glide: .None } }
+
+pub fn Wheel.turn(mut wheel: Wheel, points: f32, pace: WheelPace, now: std.time.Instant) -> i64 {
+    wheel.glide = .None
+    wheel.source = wheel.source_of(points, now)
+    if turned_back(wheel.unspent_points, points) { wheel.unspent_points = 0.0 }
+    wheel.recent.retain { turn => now.ns - turn.at.ns <= SPEED_WINDOW }
+    wheel.recent.push(Turn { points, at: now })
+    let distance = match wheel.source {
+        .Touch => points
+        .Notches => points / NOTCH_POINTS * pace.lines_per_notch * pace.line_height
+    }
+    wheel.spend(distance, pace.line_height)
+}
+
+pub fn Wheel.settle(mut wheel: Wheel, motion: gui.tokens.MotionChoice, pace: WheelPace, now: std.time.Instant) -> i64 {
+    match wheel.glide {
+        .Some(glide) => wheel.coast(glide, pace, now)
+        .None => {
+            wheel.release(motion, now)
+            0
+        }
+    }
+}
+
+pub fn Wheel.stop(mut wheel: Wheel) {
+    wheel.glide = .None
+    wheel.recent.clear()
+}
+
+pub fn Wheel.moves_at(wheel: Wheel) -> Option<std.time.Instant> {
+    if wheel.glide is .Some(glide) { return .Some(later(glide.moved_at, GLIDE_STEP)) }
+    if wheel.source == .Notches || wheel.recent.is_empty() { return .None }
+    .Some(later(wheel.recent[wheel.recent.len() - 1].at, RELEASE))
+}
+
+priv fn later(moment: std.time.Instant, nanoseconds: u64) -> std.time.Instant { std.time.Instant { ns: moment.ns + nanoseconds } }
+
+priv fn turned_back(unspent: f32, points: f32) -> bool { unspent * points < 0.0 }
+
+priv fn Wheel.source_of(wheel: Wheel, points: f32, now: std.time.Instant) -> Source {
+    let continues = !wheel.recent.is_empty() && now.ns - wheel.recent[wheel.recent.len() - 1].at.ns <= SAME_GESTURE
+    if continues { return wheel.source }
+    if std.f32.abs(points) < LARGEST_TOUCH_START { .Touch } else { .Notches }
+}
+
+priv fn Wheel.release(mut wheel: Wheel, motion: gui.tokens.MotionChoice, now: std.time.Instant) {
+    let speed = wheel.speed(now)
+    wheel.recent.clear()
+    if motion == .Reduced || std.f32.abs(speed) < SLOWEST_START { return }
+    wheel.glide = .Some(Glide { points_per_second: speed, moved_at: now })
+}
+
+priv fn Wheel.speed(wheel: Wheel, now: std.time.Instant) -> f32 {
+    let points: f32 = 0.0
+    for turn in wheel.recent {
+        if now.ns - turn.at.ns <= SPEED_WINDOW { points += turn.points }
+    }
+    points / seconds(SPEED_WINDOW - RELEASE)
+}
+
+priv fn seconds(nanoseconds: u64) -> f32 { nanoseconds.to_f32() / 1_000_000_000.0 }
+
+priv fn Wheel.coast(mut wheel: Wheel, glide: Glide, pace: WheelPace, now: std.time.Instant) -> i64 {
+    let elapsed = seconds(now.ns.saturating_sub(glide.moved_at.ns))
+    let speed = glide.points_per_second * std.f32.exp(-elapsed / FRICTION_SECONDS)
+    let still_moves = std.f32.abs(speed) >= SLOWEST_GLIDE
+    wheel.glide = if still_moves { .Some(Glide { points_per_second: speed, moved_at: now }) } else { .None }
+    wheel.spend((glide.points_per_second + speed) / 2.0 * elapsed, pace.line_height)
+}
+
+priv fn Wheel.spend(mut wheel: Wheel, distance: f32, line_height: f32) -> i64 {
+    wheel.unspent_points += distance
+    let lines = std.f32.trunc(wheel.unspent_points / line_height)
+    wheel.unspent_points -= lines * line_height
+    lines.to_i64()
+}
