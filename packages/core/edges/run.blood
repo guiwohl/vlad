@@ -15,10 +15,12 @@ priv const WORKERS_AWAITED_FOR_NS: u64 = 3_000_000_000
     NoRandomness
 }
 
+@derive(Copy) priv struct Drawn { last_identity: u64, ids: core.organisation.ConversationIds }
+
 pub fn run(holder_command: HolderCommand) -> Ending needs { Host, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { RunError } {
     let locations = Locations.from_environment() catch { error => fail .Location(error) }
-    let last_identity = random_identity()?
-    let ended = provide { std.sys.Env.Snapshot } { try run_at(locations, last_identity, holder_command, surroundings_of_core()) }
+    let drawn = Drawn { last_identity: random_number()?, ids: core.organisation.ConversationIds.from(random_number()?, random_number()?) }
+    let ended = provide { std.sys.Env.Snapshot } { try run_at(locations, drawn, holder_command, surroundings_of_core()) }
     match move ended {
         .Ok(ending) => ending
         .Err(error) => {
@@ -37,13 +39,13 @@ pub fn RunError.message(error: RunError) -> str {
     }
 }
 
-priv fn run_at(locations: Locations, last_identity: u64, holder_command: HolderCommand, surroundings: Surroundings) -> Ending
+priv fn run_at(locations: Locations, move drawn: Drawn, holder_command: HolderCommand, surroundings: Surroundings) -> Ending
     needs { Host, std.sys.Env, std.tasks.Tasks } fails { RunError } {
     let claimed = claim(locations) catch { error => fail .System(error) }
     let .Some(lock) = move claimed else { return .AlreadyRunning }
     defer std.sys.Fs.Lock.release(move lock)
     let link = link_to_holder(locations, holder_command, surroundings) catch { failure => fail .Holder(failure) }
-    let server = open_server(locations, last_identity, move link)?
+    let server = open_server(locations, drawn, move link)?
     serve(move server, locations) catch { error => fail .System(error) }
     .Stopped
 }
@@ -61,22 +63,24 @@ priv fn serve(move server: Server, locations: Locations) needs { Host, std.sys.E
     saved?
 }
 
-priv fn open_server(locations: Locations, last_identity: u64, move link: HolderLink) -> Server needs { Host } fails { RunError } {
+priv fn open_server(locations: Locations, move drawn: Drawn, move link: HolderLink) -> Server needs { Host } fails { RunError } {
     let older_holder = look_for_older_holder(locations)
     if older_holder == .StillServing { record(locations, "a holder of another version still runs; its programs are left alone.") }
-    let survivors = survivors_in(mut link, older_holder) catch {
+    let found = survivors_in(mut link) catch {
         failure => {
             hang_up_on_holder(move link)
             fail .Holder(failure)
         }
     }
-    open_server_with(locations, last_identity, survivors, move link) catch { error => fail .System(error) }
+    let survivors = core.terminals.Survivors { found, older_holder }
+    open_server_with(locations, drawn, survivors, move link) catch { error => fail .System(error) }
 }
 
-priv fn open_server_with(locations: Locations, last_identity: u64, survivors: core.terminals.Survivors, move link: HolderLink) -> Server
+priv fn open_server_with(locations: Locations, move drawn: Drawn, survivors: core.terminals.Survivors, move link: HolderLink) -> Server
     needs { Host } fails { std.sys.IoError } {
     errdefer hang_up_on_holder(move link)
-    let served = core.Core.new(core.Subjects.restore(locations, survivors)?, last_identity)
+    let Drawn { last_identity, ids } = drawn
+    let served = core.Core.new(core.Subjects.restore(locations, survivors, ids)?, last_identity)
     let owed = served.begin(survivors, core.saved_terminals(locations), now_ms())
     let settings = watch_settings(locations.settings())?
     let poller = std.sys.Poll.open()?
@@ -94,6 +98,7 @@ priv fn open_server_with(locations: Locations, last_identity: u64, survivors: co
         visitors: Vec.new_linear(),
         next_visitor: FIRST_VISITOR,
         course: .Serving,
+        reception: .Open,
     }
 }
 
@@ -102,6 +107,10 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
     let waker = server.poller.waker(std.sys.Token { raw: WORKERS })?
     let lanes = open_lanes()
     let results = std.sync.Channel.unbounded<core.Happening>()
+    let wishes = std.sync.Channel.unbounded<()>()
+    let reaches = std.sync.Channel.unbounded<Reach>()
+    let residence = server.link.residence
+    let command = server.link.command.clone()
     let finished = std.sync.Channel.unbounded<u64>()
     let attended = scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -109,8 +118,13 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
                 work(lanes, lane, results, waker, locations)
                 let _ = finished.send(lane)
             }) }
-        let attended = try attend(mut server, lanes.view_linear(), results)
+        workers.push_linear(fork {
+                reach_when_asked(wishes, reaches, waker, residence, command)
+                let _ = finished.send(core.LANES)
+            })
+        let attended = try attend(mut server, lanes.view_linear(), results, wishes, reaches)
         let saved = try save_rest(server.served, locations)
+        wishes.close()
         for lane in lanes.view_linear() { lane.close() }
         if !have_finished(finished) { leave_workers_behind(server.served, locations, saved.is_ok()) }
         for worker in move workers { std.tasks.Task.join_ok(move worker) }
@@ -118,6 +132,8 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
     }
     for lane in move lanes { std.sync.Channel.release(move lane) }
     std.sync.Channel.release(move results)
+    std.sync.Channel.release(move wishes)
+    std.sync.Channel.close_drain(move reaches) { move reach => let_go(move reach) }
     std.sync.Channel.release(move finished)
     std.sys.Waker.release(move waker)
     attended?
@@ -125,7 +141,7 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
 
 priv fn have_finished(finished: std.sync.Channel<u64>) -> bool needs { std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now() + WORKERS_AWAITED_FOR_NS
-    for _ in 0..core.LANES {
+    for _ in 0..core.LANES + 1 {
         let left_ns = deadline_ns.saturating_sub(std.sys.Clock.now())
         if finished.recv_timeout(left_ns).is_err() { return false }
     }
@@ -171,7 +187,7 @@ priv fn close_server(move server: Server, locations: Locations) needs { Host } {
     std.sys.Signals.close(move signals) catch { error => note(locations, "the signals could not be released: $error") }
 }
 
-priv fn random_identity() -> u64 needs { std.sys.Random } fails { RunError } {
+priv fn random_number() -> u64 needs { std.sys.Random } fails { RunError } {
     let bytes = std.sys.Random.bytes(7) catch { std.os.Errno { .. } => fail .NoRandomness }
     let number: u64 = 0
     for byte in bytes { number = number * 256 + byte.to_u64() }
