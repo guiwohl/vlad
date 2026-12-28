@@ -1,0 +1,117 @@
+namespace gui.sidebar
+
+@derive(Copy)
+priv struct LimitColumns { name: f32, bar: f32, time: f32 }
+
+fn usage_part(mut v: ui.View<Event>, contents: Contents, width: f32, look: gui.parts.Look) {
+    let limits = provider_limits(contents.usage, contents.choices, contents.now)
+    if limits.is_empty() { return }
+    let inner = width - 2.0 * gui.tokens.SPACE_MEDIUM
+    v.stack("usage", ui.Box { pad: ui.Insets.xy(gui.tokens.SPACE_TIGHT, 0.0) }) { mut v =>
+        let owner = v.scope_id().child("open")
+        let style = v.style(ui.Style {
+            radius: gui.tokens.RADIUS_MEDIUM,
+            hover_bg: .Some(look.theme.hover_ink()),
+            pressed_bg: .Some(look.theme.press_ink()),
+            pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, gui.tokens.SPACE_TIGHT),
+        })
+        v.col("open", ui.Box { gap: gui.tokens.SPACE_MEDIUM, style }) { mut v =>
+            v.on_click(.DashboardAsked)
+            v.describe_click_label("Open usage dashboard")
+            let columns = limit_columns(mut v, limits, inner)
+            for provider in limits { provider_part(mut v, provider, columns, inner, look) }
+        }
+        gui.parts.hint(mut v, owner, "Open usage dashboard", .Start, look)
+    }
+}
+
+priv fn limit_columns(mut v: ui.View<Event>, limits: Vec<ProviderLimits>, width: f32) -> LimitColumns {
+    let name: f32 = 0.0
+    let time: f32 = 0.0
+    let font = gui.tokens.TextRole.Caption.font()
+    for provider in limits {
+        let .Known { lines, .. } = provider.reading else { continue }
+        for line in lines {
+            name = std.num.max(name, v.measure_text(line.name, font).ceil())
+            time = std.num.max(time, v.measure_text(line.time_left, font).ceil())
+        }
+    }
+    let bar = width - name - time - gui.tokens.FIGURE_WIDTH - 3.0 * gui.tokens.SPACE_SMALL
+    LimitColumns { name, bar, time }
+}
+
+priv fn provider_part(mut v: ui.View<Event>, limits: ProviderLimits, columns: LimitColumns, width: f32, look: gui.parts.Look) {
+    v.col(provider_name(limits.provider), ui.Box { gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        provider_title(mut v, limits, look)
+        match limits.reading {
+            .Waiting => gui.parts.words(mut v, "waiting", "Reading limits…", .Caption, look.theme.quiet_text),
+            .Unavailable { explanation } => gui.parts.paragraph(mut v, "unavailable", explanation, .Caption, look.theme.quiet_text),
+            .Known { lines, freshness, .. } => {
+                for i in 0..lines.len() {
+                    v.col_ix(i, ui.Box { gap: gui.tokens.SPACE_HAIR }) { mut v =>
+                        if columns.bar >= gui.tokens.SPACE_VAST { wide_limit(mut v, lines[i], columns, freshness, look) } else { stacked_limit(mut v, lines[i], width, freshness, look) }
+                        if freshness == .Current { pace_warning(mut v, lines[i].pace, look) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn provider_title(mut v: ui.View<Event>, limits: ProviderLimits, look: gui.parts.Look) {
+    let icon: icons.Name = if limits.provider == .Claude { .Agent(.Claude) } else { .Agent(.Codex) }
+    v.row("title", ui.Box { align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+        icons.show(mut v, "icon", icon, gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+        gui.parts.words(mut v, "name", provider_name(limits.provider), .Label, look.theme.text)
+        v.space()
+        if limits.reading is .Unavailable { .. } {
+            icons.show(mut v, "problem", .Action(.Warning), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.waiting.ink() })
+        }
+        if limits.reading is .Known { age, freshness, .. } {
+            if freshness == .Old { age_mark(mut v, age, look) }
+        }
+    }
+}
+
+priv fn limit_bar(mut v: ui.View<Event>, line: LimitLine, width: f32, freshness: Freshness, look: gui.parts.Look) {
+    let level: gui.parts.Level = if freshness == .Old { .Ordinary } else { line.level }
+    gui.parts.level_bar(mut v, "bar", line.share, level, width, look)
+}
+
+priv fn figure_ink(freshness: Freshness, look: gui.parts.Look) -> gui.theme.Rgb {
+    if freshness == .Old { look.theme.quiet_text } else { look.theme.text }
+}
+
+priv fn wide_limit(mut v: ui.View<Event>, line: LimitLine, columns: LimitColumns, freshness: Freshness, look: gui.parts.Look) {
+    v.row("limit", ui.Box { align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(columns.name) }) { mut v => gui.parts.words(mut v, "text", line.name, .Caption, look.theme.quiet_text) }
+        limit_bar(mut v, line, columns.bar, freshness, look)
+        v.row("used", ui.Box { w: .Fixed(gui.tokens.FIGURE_WIDTH), justify: .End }) { mut v => gui.parts.words(mut v, "text", line.used, .Caption, figure_ink(freshness, look)) }
+        v.row("time", ui.Box { w: .Fixed(columns.time), justify: .End }) { mut v => gui.parts.words(mut v, "text", line.time_left, .Caption, look.theme.quiet_text) }
+    }
+}
+
+priv fn stacked_limit(mut v: ui.View<Event>, line: LimitLine, width: f32, freshness: Freshness, look: gui.parts.Look) {
+    v.row("words", ui.Box { align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        gui.parts.words(mut v, "name", line.name, .Caption, look.theme.quiet_text)
+        v.space()
+        gui.parts.words(mut v, "used", line.used, .Caption, figure_ink(freshness, look))
+        gui.parts.words(mut v, "time", line.time_left, .Caption, look.theme.quiet_text)
+    }
+    limit_bar(mut v, line, width, freshness, look)
+}
+
+priv fn pace_warning(mut v: ui.View<Event>, pace: Pace, look: gui.parts.Look) {
+    let .Some(warning) = pace.warning() else { return }
+    v.row("pace", ui.Box { gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        icons.show(mut v, "icon", .Action(.Warning), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.waiting.ink() })
+        gui.parts.paragraph(mut v, "words", warning, .Caption, look.theme.text)
+    }
+}
+
+priv fn age_mark(mut v: ui.View<Event>, age: str, look: gui.parts.Look) {
+    v.row("age", ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        icons.show(mut v, "icon", .Action(.History), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+        gui.parts.words(mut v, "words", age, .Caption, look.theme.quiet_text)
+    }
+}

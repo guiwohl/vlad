@@ -1,0 +1,68 @@
+namespace gui.sidebar
+
+priv struct Stage { state: State, contents: Contents, requests: Vec<Request> }
+
+fn staged() -> Stage fails { ChoiceError } { Stage { state: State.new(), contents: sample_contents()?, requests: [] } }
+
+fn draw_stage(stage: Stage, mut v: ui.View<Event>) {
+    let look = gui.parts.Look { theme: gui.theme.Theme.dark(), motion: .Reduced }
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        sidebar(mut v, "sidebar", stage.state, stage.contents, look)
+        over(mut v, "over", stage.state, stage.contents, look)
+    }
+}
+
+fn hear(mut stage: Stage, move event: Event, move commands: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    let asked = stage.state.receive(event, stage.contents)
+    if !asked.is_empty() { stage.requests = asked.clone() }
+    for request in asked {
+        if request is .Focus { target } { commands.focus(target.id(stage.state, sidebar_id(), over_id())) }
+    }
+    commands
+}
+
+fn sidebar_id() -> ui.Id { ui.key("window").child("sidebar") }
+
+fn over_id() -> ui.Id { ui.key("window").child("over") }
+
+test "every place the keyboard is sent to exists on screen" {
+    let stage = staged()?
+    let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    assert scene.rect_of(FocusTarget.Tree.id(stage.state, sidebar_id(), over_id())).is_some()
+    walk_to(mut stage.state, stage.contents, 1)
+    let _ = perform(mut stage.state, stage.contents, .Rename)
+    scene.invalidate()
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    assert scene.rect_of(FocusTarget.RenameField.id(stage.state, sidebar_id(), over_id())).is_some()
+    let _ = stage.state.receive(.Began(.NewSpace), stage.contents)
+    scene.invalidate()
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    assert scene.rect_of(FocusTarget.DialogField.id(stage.state, sidebar_id(), over_id())).is_some()
+}
+
+test "a press on the tree gives it the keyboard, and the arrow keys then walk it" {
+    let stage = staged()?
+    let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    let .Some(tree) = scene.rect_of(FocusTarget.Tree.id(stage.state, sidebar_id(), over_id())) else { fail std.NotFound {} }
+    let y = tree.y + 1.5 * gui.tokens.ROW_HEIGHT
+    scene.input_with(mut stage, .Down { x: tree.x + 100.0, y }, draw_stage, hear)
+    scene.input_with(mut stage, .Up { x: tree.x + 100.0, y }, draw_stage, hear)
+    assert stage.requests == [Request.SelectSpace(contract.SpaceId { number: 10 })]
+    scene.input_with(mut stage, .Key { key: .Down, mods: ui.Mods {} }, draw_stage, hear)
+    scene.input_with(mut stage, .Key { key: .Enter, mods: ui.Mods {} }, draw_stage, hear)
+    assert stage.requests == [Request.SelectTab(contract.TabId { number: 20 })]
+}
+
+test "Escape closes a menu and gives the keyboard back to the tree" {
+    let stage = staged()?
+    let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
+    let shell = ui.FakeShell {}
+    let _ = stage.state.receive(.Tree(.MenuAsked { at: at_row(1.5, 100.0), window: ui.canvas.Pt.new(100.0, 100.0) }), stage.contents)
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    scene.input_with(mut stage, .Key { key: .Escape, mods: ui.Mods {} }, draw_stage, hear)
+    assert stage.requests == [Request.Focus(.Tree)]
+}

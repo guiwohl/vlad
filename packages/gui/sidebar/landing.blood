@@ -1,0 +1,115 @@
+namespace gui.sidebar
+
+@derive(Copy, Eq, Show)
+pub enum LandingMark {
+    Line { before_row: u64, depth: u64 },
+    Inside { row: u64 },
+}
+
+@derive(Eq, Show)
+pub struct Landing { pub command: contract.organisation.Command, pub mark: LandingMark }
+
+@derive(Copy, Eq, Show)
+priv enum Portion { Before, Within, After }
+
+priv const EDGE_SHARE: f32 = 0.25
+
+pub fn landing(organisation: contract.organisation.Snapshot, rows: Vec<Row>, carried: Node, at: ui.canvas.Pt) -> Option<Landing> {
+    if rows.is_empty() { return .None }
+    let height = gui.tokens.ROW_HEIGHT
+    let last = rows.len() - 1
+    let below_all = at.y >= height * rows.len().to_f32()
+    let row = if below_all { last } else { (ui.nonneg_f32(at.y) / height).to_u64() }
+    let share = if below_all { 1.0 } else { ui.nonneg_f32(at.y) / height - row.to_f32() }
+    let depth = (ui.nonneg_f32(at.x) / gui.tokens.INDENT).to_u64()
+    match carried {
+        .Tab(tab) => tab_landing(organisation, rows, tab, row, share),
+        .Folder(folder) => item_landing(organisation, rows, .Folder(folder), row, share, depth),
+        .Space(space) => item_landing(organisation, rows, .Space(space), row, share, depth),
+    }
+}
+
+priv fn tab_landing(organisation: contract.organisation.Snapshot, rows: Vec<Row>, carried: contract.TabId, row: u64, share: f32) -> Option<Landing> {
+    let from = tab_of(organisation, carried)?.place
+    match rows[row].subject {
+        .Folder { .. } => .None,
+        .Space { space, .. } => {
+            if space.fold == .Expanded { return tab_move(carried, from, contract.organisation.TabPlace { space: space.space, index: 0 }, .Line { before_row: row + 1, depth: rows[row].depth + 1 }) }
+            let count = tabs_in(organisation, space.space).len().to_u32()
+            tab_move(carried, from, contract.organisation.TabPlace { space: space.space, index: count }, .Inside(row))
+        }
+        .Tab(tab) => {
+            let past: u32 = if share < 0.5 { 0 } else { 1 }
+            tab_move(carried, from, contract.organisation.TabPlace { space: tab.place.space, index: tab.place.index + past }, .Line { before_row: row + past.to_u64(), depth: rows[row].depth })
+        }
+    }
+}
+
+priv fn tab_move(tab: contract.TabId, from: contract.organisation.TabPlace, to: contract.organisation.TabPlace, mark: LandingMark) -> Option<Landing> {
+    let passed_itself = from.space == to.space && from.index < to.index
+    let place = contract.organisation.TabPlace { space: to.space, index: if passed_itself { to.index - 1 } else { to.index } }
+    if place == from { return .None }
+    .Some(Landing { command: .MoveTab { tab, place }, mark })
+}
+
+priv fn item_landing(organisation: contract.organisation.Snapshot, rows: Vec<Row>, carried: contract.organisation.Item, row: u64, share: f32, wanted_depth: u64) -> Option<Landing> {
+    let over = owner_row(rows, row)
+    let item = rows[over].node().item()?
+    match portion_of(rows[over], over == row, share) {
+        .Before => item_move(organisation, carried, place_of(organisation, item)?, .Line { before_row: over, depth: rows[over].depth }),
+        .Within => {
+            let .Folder(folder) = item else { return .None }
+            let index = items_in(organisation, .Some(folder)).len().to_u32()
+            item_move(organisation, carried, contract.organisation.ItemPlace { parent: .Some(folder), index }, .Inside(over))
+        }
+        .After => {
+            if first_child_follows(rows, over) is .Some(folder) {
+                return item_move(organisation, carried, contract.organisation.ItemPlace { parent: .Some(folder), index: 0 }, .Line { before_row: over + 1, depth: rows[over].depth + 1 })
+            }
+            after_block(organisation, rows, carried, over, wanted_depth)
+        }
+    }
+}
+
+priv fn owner_row(rows: Vec<Row>, row: u64) -> u64 {
+    let owner = row
+    while rows[owner].subject is .Tab(_) && owner > 0 { owner -= 1 }
+    owner
+}
+
+priv fn portion_of(row: Row, is_under_pointer: bool, share: f32) -> Portion {
+    if !is_under_pointer { return .After }
+    if row.subject is .Folder { .. } {
+        if share < EDGE_SHARE { return .Before }
+        return if share <= 1.0 - EDGE_SHARE { .Within } else { .After }
+    }
+    if share < 0.5 { .Before } else { .After }
+}
+
+priv fn first_child_follows(rows: Vec<Row>, row: u64) -> Option<contract.FolderId> {
+    let .Folder(folder) = rows[row].node() else { return .None }
+    if row + 1 < rows.len() && rows[row + 1].depth > rows[row].depth { .Some(folder) } else { .None }
+}
+
+priv fn after_block(organisation: contract.organisation.Snapshot, rows: Vec<Row>, carried: contract.organisation.Item, row: u64, wanted_depth: u64) -> Option<Landing> {
+    let end = row + 1
+    while end < rows.len() && rows[end].depth > rows[row].depth { end += 1 }
+    let shallowest = if end < rows.len() { rows[end].depth } else { 0 }
+    let depth = rows[row].depth
+    let item = rows[row].node().item()?
+    while depth > shallowest && depth > wanted_depth {
+        item = .Folder(place_of(organisation, item)?.parent?)
+        depth -= 1
+    }
+    let beside = place_of(organisation, item)?
+    item_move(organisation, carried, contract.organisation.ItemPlace { index: beside.index + 1, ..beside }, .Line { before_row: end, depth })
+}
+
+priv fn item_move(organisation: contract.organisation.Snapshot, item: contract.organisation.Item, to: contract.organisation.ItemPlace, mark: LandingMark) -> Option<Landing> {
+    if encloses(organisation, item, to.parent) { return .None }
+    let from = place_of(organisation, item)?
+    let passed_itself = from.parent == to.parent && from.index < to.index
+    let place = contract.organisation.ItemPlace { parent: to.parent, index: if passed_itself { to.index - 1 } else { to.index } }
+    if place == from { return .None }
+    .Some(Landing { command: .Move { item, place }, mark })
+}
