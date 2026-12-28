@@ -26,7 +26,8 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.font` | Font | `monospace` | the name of a font family | The font of every terminal. |
 | `terminal.font_size` | Text size | `13` | a whole number from 6 to 72 | The size of terminal text, in points. |
 | `terminal.line_height` | Line height | `1.2` | a number from 1.0 to 2.0 in steps of 0.05 | The height of a line as a multiple of the text size. |
-| `terminal.padding` | Padding | `8` | a whole number from 0 to 32 | The empty space around the text of a terminal, in pixels. |
+| `terminal.padding_x` | Horizontal padding | `8` | a whole number from 0 to 64 | The empty space to the left and right of the text of a terminal, in pixels. |
+| `terminal.padding_y` | Vertical padding | `8` | a whole number from 0 to 64 | The empty space above and below the text of a terminal, in pixels. |
 | `terminal.cursor_shape` | Cursor shape | `block` | one of block, bar, underline | How the cursor looks unless a program asks for another. |
 | `terminal.cursor_blink` | Blinking cursor | `true` | true or false | Whether the cursor blinks while the terminal has focus. |
 | `terminal.history_lines` | History | `10000` | a whole number from 0 to 200000 in steps of 1000 | How many lines each terminal keeps above the screen. |
