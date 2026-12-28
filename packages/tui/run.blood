@@ -1,0 +1,166 @@
+namespace tui
+
+@derive(Eq, Show)
+pub enum Unusable { NotATerminal, TerminalLost }
+
+pub fn Unusable.explanation(problem: Unusable) -> str {
+    match problem {
+        .NotATerminal => "vlad tui needs a terminal to draw in."
+        .TerminalLost => "The terminal went away."
+    }
+}
+
+pub bundle Terminal = { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+
+pub fn run(home_directory: str, start_core: || -> client.CoreStart from { start_core })
+    needs { Terminal, std.sys.Clock, client.ByteStream } fails { Unusable }
+{
+    let host = terminal.Host.open()
+    if !host.is_tty() || host.status() != 0 {
+        let _ = terminal.Host.close(move host)
+        fail Unusable.NotATerminal
+    }
+    let alarm = terminal.WakeChannel.open()
+    let size = host.size()
+    let session = Session {
+        screen: terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row),
+        state: State.starting(home_directory, size.ws_col.to_u64(), size.ws_row.to_u64(), now()),
+        haste: .Now,
+        drawn_at: .None,
+        drawings: 0,
+        spoken: "",
+        ending: .None,
+    }
+    while session.ending is .None { session.take_turn(mut host, alarm, start_core) }
+    terminal.WakeChannel.close(move alarm)
+    let _ = terminal.Host.close(move host)
+    if session.ending == .Some(.Lost) { fail Unusable.TerminalLost }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Haste { None, WhenPaced, Now }
+
+@derive(Copy, Eq, Show)
+priv enum Ending { Left, Lost }
+
+priv struct Session {
+    screen: terminal.Screen
+    state: State
+    haste: Haste
+    drawn_at: Option<std.time.Instant>
+    drawings: u64
+    spoken: str
+    ending: Option<Ending>
+}
+
+priv const FRAME_TIME: u64 = 12_000_000
+
+priv const UNSENT_PAUSE: u64 = 4_000_000
+
+priv const INPUT_AT_ONCE: u64 = 65_536
+
+priv const NANOSECONDS_PER_MILLISECOND: i64 = 1_000_000
+
+priv fn now() -> Moment needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns / NANOSECONDS_PER_MILLISECOND
+    Moment { instant: std.time.Instant { ns: std.sys.Clock.now() }, wall: contract.Timestamp { unix_milliseconds: std.num.max<i64>(wall, 0).to_u64() } }
+}
+
+priv fn Session.take_turn(mut session: Session, mut host: terminal.Host, alarm: terminal.WakeChannel, start_core: || -> client.CoreStart from { start_core })
+    needs { Terminal, std.sys.Clock, client.ByteStream }
+{
+    let found = alarm.wait_host(mut host, client.ByteStream.descriptor() ?? -1, session.patience(now().instant))
+    if found < 0 || host.status() != 0 {
+        session.ending = .Some(.Lost)
+        return
+    }
+    if found & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 { session.fit(host) }
+    if found & terminal.WAIT_RESUMED != 0 { session.screen = session.fresh_screen() }
+    if found & terminal.WAIT_INPUT != 0 { session.read_input(mut host) } else { session.take_arrivals([]) }
+    session.hear_core(start_core)
+    if session.state.wakes_at() is .Some(moment) && now().instant >= moment { session.tell(.TimePassed) }
+    session.draw_frame(mut host)
+}
+
+priv fn Session.fresh_screen(session: Session) -> terminal.Screen needs { std.sys.Env } {
+    terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, session.screen.cols, session.screen.rows)
+}
+
+priv fn Session.patience(session: Session, now: std.time.Instant) -> i64 {
+    if session.haste == .Now { return 0 }
+    let wake = session.state.wakes_at()
+    if session.haste == .WhenPaced { wake = earliest(wake, .Some(after(session.drawn_at ?? now, FRAME_TIME))) }
+    if session.state.connection.has_unsent_bytes() { wake = earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
+    if session.screen.esc_due != 0 { wake = earliest(wake, .Some(std.time.Instant { ns: session.screen.esc_due })) }
+    let .Some(moment) = wake else { return -1 }
+    moment.ns.saturating_sub(now.ns).to_i64()
+}
+
+priv fn after(moment: std.time.Instant, nanoseconds: u64) -> std.time.Instant { std.time.Instant { ns: moment.ns + nanoseconds } }
+
+priv fn Session.fit(mut session: Session, host: terminal.Host) needs { Terminal, std.sys.Clock, client.ByteStream } {
+    let size = host.size()
+    session.screen.fit(size.ws_col, size.ws_row)
+    session.tell(.Resized { columns: size.ws_col.to_u64(), rows: size.ws_row.to_u64() })
+}
+
+priv fn Session.read_input(mut session: Session, mut host: terminal.Host) needs { Terminal, std.sys.Clock, client.ByteStream } {
+    let buffer = std.buf.filled<u8>(INPUT_AT_ONCE, 0)
+    let room = std.buf.slice_mut<u8>(mut buffer, 0, INPUT_AT_ONCE)
+    let count = host.read(now().instant.ns, mut room)
+    if count < 0 {
+        session.ending = .Some(.Lost)
+        return
+    }
+    session.screen.keys_from_host(host)
+    session.take_arrivals(std.buf.slice<u8>(buffer, 0, count.to_u64()))
+}
+
+priv fn Session.take_arrivals(mut session: Session, received: [u8]) needs { Terminal, std.sys.Clock, client.ByteStream } {
+    loop {
+        let event = session.screen.read_event_at(received, now().instant.ns)
+        if event is .None { return }
+        if event is .Resize { cols, rows, .. } { session.tell(.Resized { columns: cols.to_u64(), rows: rows.to_u64() }) }
+        if message_of(event, session.screen.rx.view_of()) is .Some(message) { session.tell(message) }
+    }
+}
+
+priv fn Session.hear_core(mut session: Session, start_core: || -> client.CoreStart from { start_core })
+    needs { Terminal, std.sys.Clock, client.ByteStream }
+{
+    let failure: Option<str> = .None
+    let changes = session.state.connection.step(now().instant) { =>
+        let start = start_core()
+        if start is .Failed(explanation) { failure = .Some(explanation.clone()) }
+        start
+    }
+    if failure is .Some(explanation) { session.tell(.CoreStartFailed(explanation.clone())) }
+    for change in changes { session.tell(.CoreChanged(change.clone())) }
+}
+
+priv fn Session.tell(mut session: Session, message: Message) needs { std.sys.Clock } {
+    let effects = session.state.update(message, now())
+    session.haste = if message is .CoreChanged(.Happened { .. }) && session.haste != .Now { .WhenPaced } else { .Now }
+    for effect in effects { session.perform(effect) }
+}
+
+priv fn Session.perform(mut session: Session, effect: Effect) {
+    match effect {
+        .WriteClipboard(text) => session.spoken.push(terminal.clip_seq(text))
+        .RingBell => session.spoken.push("\u{7}")
+        .Leave => session.ending = .Some(.Left)
+    }
+}
+
+priv fn Session.draw_frame(mut session: Session, mut host: terminal.Host) needs { Terminal, std.sys.Clock } {
+    if !session.spoken.is_empty() { let _ = host.write(std.bytes.of_str(std.mem.take(mut session.spoken))) }
+    let moment = now().instant
+    let is_early = session.drawn_at is .Some(last) && moment < after(last, FRAME_TIME)
+    if session.haste == .None || (session.haste == .WhenPaced && is_early) { return }
+    session.haste = .None
+    session.drawn_at = .Some(moment)
+    session.drawings += 1
+    session.state.draw(mut session.screen.grid)
+    let bytes = session.screen.present(session.drawings)
+    if !host.show(mut session.screen, bytes) { session.ending = .Some(.Lost) }
+}
