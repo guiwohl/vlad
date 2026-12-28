@@ -30,6 +30,15 @@ begins on a blank screen.
 A picture pasted into a terminal becomes a private file under `$XDG_RUNTIME_DIR/vlad/<instance>/pictures`
 and its path is typed for the program. The latest 16 of each terminal are kept until its tab closes.
 
+## Conversations
+
+Each tab remembers the conversation of its agent, so two agents in one folder come back to their own
+after a restart. The core chooses the identity of a Claude conversation when it starts it
+(`--session-id`, then `--resume`). Codex tells its own through the hook
+(`vlad agent report <state> codex`), and so does Claude when the person moves to another conversation.
+Without an identity the latest conversation of the folder is continued; one that cannot be resumed is
+replaced by a new one. A start command that already chooses a conversation is left as written.
+
 ## Around the terminals
 
 - Meters at the top of the sidebar: processor, graphics, memory and temperature.

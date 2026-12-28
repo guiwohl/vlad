@@ -1,0 +1,87 @@
+namespace core
+
+priv const TOLD: str = "0199a1b2-0000-7000-8000-000000000001"
+
+priv fn reported(agent: contract.agent.Kind, id: str) -> contract.Command {
+    let conversation = contract.agent.Conversation { agent: agent.clone(), id: id.clone() }
+    .Agent(.Report { terminal: terminal(2), status: .Finished, conversation: .Some(conversation) })
+}
+
+priv fn words_asked(requests: Vec<Request>) -> Vec<str> {
+    for request in requests {
+        let .Terminal(asked) = request else { continue }
+        match asked.action {
+            .Open(launch) | .StartAgain(launch) => if launch.program is .Command(words) { return words.clone() }
+            _ => {}
+        }
+    }
+    []
+}
+
+priv fn agent_opened(mut process: Core, request: u64, program: contract.agent.Kind) -> Vec<str> {
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    words_asked(organise(mut process, request, .CreateTab { place, program: .Agent(program.clone()) }))
+}
+
+priv fn with_a_space() -> Core {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    process
+}
+
+priv fn resumed_after_a_restart(process: Core) -> Vec<Vec<str>> fails { std.json.Bad, agents.Corruption } {
+    let saved: agents.SavedOrganisation = std.json.decode(std.json.encode(process.subjects.organisation.organisation.to_saved()))?
+    let (_, requests) = restarted(agents.Organisation.restore(saved)?, nobody_left(), .None)
+    [words_asked([request.clone()]) for request in requests]
+}
+
+test "two Claude tabs in one folder each resume their own conversation" {
+    let process = with_a_space()
+    let first = agent_opened(mut process, 2, .Claude)
+    let second = agent_opened(mut process, 3, .Claude)
+    assert first[0..2] == ["claude", "--session-id"] && second[0..2] == ["claude", "--session-id"]
+    assert first[2] != second[2] && std.Uuid.parse(first[2])? != std.Uuid.parse(second[2])?
+    assert resumed_after_a_restart(process)? == [["claude", "--resume", second[2].clone()], ["claude", "--resume", first[2].clone()]]
+}
+
+test "a Codex tab resumes the conversation it told of, and the latest one without it" {
+    let process = with_a_space()
+    assert agent_opened(mut process, 2, .Codex) == ["codex"]
+    assert resumed_after_a_restart(process)? == [["codex", "resume", "--last"]]
+    let _ = ask(mut process, FIRST, 3, reported(.Codex, TOLD), 0)
+    assert resumed_after_a_restart(process)? == [["codex", "resume", TOLD]]
+}
+
+test "a tab takes no conversation from another agent, nor one that is not an identity" {
+    let process = with_a_space()
+    let _ = agent_opened(mut process, 2, .Codex)
+    let _ = ask(mut process, FIRST, 3, reported(.Claude, TOLD), 0)
+    let _ = ask(mut process, FIRST, 4, reported(.Codex, "--dangerous"), 0)
+    assert resumed_after_a_restart(process)? == [["codex", "resume", "--last"]]
+}
+
+test "a Claude tab follows the person into another conversation" {
+    let process = with_a_space()
+    let _ = agent_opened(mut process, 2, .Claude)
+    let _ = ask(mut process, FIRST, 3, reported(.Claude, TOLD), 0)
+    assert resumed_after_a_restart(process)? == [["claude", "--resume", TOLD]]
+}
+
+test "a conversation that cannot be resumed is replaced by a new one" {
+    let process = with_a_space()
+    let opened = agent_opened(mut process, 2, .Claude)
+    let _ = process.happened(occurred(2, .Opened { process: 7 }), 0)
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 0)
+    assert words_asked(ask(mut process, FIRST, 3, at_terminal(.Restart), 0)) == ["claude", "--resume", opened[2].clone()]
+    let _ = process.happened(occurred(2, .Opened { process: 8 }), 0)
+    let afresh = words_asked(process.happened(occurred(2, .Ended(.Exited(1))), 900))
+    assert afresh[0..2] == ["claude", "--session-id"] && afresh[2] != opened[2]
+    assert resumed_after_a_restart(process)? == [["claude", "--resume", afresh[2].clone()]]
+}
+
+test "a start command that already chooses its conversation is left as the person wrote it" {
+    let process = empty_core("[agents]\nclaude_command = [\"claude\", \"--continue\"]\n")
+    let _ = greet(mut process, FIRST, .None)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    assert agent_opened(mut process, 2, .Claude) == ["claude", "--continue"]
+}

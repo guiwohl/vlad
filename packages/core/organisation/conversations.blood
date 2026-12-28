@@ -1,0 +1,86 @@
+namespace core.organisation
+
+pub struct ConversationIds {
+    priv first: u64
+    priv second: u64
+    priv issued: u64
+}
+
+pub fn ConversationIds.from(first: u64, second: u64) -> ConversationIds { ConversationIds { first, second, issued: 0 } }
+
+priv fn ConversationIds.next(mut ids: ConversationIds) -> str {
+    ids.issued += 1
+    let drawn = std.Uuid.v7_from(ids.first & 0xFFFF_FFFF_FFFF, ids.issued & 0xFFF, (ids.second ^ (ids.issued >> 12)) & std.uuid.LOW_BITS).text()
+    "${drawn[0..14]}4${drawn[15..drawn.len()]}"
+}
+
+priv fn program_from_start(mut state: State, tab: agents.TabId, commands: StartCommands, now_ms: u64) -> core.terminals.Program {
+    let conversation: Option<str> = if program_of(state, tab) == .Some(.Claude) && !chooses_its_conversation(commands.claude) {
+        .Some(state.ids.next())
+    } else { .None }
+    converse(mut state, tab, conversation, now_ms)
+    match program_of(state, tab) {
+        .Some(.Claude) => match conversation {
+            .Some(id) => .Command(followed_by(commands.claude, ["--session-id", id.clone()]))
+            .None => .Command(commands.claude.clone())
+        }
+        .Some(.Codex) => .Command(commands.codex.clone())
+        _ => program_without_conversation(state, tab, commands)
+    }
+}
+
+priv fn program_resumed(state: State, tab: agents.TabId, commands: StartCommands) -> core.terminals.Program {
+    let known: Option<str> = if state.organisation.tab(tab) is .Some(seated) { seated.conversation.clone() } else { .None }
+    match (program_of(state, tab), known) {
+        (.Some(.Claude), .Some(id)) => .Command(followed_by(commands.claude, ["--resume", id.clone()]))
+        (.Some(.Claude), .None) => .Command(followed_by(commands.claude, ["--continue"]))
+        (.Some(.Codex), .Some(id)) => .Command(followed_by(commands.codex, ["resume", id.clone()]))
+        (.Some(.Codex), .None) => .Command(followed_by(commands.codex, ["resume", "--last"]))
+        _ => program_without_conversation(state, tab, commands)
+    }
+}
+
+priv fn program_without_conversation(state: State, tab: agents.TabId, commands: StartCommands) -> core.terminals.Program {
+    match program_of(state, tab) {
+        .Some(.OpenCode) => .Command(["opencode"])
+        .Some(.Other(name)) => .Command([name.as_text().to_owned()])
+        _ => commands.shell.clone()
+    }
+}
+
+priv fn learn_conversation(mut state: State, terminal: contract.TerminalId, told: contract.agent.Conversation, now_ms: u64) {
+    let is_of_this_agent = match (program_of(state, tab_in(terminal)), told.agent) {
+        (.Some(.Claude), .Claude) => true
+        (.Some(.Codex), .Codex) => true
+        _ => false
+    }
+    if !is_of_this_agent || (try std.Uuid.parse(told.id)).is_err() { return }
+    converse(mut state, tab_in(terminal), .Some(told.id.clone()), now_ms)
+}
+
+priv fn converse(mut state: State, tab: agents.TabId, conversation: Option<str>, now_ms: u64) {
+    let applied = try state.organisation.apply(.Converse { tab, conversation: conversation.clone() })
+    let .Ok(changed) = applied else { return }
+    if changed.facts.is_empty() { return }
+    state.organisation = changed.organisation.clone()
+    state.saving = state.saving.after_change(now_ms)
+}
+
+priv fn program_of(state: State, tab: agents.TabId) -> Option<agents.LaunchProgram> {
+    if state.organisation.tab(tab) is .Some(seated) { .Some(seated.program.clone()) } else { .None }
+}
+
+priv fn chooses_its_conversation(command: Vec<str>) -> bool { command.any { word => names_a_conversation(word) } }
+
+priv fn names_a_conversation(word: str) -> bool {
+    match word {
+        "--continue" | "-c" | "--resume" | "-r" | "--session-id" => true
+        _ => false
+    }
+}
+
+priv fn followed_by(command: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let words = command.clone()
+    for word in more { words.push(word.clone()) }
+    words
+}
