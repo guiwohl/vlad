@@ -1,7 +1,36 @@
 namespace gui.app
 
+@derive(Copy, Eq)
+priv enum Held { List, Fonts, Recorder }
+
+priv fn Held.section(held: Held) -> settings.Section {
+    match held {
+        .List => .Markdown
+        .Fonts => .Terminal
+        .Recorder => .Keys
+    }
+}
+
+priv fn Held.opener(held: Held) -> i32 { if held == .Fonts { ui.engine.HOST_KEY_DOWN } else { ui.engine.HOST_KEY_ENTER } }
+
+priv fn Held.control(held: Held) -> ui.Id {
+    let (group, setting, control) = match held {
+        .List | .Fonts => ("Text", "terminal.font", "text")
+        .Recorder => ("Window", "keys.switch_view", "shortcut")
+    }
+    let lines = gui.settings_page.page_area(page_contents_id(.Settings)).child("scroll").child("content")
+    lines.child(held.section().identifier()).child(group).child(setting).child("line").child("control").child(control)
+}
+
+priv fn Room.escape_leaves(mut room: Room, core: std.os.Fd) -> Option<WindowPage>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.hits(core, 0, ui.engine.HOST_KEY_ESCAPE)?
+    room.shell.state.page
+}
+
 @tag("processes")
-test "the settings open in their search, and Escape empties it before it leaves" {
+test "the settings open in their search, and Escape ends what is open in them before it leaves" {
     provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } {
         let folder = std.r#test.TempDir.new_in("/tmp", "vlad_pages")?
         defer std.r#test.TempDir.close_quiet(move folder)
@@ -24,12 +53,27 @@ test "the settings open in their search, and Escape empties it before it leaves"
             assert room.shell.scene.focused() == gui.settings_page.search_id(page_contents_id(.Settings))
             room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 'v', t_ns: now().ns })
             room.turn(core)?
-            assert room.shell.state.settings_page.holds_escape()
+            assert room.escape_leaves(core)? == .Some(.Settings)
+            assert room.escape_leaves(core)? is .None
 
-            room.hits(core, 0, ui.engine.HOST_KEY_ESCAPE)?
-            assert !room.shell.state.settings_page.holds_escape() && room.shell.state.page == .Some(.Settings)
-            room.hits(core, 0, ui.engine.HOST_KEY_ESCAPE)?
-            assert room.shell.state.page is .None
+            for held in [Held.List, .Fonts, .Recorder] {
+                room.hits(core, CONTROL, ',')?
+                room.shell.tell(.SettingsUsed(.SectionPicked(held.section())))
+                let _ = room.rest(600)
+                if held == .List {
+                    room.shell.tell(.SettingsUsed(.OptionsOpened { key: "markdown.view", at: ui.canvas.Pt.new(300.0, 200.0) }))
+                    room.turn(core)?
+                } else {
+                    room.shell.field_to_focus = .Some(held.control())
+                    room.turn(core)?
+                    assert room.shell.scene.focused() == held.control()
+                    room.hits(core, 0, held.opener())?
+                }
+                if held == .Recorder { assert room.shell.state.keyboard == .Recorder }
+                assert room.escape_leaves(core)? == .Some(.Settings)
+                assert room.shell.state.keyboard == .Work
+                assert room.escape_leaves(core)? is .None
+            }
             close_shell(mut room.shell)
         }
     }
