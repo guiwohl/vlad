@@ -14,10 +14,14 @@ pub fn State.update(mut state: State, message: Message, now: std.time.Instant) -
         .TextPasted(text) => if state.keyboard_reach() == .Editor { state.paste_into_text(text) } else { state.type_into_terminal(.Paste(text.clone())) }
         .DesktopThemeRead(palette) => state.repaint(palette)
         .DesktopThemeUnreadable => {
-            state.tell("The desktop theme has colours Vlad cannot read.")
+            state.tell(gui.notifications.Card {
+                kind: .ThemeUnreadable, title: "The desktop theme cannot be read", detail: "Some of its colours are not colours. Vlad keeps its own.", click: .ShowSettings,
+            })
             state.repaint(.None)
         }
-        .FontsMissing(families) => state.tell("Not installed here: the font ${std.text.join(families, ", ")}. Another one stands in.")
+        .FontsMissing(families) => state.tell(gui.notifications.Card {
+            kind: .FontMissing, title: "A font is not installed", detail: "${std.text.join(families, ", ")} is missing. Another one stands in.", click: .ShowSettings,
+        })
         .FocusMoved(focus) => state.move_focus(focus)
         .TimePassed => state.pass_time()
         .TrailUsed(used) => state.use_trail(used)
@@ -61,6 +65,9 @@ pub fn State.update(mut state: State, message: Message, now: std.time.Instant) -
         .ProgramRestarted => state.restart_program()
         .QuestionAnswered(verdict) => state.answer_question(verdict)
         .Dismissed => state.panel = .Closed
+        .CardUsed(event) => state.use_cards(event)
+        .CardsTouched => state.cards.touch(state.now)
+        .CardsLeft => state.cards.let_go(state.now)
         .WindowClosed => state.leave()
         .PathWanted(path) => state.want_path(path)
     }
@@ -143,6 +150,7 @@ fn State.measure_terminal(mut state: State, cell: ui.terminal.CellMetrics) {
 
 fn State.move_focus(mut state: State, focus: WindowFocus) {
     state.focus = focus
+    state.cards.look(if focus == .Focused { .Here } else { .Elsewhere }, state.now)
     if focus == .Elsewhere { state.waiting.end() }
     state.type_into_terminal(.Focus(focus == .Focused))
     if focus == .Elsewhere { state.ask(.WindowLostFocus, .Other) }
@@ -150,7 +158,8 @@ fn State.move_focus(mut state: State, focus: WindowFocus) {
 }
 
 fn State.pass_time(mut state: State) {
-    if state.notice is .Some(notice) && state.now >= notice.until { state.notice = .None }
+    state.cards.pass_time(state.now)
+    if state.jump_reply is .Some(reply) && state.now >= reply.until { state.jump_reply = .None }
     if state.flash_until is .Some(end) && state.now >= end { state.flash_until = .None }
     state.pass_terminal_time()
     state.catch_up_text()
@@ -163,12 +172,6 @@ fn State.ask(mut state: State, command: contract.Command, move asked: Asked) {
         .Ok(request) => {
             let _ = state.asked.insert(request, asked)
         }
-        .Err(_) => state.tell("That is too large to send at once.")
+        .Err(_) => state.refuse(asked, "That is too large to send at once.")
     }
-}
-
-priv const NOTICE_TIME: u64 = 6_000_000_000
-
-fn State.tell(mut state: State, text: str) {
-    state.notice = .Some(Notice { text: text.clone(), until: std.time.Instant { ns: state.now.ns + NOTICE_TIME } })
 }

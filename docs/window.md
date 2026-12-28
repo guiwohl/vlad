@@ -82,6 +82,49 @@ Every question about deleting, closing or ending something follows one rule, kep
 A new question joins `State.question` and `State.answers`, and is drawn with `gui.parts.confirmation`. The answer that
 goes ahead comes last. A new question needs a test in `question_tests.blood`, which goes through the real keys.
 
+## Notifications
+
+What the window has to say by itself is a card at the bottom left (`gui.notifications`). The newest is whole, two more
+show an edge, the rest are counted. The pointer or the keyboard focus on them spreads them all. They cover what lies
+under them, never move it, and never take the keyboard. Dialogs stay above them.
+
+A `Card` cannot be built without a `Click`: a message with nowhere to go is no card. `Kind` gives the icon, the colour
+and the time. There is no kind for usage, limits, processor, memory, disk or temperature, and none may be added.
+
+| Importance | Stays | Kinds |
+|---|---|---|
+| Quiet | 4 s | committed, picture saved elsewhere |
+| News | 8 s | agent finished, nothing pasted, link not found or refused, font missing, theme unreadable, something refused |
+| Needs you | 20 s | agent waiting, conflict, typing lost, core back, older version, update ready |
+| Failure | 30 s | not saved, file unreachable, settings unreadable, terminals lost |
+
+The bar shows the time left. Time stands still while the stack is spread or the window has no focus. The bar is drawn again
+only when it has moved about a pixel, at most every 24 ms. Without a card nothing is drawn.
+The same thing said twice is one card. News of an agent leaves when its tab is seen, works again or closes.
+
+| Message | Where | A click |
+|---|---|---|
+| An agent waits or finished, its tab not on screen, the window focused | card | its tab |
+| The same while the window has no focus | `notify-send` only | its tab |
+| The same in the tab on screen | nothing | |
+| A file was not saved, cannot be reached, or differs from the disk out of sight | card | the file |
+| A conflict in the file on screen | above its text | |
+| A file was saved | its mark goes away | |
+| Settings unreadable, theme unreadable, font missing | card | settings |
+| A setting was refused | under its line | |
+| Commit made or refused, changes not shown | card | the changes |
+| The tree refused something | card | the files |
+| A file was moved to the trash | nothing: the person confirmed it, and it cannot be undone here | |
+| A link names no file | card | file search |
+| An address that is neither web nor mail | card | copies the address |
+| Nothing could be pasted | card | where it was meant to go |
+| The clipboard is empty | nothing | |
+| Typing was lost or may not have arrived | card | the tab |
+| The connection broke before an answer | card | where it was asked |
+| Terminals lost, older holder, older core | card | the spaces |
+| Reconnecting, sending the last typing before closing, answers to a jump | line at the bottom | |
+| Usage or the state of the machine unreadable or too large | their own place | |
+
 ## Opening it twice
 
 The window holds `window.sock` beside the socket of the core, or `window-HOST.sock` for a core on another machine. A second `vlad` finds it held, rings it, hands
@@ -92,7 +135,7 @@ Only what this window asked for moves it. A file or folder another program opens
 ## Closing
 
 The window waits up to two seconds for the core to confirm what was typed, then asks. Input to a terminal that was
-on its way when the core restarted is never sent again; a notice says it may not have arrived.
+on its way when the core restarted is never sent again; a card says it may not have arrived.
 
 ## What a program in a terminal may do
 
@@ -119,7 +162,7 @@ window draws "Starting" meanwhile and shows what a failed start said.
 `Desktop` is the way out: addresses, the bell, font files and the theme file, which is read once a second.
 
 A font never keeps the window from opening. `gui.fonts.Faces` tries the family that was asked for, then its nearest
-weight, then the face already in use, then the generic family, then any sans-serif. A notice names the family that is
+weight, then the face already in use, then the generic family, then any sans-serif. A card names the family that is
 missing. Only a machine where no face opens is refused.
 
 `Errands` holds the programs whose answer the window awaits. They are read without waiting, every 10 ms while

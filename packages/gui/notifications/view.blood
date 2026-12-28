@@ -1,0 +1,122 @@
+namespace gui.notifications
+
+@derive(Copy, Eq, Show)
+pub enum StackEvent { Opened { number: u64 }, Dismissed { number: u64 }, Rested }
+
+pub fn room_id(layer: ui.Id) -> ui.Id { layer.child("room place").child("room") }
+
+priv fn card_id(layer: ui.Id, number: u64) -> ui.Id { layer.child("card $number").child("card") }
+
+pub fn Stack.holds_focus(stack: Stack, layer: ui.Id, focused: ui.Id) -> bool {
+    stack.held.any { held =>
+        let card = card_id(layer, held.number)
+        focused == card || focused == card.child("face").child("close")
+    }
+}
+
+pub fn notifications<Message>(mut v: ui.View<Message>, key: str, stack: Stack, now: std.time.Instant, look: gui.parts.Look, send: StackEvent -> Message) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack(key, ui.Box { h: .Fill, style: layer }) { mut v =>
+        let telling = gui.motion.telling(mut v, "spreading", if stack.arrangement() == .Spread { .Here } else { .Away })
+        if stack.held.is_empty() { return }
+        let window = v.vp()
+        let width = std.num.min<f32>(gui.tokens.NOTIFICATION_WIDTH, window.w - 2.0 * gui.tokens.SPACE_LARGE)
+        let sheets = [Sheet.of(mut v, stack.held[stack.held.len() - 1 - i].card, width, look) for i in 0..stack.held.len()]
+        let heights = [sheet.height for sheet in sheets]
+        let floor = window.h - gui.tokens.SPACE_LARGE
+        let folded = places(heights, .Folded, floor, gui.tokens.SPACE_LARGE)
+        let spread = places(heights, .Spread, floor, gui.tokens.SPACE_LARGE + look.theme.measure.row())
+        let wanted = if stack.arrangement() == .Spread { spread.clone() } else { folded.clone() }
+        show_room(mut v, ui.Rect.new(gui.tokens.SPACE_LARGE, top_of(wanted), width, floor - top_of(wanted)), send)
+        for back in 0..sheets.len() {
+            let i = sheets.len() - 1 - back
+            let held = stack.held[back]
+            let place = if telling.at(i).has_begun() { spread[i] } else { folded[i] }
+            show_card(mut v, held, sheets[i], place, width, stack.share_left(held, now), look, send)
+        }
+        if unseen(wanted) > 0 { show_count(mut v, unseen(wanted), top_of(wanted), width, look) }
+    }
+}
+
+priv fn show_room<Message>(mut v: ui.View<Message>, room: ui.Rect, send: StackEvent -> Message) {
+    v.col("room place", ui.Box { h: .Fill, pad: ui.Insets { left: room.x, top: room.y } }) { mut v =>
+        v.rect("room", ui.Box { w: .Fixed(room.w), h: .Fixed(room.h) })
+        v.on_click(send(.Rested))
+        v.decorative()
+    }
+}
+
+priv fn show_count<Message>(mut v: ui.View<Message>, count: u64, top: f32, width: f32, look: gui.parts.Look) {
+    let line = look.theme.measure.line(.Caption)
+    let place = ui.Insets { left: gui.tokens.SPACE_LARGE, top: top - line - gui.tokens.SPACE_SMALL }
+    let entering = ui.Style { transition: .Curve(gui.motion.Gesture.Touch.spring()), fade_enter: true, fade_exit: true, pad: place }
+    v.col("count place", ui.Box { h: .Fill, style: v.style(entering) }) { mut v =>
+        v.row("across", ui.Box { w: .Fixed(width), justify: .Center }) { mut v =>
+            let ground = v.style(ui.Style {
+                bg: .Some(look.theme.floating().ink()), border: .Some(look.theme.border.ink()), border_w: gui.tokens.BORDER_WIDTH,
+                corners: .Capsule, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0),
+            })
+            v.row("count", ui.Box { w: .Hug, style: ground }) { mut v =>
+                gui.parts.words(mut v, "words", "$count more", .Caption, look.theme.quiet_text, look.theme.measure)
+            }
+        }
+    }
+}
+
+priv const RISE: f32 = 24.0
+
+priv const LIFT: f32 = 0.012
+
+priv const LIFTED_FILL: f32 = 0.04
+
+priv fn show_card<Message>(
+    mut v: ui.View<Message>, held: Held, sheet: Sheet, place: Place, width: f32, share: f32, look: gui.parts.Look, send: StackEvent -> Message,
+) {
+    let number = held.number
+    let top = gui.motion.travel(mut v, "top $number", place.top, .Move)
+    let height = gui.motion.travel(mut v, "height $number", place.height, .Move)
+    let scale = gui.motion.travel(mut v, "scale $number", place.scale(), .Move)
+    let shade = gui.motion.travel(mut v, "shade $number", place.shade(), .Move)
+    let seen = gui.motion.travel(mut v, "seen $number", if place.is_seen() { 1.0 } else { 0.0 }, .Move)
+    let stands_free = place.depth == 0
+    let hovered = stands_free && v.hover_within(v.scope_id().child("card $number").child("card"))
+    let touch = gui.motion.travel(mut v, "touch $number", if hovered { 1.0 } else { 0.0 }, .Touch)
+    let entering = v.style(ui.Style {
+        transition: .Curve(gui.motion.Gesture.Arrive.spring()), fade_enter: true, fade_exit: true, enter_dy: RISE,
+        pad: ui.Insets { left: gui.tokens.SPACE_LARGE, top },
+    })
+    v.col("card $number", ui.Box { h: .Fill, style: entering }) { mut v =>
+        if seen <= 0.0 { return }
+        v.stack("card", ui.Box { w: .Fixed(width), h: .Fixed(height), style: v.style(ui.Style { opacity: seen }) }) { mut v =>
+            if stands_free {
+                v.on_click(send(.Opened(number)))
+                v.describe_click_label("${held.card.title}. ${held.card.click.words()}")
+            }
+            let ground = look.theme.floating().stepped(LIFTED_FILL * touch).mix(look.theme.surface, shade)
+            let face = v.style(gui.tokens.floating(ui.Style {
+                scale: scale + LIFT * touch, anchor_y: if touch > 0.0 { 0.5 } else { 0.0 },
+                blocks_input: false, clip_children: true, bg: .Some(ground.ink()), border: .Some(look.theme.border.ink()),
+                border_w: gui.tokens.BORDER_WIDTH, radius: gui.tokens.RADIUS_MEDIUM, focus_for: v.scope_id(),
+            }))
+            v.stack("face", ui.Box { h: .Fill, style: face }) { mut v =>
+                show_sheet(mut v, held.card, sheet, touch, look)
+                show_bar(mut v, held.card.kind, share, touch, width, look)
+                if stands_free {
+                    v.row("corner", ui.Box { justify: .End, pad: ui.Insets.all(gui.tokens.SPACE_TIGHT) }) { mut v =>
+                        gui.parts.icon_press(mut v, "close", "Dismiss", .Action(.Close), look, send(.Dismissed(number)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const BAR_STRENGTH: f32 = 0.7
+
+priv fn show_bar<Message>(mut v: ui.View<Message>, kind: Kind, share: f32, touch: f32, width: f32, look: gui.parts.Look) {
+    let ink = v.style(ui.Style { bg: .Some(kind.ink(look.theme).ink().with_alpha(BAR_STRENGTH)) })
+    v.col("foot", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.decorative()
+        v.rect("bar", ui.Box { w: .Fixed(share * width), h: .Fixed(gui.tokens.BAR_HEIGHT + touch), style: ink })
+    }
+}
