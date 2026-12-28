@@ -1,0 +1,103 @@
+namespace client
+
+priv const KEPT_COMPLAINT_BYTES: u64 = 2_048
+
+priv const LAST_WORDS_WAITS: u64 = 5
+
+priv const LAST_WORD_WAIT_NS: u64 = 100_000_000
+
+priv struct CommandLine {
+    child: std.sys.IoChild
+    program: str
+    watched: Option<i32>
+    complaints: std.bytes.Bytes
+}
+
+priv fn started_line(bridge: BridgeCommand) -> CommandLine needs { std.sys.Process, std.sys.Fs } fails { Unreachable } {
+    let command = std.sys.Command { args: bridge.arguments.clone(), ..std.sys.command(bridge.program) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => fail Unreachable.Failed("${bridge.program} could not be started: ${kind.message()}.")
+    }
+    let watched = read_end_of_output(child)
+    CommandLine { child: move child, program: bridge.program.clone(), watched, complaints: std.bytes.Bytes.new() }
+}
+
+priv fn read_end_of_output(child: std.sys.IoChild) -> Option<i32> needs { std.sys.Fs } {
+    try {
+        let written = std.sys.Fs.read_link("/proc/${std.sys.IoChild.pid(child)}/fd/1")?
+        for entry in std.sys.Fs.list("/proc/self/fd")? {
+            let held = try std.sys.Fs.read_link("/proc/self/fd/${entry.name}")
+            if held is .Ok(target) && target == written { return .Some(std.num.parse_i64(entry.name)?.to_i32()) }
+        }
+        .None
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.Overflow => .None
+    }
+}
+
+priv fn receive_through(mut line: CommandLine, mut into: std.bytes.Bytes) -> Arrival fails { Broken } {
+    let _ = keep_complaint(mut line, 0)
+    let received = std.sys.IoChild.read_stdout_within(mut line.child, mut into, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut || kind == .WouldBlock { return .Nothing }
+            fail ended_because(mut line, kind.message())
+        }
+    }
+    if received > 0 { return .Bytes }
+    hear_last_words(mut line)
+    if line.complaints.is_empty() { return .Ended }
+    fail ended_with_complaints(line)
+}
+
+priv fn send_through(mut line: CommandLine, bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } {
+    std.sys.IoChild.write_some(mut line.child, bytes.view_of()[from..bytes.len()]) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return 0 }
+            hear_last_words(mut line)
+            fail ended_because(mut line, kind.message())
+        }
+    }
+}
+
+priv fn keep_complaint(mut line: CommandLine, wait_ns: u64) -> bool {
+    let heard = std.bytes.Bytes.new()
+    let count = std.sys.IoChild.read_stderr_within(mut line.child, mut heard, wait_ns) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .TimedOut && kind != .WouldBlock { line.complaints.push_str(kind.message()) }
+            return false
+        }
+    }
+    line.complaints.push_bytes(heard.view_of())
+    drop_all_but_the_end(mut line.complaints)
+    count > 0
+}
+
+priv fn drop_all_but_the_end(mut complaints: std.bytes.Bytes) {
+    if complaints.len() <= KEPT_COMPLAINT_BYTES { return }
+    let end = std.bytes.Bytes.new()
+    end.push_bytes(complaints.view_of()[complaints.len() - KEPT_COMPLAINT_BYTES..complaints.len()])
+    complaints = end
+}
+
+priv fn hear_last_words(mut line: CommandLine) {
+    for _ in 0..LAST_WORDS_WAITS {
+        if !keep_complaint(mut line, LAST_WORD_WAIT_NS) { return }
+    }
+}
+
+priv fn ended_because(mut line: CommandLine, cause: str) -> Broken {
+    if line.complaints.is_empty() { line.complaints.push_str(cause) }
+    ended_with_complaints(line)
+}
+
+priv fn ended_with_complaints(line: CommandLine) -> Broken {
+    let said = std.text.from_utf8_lossy(line.complaints.view_of())
+    Broken { explanation: "${line.program} ended: ${said.trim()}" }
+}
+
+priv fn end_line(move line: CommandLine) needs { std.sys.Process } {
+    let CommandLine { child, program: _, watched: _, complaints: _ } = move line
+    std.sys.IoChild.abort(move child)
+}

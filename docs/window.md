@@ -39,7 +39,7 @@ them. The machine and the usage are followed only while something on screen show
 
 ## Opening it twice
 
-The window holds `window.sock` beside the socket of the core. A second `vlad` finds it held, rings it, passes
+The window holds `window.sock` beside the socket of the core, or `window-HOST.sock` for a core on another machine. A second `vlad` finds it held, rings it, passes
 its path to the core and ends. The window that is open then asks Hyprland to focus it.
 
 ## The desktop

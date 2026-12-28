@@ -10,6 +10,7 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad tui` | The terminal interface (not built yet) |
 | `vlad core run\|start\|status` | Runs the core here, starts it in the background, says whether it runs |
 | `vlad core stop [--stop-working-agents]` | Stops the core |
+| `vlad bridge` | Joins standard input and output to the core here; `ssh` runs it |
 | `vlad space list` | Lists spaces |
 | `vlad space add NAME [DIRECTORY]` | Creates a space, in the current directory when none is given |
 | `vlad space rename SPACE NAME` | Renames a space |
@@ -26,6 +27,9 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad agent usage [--chain COMMAND]` | Called by Claude's status line |
 | `vlad agent hooks show\|install\|remove [claude\|codex]` | Connects the agents to vlad |
 | `vlad doctor` | Checks socket, versions, fonts and the graphics library |
+
+With `VLAD_HOST=user@host` every command acts on the core of that machine, through `ssh`; see
+[Remote](specs/01-architecture.md#remote).
 
 A space or a tab is named by its number or by its name. A name shared by two asks for the number.
 
