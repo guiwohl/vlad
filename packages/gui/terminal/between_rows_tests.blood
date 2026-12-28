@@ -1,0 +1,83 @@
+namespace gui.terminal
+
+priv const VIEW: ui.Size = ui.Size { w: 400.0, h: 240.0 }
+
+priv fn look_in(window: ui.Window) -> Look needs { ui.WindowHost } {
+    let choices = Choices {
+        text_size: 13.0, line_height: 1.2, padding: 8.0, history_lines: 500,
+        cursor: Cursor { shape: .Block, pace: .Steady }, copying: .OnShortcut,
+    }
+    Look { theme: gui.theme.Theme.dark(), choices, cell: choices.cell(window) }
+}
+
+priv fn written(look: Look) -> Screen {
+    let text = ""
+    for number in 0u64..120 { text.push("\u{1b}[3${number % 7 + 1}mline $number of the output ┃ │ 日本\r\n") }
+    let screen = Screen.empty(look)
+    let size = contract.terminal.Size { columns: contract.terminal.CellCount(40), rows: contract.terminal.CellCount(9) }
+    let _ = screen.replay(size, std.bytes.of_str(text).view_of(), look, at(0))
+    screen.pane.flush_snapshot()
+    screen
+}
+
+priv fn photographed(points: [f32]) -> (image.Image, Look, vt.GridSize) needs { ui.WindowHost } fails { gui.pictures.RenderError } {
+    let grid = vt.GridSize { rows: 9, cols: 40 }
+    let looks: Vec<Look> = []
+    let picture = gui.pictures.render(VIEW, gui.theme.Theme.dark(), { mut window =>
+        let look = look_in(window)
+        looks.push(look)
+        let screen = written(look)
+        for part in points { screen.slide(part, vt.KeyMods.none(), at(10)) }
+        screen.pane.flush_snapshot()
+        screen.prepare_between_rows(look)
+        screen
+    }, { screen, mut v => show(mut v, screen) })?
+    (picture, looks[0], grid)
+}
+
+priv fn same_when_moved(picture: image.Image, whole: image.Image, down: u64, look: Look, grid: vt.GridSize) -> bool {
+    let left = (look.cell.pad_x * 2.0).to_u64()
+    let right = left + (grid.cols.to_f32() * look.cell.cell_w * 2.0).to_u64()
+    let top = (look.cell.pad_y * 2.0).to_u64()
+    let bottom = top + (grid.rows.to_f32() * look.cell.cell_h * 2.0).to_u64()
+    for y in top..bottom - down {
+        for x in left..right {
+            let moved = (y * picture.w.to_u64() + x) * 4
+            let still = ((y + down) * whole.w.to_u64() + x) * 4
+            for part in 0u64..3 {
+                if (picture.pixels[moved + part].to_i32() - whole.pixels[still + part].to_i32()).abs() > 12 { return false }
+            }
+        }
+    }
+    true
+}
+
+@tag("processes")
+test "between two rows the older one is drawn above, in the very pixels it has at rest" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let (at_rest, look, grid) = photographed([])?
+        let row = look.cell.cell_h
+        let (one_back, _, _) = photographed([row])?
+        let (between, _, _) = photographed([5.0])?
+        assert !same_when_moved(between, at_rest, 0, look, grid)
+        assert same_when_moved(between, one_back, ((row - 5.0) * 2.0).to_u64(), look, grid)
+    }
+}
+
+test "new output leaves what is read where it is" {
+    let look = Look { theme: gui.theme.Theme.dark(), choices: Choices {
+        text_size: 13.0, line_height: 1.2, padding: 8.0, history_lines: 500,
+        cursor: Cursor { shape: .Block, pace: .Steady }, copying: .OnShortcut,
+    }, cell: ui.terminal.CellMetrics { cell_w: 8.0, cell_h: 18.0, ascent: 13.0, descent: 5.0, pad_x: 8.0, pad_y: 8.0, scale_factor: 2.0 } }
+    let screen = written(look)
+    screen.slide(18.0 * 10.0 + 7.0, vt.KeyMods.none(), at(10))
+    let read = screen.pane.term.row_text(0)
+    let _ = screen.show_output(std.bytes.of_str("more\r\nand more\r\n").view_of(), at(20))
+    assert screen.pane.term.row_text(0) == read && screen.offset() == 7.0
+    screen.settle(at(100))
+    screen.settle(at(200))
+    assert screen.offset() == 0.0 && screen.pane.term.row_text(0) == read && screen.settles_at() is .None
+    screen.slide(7.0, vt.KeyMods.none(), at(300))
+    screen.place(ui.Size { w: 300.0, h: 150.0 }, at(310))
+    assert screen.offset() == 0.0
+}
