@@ -13,6 +13,8 @@ priv const COLDEST_SHOWN: f32 = 20.0
 
 priv const HOTTEST_SHOWN: f32 = 110.0
 
+priv const DEGREES_FROM_HIGH_TO_CRITICAL: u64 = 10
+
 priv const GIBIBYTE: u64 = 1_073_741_824
 
 pub fn Meter.name(meter: Meter) -> str {
@@ -21,6 +23,7 @@ pub fn Meter.name(meter: Meter) -> str {
         .Graphics => "Graphics",
         .Memory => "Memory",
         .Temperature => "Temperature",
+        .Disk => "Disk",
     }
 }
 
@@ -28,12 +31,37 @@ pub fn meter_lines(readings: Option<contract.meters.Snapshot>, choices: Choices)
     [meter_line(meter, readings, choices) for meter in choices.meters]
 }
 
+pub fn joined_meter_lines(readings: Option<contract.meters.Snapshot>, choices: Choices) -> Vec<MeterLine> {
+    let lines = meter_lines(readings, choices)
+    let .Some(processor) = lines.find_index({ line => line.meter == .Processor }) else { return lines }
+    let .Some(graphics) = lines.find_index({ line => line.meter == .Graphics }) else { return lines }
+    let joined = busier_with_both(lines[processor], lines[graphics])
+    [if line.meter == .Processor { joined.clone() } else { line.clone() } for line in lines if line.meter != .Graphics]
+}
+
+priv fn busier_with_both(processor: MeterLine, graphics: MeterLine) -> MeterLine {
+    let .Measured { share: processor_share, text: processor_text, .. } = processor.figure else { return processor.clone() }
+    let .Measured { share: graphics_share, text: graphics_text, .. } = graphics.figure else { return processor.clone() }
+    MeterLine {
+        meter: .Processor,
+        figure: if graphics_share > processor_share { graphics.figure.clone() } else { processor.figure.clone() },
+        description: "Processor $processor_text, graphics $graphics_text",
+    }
+}
+
 priv fn meter_line(meter: Meter, readings: Option<contract.meters.Snapshot>, choices: Choices) -> MeterLine {
     let .Some(measured) = readings else { return missing(meter, "not measured yet") }
     match meter {
         .Processor => fraction_line(meter, measured.processor, choices.meter_levels),
         .Graphics => fraction_line(meter, measured.graphics, choices.meter_levels),
-        .Memory => memory_line(measured.memory, choices.meter_levels),
+        .Memory => match measured.memory {
+            .Some(memory) => room_line(.Memory, memory.used_bytes, memory.total_bytes, choices.meter_levels),
+            .None => absent(.Memory),
+        }
+        .Disk => match measured.disk {
+            .Some(disk) => room_line(.Disk, disk.used_bytes, disk.total_bytes, choices.meter_levels),
+            .None => absent(.Disk),
+        }
         .Temperature => temperature_line(measured.temperature, choices.temperature_warning),
     }
 }
@@ -43,27 +71,28 @@ priv fn missing(meter: Meter, reason: str) -> MeterLine {
 }
 
 priv fn fraction_line(meter: Meter, reading: Option<contract.Fraction>, levels: Levels) -> MeterLine {
-    let .Some(fraction) = reading else { return missing(meter, "not available on this computer") }
+    let .Some(fraction) = reading else { return absent(meter) }
     let used = percent(fraction)
     MeterLine { meter, figure: percent_figure(used, levels), description: "${meter.name()} $used% in use" }
 }
 
-priv fn memory_line(reading: Option<contract.meters.Memory>, levels: Levels) -> MeterLine {
-    let .Some(memory) = reading else { return missing(.Memory, "not available on this computer") }
-    if memory.total_bytes == 0 { return missing(.Memory, "not available on this computer") }
-    let used = memory.used_bytes / (memory.total_bytes / 100 + 1)
+priv fn absent(meter: Meter) -> MeterLine { missing(meter, "not available on this computer") }
+
+priv fn room_line(meter: Meter, used_bytes: u64, total_bytes: u64, levels: Levels) -> MeterLine {
+    if total_bytes == 0 { return absent(meter) }
+    let used = used_bytes / (total_bytes / 100 + 1)
     MeterLine {
-        meter: .Memory,
+        meter,
         figure: percent_figure(used, levels),
-        description: "Memory, ${gigabytes(memory.used_bytes)} of ${gigabytes(memory.total_bytes)} GB in use",
+        description: "${meter.name()}, ${gigabytes(used_bytes)} of ${gigabytes(total_bytes)} GB in use",
     }
 }
 
 priv fn temperature_line(reading: Option<contract.meters.Temperature>, warning: u64) -> MeterLine {
-    let .Some(temperature) = reading else { return missing(.Temperature, "not available on this computer") }
+    let .Some(temperature) = reading else { return absent(.Temperature) }
     let degrees = temperature.tenths_of_celsius / 10
     let share = std.num.clamp((degrees.to_f32() - COLDEST_SHOWN) / (HOTTEST_SHOWN - COLDEST_SHOWN), 0.0, 1.0)
-    let level = if degrees.to_i64() >= warning.to_i64() { Level.High } else { Level.Ordinary }
+    let level = Level.reached(std.num.max(degrees, 0).to_u64(), warning, warning + DEGREES_FROM_HIGH_TO_CRITICAL)
     MeterLine {
         meter: .Temperature,
         figure: .Measured { share, text: "$degrees°", level },

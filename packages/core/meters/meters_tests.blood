@@ -2,7 +2,11 @@ namespace core
 
 priv fn busy_for(busy: u64) -> core.meters.Readings {
     let sample: Option<usage.ProcessorSample> = try usage.processor_sample("cpu  $busy 0 0 1000 0 0 0 0 0 0\n")
-    core.meters.Readings { processor: sample, graphics: .None, memory: .None, temperature: .None }
+    core.meters.Readings { processor: sample, graphics: .None, memory: .None, temperature: .None, disk: .None }
+}
+
+priv fn home_at(place: str) -> std.sys.EnvMap {
+    std.sys.EnvMap.from([("HOME", place.clone())]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
 }
 
 priv fn asks_for_meters(requests: Vec<Request>) -> bool { requests.contains(.Errand(.Meters(.ReadMeters))) }
@@ -55,7 +59,7 @@ test "a reading that changes nothing is not told" {
 }
 
 test "every meter of the machine is read, and one that is missing stays empty" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(home_at("/")), core.meters.DiskSys } {
         std.sys.Fs.make_dir_all("/proc")?
         std.sys.write_text("/proc/stat", "cpu  10 0 0 90 0 0 0 0 0 0\n")?
         std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\n")?
@@ -67,5 +71,14 @@ test "every meter of the machine is read, and one that is missing stays empty" {
         assert readings.processor.is_some() && readings.graphics == .None
         assert readings.memory == .Some(usage.Memory { used_bytes: 614_400, total_bytes: 1_024_000 })
         assert readings.temperature == .Some(usage.Temperature { tenths_of_celsius: 515 })
+        let .Some(disk) = readings.disk else { assert false }
+        assert disk.used_bytes > 0 && disk.used_bytes <= disk.total_bytes
+    }
+}
+
+test "a home that is nowhere has no disk" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(home_at("/no/such/home")), core.meters.DiskSys } {
+        let .MetersRead(readings) = core.meters.Errand.ReadMeters.run()
+        assert readings.disk == .None
     }
 }
