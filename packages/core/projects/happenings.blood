@@ -1,0 +1,132 @@
+namespace core.projects
+
+pub const GIT_LOOKED_AT_AFTER_MS: u64 = 100
+
+pub const GIT_LOOKED_AT_EVERY_MS: u64 = 3_000
+
+priv const READING_TIMES_BETWEEN_LOOKS: u64 = 20
+
+pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    match happening {
+        .Listed { root, folders } => {
+            let .Some(at) = place_of_root(state, root) else { return reaction }
+            for listed in folders { folder_listed(mut state.projects[at], state.homes, mut reaction, listed) }
+            look_at_stale(mut state.projects[at], mut reaction)
+        }
+        .TreeChanged { asker, root, deed } => {
+            if place_of_root(state, root) is .Some(at) { tree_changed(mut state.projects[at], state.homes, mut reaction, deed) }
+            reaction.then(core.Reaction.answering(asker, .Nothing))
+        }
+        .GitRead { root, sight, took_ms } => {
+            let .Some(at) = place_of_root(state, root) else { return reaction }
+            git_seen(mut state.projects[at], state.homes, mut reaction, sight)
+            git_looked_at(mut state.projects[at], mut reaction, now_ms + std.num.max(GIT_LOOKED_AT_EVERY_MS, took_ms * READING_TIMES_BETWEEN_LOOKS))
+        }
+        .GitUnreadable { root, .. } => {
+            let .Some(at) = place_of_root(state, root) else { return reaction }
+            if state.projects[at].sight == .Unknown { git_seen(mut state.projects[at], state.homes, mut reaction, .NoRepository) }
+            git_looked_at(mut state.projects[at], mut reaction, now_ms + GIT_LOOKED_AT_EVERY_MS)
+        }
+        .GitChanged { asker, root, commit } => {
+            if commit is .Some(made) {
+                for space in spaces_at(state.homes, root) {
+                    reaction.events.push(.Git { space, event: .Committed { commit: made.name.clone(), message: made.message.clone() } })
+                }
+            }
+            if place_of_root(state, root) is .Some(at) { look_at_git(mut state.projects[at], mut reaction) }
+            reaction.then(core.Reaction.answering(asker, .Nothing))
+        }
+        .Answered { asker, outcome } => reaction.replies.push(core.Reply { asker, outcome: outcome.clone() })
+    }
+    reaction
+}
+
+pub fn State.following(mut state: State, root: str) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    let .Some(at) = place_of_root(state, root) else { return reaction }
+    look_at_stale(mut state.projects[at], mut reaction)
+    if state.projects[at].git == .Followed && state.projects[at].git_look == .Stale { look_at_git(mut state.projects[at], mut reaction) }
+    reaction
+}
+
+pub fn State.noticed(mut state: State, root: str, events: [project.DirectoryEvent], now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    let .Some(at) = place_of_root(state, root) else { return reaction }
+    for event in events {
+        match event {
+            .FolderChanged(folder) => mark_folders(mut state.projects[at]) { open => open == folder.text() }
+            .IgnoreRulesChanged(folder) => mark_folders(mut state.projects[at]) { open => holds_path(folder.text(), open) }
+            .ContentsTouched(_) | .FileChanged(_) | .GitHeadMoved | .GitIndexChanged => {}
+        }
+    }
+    look_at_stale(mut state.projects[at], mut reaction)
+    let soon = now_ms + GIT_LOOKED_AT_AFTER_MS
+    if state.projects[at].git == .Followed {
+        state.projects[at].git_due_ms = .Some(std.num.min(state.projects[at].git_due_ms ?? soon, soon))
+    }
+    reaction
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for open_project in state.projects { earliest = core.sooner(earliest, open_project.git_due_ms) }
+    earliest
+}
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for open_project in mut state.projects {
+        if open_project.git_due_ms is .Some(due_ms) && due_ms <= now_ms { look_at_git(mut open_project, mut reaction) }
+    }
+    reaction
+}
+
+priv fn mark_folders(mut open_project: Project, is_touched: |str| -> bool) {
+    for open in mut open_project.folders { if is_touched(open.folder) { make_stale(mut open.look) } }
+}
+
+priv fn tree_changed(mut open_project: Project, homes: [Home], mut reaction: core.Reaction, deed: TreeDeed) {
+    match deed {
+        .Changed(folder) => mark_folders(mut open_project) { open => open == folder }
+        .Relocated { from, to, .. } => {
+            relocate(mut open_project, homes, mut reaction, from, to)
+            mark_folders(mut open_project) { open => open == folder_holding(from) || open == folder_holding(to) }
+            if open_project.tree == .Followed { watch(open_project, mut reaction) }
+        }
+    }
+    look_at_stale(mut open_project, mut reaction)
+}
+
+priv fn look_at_git(mut open_project: Project, mut reaction: core.Reaction) {
+    open_project.git_due_ms = .None
+    if open_project.git_look == .Underway || open_project.git_look == .UnderwayOutdated {
+        open_project.git_look = .UnderwayOutdated
+        return
+    }
+    open_project.git_look = .Underway
+    reaction.requests.push(.Errand(.Projects(.ReadGit(open_project.root.clone()))))
+}
+
+priv fn git_looked_at(mut open_project: Project, mut reaction: core.Reaction, next_look_ms: u64) {
+    conclude_look(mut open_project.git_look)
+    if open_project.git_look == .Stale {
+        look_at_git(mut open_project, mut reaction)
+        return
+    }
+    if open_project.git == .Followed { open_project.git_due_ms = .Some(std.num.min(open_project.git_due_ms ?? next_look_ms, next_look_ms)) }
+}
+
+priv fn git_seen(mut open_project: Project, homes: [Home], mut reaction: core.Reaction, sight: Sight) {
+    let before = std.mem.replace(mut open_project.sight, sight.clone())
+    if before == sight { return }
+    for space in spaces_at(homes, open_project.root) {
+        match (before, sight) {
+            (.Seen { head: old_head, changes: old_changes }, .Seen { head, changes }) => {
+                if head != old_head { reaction.events.push(.Git { space, event: .HeadMoved(head.clone()) }) }
+                if changes != old_changes { reaction.events.push(.Git { space, event: .ChangesUpdated(changes.clone()) }) }
+            }
+            _ => reaction.renewed.push(.Git(space))
+        }
+    }
+}

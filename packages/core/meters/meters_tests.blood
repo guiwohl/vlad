@@ -1,0 +1,71 @@
+namespace core
+
+priv fn busy_for(busy: u64) -> core.meters.Readings {
+    let sample: Option<usage.ProcessorSample> = try usage.processor_sample("cpu  $busy 0 0 1000 0 0 0 0 0 0\n")
+    core.meters.Readings { processor: sample, graphics: .None, memory: .None, temperature: .None }
+}
+
+priv fn asks_for_meters(requests: Vec<Request>) -> bool { requests.contains(.Errand(.Meters(.ReadMeters))) }
+
+priv fn measured(messages: Vec<contract.CoreMessage>) -> Vec<contract.meters.Snapshot> {
+    let found: Vec<contract.meters.Snapshot> = []
+    for message in messages {
+        if message is .Event { event: .Meters(.Measured(readings)), .. } { found.push(readings) }
+    }
+    found
+}
+
+test "the machine is read only while somebody looks at the meters" {
+    let process = empty_core("")
+    let _ = greet(mut process, FIRST, .None)
+    assert !asks_for_meters(process.time_passed(60_000))
+    let _ = say(mut process, FIRST, .Subscribe(.Meters), 60_000)
+    assert asks_for_meters(process.time_passed(60_000))
+    let _ = say(mut process, FIRST, .Unsubscribe(.Meters), 60_001)
+    let _ = process.happened(.Meters(.MetersRead(busy_for(0))), 60_002)
+    assert !asks_for_meters(process.time_passed(600_000))
+}
+
+test "the processor load is known soon after somebody starts looking" {
+    let process = watching(.Meters)
+    let _ = process.time_passed(0)
+    let _ = process.happened(.Meters(.MetersRead(busy_for(0))), 0)
+    assert !asks_for_meters(process.time_passed(199)) && asks_for_meters(process.time_passed(200))
+    let _ = process.happened(.Meters(.MetersRead(busy_for(1_000))), 200)
+    let shown = measured(heard(mut process, FIRST))
+    assert shown.len() == 1 && shown[0].processor.is_some()
+}
+
+test "the meters are read again at the chosen interval" {
+    let process = empty_core("[meters]\nrefresh_interval = \"5s\"\n")
+    let _ = greet(mut process, FIRST, .None)
+    let _ = say(mut process, FIRST, .Subscribe(.Meters), 0)
+    for at_ms in [0u64, 200] {
+        let _ = process.time_passed(at_ms)
+        let _ = process.happened(.Meters(.MetersRead(busy_for(at_ms))), at_ms)
+    }
+    assert !asks_for_meters(process.time_passed(5_199)) && asks_for_meters(process.time_passed(5_200))
+}
+
+test "a reading that changes nothing is not told" {
+    let process = watching(.Meters)
+    let _ = process.time_passed(0)
+    let _ = process.happened(.Meters(.MetersRead(busy_for(0))), 0)
+    assert measured(heard(mut process, FIRST)).is_empty()
+}
+
+test "every meter of the machine is read, and one that is missing stays empty" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/stat", "cpu  10 0 0 90 0 0 0 0 0 0\n")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\n")?
+        std.sys.Fs.make_dir_all("/sys/class/hwmon/hwmon0")?
+        std.sys.write_text("/sys/class/hwmon/hwmon0/name", "k10temp\n")?
+        std.sys.write_text("/sys/class/hwmon/hwmon0/temp1_label", "Tctl\n")?
+        std.sys.write_text("/sys/class/hwmon/hwmon0/temp1_input", "51500\n")?
+        let .MetersRead(readings) = core.meters.Errand.ReadMeters.run()
+        assert readings.processor.is_some() && readings.graphics == .None
+        assert readings.memory == .Some(usage.Memory { used_bytes: 614_400, total_bytes: 1_024_000 })
+        assert readings.temperature == .Some(usage.Temperature { tenths_of_celsius: 515 })
+    }
+}

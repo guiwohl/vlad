@@ -16,7 +16,7 @@ priv const PRIVATE_SOCKET: u32 = 0o600
 pub fn run(holder_command: HolderCommand) -> Ending needs { Host, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { RunError } {
     let locations = Locations.from_environment() catch { error => fail .Location(error) }
     let last_identity = random_identity()?
-    let ended = try run_at(locations, last_identity, holder_command, surroundings_of_core())
+    let ended = provide { std.sys.Env.Snapshot } { try run_at(locations, last_identity, holder_command, surroundings_of_core()) }
     match move ended {
         .Ok(ending) => ending
         .Err(error) => {
@@ -36,7 +36,7 @@ pub fn RunError.message(error: RunError) -> str {
 }
 
 priv fn run_at(locations: Locations, last_identity: u64, holder_command: HolderCommand, surroundings: Surroundings) -> Ending
-    needs { Host, std.tasks.Tasks } fails { RunError } {
+    needs { Host, std.sys.Env, std.tasks.Tasks } fails { RunError } {
     let claimed = claim(locations) catch { error => fail .System(error) }
     let .Some(lock) = move claimed else { return .AlreadyRunning }
     defer std.sys.Fs.Lock.release(move lock)
@@ -51,7 +51,7 @@ priv fn claim(locations: Locations) -> Option<std.sys.Fs.Lock> needs { std.sys.F
     std.sys.Fs.try_lock_path(locations.claim())?
 }
 
-priv fn serve(move server: Server, locations: Locations) needs { Host, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve(move server: Server, locations: Locations) needs { Host, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let attended = try attend_with_workers(mut server, locations)
     let saved = try save_rest(server.served, locations)
     close_server(move server, locations)
@@ -96,7 +96,7 @@ priv fn open_server_with(locations: Locations, last_identity: u64, survivors: co
 }
 
 priv fn attend_with_workers(mut server: Server, locations: Locations)
-    needs { Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { Host, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let waker = server.poller.waker(std.sys.Token { raw: WORKERS })?
     let lanes = open_lanes()
     let results = std.sync.Channel.unbounded<core.Happening>()
@@ -114,10 +114,16 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
     attended?
 }
 
-priv fn save_rest(served: core.Core, locations: Locations) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn save_rest(served: core.Core, locations: Locations)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let workshop = open_workshop()
+    let is_kept = true
     for errand in served.unsaved() {
-        if errand.run(locations) is .StoringFailed(record) { fail std.sys.io(.Invalid, locations.record(record)) }
+        let stored = errand.run(mut workshop, locations)
+        if stored is .StoringFailed(_) || stored is .Documents(.KeepingRecoveryFailed { .. }) { is_kept = false }
     }
+    close_workshop(move workshop, locations)
+    if !is_kept { fail std.sys.io(.Invalid, locations.state) }
 }
 
 priv fn listen(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {

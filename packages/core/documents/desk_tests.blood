@@ -1,0 +1,93 @@
+namespace core
+
+priv const RECOVERY: str = "/state/recovery"
+
+priv const NOTE: str = "/work/note.md"
+
+priv struct Desk { served: Core, asked: u64 }
+
+priv fn desk(settings_text: str, note: str) -> Desk needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work")?
+    std.sys.Fs.make_dir_all("/state")?
+    std.sys.write_text(NOTE, note)?
+    let process = empty_core(settings_text)
+    for connection in [FIRST, SECOND] { let _ = greet(mut process, connection, .None) }
+    Desk { served: move process, asked: 0 }
+}
+
+priv fn carry_out(mut process: Desk, move requests: Vec<Request>, now_ms: u64) needs { std.sys.Fs } {
+    let waiting = requests
+    while !waiting.is_empty() {
+        let request = waiting.remove(0) catch { std.NotFound {} => return }
+        if request is .Errand(.Documents(errand)) {
+            waiting.append_move(process.served.happened(.Documents(errand.run(RECOVERY)), now_ms))
+        }
+    }
+}
+
+priv fn do_to(mut process: Desk, connection: core.hub.ConnectionId, command: contract.Command, now_ms: u64) -> Option<contract.Answer>
+    needs { std.sys.Fs } {
+    process.asked += 1
+    carry_out(mut process, ask(mut process.served, connection, process.asked, command, now_ms), now_ms)
+    answer_in(heard(mut process.served, connection))
+}
+
+priv fn refused(mut process: Desk, command: contract.Command, now_ms: u64) -> Option<contract.RefusalKind> needs { std.sys.Fs } {
+    process.asked += 1
+    carry_out(mut process, ask(mut process.served, FIRST, process.asked, command, now_ms), now_ms)
+    refusal_in(heard(mut process.served, FIRST))
+}
+
+priv fn wait_until(mut process: Desk, now_ms: u64) needs { std.sys.Fs } { carry_out(mut process, process.served.time_passed(now_ms), now_ms) }
+
+priv fn open_note(mut process: Desk, connection: core.hub.ConnectionId, path: str) -> contract.DocumentId needs { std.sys.Fs } {
+    let answer = do_to(mut process, connection, .Document(.Open(contract.Path { text: path.clone() })), 0)
+    let .Some(.DocumentOpened(document)) = answer else { return contract.DocumentId { number: 0 } }
+    let _ = say(mut process.served, connection, .Subscribe(.Document(document)), 0)
+    let _ = heard(mut process.served, connection)
+    document
+}
+
+priv fn acting(document: contract.DocumentId, action: contract.document.Action) -> contract.Command {
+    .Document(.Act { document, action: action.clone() })
+}
+
+priv fn insertion(base: u64, start_byte: u64, text: str) -> contract.document.Action {
+    let range = contract.document.Range { start_byte, byte_count: 0 }
+    .Edit { base: contract.Revision { number: base }, replacements: [contract.document.Replacement { range, text: text.clone() }] }
+}
+
+priv fn note_of(mut process: Desk, document: contract.DocumentId) -> Option<contract.document.EditableText> {
+    let .Some(.Document { snapshot, .. }) = process.served.subjects.state(.Document(document)) else { return .None }
+    let .Text(text) = snapshot.content else { return .None }
+    .Some(text.clone())
+}
+
+priv fn text_of(mut process: Desk, document: contract.DocumentId) -> str {
+    match note_of(mut process, document) {
+        .Some(note) => note.text.clone()
+        .None => "nothing is open"
+    }
+}
+
+priv fn standing_of(mut process: Desk, document: contract.DocumentId) -> Option<contract.document.Standing> {
+    match note_of(mut process, document) {
+        .Some(note) => .Some(note.standing.clone())
+        .None => .None
+    }
+}
+
+priv fn written_elsewhere(mut process: Desk, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(NOTE, text)?
+    let path = project.RelativePath.parse("work/note.md") catch { project.PathRefused { .. } => return }
+    let noticed: core.observing.Happening = .Noticed { watch: .Documents, events: [.FileChanged(path)] }
+    carry_out(mut process, process.served.happened(.Observing(noticed), 0), 0)
+}
+
+priv fn document_events(messages: Vec<contract.CoreMessage>) -> Vec<contract.document.Event> {
+    let events: Vec<contract.document.Event> = []
+    for message in messages {
+        if message is .Event { event: .Document { event, .. }, .. } { events.push(event.clone()) }
+    }
+    events
+}

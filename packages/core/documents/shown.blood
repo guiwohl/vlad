@@ -1,0 +1,68 @@
+namespace core.documents
+
+priv fn relative_place(place: str) -> str { place.strip_prefix("/") ?? place.clone() }
+
+priv fn standing_of(text: EditedText) -> contract.document.Standing {
+    if text.document.conflict() is .Some(theirs) { return .Conflicted(theirs.content.clone()) }
+    if text.document.has_unsaved_changes() { .Unsaved } else { .Saved }
+}
+
+priv fn shown_text(text: EditedText) -> contract.document.EditableText {
+    let selections: Vec<contract.document.ClientSelections> = []
+    for client in text.seat.readers {
+        let chosen = selections_of(text, client)
+        if !chosen.is_empty() { selections.push(contract.document.ClientSelections { client, selections: chosen }) }
+    }
+    contract.document.EditableText { text: text.document.text().to_str(), standing: standing_of(text), selections }
+}
+
+priv fn selections_of(text: EditedText, client: contract.ClientId) -> Vec<contract.document.Selection> {
+    [contract.document.Selection { anchor_byte: selection.anchor.byte(), head_byte: selection.head.byte() }
+        for selection in text.document.selections(author(client))]
+}
+
+priv fn author(client: contract.ClientId) -> documents.ClientId { documents.ClientId { number: client.number } }
+
+priv fn shown_replacements(edit: documents.Edit) -> Vec<contract.document.Replacement> {
+    [contract.document.Replacement {
+        range: contract.document.Range { start_byte: replacement.start, byte_count: replacement.end - replacement.start },
+        text: replacement.text.clone(),
+    } for replacement in edit.replacements()]
+}
+
+priv fn wanted_edit(base: documents.Revision, replacements: [contract.document.Replacement]) -> documents.Edit fails { contract.Refusal } {
+    let wanted = [documents.Replacement {
+        start: replacement.range.start_byte,
+        end: std.u64.saturating_add(replacement.range.start_byte, replacement.range.byte_count),
+        text: replacement.text.clone(),
+    } for replacement in replacements]
+    documents.Edit.new(base, wanted) catch {
+        documents.MalformedEdit.Reversed { .. } | documents.MalformedEdit.Overlapping { .. } => fail core.refusal(.Invalid, "The ranges of an edit must be apart.")
+    }
+}
+
+priv fn text_revision(text: EditedText, base: contract.Revision) -> documents.Revision fails { contract.Refusal } {
+    let newest = text.document.revision().number
+    let later: u64 = 0
+    for edited_at in text.edited_at { if edited_at > base.number { later += 1 } }
+    if base.number > text.seat.announced || later > newest { fail outdated() }
+    documents.Revision { number: newest - later }
+}
+
+priv fn outdated() -> contract.Refusal { core.refusal(.Stale, "The text has changed too much since then.") }
+
+priv fn outside() -> contract.Refusal { core.refusal(.Invalid, "That place is not in the text.") }
+
+priv fn shown_content(content: project.Content) -> contract.document.Content {
+    match content {
+        .Text { text, .. } => .TooLarge(text.len())
+        .Image { bytes, .. } => .Image(bytes.clone())
+        .Binary(byte_count) => .Binary(byte_count)
+        .TooLarge(byte_count) => .TooLarge(byte_count)
+    }
+}
+
+priv fn file_text(text: str, encoding: project.TextEncoding) -> documents.FileText {
+    let mark: documents.ByteOrderMark = if encoding == .Utf8WithByteOrderMark { .Present } else { .Absent }
+    documents.FileText { byte_order_mark: mark, content: text.clone() }
+}

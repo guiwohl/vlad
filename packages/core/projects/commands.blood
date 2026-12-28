@@ -1,0 +1,103 @@
+namespace core.projects
+
+pub fn State.obey_tree(mut state: State, space: contract.SpaceId, command: contract.tree.Command, asker: core.Asker) -> core.Reaction {
+    let outcome = try carry_out(mut state, space, command, asker)
+    match move outcome {
+        .Ok(reaction) => reaction
+        .Err(refusal) => core.Reaction.refusing(asker, refusal)
+    }
+}
+
+pub fn State.obey_git(state: State, space: contract.SpaceId, command: contract.git.Command, asker: core.Asker) -> core.Reaction {
+    let outcome = try git_errand(state, space, command, asker)
+    match move outcome {
+        .Ok(errand) => core.Reaction.asking(.Errand(.Projects(errand)))
+        .Err(refusal) => core.Reaction.refusing(asker, refusal)
+    }
+}
+
+priv fn carry_out(
+    mut state: State, space: contract.SpaceId, command: contract.tree.Command, asker: core.Asker,
+) -> core.Reaction fails { contract.Refusal } {
+    let root = known_root(state, space)?
+    let wish: TreeWish = match command {
+        .Expand(folder) => {
+            let at = ensure_project(mut state, root)
+            return expand(mut state.projects[at], path_within(root, folder)?, asker)
+        }
+        .Collapse(folder) => {
+            let at = ensure_project(mut state, root)
+            return collapse(mut state.projects[at], state.homes, path_within(root, folder)?, asker)?
+        }
+        .FindFiles { query, limit } => {
+            return core.Reaction.asking(.Errand(.Projects(.FindFiles { asker, root, query: query.clone(), limit })))
+        }
+        .Create { path, entry } => .Create { path: path_within(root, path)?, entry }
+        .Rename { path, name } => .Rename { path: path_within(root, path)?, name: name.clone() }
+        .Move { path, folder } => .Move { path: path_within(root, path)?, folder: path_within(root, folder)? }
+        .Trash(path) => .Trash(path_within(root, path)?)
+    }
+    core.Reaction.asking(.Errand(.Projects(.ChangeTree { asker, root, wish })))
+}
+
+priv fn git_errand(
+    state: State, space: contract.SpaceId, command: contract.git.Command, asker: core.Asker,
+) -> Errand fails { contract.Refusal } {
+    let root = known_root(state, space)?
+    let wish: GitWish = match command {
+        .RequestDifference { path, area } => {
+            return .FindDifference { asker, root, path: path_within(root, path)?, area }
+        }
+        .Stage(paths) => .Stage(paths_within(root, paths)?)
+        .Unstage(paths) => .Unstage(paths_within(root, paths)?)
+        .Commit(message) => {
+            if message.trim().is_empty() { fail core.refusal(.Invalid, "A commit needs a message.") }
+            .Commit(message.clone())
+        }
+    }
+    .ChangeGit { asker, root, wish }
+}
+
+priv fn known_root(state: State, space: contract.SpaceId) -> str fails { contract.Refusal } {
+    let .Some(root) = root_of(state, space) else { fail core.refusal(.Missing, "There is no such space.") }
+    root
+}
+
+priv fn expand(mut open_project: Project, folder: str, asker: core.Asker) -> core.Reaction {
+    for open in mut open_project.folders {
+        if open.folder != folder { continue }
+        if open.entries.is_some() { return core.Reaction.answering(asker, .Nothing) }
+        open.askers.push(asker)
+        return core.Reaction.none()
+    }
+    open_project.folders.push(OpenFolder { folder: folder.clone(), entries: .None, look: .Stale, askers: [asker] })
+    let reaction = core.Reaction.none()
+    if open_project.tree == .Followed { watch(open_project, mut reaction) } else { look_at_stale(mut open_project, mut reaction) }
+    reaction
+}
+
+priv fn collapse(mut open_project: Project, homes: [Home], folder: str, asker: core.Asker) -> core.Reaction fails { contract.Refusal } {
+    if folder.is_empty() { fail core.refusal(.Invalid, "The folder of the project itself stays open.") }
+    let reaction = core.Reaction.none()
+    close_folders(mut open_project, homes, mut reaction, folder)
+    if open_project.tree == .Followed { watch(open_project, mut reaction) }
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+priv fn close_folders(mut open_project: Project, homes: [Home], mut reaction: core.Reaction, folder: str) {
+    let at = open_project.folders.len()
+    while at > 1 {
+        at -= 1
+        if !holds_path(folder, open_project.folders[at].folder) { continue }
+        let closed = open_project.folders.remove(at) catch { std.NotFound {} => return }
+        for asker in closed.askers {
+            reaction.then(core.Reaction.refusing(asker, core.refusal(.Missing, "The folder is no longer open.")))
+        }
+        if closed.entries.is_some() { announce(homes, open_project.root, mut reaction, .Collapsed(shown_path(open_project.root, closed.folder))) }
+    }
+}
+
+priv fn announce(homes: [Home], root: str, mut reaction: core.Reaction, event: contract.tree.Event) {
+    for space in spaces_at(homes, root) { reaction.events.push(.Tree { space, event: event.clone() }) }
+}

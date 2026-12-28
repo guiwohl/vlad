@@ -1,0 +1,81 @@
+namespace core.meters
+
+pub const SECOND_READING_AFTER_MS: u64 = 200
+
+@derive(Copy, Eq) pub enum Errand { ReadMeters }
+
+@derive(Copy, Eq, Show) pub struct Readings {
+    pub processor: Option<usage.ProcessorSample>
+    pub graphics: Option<usage.Share>
+    pub memory: Option<usage.Memory>
+    pub temperature: Option<usage.Temperature>
+}
+
+@derive(Copy, Eq, Show) pub enum Happening { MetersRead { readings: Readings } }
+
+@derive(Copy, Eq, Show) priv enum Attention { Unfollowed, Followed }
+
+pub struct State {
+    priv attention: Attention
+    priv earlier: Option<usage.ProcessorSample>
+    priv shown: contract.meters.Snapshot
+    priv due_ms: Option<u64>
+}
+
+pub fn State.unread() -> State {
+    let shown = contract.meters.Snapshot { processor: .None, graphics: .None, memory: .None, temperature: .None }
+    State { attention: .Unfollowed, earlier: .None, shown, due_ms: .None }
+}
+
+pub fn State.snapshot(state: State) -> contract.meters.Snapshot { state.shown }
+
+pub fn State.attend(mut state: State, audience: core.hub.Audience, now_ms: u64) {
+    let attention: Attention = if audience.follows(.Meters) { .Followed } else { .Unfollowed }
+    if attention == state.attention { return }
+    state.attention = attention
+    state.earlier = .None
+    state.due_ms = if attention == .Followed { .Some(now_ms) } else { .None }
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> { state.due_ms }
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    let .Some(due_ms) = state.due_ms else { return core.Reaction.none() }
+    if due_ms > now_ms { return core.Reaction.none() }
+    state.due_ms = .None
+    core.Reaction.asking(.Errand(.Meters(.ReadMeters)))
+}
+
+pub fn State.happened(mut state: State, happening: Happening, interval_ms: u64, now_ms: u64) -> core.Reaction {
+    if state.attention == .Unfollowed { return core.Reaction.none() }
+    let .MetersRead(readings) = happening
+    let is_first = state.earlier.is_none()
+    let before = state.shown
+    state.shown = shown_readings(readings, state.earlier)
+    state.earlier = readings.processor
+    state.due_ms = .Some(now_ms + if is_first { SECOND_READING_AFTER_MS } else { interval_ms })
+    let reaction = core.Reaction.none()
+    if state.shown != before { reaction.events.push(.Meters(.Measured(state.shown))) }
+    reaction
+}
+
+priv fn shown_readings(readings: Readings, earlier: Option<usage.ProcessorSample>) -> contract.meters.Snapshot {
+    contract.meters.Snapshot {
+        processor: load_between(earlier, readings.processor).map { move share => fraction(share) },
+        graphics: readings.graphics.map { move share => fraction(share) },
+        memory: readings.memory.map { move memory => contract.meters.Memory { used_bytes: memory.used_bytes, total_bytes: memory.total_bytes } },
+        temperature: readings.temperature.map { move temperature =>
+            contract.meters.Temperature { tenths_of_celsius: temperature.tenths_of_celsius }
+        },
+    }
+}
+
+priv fn load_between(earlier: Option<usage.ProcessorSample>, later: Option<usage.ProcessorSample>) -> Option<usage.Share> {
+    let .Some(before) = earlier else { return .None }
+    let .Some(after) = later else { return .None }
+    usage.processor_load(before, after)
+}
+
+pub fn fraction(share: usage.Share) -> contract.Fraction {
+    contract.Fraction { basis_points: contract.BasisPoints(std.num.min(share.basis_points, 10_000)) }
+}
