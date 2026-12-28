@@ -1,0 +1,135 @@
+namespace gui.app
+
+layer Desktop.Silent: Desktop {
+    fn announce(_: AgentNews) {}
+    fn open_address(_: str) {}
+    fn ring() {}
+    fn raise_window() {}
+    fn theme_text() -> Option<str> { .None }
+    fn picture_file(_: str) -> Option<std.bytes.Bytes> { .None }
+    fn font_file(generic_family: str, weight: gui.fonts.Weight) -> Option<str> {
+        let family = if generic_family == "monospace" { "NotoSansMono" } else { "NotoSans" }
+        let cut = if weight == .Regular || weight == .Medium { "Regular" } else { "Bold" }
+        .Some("/usr/share/fonts/noto/$family-$cut.ttf")
+    }
+}
+
+const WINDOW: ui.Size = ui.Size { w: 1000.0, h: 600.0 }
+
+struct Room { shell: Shell, heard: contract.FrameReader, told: Vec<contract.ClientMessage> }
+
+fn Room.turn(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    for _ in 0..3 {
+        room.shell.haste = .Now
+        take_turn(mut room.shell) { => client.CoreStart.Started }
+    }
+    let received = std.bytes.Bytes.new()
+    match (try std.sys.Net.recv_upto(core, mut received, 1_000_000)) {
+        .Ok(_) => room.heard.receive(received.view_of())
+        .Err(error) => if error.kind != .WouldBlock { fail error }
+    }
+    while room.heard.next_payload()? is .Some(payload) { room.told.push(contract.ClientMessage.decode(payload)?) }
+}
+
+fn Room.says(mut room: Room, core: std.os.Fd, message: contract.CoreMessage)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    std.sys.Net.send(core, contract.frame(message.encode())?)?
+    room.turn(core)?
+}
+
+fn Room.settle(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let tabs = [tab(1, 0, .Agent(.Claude), .Idle), tab(2, 1, .Agent(.Claude), .Idle)]
+    room.turn(core)?
+    room.says(core, .Greeting { version: contract.CURRENT, client: contract.ClientId { number: 7 } })?
+    room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Organisation(organisation_with(tabs)) })?
+    let snapshot = contract.terminal.Snapshot {
+        size: room.shell.state.screen.size_for_area(), title: .None, life: .Running,
+        replay: std.bytes.of_str("hello from the core"), next_output: contract.terminal.OutputOffset { bytes: 19 },
+    }
+    room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Terminal { terminal: terminal_of(1), snapshot } })?
+}
+
+fn Room.asked(room: Room, command: contract.Command) -> bool {
+    room.told.any { message => if message is .Command { command: heard, .. } { heard == command } else { false } }
+}
+
+fn Room.press(mut room: Room, place: ui.Rect, button: u32) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let a = ((place.x + place.w / 3.0) * 16.0).to_i32()
+    let b = ((place.y + place.h / 2.0) * 16.0).to_i32()
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        room.shell.take_event(ui.engine.HostEvent { kind, mods: button, a, b, t_ns: now().ns })
+    }
+}
+
+fn Room.shows(room: Room, text: str) -> bool {
+    for row in 0..room.shell.state.screen.pane.term.rows() {
+        if room.shell.state.screen.pane.term.row_text(row).contains(text) { return true }
+    }
+    false
+}
+
+fn Room.rest(mut room: Room, milliseconds: u64) -> u64 needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop } {
+    let start = now()
+    let shown_at = room.shell.framed_at
+    let frames: u64 = 0
+    while now().ns < start.ns + milliseconds * 1_000_000 {
+        take_turn(mut room.shell) { => client.CoreStart.Started }
+        if room.shell.framed_at != shown_at {
+            frames += 1
+            shown_at = room.shell.framed_at
+        }
+    }
+    frames
+}
+
+priv const MIDDLE_BUTTON: u32 = 2 << ui.engine.BUTTON_SHIFT
+
+@tag("processes")
+test "a window draws the terminal its core shows, types into it and switches tabs with the pointer" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = open_shell("/home/ana", WINDOW, .Offscreen)?
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            assert room.shows("hello from the core")
+
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 108, t_ns: now().ns })
+            room.turn(core)?
+            assert room.asked(.Terminal { terminal: terminal_of(1), command: .Input([108]) })
+
+            let first = room.shell.scene.rect_of(gui.agents.tab_id(id(1)))
+            let second = room.shell.scene.rect_of(gui.agents.tab_id(id(2)))
+            let .Some(second_place) = second else { assert false }
+            let .Some(first_place) = first else { assert false }
+            room.press(second_place, 0)
+            room.turn(core)?
+            assert room.shell.state.current_tab_id() == .Some(id(2))
+            assert room.told.contains(.Subscribe(.Terminal(terminal_of(2))))
+
+            room.press(first_place, MIDDLE_BUTTON)
+            room.turn(core)?
+            assert room.asked(.Organisation(.CloseTab { tab: id(1), ongoing_work: .KeepAndRefuse }))
+
+            room.press(first_place, 0)
+            room.press(first_place, 0)
+            room.turn(core)?
+            assert room.shell.state.strip.renaming is .Some(_)
+            assert room.shell.scene.focused() == gui.agents.rename_field(id(1))
+            close_shell(mut room.shell)
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+pub enum WindowPage { Usage, Settings }
+
+@derive(Copy, Eq, Show)
+pub enum ScrolledPart { Spaces, Usage, Settings }
+
+fn page_id(view: View) -> ui.Id {
+    ui.key("window").child("views").child(if view == .Agents { "agents" } else { "editor" }).child("place").child("page")
+}
+
+fn usage_id(view: View) -> ui.Id { page_id(view).child("usage").child("dashboard") }
+
+fn settings_id(view: View) -> ui.Id { page_id(view).child("settings").child("list") }
+
+fn State.scroll_area(state: State, part: ScrolledPart) -> ui.Id {
+    match part {
+        .Spaces => gui.sidebar.tree_area(sidebar_id())
+        .Usage => gui.dashboard.page_area(usage_id(state.view))
+        .Settings => gui.settings_page.page_area(settings_id(state.view))
+    }
+}
+
+fn State.scroll_place(state: State, part: ScrolledPart) -> gui.parts.ScrollPlace {
+    match part {
+        .Spaces => state.sidebar.tree_place
+        .Usage => state.dashboard.place
+        .Settings => state.settings_page.place
+    }
+}
+
+fn State.take_scroll_place(mut state: State, part: ScrolledPart, place: gui.parts.ScrollPlace) {
+    match part {
+        .Spaces => state.sidebar.tree_place = place
+        .Usage => state.dashboard.place = place
+        .Settings => state.settings_page.place = place
+    }
+}
+
+fn State.turn_page(mut state: State, page: WindowPage) {
+    if state.page == .Some(page) {
+        state.leave_page()
+        return
+    }
+    state.panel = .Closed
+    state.keyboard = .Work
+    state.page = .Some(page)
+    state.effects.push(.FocusOn(page_id(state.view).child("header").child("ground").child("leave").child("press")))
+}
+
+fn State.leave_page(mut state: State) {
+    state.page = .None
+    state.keyboard = .Work
+    if state.shows_document() { state.focus_text() }
+}
+
+fn State.use_dashboard(mut state: State, event: gui.dashboard.Event) {
+    let requests = state.dashboard.receive(event)
+    for request in requests {
+        match request { .Scroll(offset) => state.scroll_to(.Usage, offset) }
+    }
+}
+
+fn State.use_settings(mut state: State, event: gui.settings_page.Event) {
+    let .Some(snapshot) = state.connection.mirror().settings() else { return }
+    let held = snapshot.to_owned()
+    if event is .Recorder { event: heard, .. } { state.keyboard = if heard == .Begin { .Recorder } else { .Work } }
+    let requests = state.settings_page.receive(event.clone(), held)
+    for request in requests {
+        match request {
+            .Change(command) => state.ask(.Settings(command.clone()), .Request)
+            .Scroll(offset) => state.scroll_to(.Settings, offset)
+        }
+    }
+}
+
+fn State.scroll_to(mut state: State, part: ScrolledPart, offset: f32) {
+    state.effects.push(.ScrollTo { area: state.scroll_area(part), offset })
+}
+
+fn show_page(state: State, mut v: ui.View<Message>, page: WindowPage, width: f32) {
+    let look = state.parts_look()
+    v.stack("page", ui.Box { h: .Fill }) { mut v =>
+        match page {
+            .Usage => v.scope("usage", { move event: gui.dashboard.Event => Message.DashboardUsed(event) }) { mut v =>
+                gui.dashboard.dashboard(mut v, "dashboard", state.dashboard, state.dashboard_contents(), width, look)
+            }
+            .Settings => v.scope("settings", { move event: gui.settings_page.Event => Message.SettingsUsed(event) }) { mut v =>
+                gui.settings_page.settings_page(mut v, "list", state.settings_page, state.held_settings(), width, look)
+            }
+        }
+        v.row("header", ui.Box { justify: .End, pad: ui.Insets.all((gui.tokens.STRIP_HEIGHT - gui.tokens.CONTROL_HEIGHT) / 2.0) }) { mut v =>
+            let ground = v.style(ui.Style { bg: .Some(state.theme.surface.ink()), radius: gui.tokens.RADIUS_SMALL })
+            v.row("ground", ui.Box { w: .Hug, style: ground }) { mut v =>
+                gui.parts.icon_button(mut v, "leave", "Close", .Action(.Close), .End, look, Message.PageLeft)
+            }
+        }
+        v.key(.Escape, ui.Mods {}, Message.PageLeft)
+    }
+}
+
+fn show_over_page(state: State, mut v: ui.View<Message>) {
+    if state.page != .Some(.Settings) { return }
+    v.scope("settings over", { move event: gui.settings_page.Event => Message.SettingsUsed(event) }) { mut v =>
+        gui.settings_page.over(mut v, "over", state.settings_page, state.parts_look())
+    }
+}
+
+priv fn State.dashboard_contents(state: State) -> gui.dashboard.Contents {
+    gui.dashboard.Contents { choices: state.preferences.sidebar.clone(), usage: state.held_usage(), now: state.clock }
+}
+
+priv fn State.held_settings(state: State) -> Option<contract.settings.Snapshot> {
+    let .Some(snapshot) = state.connection.mirror().settings() else { return .None }
+    .Some(snapshot.to_owned())
+}

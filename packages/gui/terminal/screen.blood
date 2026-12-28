@@ -1,0 +1,184 @@
+namespace gui.terminal
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Empty
+    Awaiting { since: std.time.Instant }
+    Live
+}
+
+@derive(Copy, Eq, Show)
+pub enum PageDirection { Older, Newer }
+
+pub struct Screen {
+    pub pane: ui.terminal.PaneState
+    pub wheel: Wheel
+    pub area: Option<ui.Size>
+    priv stage: Stage
+    priv early_input: Vec<ui.terminal.PaneInput>
+    priv retired: Vec<ui.terminal.PaneState>
+}
+
+priv const PATIENCE: u64 = 150_000_000
+
+priv const FIRST_GRID: vt.GridSize = vt.GridSize { rows: 24, cols: 80 }
+
+pub fn Screen.empty(look: Look) -> Screen {
+    Screen {
+        pane: empty_pane(FIRST_GRID, look),
+        wheel: Wheel.still(),
+        area: .None,
+        stage: .Empty,
+        early_input: [],
+        retired: [],
+    }
+}
+
+pub fn Screen.await_replay(mut screen: Screen, now: std.time.Instant) {
+    screen.stage = .Awaiting(now)
+    screen.wheel.stop()
+    screen.early_input.clear()
+}
+
+pub fn Screen.clear(mut screen: Screen, look: Look) {
+    if screen.stage == .Empty { return }
+    screen.replace_pane(empty_pane(FIRST_GRID, look))
+    screen.stage = .Empty
+    screen.wheel.stop()
+    screen.early_input.clear()
+}
+
+pub fn Screen.replay(
+    mut screen: Screen, size: contract.terminal.Size, replay: [u8], look: Look, now: std.time.Instant,
+) -> Vec<ui.terminal.PaneAction> {
+    let pane = empty_pane(vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64()), look)
+    let echoes: Vec<ui.terminal.PaneAction> = []
+    pane.feed(replay, now.ns, mut echoes)
+    screen.replace_pane(move pane)
+    screen.stage = .Live
+    screen.fit(now)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    for input in std.mem.take(mut screen.early_input) { screen.pane.handle_input(input, now.ns, mut actions) }
+    actions
+}
+
+pub fn Screen.show_output(mut screen: Screen, bytes: [u8], now: std.time.Instant) -> Vec<ui.terminal.PaneAction> {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    if screen.stage == .Live { screen.pane.feed_deferred(bytes, now.ns, mut actions) }
+    actions
+}
+
+pub fn Screen.take_input(mut screen: Screen, input: ui.terminal.PaneInput, now: std.time.Instant) -> Vec<ui.terminal.PaneAction> {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    if screen.stage == .Live {
+        screen.pane.handle_input(input, now.ns, mut actions)
+    } else if input is .Focus(focused) {
+        screen.pane.focused = focused
+    } else if input is .Key(_) | .Commit { .. } | .Paste(_) {
+        screen.early_input.push(input.clone())
+    }
+    actions
+}
+
+pub fn Screen.place(mut screen: Screen, area: ui.Size, now: std.time.Instant) {
+    screen.area = .Some(area)
+    screen.fit(now)
+}
+
+pub fn Screen.fit(mut screen: Screen, now: std.time.Instant) {
+    if screen.area is .Some(area) { screen.stretch(area, now) }
+}
+
+pub fn Screen.adopt(mut screen: Screen, size: contract.terminal.Size, now: std.time.Instant) {
+    if screen.size() == size { return }
+    let cell = screen.pane.metrics
+    let width = (size.columns.to_f32() + 0.5) * cell.cell_w + 2.0 * cell.pad_x
+    let height = (size.rows.to_f32() + 0.5) * cell.cell_h + 2.0 * cell.pad_y
+    screen.stretch(ui.Size { w: width, h: height }, now)
+}
+
+pub fn Screen.size(screen: Screen) -> contract.terminal.Size { contract_size(screen.pane.term.size()) }
+
+pub fn Screen.size_for_area(screen: Screen) -> contract.terminal.Size {
+    let .Some(area) = screen.area else { return screen.size() }
+    contract_size(screen.pane.metrics.grid_for(area.w, area.h))
+}
+
+pub fn Screen.is_empty(screen: Screen) -> bool { screen.stage == .Empty }
+
+pub fn Screen.is_live(screen: Screen) -> bool { screen.stage == .Live }
+
+pub fn Screen.is_late(screen: Screen, now: std.time.Instant) -> bool {
+    screen.stage is .Awaiting(since) && now.ns >= since.ns + PATIENCE
+}
+
+pub fn Screen.dress(mut screen: Screen, look: Look, now: std.time.Instant) {
+    look.dress(mut screen.pane)
+    screen.fit(now)
+}
+
+pub fn Screen.pass_time(mut screen: Screen, now: std.time.Instant) -> Vec<ui.terminal.PaneAction> {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    screen.pane.tick(now.ns, mut actions)
+    actions
+}
+
+pub fn Screen.wakes_at(screen: Screen, now: std.time.Instant) -> Option<std.time.Instant> {
+    let pane = nanoseconds_to_instant(screen.pane.next_tick_deadline_ns(now.ns))
+    let patience: Option<std.time.Instant> = if screen.stage is .Awaiting(since) && !screen.is_late(now) { later_by(since, PATIENCE) } else { .None }
+    earliest(earliest(pane, screen.wheel.moves_at()), patience)
+}
+
+pub fn Screen.wheel_is_due(screen: Screen, now: std.time.Instant) -> bool {
+    screen.wheel.moves_at() is .Some(moment) && now >= moment
+}
+
+pub fn Screen.scroll_page(mut screen: Screen, direction: PageDirection) {
+    let rows = screen.pane.term.rows().to_i64() - 1
+    screen.pane.term.scroll(.Delta(if direction == .Older { rows } else { -rows }))
+    screen.pane.snap_dirty = true
+}
+
+pub fn Screen.take_retired(mut screen: Screen) -> Vec<ui.terminal.PaneState> { std.mem.take(mut screen.retired) }
+
+pub fn earliest(one: Option<std.time.Instant>, other: Option<std.time.Instant>) -> Option<std.time.Instant> {
+    let .Some(first) = one else { return other }
+    let .Some(second) = other else { return one }
+    .Some(if first <= second { first } else { second })
+}
+
+priv fn nanoseconds_to_instant(deadline: Option<u64>) -> Option<std.time.Instant> {
+    if deadline is .Some(ns) { .Some(std.time.Instant { ns }) } else { .None }
+}
+
+priv fn later_by(moment: std.time.Instant, nanoseconds: u64) -> Option<std.time.Instant> { .Some(later(moment, nanoseconds)) }
+
+priv fn Screen.replace_pane(mut screen: Screen, move pane: ui.terminal.PaneState) {
+    pane.focused = screen.pane.focused
+    screen.retired.push(std.mem.replace(mut screen.pane, move pane))
+}
+
+priv fn Screen.stretch(mut screen: Screen, area: ui.Size, now: std.time.Instant) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    screen.pane.handle_input(.Resize { width_pt: area.w, height_pt: area.h }, now.ns, mut actions)
+}
+
+priv fn empty_pane(grid: vt.GridSize, look: Look) -> ui.terminal.PaneState {
+    let pane = ui.terminal.PaneState.with_scrollback(
+        grid.rows, grid.cols, kind(look.theme.appearance), look.choices.history_lines, ui.terminal.HostPlatform.current(),
+    )
+    look.dress(mut pane)
+    let echoes: Vec<ui.terminal.PaneAction> = []
+    let start = std.bytes.of_str(look.choices.cursor.sequence())
+    pane.feed(start.view_of(), 0, mut echoes)
+    pane
+}
+
+priv fn contract_size(grid: vt.GridSize) -> contract.terminal.Size {
+    contract.terminal.Size { columns: cell_count(grid.cols), rows: cell_count(grid.rows) }
+}
+
+priv fn cell_count(cells: u64) -> contract.terminal.CellCount {
+    let held = std.num.min<u64>(cells, std.u16.MAX.to_u64()).to_u16()
+    contract.terminal.CellCount.check(held) ?? contract.terminal.CellCount(1)
+}

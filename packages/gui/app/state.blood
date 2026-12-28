@@ -1,0 +1,189 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+pub enum View { Agents, Editor }
+
+@derive(Copy, Eq, Show)
+pub enum Shown { Visible, Hidden }
+
+@derive(Copy, Eq, Show)
+pub enum Panel {
+    Closed
+    LastFile
+    Closing { tab: contract.TabId }
+    Discarding { document: contract.DocumentId }
+    FindingFile
+}
+
+@derive(Eq, Show)
+priv enum Asked {
+    NewTab
+    NewSpace
+    Closing { tab: contract.TabId }
+    OpenFile
+    OnDocument { document: contract.DocumentId }
+    FilesFor { query: str }
+    Difference { path: contract.Path, area: contract.git.Area }
+    Commit
+    Request
+    Other
+}
+
+@derive(Copy, Eq, Show)
+priv struct Seeing { tab: contract.TabId, since: std.time.Instant }
+
+@derive(Eq, Show)
+pub struct Notice { pub text: str, pub until: std.time.Instant }
+
+pub struct Start { pub home_directory: str, pub cell: ui.terminal.CellMetrics, pub code_cell: gui.text.Cell }
+
+pub struct State {
+    pub connection: client.Connection
+    pub preferences: Preferences
+    pub theme: gui.theme.Theme
+    pub view: View
+    pub page: Option<WindowPage>
+    pub keyboard: Keyboard
+    pub sidebar_shown: Shown
+    pub sidebar: gui.sidebar.State
+    pub dashboard: gui.dashboard.State
+    pub settings_page: gui.settings_page.State
+    pub desk: gui.agents.Desk
+    pub strip: gui.agents.Strip
+    pub screen: gui.terminal.Screen
+    pub panel: Panel
+    pub notice: Option<Notice>
+    pub start_failure: Option<str>
+    pub first_path: Option<contract.Path>
+    pub document: Option<contract.DocumentId>
+    pub editor: Editor
+    pub focus: WindowFocus
+    pub flash_until: Option<std.time.Instant>
+    pub home_directory: str
+    pub now: std.time.Instant
+    pub clock: contract.Timestamp
+    pub today: Option<std.time.Date>
+    priv cell: ui.terminal.CellMetrics
+    priv desktop_palette: Option<gui.theme.Palette>
+    priv watched_terminal: Option<contract.TerminalId>
+    priv watched_document: Option<contract.DocumentId>
+    priv asked: Map<contract.RequestId, Asked>
+    priv seeing: Option<Seeing>
+    priv effects: Vec<Effect>
+}
+
+pub fn State.starting(start: Start, now: std.time.Instant) -> State {
+    let connection = client.Connection.new()
+    connection.follow(.Organisation)
+    connection.follow(.Settings)
+    let preferences = Preferences.standard()
+    let theme = theme_for(preferences, .None)
+    let look = gui.terminal.Look { theme, choices: preferences.terminal, cell: start.cell }
+    State {
+        connection,
+        theme,
+        preferences,
+        view: .Agents,
+        page: .None,
+        keyboard: .Work,
+        sidebar_shown: .Visible,
+        sidebar: gui.sidebar.State.new(),
+        dashboard: gui.dashboard.State.new(),
+        settings_page: gui.settings_page.State.new(),
+        desk: gui.agents.Desk.new(),
+        strip: gui.agents.Strip.still(),
+        screen: gui.terminal.Screen.empty(look),
+        panel: .Closed,
+        notice: .None,
+        start_failure: .None,
+        first_path: .None,
+        document: .None,
+        editor: Editor.new(start.code_cell),
+        focus: .Focused,
+        flash_until: .None,
+        home_directory: start.home_directory.clone(),
+        now,
+        clock: contract.Timestamp { unix_milliseconds: 0 },
+        today: .None,
+        cell: start.cell,
+        desktop_palette: .None,
+        watched_terminal: .None,
+        watched_document: .None,
+        asked: Map.new(),
+        seeing: .None,
+        effects: [],
+    }
+}
+
+pub fn State.organisation(state: State) -> Option<view contract.organisation.Snapshot> {
+    state.connection.mirror().organisation()
+}
+
+pub fn State.current_tab(state: State) -> Option<view contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation() else { return .None }
+    let .Some(tab) = state.desk.current_tab(organisation) else { return .None }
+    gui.agents.tab_of(organisation, tab)
+}
+
+pub fn State.current_tab_id(state: State) -> Option<contract.TabId> {
+    if state.current_tab() is .Some(tab) { .Some(tab.tab) } else { .None }
+}
+
+pub fn State.tabs(state: State) -> Vec<contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation() else { return [] }
+    state.desk.current_tabs(organisation)
+}
+
+pub fn State.ending(state: State) -> Option<contract.terminal.Ending> {
+    let .Some(terminal) = state.watched_terminal else { return .None }
+    let .Some(held) = state.connection.mirror().terminal(terminal) else { return .None }
+    if held.life is .Ended(ending) { .Some(ending) } else { .None }
+}
+
+pub fn State.keyboard_reach(state: State) -> Reach {
+    if state.keyboard != .Work || (state.page is .Some(_) && state.panel == .Closed) { return .Window }
+    let typing_elsewhere = state.panel != .Closed || state.strip.renaming is .Some(_)
+    if state.shows_document() && (state.panel == .Closed || state.panel == .LastFile || state.panel == .FindingFile) { return .Editor }
+    if state.view == .Agents && !typing_elsewhere && !state.screen.is_empty() { .Terminal } else { .Window }
+}
+
+pub fn State.terminal_is_open(state: State) -> bool {
+    state.view == .Agents && state.page is .None && state.panel == .Closed && !state.screen.is_empty()
+        && !state.screen.is_late(state.now) && !(state.connection.status() is .Refused(_))
+}
+
+pub fn State.breaks_line(state: State, chord: str) -> bool {
+    let is_break = chord == "Shift+Enter" || chord == "Ctrl+J"
+    is_break && state.current_tab() is .Some(tab) && tab.program is .Agent(_)
+}
+
+pub fn State.look(state: State) -> gui.terminal.Look {
+    gui.terminal.Look { theme: state.theme, choices: state.preferences.terminal, cell: state.cell }
+}
+
+pub fn State.wakes_at(state: State) -> Option<std.time.Instant> {
+    let screen = state.screen.wakes_at(state.now)
+    let notice: Option<std.time.Instant> = if state.notice is .Some(notice) { .Some(notice.until) } else { .None }
+    let connection = gui.terminal.earliest(state.connection.wake_at(), notice)
+    let marks = gui.terminal.earliest(state.flash_until, state.seen_at())
+    let reading: Option<std.time.Instant> = if state.editor.page is .Some(page) && page.progress == .Behind { .Some(state.now) } else { .None }
+    let page = gui.terminal.earliest(state.editor.reads_on_at, state.editor.rested_at)
+    gui.terminal.earliest(gui.terminal.earliest(page, reading), gui.terminal.earliest(screen, gui.terminal.earliest(connection, marks)))
+}
+
+fn State.seen_at(state: State) -> Option<std.time.Instant> {
+    let .Some(seeing) = state.seeing else { return .None }
+    .Some(std.time.Instant { ns: seeing.since.ns + state.preferences.seen_after.ns.to_u64() })
+}
+
+fn theme_for(preferences: Preferences, desktop: Option<gui.theme.Palette>) -> gui.theme.Theme {
+    let palette = match preferences.theme {
+        .Dark => gui.theme.DARK_PALETTE
+        .Light => gui.theme.LIGHT_PALETTE
+        .Omarchy => desktop ?? gui.theme.DARK_PALETTE
+    }
+    match preferences.accent {
+        .FromTheme => gui.theme.Theme.from_palette(palette)
+        .Custom(color) => gui.theme.Theme.from_palette(gui.theme.Palette { accent: color, ..palette })
+    }
+}

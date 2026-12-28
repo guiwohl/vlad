@@ -1,0 +1,97 @@
+namespace gui.app
+
+fn State.documents(state: State) -> Vec<contract.organisation.OpenDocument> {
+    let .Some(organisation) = state.organisation() else { return [] }
+    organisation.documents.clone()
+}
+
+fn State.document_path(state: State, document: contract.DocumentId) -> Option<contract.Path> {
+    for held in state.documents() { if held.document == document { return .Some(held.path.clone()) } }
+    .None
+}
+
+fn State.show_document(mut state: State, document: contract.DocumentId) {
+    state.document = .Some(document)
+    state.editor.comparison = .None
+    state.page = .None
+    state.keyboard = .Work
+    if state.view == .Agents { state.panel = .LastFile }
+    let documents = state.documents()
+    let room = state.documents_that_fit()
+    if documents.find_index({ held => held.document == document }) is .Some(index) { state.editor.strip.reveal(index, documents.len(), room) }
+    state.reveal_in_tree()
+    if state.watched_document == .Some(document) { state.focus_text() }
+}
+
+fn State.shift_documents(mut state: State, tabs: i64) {
+    let count = state.documents().len()
+    state.editor.strip.shift(tabs, count, state.documents_that_fit())
+}
+
+fn State.turn_documents(mut state: State, points: f32) {
+    let count = state.documents().len()
+    state.editor.strip.turn(points, count, state.documents_that_fit())
+}
+
+fn State.forget_document(mut state: State, document: contract.DocumentId) {
+    if state.panel == .Discarding(document) { state.panel = .Closed }
+    state.editor.first_lines.remove(document)
+    state.editor.views.remove(document)
+    if state.document != .Some(document) { return }
+    let remaining = state.documents()
+    remaining.retain { held => held.document != document }
+    state.document = .None
+    if state.panel == .LastFile { state.panel = .Closed }
+    if !remaining.is_empty() { state.document = .Some(remaining[remaining.len() - 1].document) }
+}
+
+fn State.renumber_document(mut state: State, before: contract.DocumentId, now: contract.DocumentId) {
+    if state.document == .Some(before) { state.document = .Some(now) }
+    if state.watched_document == .Some(before) { state.watched_document = .Some(now) }
+    if state.panel == .Discarding(before) { state.panel = .Discarding(now) }
+    state.editor.renumber(before, now)
+}
+
+fn State.tell_unreachable(mut state: State, document: contract.DocumentId, refusal: contract.Refusal) {
+    let .Some(held) = state.connection.mirror().document(document) else { return }
+    let path = held.path().to_owned()
+    let file = gui.code.name_of(path.text)
+    state.tell("$file cannot be reached. What you see stays here. ${refusal.explanation}")
+}
+
+fn State.close_shown_file(mut state: State) {
+    if state.editor.comparison is .Some(_) {
+        state.leave_comparison()
+    } else if state.document is .Some(document) {
+        state.close_document(document)
+    }
+}
+
+fn State.close_document(mut state: State, document: contract.DocumentId) { state.act_on(document, .Close(.KeepAndRefuse)) }
+
+fn State.answer_discarding(mut state: State, answer: DiscardAnswer) {
+    let .Discarding(document) = state.panel else { return }
+    state.panel = .Closed
+    match answer {
+        .KeepOpen => state.focus_text()
+        .SaveAndClose => {
+            state.act_on(document, .Save)
+            state.act_on(document, .Close(.KeepAndRefuse))
+        }
+        .Discard => state.act_on(document, .Close(.Discard))
+    }
+}
+
+fn State.act_on(mut state: State, document: contract.DocumentId, action: contract.document.Action) {
+    if state.connection.mirror().document(document) is .None {
+        state.ask(.Document(.Act { document, action: action.clone() }), .OnDocument(document))
+        return
+    }
+    if (try state.connection.act(document, action)).is_err() { state.tell("The file is still being opened.") }
+}
+
+fn State.open_path(mut state: State, path: contract.Path) { state.ask(.Document(.Open(path.clone())), .OpenFile) }
+
+fn State.view_button_room(state: State) -> f32 { if state.shows_prose() { gui.tokens.ROW_HEIGHT + gui.tokens.SPACE_HAIR } else { 0.0 } }
+
+priv fn State.documents_that_fit(state: State) -> u64 { gui.agents.tabs_that_fit(state.editor.reading_area.w - state.view_button_room()) }

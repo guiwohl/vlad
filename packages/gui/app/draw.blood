@@ -1,0 +1,123 @@
+namespace gui.app
+
+pub fn terminal_id() -> ui.Id { ui.key("window").child("views").child("agents").child("place").child("terminal") }
+
+pub fn draw(state: State, mut v: ui.View<Message>) {
+    let ground = v.style(ui.Style { bg: .Some(state.theme.surface.ink()), focus_for: ui.key("window") })
+    v.stack("window", ui.Box { h: .Fill, style: ground }) { mut v =>
+        show_views(state, mut v)
+        show_hint(state, mut v)
+        show_panel(state, mut v)
+        show_over_page(state, mut v)
+        show_over_sidebar(state, mut v)
+    }
+}
+
+priv const SLIDE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.26, bounce: 0.0 }, exit: motion.Spring { duration: 0.26, bounce: 0.0 },
+}
+
+priv fn show_views(state: State, mut v: ui.View<Message>) {
+    let width = v.vp().w
+    let clip = v.style(ui.Style { clip_children: true })
+    let editor_share = v.spring("editor share", if state.view == .Editor { 1.0 } else { 0.0 }, SLIDE)
+    v.row("views", ui.Box { h: .Fill, style: clip }) { mut v =>
+        if editor_share < 1.0 {
+            v.row("agents", ui.Box { w: .Fixed(width * (1.0 - editor_share)), h: .Fill, justify: .End, style: clip }) { mut v =>
+                show_agents(state, mut v, width)
+            }
+        }
+        if editor_share > 0.0 {
+            v.row("editor", ui.Box { w: .Fixed(width * editor_share), h: .Fill, style: clip }) { mut v =>
+                show_editor(state, mut v, width)
+            }
+        }
+    }
+}
+
+fn show_beside_sidebar(state: State, mut v: ui.View<Message>, width: f32, sidebar: |mut ui.View<Message>| -> (), place: |mut ui.View<Message>, f32| -> ()) {
+    let share = v.spring("sidebar share", if state.sidebar_shown == .Visible { 1.0 } else { 0.0 }, SLIDE)
+    let sidebar_width = state.sidebar_width() * share
+    let is_left = state.preferences.sidebar.side == .Left
+    if is_left && share > 0.0 { show_side(state, mut v, sidebar_width, sidebar) }
+    v.col("place", ui.Box { w: .Fixed(width - sidebar_width), h: .Fill }) { mut v =>
+        if state.page is .Some(page) { show_page(state, mut v, page, width - sidebar_width) } else { place(mut v, width - sidebar_width) }
+    }
+    if !is_left && share > 0.0 { show_side(state, mut v, sidebar_width, sidebar) }
+}
+
+priv fn show_side(state: State, mut v: ui.View<Message>, width: f32, sidebar: |mut ui.View<Message>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(state.theme.raised.ink()), clip_children: true })
+    v.row("side", ui.Box { w: .Fixed(width), h: .Fill, justify: .End, style }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(state.sidebar_width()), h: .Fill }) { mut v =>
+            v.col("content", ui.Box { h: .Fill }) { mut v => sidebar(mut v) }
+            show_quiet_entries(state, mut v)
+        }
+    }
+}
+
+priv fn show_agents(state: State, mut v: ui.View<Message>, width: f32) {
+    show_beside_sidebar(state, mut v, width, { mut v => show_spaces(state, mut v) }, { mut v, room => show_desk(state, mut v, room) })
+}
+
+priv fn show_desk(state: State, mut v: ui.View<Message>, width: f32) {
+    let tabs = state.strip.order(state.tabs())
+    let setting = gui.agents.Setting { theme: state.theme, motion: state.preferences.motion, width }
+    if !tabs.is_empty() {
+        let selected = state.current_tab_id()
+        v.scope("strip place", { move used: gui.agents.StripMessage => Message.StripUsed(used) }) { mut v =>
+            gui.agents.show_strip(mut v, setting, state.strip, tabs, selected)
+        }
+    }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("terminal", ui.Box { h: .Fill, style: clip }) { mut v => show_terminal(state, mut v) }
+    if state.ending() is .Some(ending) { show_ending(state, mut v, ending) }
+}
+
+priv fn show_terminal(state: State, mut v: ui.View<Message>) {
+    if describe_situation(state) is .Some(place) {
+        show_place(state, mut v, place)
+        return
+    }
+    if state.screen.is_late(state.now) {
+        let waiting = gui.agents.Situation { icon: .Agent(.Working), title: "Bringing the terminal back", text: "" }
+        gui.agents.show_situation(mut v, state.theme, state.preferences.motion, waiting) { mut _ => () }
+        return
+    }
+    ui.terminal.view_pane(state.screen.pane, mut v)
+    if state.flash_until is .Some(_) {
+        let flash = v.style(ui.Style { bg: .Some(state.theme.text.ink()), opacity: FLASH_STRENGTH })
+        v.col("flash", ui.Box { h: .Fill, style: flash }) { mut _ => () }
+    }
+}
+
+priv const FLASH_STRENGTH: f32 = 0.12
+
+priv fn show_ending(state: State, mut v: ui.View<Message>, ending: contract.terminal.Ending) {
+    let theme = state.theme
+    let style = v.style(ui.Style { bg: .Some(theme.raised.ink()), pad: ui.Insets.xy(gui.tokens.SPACE_LARGE, gui.tokens.SPACE_SMALL) })
+    v.row("ending", ui.Box { gap: gui.tokens.SPACE_SMALL, align: .Center, style }) { mut v =>
+        let icon: icons.Name = if ending == .Exited(0) { .Action(.Stop) } else { .Action(.Warning) }
+        icons.show(mut v, "icon", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+        v.row("words", ui.Box {}) { mut v => gui.parts.words(mut v, "ended", ending_words(ending), .Body, theme.text) }
+        gui.agents.button(mut v, "restart", theme, "Start again", .Primary, Message.ProgramRestarted)
+        gui.agents.button(mut v, "close", theme, "Close tab", .Quiet, Message.Pressed(.CloseTerminal))
+    }
+}
+
+priv fn ending_words(ending: contract.terminal.Ending) -> str {
+    match ending {
+        .Exited(0) => "This program ended."
+        .Exited(code) => "This program stopped with error $code."
+        .Signalled(signal) => "This program was stopped by signal $signal."
+    }
+}
+
+priv fn show_hint(state: State, mut v: ui.View<Message>) {
+    if state.notice is .Some(notice) {
+        gui.agents.show_pill(mut v, state.theme, .Action(.Information), .Still, notice.text)
+    } else if state.organisation() is .Some(_) && state.connection.status() is .Waiting { .. } | .Greeting(_) {
+        let movement = gui.tokens.working_movement(state.preferences.motion)
+        gui.agents.show_pill(mut v, state.theme, .Agent(.Working), movement, "Reconnecting. Your programs keep running.")
+    }
+}

@@ -1,0 +1,91 @@
+namespace gui.app
+
+priv const FLOOD: u64 = 60_000_000
+
+priv const CHUNK: u64 = 65_536
+
+priv struct Flood { waiting: std.bytes.Bytes, sent: u64, offset: u64, revision: u64, flowed: u64 }
+
+priv fn flood_text() -> Vec<u8> {
+    let text = std.bytes.Bytes.new()
+    let line: u64 = 0
+    while text.len() < CHUNK {
+        text.push_bytes(std.bytes.of_str("\u{1b}[32mok\u{1b}[0m line $line of a very long build that prints without a pause\r\n").view_of())
+        line += 1
+    }
+    text.view_of().to_vec()
+}
+
+priv fn Flood.output(mut flood: Flood, move bytes: Vec<u8>) fails { contract.FrameTooLarge } {
+    let length = bytes.len()
+    flood.revision += 1
+    let produced: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: flood.offset }, bytes }
+    let event: contract.CoreMessage = .Event { revision: contract.Revision { number: flood.revision }, event: .Terminal { terminal: terminal_of(1), event: produced } }
+    flood.waiting.push_bytes(contract.frame(event.encode())?)
+    flood.offset += length
+}
+
+priv fn Flood.pour(mut flood: Flood, core: std.os.Fd) needs { std.sys.Net } {
+    while flood.sent < flood.waiting.len() {
+        let .Ok(taken) = (try std.sys.Net.send_from(core, flood.waiting, flood.sent)) else { return }
+        if taken == 0 { return }
+        flood.sent += taken
+        flood.flowed += taken
+    }
+    flood.waiting.clear()
+    flood.sent = 0
+}
+
+@tag("processes")
+test "typing stays quick while a program floods the terminal" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = open_shell("/home/ana", WINDOW, .Offscreen)?
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let text = flood_text()
+            let flood = Flood { waiting: std.bytes.Bytes.new(), sent: 0, offset: 19, revision: 1, flowed: 0 }
+            let started = now()
+            let slowest: u64 = 0
+            let total: u64 = 0
+            let keys: u64 = 0
+            let turns: u64 = 0
+            let frames: u64 = 0
+            let shown_at = room.shell.framed_at
+            while flood.flowed < FLOOD {
+                loop {
+                    if flood.waiting.is_empty() { flood.output(text.clone())? }
+                    flood.pour(core)
+                    if !flood.waiting.is_empty() { break }
+                }
+                if turns % 64 == 63 {
+                    let pressed = now()
+                    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 108, t_ns: pressed.ns })
+                    take_turn(mut room.shell) { => client.CoreStart.Started }
+                    let spent = now().ns - pressed.ns
+                    slowest = std.num.max<u64>(slowest, spent)
+                    total += spent
+                    keys += 1
+                } else {
+                    take_turn(mut room.shell) { => client.CoreStart.Started }
+                }
+                turns += 1
+                if room.shell.framed_at != shown_at { frames += 1; shown_at = room.shell.framed_at }
+            }
+            let elapsed = now().ns - started.ns
+            let speed = flood.flowed * 1000 / elapsed
+            std.sys.Stdio.eprintln("MB/s $speed turns $turns frames $frames keys $keys mean us ${total / keys / 1000} slowest us ${slowest / 1000}")
+            assert slowest < 50_000_000
+            close_shell(mut room.shell)
+        }
+    }
+}

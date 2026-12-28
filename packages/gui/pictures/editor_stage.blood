@@ -1,0 +1,126 @@
+namespace gui.pictures.window_sheet
+
+priv const ROOT: str = "/work/vlad"
+
+priv const SOURCE: str = "namespace gui.app\n\npub enum View { Agents, Editor }\n\nfn State.switch_view(mut state: State) {\n    state.panel = .Closed\n    state.view = if state.view == .Agents { .Editor } else { .Agents }\n}\n\nfn State.turn_last_file(mut state: State) {\n    if state.view == .Editor { return }\n    state.panel = if state.panel == .LastFile { .Closed } else { .LastFile }\n}\n"
+
+priv const UPDATE: contract.DocumentId = contract.DocumentId { number: 6 }
+
+priv fn at(name: str) -> contract.Path { contract.Path { text: "$ROOT/$name" } }
+
+fn open_files() -> Vec<contract.organisation.OpenDocument> {
+    [
+        contract.organisation.OpenDocument { document: NOTES, path: at("notes.txt") },
+        contract.organisation.OpenDocument { document: UPDATE, path: at("gui/update.blood") },
+        contract.organisation.OpenDocument { document: contract.DocumentId { number: 7 }, path: at("README.md") },
+    ]
+}
+
+fn Stage.edit(mut stage: Stage, moment: Moment) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    if moment == .Vim { stage.prefer_vim()? }
+    stage.send(.Pressed(.SwitchView))
+    stage.send(.DocumentChosen(UPDATE))
+    stage.exchange()
+    stage.core_says(first(.Tree { space: WORK, snapshot: files() }))?
+    stage.core_says(first(.Git { space: WORK, snapshot: .Repository { head: .Branch { name: "main" }, changes: changes() } }))?
+    let side = stage.state.preferences.sidebar.width
+    let taken = match moment {
+        .Conflict => gui.text.NOTICE_HEIGHT
+        .Vim => gui.tokens.ROW_HEIGHT
+        .Comparison => gui.tokens.ROW_HEIGHT + gui.tokens.SPACE_SMALL
+        _ => 0.0
+    }
+    stage.send(.ReadingPlaced(ui.Size { w: WINDOW.w - side, h: WINDOW.h - gui.tokens.STRIP_HEIGHT - taken }))
+    stage.send(.SidePlaced(ui.Size { w: side - 2.0 * gui.tokens.SPACE_SMALL, h: WINDOW.h - 2.0 * gui.tokens.SPACE_SMALL - gui.tokens.ROW_HEIGHT - gui.tokens.SPACE_HAIR }))
+    stage.show_source(moment)?
+    stage.finish(moment)?
+}
+
+priv fn Stage.show_source(mut stage: Stage, moment: Moment) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    let standing: contract.document.Standing = match moment {
+        .Conflict => .Conflicted { disk_text: "" }
+        .Editor | .Discarding => .Unsaved
+        _ => .Saved
+    }
+    let content: contract.document.Content = if moment == .Unshowable { .Binary(48_120) } else {
+        .Text(contract.document.EditableText { text: SOURCE, standing, selections: [] })
+    }
+    stage.core_says(first(.Document { document: UPDATE, snapshot: contract.document.Snapshot { path: at("gui/update.blood"), content } }))?
+    stage.send(.TextUsed(.Focused))
+}
+
+priv fn Stage.finish(mut stage: Stage, moment: Moment) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    match moment {
+        .Changes => stage.send(.SideChosen(.Changes))
+        .Comparison => {
+            stage.send(.SideChosen(.Changes))
+            stage.send(.ChangesUsed(.Keyed(gui.text.Keystroke { key: .Enter, mods: ui.Mods {} })))
+            stage.exchange()
+            stage.answer(.Difference(difference()))?
+        }
+        .FindingFile => {
+            stage.send(.Pressed(.FindFile))
+            stage.send(.PaletteUsed(.QueryTyped("up")))
+            stage.exchange()
+            stage.answer(.FilesFound([at("gui/update.blood"), at("gui/update_tests.blood"), at("docs/upgrade.md")]))?
+        }
+        .Discarding => stage.state.panel = .Discarding(UPDATE)
+        .Vim => for letter in "jjwv3w".chars() {
+            stage.send(.TextUsed(.Keyed(gui.text.Keystroke { key: .Char { ch: letter }, mods: ui.Mods {} })))
+        }
+        _ => ()
+    }
+}
+
+priv fn Stage.prefer_vim(mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    let vim = contract.settings.Setting { key: contract.settings.Key { name: "editor.vim" }, value: .Switch(true), source: .Chosen }
+    stage.core_says(first(.Settings(contract.settings.Snapshot { settings: [vim], problems: [] })))?
+}
+
+priv fn Stage.answer(mut stage: Stage, answer: contract.Answer) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    let heard = contract.FrameReader.new()
+    heard.receive(client.MemoryCore.take_received())
+    let last: Option<contract.RequestId> = .None
+    loop {
+        let next = heard.next_payload() catch { _ => assert false }
+        let .Some(payload) = next else { break }
+        let message = contract.ClientMessage.decode(payload) catch { _ => assert false }
+        if message is .Command { request, .. } { last = .Some(request) }
+    }
+    let .Some(request) = last else { assert false }
+    stage.core_says(.Reply { request, outcome: .Done(answer.clone()) })?
+}
+
+priv fn entry(name: str, kind: contract.tree.EntryKind) -> contract.tree.Entry {
+    contract.tree.Entry { name: name.clone(), kind, visibility: .Shown, git_attention: .Considered }
+}
+
+priv fn files() -> contract.tree.Snapshot {
+    let top: Vec<contract.tree.Entry> = [entry("docs", .Folder), entry("gui", .Folder), entry("notes.txt", .File), entry("package.blood", .File), entry("README.md", .File)]
+    let inside: Vec<contract.tree.Entry> = [entry("draw.blood", .File), entry("update.blood", .File), entry("update_tests.blood", .File)]
+    contract.tree.Snapshot {
+        root: contract.Path { text: ROOT },
+        expanded: [contract.tree.ExpandedFolder { folder: contract.Path { text: ROOT }, entries: top }, contract.tree.ExpandedFolder { folder: at("gui"), entries: inside }],
+    }
+}
+
+priv fn changes() -> Vec<contract.git.Change> {
+    [
+        contract.git.Change { path: at("gui/update.blood"), area: .Staged, kind: .Modified },
+        contract.git.Change { path: at("gui/update_tests.blood"), area: .Unstaged, kind: .Untracked },
+        contract.git.Change { path: at("docs/old.md"), area: .Unstaged, kind: .Deleted },
+    ]
+}
+
+priv fn line(kind: contract.git.LineKind, text: str) -> contract.git.Line { contract.git.Line { kind, text: text.clone() } }
+
+priv fn difference() -> contract.git.Difference {
+    let lines: Vec<contract.git.Line> = [
+        line(.Context, "fn State.switch_view(mut state: State) {"),
+        line(.Removed, "    state.view = .Editor"),
+        line(.Added, "    state.panel = .Closed"),
+        line(.Added, "    state.view = if state.view == .Agents { .Editor } else { .Agents }"),
+        line(.Context, "}"),
+    ]
+    .Text { hunks: [contract.git.Hunk { old_first_line: 5, new_first_line: 5, lines }] }
+}

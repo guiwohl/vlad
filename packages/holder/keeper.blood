@@ -3,10 +3,13 @@ namespace holder
 priv const MAX_GREETERS: u64 = 8
 priv const READS_PER_TURN: u64 = 64
 priv const TALKS_PER_TURN: u64 = 16
+priv const RESTS_FOR_NS: u64 = 1_000_000_000
 
 @derive(Copy) priv enum Source { Listener, Core, Greeter, Output, Exit }
 
 @derive(Copy, Eq) priv enum Stay { UntilLeftAlone, WhileHolding }
+
+@derive(Copy, Eq) priv enum Reception { Open, Resting { until: u64 }, Retrying }
 
 priv linear struct Greeter { socket: std.os.Fd, incoming: FrameQueue }
 
@@ -18,6 +21,7 @@ priv linear struct Keeper {
     seat_watched: Option<std.sys.Interest>
     greeters: Vec<Greeter>
     listener: std.os.Fd
+    reception: Reception
     poller: std.sys.Poller
     alone_since: Option<u64>
     stay: Stay
@@ -39,6 +43,7 @@ priv fn keep(move listener: std.os.Fd, limits: Limits) needs { HolderHost } fail
         seat_watched: .None,
         greeters: Vec.new_linear(),
         listener: move listener,
+        reception: .Open,
         poller,
         alone_since: .Some(std.sys.Clock.now()),
         stay: .UntilLeftAlone,
@@ -50,11 +55,11 @@ priv fn keep(move listener: std.os.Fd, limits: Limits) needs { HolderHost } fail
 }
 
 priv fn attend(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
-    let listener = keeper.listener.borrow().raw_fd()
-    std.sys.Poll.register(mut keeper.poller, listener, token_of(.Listener, listener), readable())?
+    watch_listener(mut keeper)?
     let events: Vec<std.sys.PollEvent> = []
     loop {
         let now = std.sys.Clock.now()
+        reopen_when_rested(mut keeper, now)?
         enforce_farewells(mut keeper, now)
         converse(mut keeper, now)?
         if may_leave_now(keeper) { return }
@@ -81,6 +86,7 @@ priv fn note_company(mut keeper: Keeper, now: u64) {
 
 priv fn patience_left(keeper: Keeper, departure: Option<u64>, now: u64) -> Option<u64> {
     let nearest = departure
+    if keeper.reception is .Resting(until) { nearest = earlier(nearest, until) }
     if keeper.seat.waiting_since is .Some(since) && keeper.limits.pace(.Some(since), now) == .Working {
         nearest = earlier(nearest, since + keeper.limits.stall_patience_ns)
     }
@@ -134,10 +140,11 @@ priv fn welcome(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError
     if keeper.greeters.len_linear() == MAX_GREETERS { dismiss_greeter(mut keeper, 0)? }
     let socket = std.os.unix_accept(keeper.listener) catch {
         std.os.Errno { code } => {
-            if code != std.os.EAGAIN { log_failure("accept a core", "${std.sys.io_of(code, "")}") }
+            if code != std.os.EAGAIN { rest(mut keeper, "${std.sys.io_of(code, "")}")? }
             return
         },
     }
+    keeper.reception = .Open
     if !is_same_user(socket) || (try std.os.set_nonblocking(socket)).is_err() {
         std.os.close_quiet(move socket)
         return
@@ -145,6 +152,24 @@ priv fn welcome(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError
     let descriptor = socket.borrow().raw_fd()
     keeper.greeters.push_linear(Greeter { socket: move socket, incoming: FrameQueue.new() })
     std.sys.Poll.register(mut keeper.poller, descriptor, token_of(.Greeter, descriptor), readable())?
+}
+
+priv fn rest(mut keeper: Keeper, reason: str) needs { HolderHost } fails { std.sys.IoError } {
+    if keeper.reception == .Open { log_failure("accept a core", reason) }
+    std.sys.Poll.deregister(mut keeper.poller, keeper.listener.borrow().raw_fd())?
+    keeper.reception = .Resting(std.sys.Clock.now() + RESTS_FOR_NS)
+}
+
+priv fn reopen_when_rested(mut keeper: Keeper, now: u64) needs { HolderHost } fails { std.sys.IoError } {
+    let .Resting(until) = keeper.reception else { return }
+    if now < until { return }
+    watch_listener(mut keeper)?
+    keeper.reception = .Retrying
+}
+
+priv fn watch_listener(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
+    let listener = keeper.listener.borrow().raw_fd()
+    std.sys.Poll.register(mut keeper.poller, listener, token_of(.Listener, listener), readable())?
 }
 
 priv fn is_same_user(socket: std.os.Fd) -> bool needs { std.os.Libc } {

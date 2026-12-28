@@ -136,6 +136,9 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.close_terminal` | Close terminal | `Ctrl+Shift+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Closes the selected terminal. |
 | `keys.last_file` | Last file | `Ctrl+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows the last file, or minimises it again. |
 | `keys.toggle_sidebar` | Sidebar | `Ctrl+Shift+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or hides the sidebar. |
+| `keys.focus_sidebar` | Focus sidebar | `Ctrl+Shift+S` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Moves the keyboard to the sidebar and back. |
+| `keys.usage` | Usage | `Ctrl+Shift+U` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the usage page. |
+| `keys.settings` | Settings | `Ctrl+,` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the settings. |
 | `keys.larger_text` | Larger terminal text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text larger. |
 | `keys.smaller_text` | Smaller terminal text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text smaller. |
 | `keys.terminal_copy` | Copy | `Ctrl+Shift+C` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Copies the selection of a terminal. |

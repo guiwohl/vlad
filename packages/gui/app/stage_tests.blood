@@ -1,0 +1,128 @@
+namespace gui.app
+
+priv const NOON: std.time.Instant = std.time.Instant { ns: 1_000_000_000_000 }
+
+fn after_ms(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: NOON.ns + milliseconds * 1_000_000 } }
+
+const WORK: contract.SpaceId = contract.SpaceId { number: 1 }
+
+const AREA: ui.Size = ui.Size { w: 816.0, h: 448.0 }
+
+struct Stage { state: State, heard: contract.FrameReader, told: Vec<contract.ClientMessage>, effects: Vec<Effect>, revision: u64, clock: u64 }
+
+fn tab(number: u64, index: u32, program: contract.organisation.Program, status: contract.agent.Status) -> contract.organisation.Tab {
+    contract.organisation.Tab {
+        tab: contract.TabId { number },
+        terminal: contract.TerminalId { number: number + 100 },
+        place: contract.organisation.TabPlace { space: WORK, index },
+        name: "tab $number",
+        program: program.clone(),
+        status,
+    }
+}
+
+fn space() -> contract.organisation.Space {
+    contract.organisation.Space {
+        space: WORK,
+        place: contract.organisation.ItemPlace { parent: .None, index: 0 },
+        name: "vlad",
+        icon: contract.organisation.Icon { name: "folder" },
+        colour: .Blue,
+        directory: contract.Path { text: "/work/vlad" },
+        fold: .Expanded,
+    }
+}
+
+fn organisation_with(tabs: [contract.organisation.Tab]) -> contract.organisation.Snapshot {
+    contract.organisation.Snapshot { folders: [], spaces: [space()], tabs: tabs.to_vec(), documents: [] }
+}
+
+fn id(number: u64) -> contract.TabId { contract.TabId { number } }
+
+fn terminal_of(number: u64) -> contract.TerminalId { contract.TerminalId { number: number + 100 } }
+
+fn Stage.empty() -> Stage {
+    let cell = ui.terminal.CellMetrics { cell_w: 8.0, cell_h: 18.0, ascent: 14.0, descent: 4.0, pad_x: 8.0, pad_y: 8.0 }
+    let start = Start { home_directory: "/home/ana", cell, code_cell: gui.text.Cell { width: 8.0, height: 20.0 } }
+    let state = State.starting(start, NOON)
+    Stage { state, heard: contract.FrameReader.new(), told: [], effects: [], revision: 1, clock: 0 }
+}
+
+fn Stage.with_tabs(tabs: [contract.organisation.Tab]) -> Stage
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let stage = Stage.empty()
+    client.MemoryCore.listen()
+    stage.exchange()?
+    stage.core_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 7 } })?
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Organisation(organisation_with(tabs)) })?
+    stage.send(.TerminalPlaced(AREA))?
+    stage
+}
+
+fn Stage.exchange(mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    for _ in 0..2 {
+        let changes = stage.state.connection.step(after_ms(stage.clock)) { => client.CoreStart.Started }
+        for change in changes {
+            stage.effects.append_move(stage.state.update(.CoreChanged(change.clone()), after_ms(stage.clock)))
+        }
+    }
+    stage.heard.receive(client.MemoryCore.take_received())
+    while stage.heard.next_payload()? is .Some(payload) { stage.told.push(contract.ClientMessage.decode(payload)?) }
+}
+
+fn Stage.core_says(mut stage: Stage, message: contract.CoreMessage)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    client.MemoryCore.deliver(contract.frame(message.encode())?)
+    stage.exchange()?
+}
+
+fn Stage.happens(mut stage: Stage, event: contract.organisation.Event)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    stage.revision += 1
+    stage.core_says(.Event { revision: contract.Revision { number: stage.revision }, event: .Organisation(event.clone()) })?
+}
+
+fn Stage.replays(mut stage: Stage, number: u64, text: str)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let snapshot = contract.terminal.Snapshot {
+        size: stage.state.screen.size_for_area(),
+        title: .None,
+        life: .Running,
+        replay: std.bytes.of_str(text),
+        next_output: contract.terminal.OutputOffset { bytes: text.len() },
+    }
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Terminal { terminal: terminal_of(number), snapshot } })?
+}
+
+fn Stage.send(mut stage: Stage, message: Message)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    stage.effects.append_move(stage.state.update(message, after_ms(stage.clock)))
+    stage.exchange()?
+}
+
+fn Stage.answer(mut stage: Stage, outcome: contract.Outcome)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let request: Option<contract.RequestId> = .None
+    for message in stage.told {
+        if message is .Command { request: asked, .. } { request = .Some(asked) }
+    }
+    let .Some(asked) = request else { assert false }
+    stage.core_says(.Reply { request: asked, outcome: outcome.clone() })?
+}
+
+fn Stage.asked(stage: Stage, command: contract.Command) -> bool {
+    stage.told.any { message => if message is .Command { command: heard, .. } { heard == command } else { false } }
+}
+
+fn Stage.shows(stage: Stage, text: str) -> bool {
+    for row in 0..stage.state.screen.pane.term.rows() {
+        if stage.state.screen.pane.term.row_text(row).contains(text) { return true }
+    }
+    false
+}

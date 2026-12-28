@@ -1,0 +1,186 @@
+namespace gui.app
+
+priv const SOON: u64 = 30_000_000_000
+
+priv const BUILD_CLAIM: str = "/tmp/vlad-window-trial-build"
+
+priv const ENTER: i32 = 13
+
+@derive(Copy, Eq, Show)
+priv enum TrialError { TooLate }
+
+priv struct Trial { folder: str, program: str, environment: Vec<str>, shell: Shell, step: u64 }
+
+priv fn built_program(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let program = "$folder/program"
+    let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
+    defer std.sys.Fs.Lock.release(move one_at_a_time)
+    let arguments: Vec<str> = ["build", "cli.main", "--dev", "-o", program.clone()]
+    let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
+    assert built.status == .Code(0)
+    program
+}
+
+priv fn surroundings(folder: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=$folder", "PS1=$ ", "TERM=xterm-256color", "VLAD_INSTANCE=window",
+        "XDG_RUNTIME_DIR=$folder", "XDG_STATE_HOME=$folder/state", "XDG_CONFIG_HOME=$folder/config",
+    ]
+}
+
+priv fn run_vlad(program: str, environment: Vec<str>, words: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.Command { args: words.clone(), env: .Some(environment.clone()), ..std.sys.command(program) }
+    (try std.sys.Process.run_status(command)) is .Ok(output) && output.status == .Code(0)
+}
+
+priv fn end_holder(folder: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process } {
+    let entries = std.sys.Fs.list("$folder/vlad/window") catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !entry.name.starts_with("holder-") || !entry.name.ends_with(".sock") { continue }
+        let reached = try std.sys.Unix.connect("$folder/vlad/window/${entry.name}")
+        match move reached {
+            .Ok(socket) => {
+                let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
+                std.sys.Net.close_quiet(move socket)
+                if peer is .Some(found) && found.pid() is .Some(process) { let _ = try std.sys.Process.kill(process.to_u64(), 15) }
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn Trial.until(mut trial: Trial, reached: |Shell| -> bool) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } fails { TrialError } {
+    let deadline = now().ns + SOON
+    let program = trial.program.clone()
+    let environment = trial.environment.clone()
+    while !reached(trial.shell) {
+        if now().ns > deadline { fail TrialError.TooLate }
+        take_turn(mut trial.shell) { => if run_vlad(program, environment, ["core", "start"]) { client.CoreStart.Started } else { client.CoreStart.Failed("The trial core did not start.") } }
+    }
+}
+
+priv fn Trial.photograph(mut trial: Trial, name: str) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, client.ByteStream, Desktop } fails { std.sys.IoError, gui.pictures.RenderError } {
+    let settled = now().ns + 500_000_000
+    while now().ns < settled { take_turn(mut trial.shell) { => client.CoreStart.Started } }
+    trial.step += 1
+    std.sys.Fs.make_dir_all("build/pictures")?
+    let seen = gui.pictures.photograph(trial.shell.window)?
+    let encoded: Option<Vec<u8>> = try image.png_encode(seen)
+    assert encoded is .Some(_)
+    std.sys.Fs.write_atomic("build/pictures/trial-${trial.step}-$name.png", encoded ?? [])?
+}
+
+priv fn Trial.types(mut trial: Trial, letters: str) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    for letter in letters.chars() {
+        trial.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: letter.to_i32(), t_ns: now().ns })
+    }
+}
+
+priv fn Trial.strikes(mut trial: Trial, key: i32, held: u32) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    trial.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: held, a: key, b: 0, t_ns: now().ns })
+}
+
+priv fn Trial.clicks(mut trial: Trial, id: ui.Id) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } fails { TrialError } {
+    trial.until { shell => shell.scene.rect_of(id) is .Some(_) }?
+    let .Some(place) = trial.shell.scene.rect_of(id) else { assert false }
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        trial.shell.take_event(ui.engine.HostEvent { kind, mods: 0, a: ((place.x + place.w / 2.0) * 16.0).to_i32(), b: ((place.y + place.h / 2.0) * 16.0).to_i32(), t_ns: now().ns })
+    }
+}
+
+priv fn screen_shows(shell: Shell, text: str) -> bool {
+    for row in 0..shell.state.screen.pane.term.rows() { if shell.state.screen.pane.term.row_text(row).trim() == text { return true } }
+    false
+}
+
+priv fn page_holds(shell: Shell, text: str) -> bool {
+    let .Some(page) = shell.state.editor.page else { return false }
+    let .Some(rendered) = page.rendered else { return false }
+    rendered.source().contains(text)
+}
+
+priv fn offered(action: str) -> ui.Id { terminal_id().child("situation").child("actions").child(action) }
+
+priv fn Trial.work(mut trial: Trial)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, client.ByteStream, Desktop } fails { TrialError, std.sys.IoError, std.Malformed, gui.pictures.RenderError }
+{
+    let notes = "${trial.folder}/notes.md"
+    trial.until { shell => describe_situation(shell.state) == .Some(.NoSpace) }?
+    trial.photograph("first-start")?
+
+    trial.clicks(offered("space"))?
+    trial.until { shell => shell.state.keyboard == .Sidebar && shell.field_to_focus is .None }?
+    trial.types("garden")
+    trial.photograph("new-space")?
+    trial.strikes(ENTER, 0)
+    trial.until { shell => describe_situation(shell.state) == .Some(.NoTab("garden")) }?
+
+    trial.clicks(offered("terminal"))?
+    trial.until { shell => shell.state.terminal_is_open() }?
+    trial.types("echo grown-$((40 + 2))")
+    trial.strikes(ENTER, 0)
+    trial.until { shell => screen_shows(shell, "grown-42") }?
+    trial.photograph("program-in-terminal")?
+
+    trial.strikes('q', CONTROL)
+    trial.strikes('p', CONTROL)
+    trial.until { shell => shell.scene.focused() == gui.code.query_id(palette_id()) }?
+    trial.types("notes")
+    trial.until { shell => shell.scene.rect_of(palette_id().child("chosen")) is .Some(_) }?
+    trial.photograph("find-a-file")?
+    trial.strikes(ENTER, 0)
+    trial.until { shell => page_holds(shell, "# Garden") && shell.scene.focused() == shell.state.rendered_id() }?
+    trial.photograph("markdown-page")?
+
+    trial.strikes(63275, CONTROL)
+    trial.types("Water the beans.")
+    trial.until { shell => page_holds(shell, "Water the beans.") }?
+    trial.strikes('s', CONTROL)
+    let saved_by = now().ns + SOON
+    while !std.sys.Fs.read_text(notes)?.contains("Water the beans.") {
+        if now().ns > saved_by { fail TrialError.TooLate }
+        take_turn(mut trial.shell) { => client.CoreStart.Started }
+    }
+    trial.photograph("edited-and-saved")?
+
+    trial.strikes('q', CONTROL)
+    trial.until { shell => shell.state.terminal_is_open() && !shell.scene.wants_frame() }?
+    trial.types("tail -n 1 notes.md")
+    trial.strikes(ENTER, 0)
+    trial.until { shell => screen_shows(shell, "Water the beans.") }?
+    trial.strikes('e', CONTROL)
+    trial.until { shell => shell.scene.focused() == shell.state.rendered_id() }?
+    trial.photograph("last-file-over-the-terminal")?
+
+    trial.strikes('e', CONTROL)
+    trial.until { shell => shell.state.terminal_is_open() }?
+    trial.types("exit")
+    trial.strikes(ENTER, 0)
+    trial.until { shell => shell.state.ending() is .Some(_) }?
+    trial.photograph("program-ended")?
+    trial.clicks(ui.key("window").child("views").child("agents").child("place").child("ending").child("restart"))?
+    trial.until { shell => shell.state.ending() is .None && screen_shows(shell, "$") }?
+    trial.photograph("program-started-again")?
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "with the real core a space is made, a program runs, and a Markdown file is opened, edited and saved" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, ui.WindowHost } {
+        let place = std.r#test.TempDir.new_in("/tmp", "vlad_whole")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.path().clone()
+        let program = built_program(folder)?
+        let environment = surroundings(folder)
+        std.sys.Fs.write_atomic("$folder/notes.md", std.bytes.of_str("# Garden\n\n- [x] Sow the **beans**\n- [ ] Mend the fence\n\n"))?
+        provide { client.ByteStream.UnixSocket("$folder/vlad/window/core.sock"), Desktop.Silent } {
+            let shell = open_shell(folder, WINDOW, .Offscreen)?
+            let trial = Trial { folder: folder.clone(), program: program.clone(), environment: environment.clone(), shell, step: 0 }
+            let worked: Option<()> = try trial.work()
+            close_shell(mut trial.shell)
+            let _ = run_vlad(program, environment, ["core", "stop", "--stop-working-agents"])
+            end_holder(folder)
+            assert worked is .Some(_)
+        }
+    }
+}
