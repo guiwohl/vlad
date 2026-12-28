@@ -1,0 +1,84 @@
+namespace project
+
+priv fn refusal(text: str) -> Option<PathRefusal> {
+    match try RelativePath.parse(text) {
+        .Ok(_) => .None,
+        .Err(refused) => .Some(refused.reason),
+    }
+}
+
+priv fn contents_lead_outside(directory: Directory, path: str) -> bool
+    needs { std.sys.Fs } fails { PathRefused, std.sys.IoError } {
+    try {
+        let _ = directory.place_of_contents(RelativePath.parse(path)?)?
+        false
+    } catch {
+        PathRefused { reason: .LeadsOutside, .. } => true,
+        _ => ?,
+    }
+}
+
+priv fn entry_leads_outside(directory: Directory, path: str) -> bool
+    needs { std.sys.Fs } fails { PathRefused, std.sys.IoError } {
+    try {
+        let _ = directory.place_of_entry(RelativePath.parse(path)?)?
+        false
+    } catch {
+        PathRefused { reason: .LeadsOutside, .. } => true,
+        _ => ?,
+    }
+}
+
+test "a path that climbs out of the directory is refused" {
+    assert refusal("../secret") == .Some(.ParentFolder)
+    assert refusal("docs/../../secret") == .Some(.ParentFolder)
+    assert refusal("docs/..") == .Some(.ParentFolder)
+}
+
+test "an absolute path is refused" { assert refusal("/etc/passwd") == .Some(.Absolute) }
+
+test "a path with an unnamed or unwritable part is refused" {
+    assert refusal("docs//a") == .Some(.EmptyName)
+    assert refusal("docs/") == .Some(.EmptyName)
+    assert refusal("./a") == .Some(.CurrentFolder)
+    assert refusal("a\0b") == .Some(.ForbiddenCharacter)
+}
+
+test "names that only look like a parent folder are ordinary" {
+    assert refusal("..notes/...") == .None
+}
+
+test "a new name cannot carry a path" {
+    let folder = RelativePath.parse("docs")?
+    assert (try folder.child("../x")) is .Err(_)
+    assert (try folder.child("..")) is .Err(_)
+    assert folder.child("a.md")?.text() == "docs/a.md"
+}
+
+test "a folder contains itself and what is below it, not its namesakes" {
+    let folder = RelativePath.parse("docs")?
+    assert folder.is_within(folder)
+    assert RelativePath.parse("docs/a/b")?.is_within(folder)
+    assert !RelativePath.parse("docs2/a")?.is_within(folder)
+}
+
+test "a link that leads outside the directory is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/project")?
+        std.sys.Fs.make_dir_all("/work/project-secrets")?
+        std.sys.write_text("/work/project-secrets/key", "k")?
+        std.sys.Fs.symlink("/work/project-secrets", "/work/project/out")?
+        let directory = Directory.open("/work/project")?
+        assert contents_lead_outside(directory, "out/key")?
+        assert entry_leads_outside(directory, "out/new")?
+        assert directory.place_of_entry(RelativePath.parse("out")?)? == "/work/project/out"
+    }
+}
+
+test "a directory reached through a link is known by its real place" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/project")?
+        std.sys.Fs.symlink("/work/project", "/shortcut")?
+        assert Directory.open("/shortcut")?.root() == "/work/project"
+    }
+}

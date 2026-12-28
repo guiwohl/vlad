@@ -1,0 +1,90 @@
+namespace project
+
+priv const LARGEST_IGNORE_FILE_BYTES: u64 = 4_194_304
+
+priv struct IgnoreRules { priv rules: walk.Ignore, priv scope: IgnoreScope }
+
+priv enum IgnoreScope {
+    NoRepository
+    Repository { project_folder: str }
+}
+
+priv struct IgnoreMark { priv rules: (u64, u64) }
+
+priv fn ignore_rules_around(directory: Directory) -> IgnoreRules
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(repository) = readable_repository_around(directory)? else { return no_ignore_rules() }
+    let project_folder = project_folder_of(repository).clone()
+    let rules = walk.Ignore.empty()
+    if walk.resolve_global_ignore_env() is .Some(personal) { add_followed_rules(mut rules, personal, .Global)? }
+    add_followed_rules(mut rules, joined_path(repository.location.common_dir, "info/exclude"), .Exclude)?
+    for folder in folders_leading_to(project_folder) {
+        if rules.ignored(folder, .Dir) { return no_ignore_rules() }
+        add_folder_rules(mut rules, joined_path(repository.location.root, folder), folder)?
+    }
+    if rules.ignored(project_folder, .Dir) { return no_ignore_rules() }
+    IgnoreRules { rules, scope: .Repository { project_folder } }
+}
+
+priv fn no_ignore_rules() -> IgnoreRules { IgnoreRules { rules: walk.Ignore.empty(), scope: .NoRepository } }
+
+priv fn enter_folder(mut ignore: IgnoreRules, directory: Directory, folder: RelativePath) -> IgnoreMark
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = IgnoreMark { rules: ignore.rules.mark() }
+    if ignore.scope is .Repository(project_folder) {
+        add_folder_rules(mut ignore.rules, directory.absolute(folder), path_in_repository(project_folder, folder))?
+    }
+    mark
+}
+
+priv fn leave_folder(mut ignore: IgnoreRules, mark: IgnoreMark) { ignore.rules.rewind(mark.rules) }
+
+priv fn attention_to(ignore: IgnoreRules, path: RelativePath, kind: EntryKind) -> GitAttention {
+    let .Repository(project_folder) = ignore.scope else { return .Considered }
+    if path.name() == ".git" { return .Ignored }
+    let matched_as: walk.EntryKind = if kind is .Folder { .Dir } else { .File }
+    if ignore.rules.ignored(path_in_repository(project_folder, path), matched_as) { .Ignored } else { .Considered }
+}
+
+priv fn readable_repository_around(directory: Directory) -> Option<Repository>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { Repository.around(directory)? } catch {
+        GitUnreadable { .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn add_followed_rules(mut rules: walk.Ignore, file: str, tier: walk.Tier)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = try { std.sys.Fs.read_regular_bounded(file, LARGEST_IGNORE_FILE_BYTES)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return,
+        _ => ?,
+    }
+    rules.add_bytes_tiered("", .UnderRoot, text, tier)
+}
+
+priv fn add_folder_rules(mut rules: walk.Ignore, folder: str, base: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = joined_path(folder, ".gitignore")
+    let text = try { std.sys.Fs.read_regular_bounded_nofollow(file, LARGEST_IGNORE_FILE_BYTES)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir | .IsDir, .. } => return,
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => return,
+        _ => ?,
+    }
+    rules.add_bytes_tiered(base, .UnderRoot, text, .Gitignore)
+}
+
+priv fn path_in_repository(project_folder: str, path: RelativePath) -> str {
+    if project_folder.is_empty() { return path.text().to_owned() }
+    if path.is_directory_itself() { return project_folder.clone() }
+    joined_path(project_folder, path.text())
+}
+
+priv fn folders_leading_to(folder: str) -> Vec<str> {
+    if folder.is_empty() { return [] }
+    let folders: Vec<str> = [""]
+    for at in 0..folder.len() {
+        if folder.byte(at) == '/' { folders.push(folder[..at].clone()) }
+    }
+    folders
+}

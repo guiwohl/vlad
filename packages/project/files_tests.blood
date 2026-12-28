@@ -1,0 +1,152 @@
+namespace project
+
+priv fn written(directory: Directory, path: str, text: str, replaced: Version) -> Version
+    needs { std.sys.Fs } fails { PathRefused, FileRefused, std.sys.IoError } {
+    write_text(directory, RelativePath.parse(path)?, text, .Utf8, replaced)?
+}
+
+priv fn read_project_file(path: str) -> Content
+    needs { std.sys.Fs } fails { PathRefused, FileRefused, std.sys.IoError } {
+    read_file(Directory.open("/project")?, RelativePath.parse(path)?)?
+}
+
+priv fn refusal_of_write(path: str, text: str, replaced: Version) -> Option<FileRefusal>
+    needs { std.sys.Fs } fails { PathRefused, std.sys.IoError } {
+    try {
+        let _ = written(Directory.open("/project")?, path, text, replaced)?
+        .None
+    } catch {
+        FileRefused { reason, .. } => .Some(reason),
+        _ => ?,
+    }
+}
+
+test "text is read with its encoding and line endings" {
+    provide { std.sys.MemFs } {
+        write_project_file("plain.md", "a\nb\n")?
+        write_project_file("windows.md", "\u{FEFF}a\r\nb\r\n")?
+        assert read_project_file("plain.md")? is .Text { text: "a\nb\n", encoding: .Utf8, line_ending: .Some(.LineFeed), .. }
+        assert read_project_file("windows.md")?
+            is .Text { text: "a\r\nb\r\n", encoding: .Utf8WithByteOrderMark, line_ending: .Some(.CarriageReturnLineFeed), .. }
+    }
+}
+
+test "mixed and absent line endings are told apart" {
+    assert LineEnding.of("a\r\nb\n") == .Some(.Mixed)
+    assert LineEnding.of("a") == .None
+}
+
+test "a file that is not text says it is binary" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/program", b"\x7FELF\x00\x01")?
+        std.sys.Fs.write("/project/latin", b"caf\xE9")?
+        assert read_project_file("program")? == .Binary { byte_count: 6 }
+        assert read_project_file("latin")? == .Binary { byte_count: 4 }
+    }
+}
+
+test "an image is known by its bytes, not its name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/picture.txt", b"\x89PNG\r\n\x1A\n\x00\x00")?
+        assert read_project_file("picture.txt")? is .Image { format: .Png, .. }
+    }
+}
+
+test "a very large file says so instead of being read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        let byte_count = LARGEST_FILE_BYTES + 1
+        std.sys.Fs.write("/project/log", Vec.filled<u8>(byte_count, 'a'))?
+        std.sys.Fs.write("/project/disk", Vec.filled<u8>(byte_count, 0))?
+        assert read_project_file("log")? == .TooLarge { byte_count }
+        assert read_project_file("disk")? == .Binary { byte_count }
+    }
+}
+
+test "a folder is not read as a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project/docs")?
+        let refused = try { let _ = read_project_file("docs")?; false } catch {
+            FileRefused { reason: .NotAFile, .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+test "text survives being encoded and read back" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(60).replace("\0", " ")
+    let encoding: TextEncoding = if t.bool() { .Utf8 } else { .Utf8WithByteOrderMark }
+    let bytes = encoded(text, encoding)
+    assert content_of(bytes) == .Text { text, encoding, line_ending: LineEnding.of(text), version: Version.of(bytes) }
+}
+
+test "a file changed since it was read is not overwritten" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "mine")?
+        let read = Version.of("mine")
+        write_project_file("a.md", "theirs")?
+        assert refusal_of_write("a.md", "edited", read)? == .Some(.ChangedOnDisk { present: Version.of("theirs") })
+        assert std.sys.Fs.read_text("/project/a.md")? == "theirs"
+    }
+}
+
+test "a file touched without changing its text can be saved" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "same")?
+        let read = Version.of("same")
+        write_project_file("a.md", "same")?
+        assert refusal_of_write("a.md", "edited", read)? == .None
+        assert std.sys.Fs.read_text("/project/a.md")? == "edited"
+    }
+}
+
+test "a file deleted since it was read is reported, not silently recreated" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        assert refusal_of_write("a.md", "edited", Version.of("old"))? == .Some(.ChangedOnDisk { present: .Missing })
+        assert refusal_of_write("a.md", "edited", .Missing)? == .None
+    }
+}
+
+test "creating a file never replaces one" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "kept")?
+        assert refusal_of_write("a.md", "", .Missing)? == .Some(.AlreadyExists)
+        assert std.sys.Fs.read_text("/project/a.md")? == "kept"
+    }
+}
+
+test "saving leaves nothing else in the folder" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "old")?
+        let _ = refusal_of_write("a.md", "new", Version.of("old"))?
+        assert std.sys.Fs.list("/project")?.len() == 1
+    }
+}
+
+test "saving through a link keeps the link" {
+    provide { std.sys.MemFs } {
+        write_project_file("AGENTS.md", "old")?
+        std.sys.Fs.symlink("AGENTS.md", "/project/CLAUDE.md")?
+        assert refusal_of_write("CLAUDE.md", "new", Version.of("old"))? == .None
+        assert std.sys.Fs.read_link("/project/CLAUDE.md")? == "AGENTS.md"
+        assert std.sys.Fs.read_text("/project/AGENTS.md")? == "new"
+    }
+}
+
+test "a link that leads outside the directory is neither read nor written" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.write_text("/secret", "s")?
+        std.sys.Fs.symlink("/secret", "/project/link")?
+        let escaped = try { let _ = refusal_of_write("link", "x", Version.of("s"))?; true } catch {
+            PathRefused { reason: .LeadsOutside, .. } => false,
+            _ => ?,
+        }
+        assert !escaped
+        assert std.sys.Fs.read_text("/secret")? == "s"
+    }
+}
