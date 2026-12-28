@@ -32,7 +32,10 @@ pub fn run(home_directory: str, start_core: || -> client.CoreStart from { start_
         cursor: .Default,
         ending: .None,
     }
+    let _ = host.write(std.bytes.of_str(PICTURES_QUERY))
     while session.ending is .None { session.take_turn(mut host, alarm, start_core) }
+    session.state.gallery.empty()
+    let _ = host.write(session.state.gallery.take_down().view_of())
     terminal.WakeChannel.close(move alarm)
     let _ = terminal.Host.close(move host)
     if session.ending == .Some(.Lost) { fail Unusable.TerminalLost }
@@ -77,7 +80,10 @@ priv fn Session.take_turn(mut session: Session, mut host: terminal.Host, alarm: 
         return
     }
     if found & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 { session.fit(host) }
-    if found & terminal.WAIT_RESUMED != 0 { session.screen = session.fresh_screen() }
+    if found & terminal.WAIT_RESUMED != 0 {
+        session.screen = session.fresh_screen()
+        session.state.gallery.empty()
+    }
     if found & terminal.WAIT_INPUT != 0 { session.read_input(mut host) } else { session.take_arrivals([]) }
     session.hear_core(start_core)
     if session.state.wakes_at() is .Some(moment) && now().instant >= moment { session.tell(.TimePassed) }
@@ -122,9 +128,15 @@ priv fn Session.take_arrivals(mut session: Session, received: [u8]) needs { Term
     loop {
         let event = session.screen.read_event_at(received, now().instant.ns)
         if event is .None { return }
+        if event is .Unknown(span) && session.hears_of_pictures(span) { session.tell(.PicturesAnswered) }
         if event is .Resize { cols, rows, .. } { session.tell(.Resized { columns: cols.to_u64(), rows: rows.to_u64() }) }
         if message_of(event, session.screen.rx.view_of()) is .Some(message) { session.tell(message) }
     }
+}
+
+priv fn Session.hears_of_pictures(session: Session, span: std.bytes.Span) -> bool {
+    let from = span.off.to_u64()
+    draws_pictures(session.screen.rx.view_of()[from..from + span.len.to_u64()], session.screen.caps)
 }
 
 priv fn Session.hear_core(mut session: Session, start_core: || -> client.CoreStart from { start_core })
@@ -165,6 +177,8 @@ priv fn Session.draw_frame(mut session: Session, mut host: terminal.Host) needs 
     session.haste = .None
     session.drawn_at = .Some(moment)
     session.drawings += 1
+    let pictures = session.state.hang_pictures()
+    if !pictures.is_empty() && !host.write(pictures.view_of()) { session.ending = .Some(.Lost) }
     session.state.draw(mut session.screen.grid)
     if session.cursor != session.state.cursor_shape() {
         session.cursor = session.state.cursor_shape()

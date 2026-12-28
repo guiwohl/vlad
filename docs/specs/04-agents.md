@@ -29,7 +29,7 @@ screen.
 
 Programs learn that pictures are drawn from `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`, which Claude Code reads
 because it knows only a few terminals by name. A value set by the person is left as it is. The terminal
-interface does not draw pictures: it shows `[picture]` in the place Claude Code keeps for one.
+interface passes pictures on to an outer terminal that can draw them, and shows `[picture]` in any other.
 
 A picture named by file, temporary file or shared memory is read by the core, at most 11 MiB, and travels
 to clients as bytes. While it is read, what the program wrote after it waits. Only regular files are read,

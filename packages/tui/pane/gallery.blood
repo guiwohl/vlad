@@ -1,0 +1,87 @@
+namespace tui.pane
+
+@derive(Copy, Eq, Show)
+priv struct Hung { hanging: Hanging, number: u32 }
+
+struct Gallery { priv marks: Vec<str>, priv hung: Vec<Hung>, priv unhooked: Vec<u32>, priv next_number: u32 }
+
+priv const FIRST_NUMBER: u32 = 0x564C01
+
+priv const LAST_NUMBER: u32 = 0x56FFFF
+
+priv const CHUNK_BYTES: u64 = 3_072
+
+fn Gallery.closed() -> Gallery { Gallery { marks: [], hung: [], unhooked: [], next_number: FIRST_NUMBER } }
+
+fn Gallery.open(mut gallery: Gallery) {
+    if gallery.is_open() { return }
+    let mark: u32 = 0x0300
+    while gallery.marks.len() < ui.tokens.KITTY_DIACRITIC_COUNT && mark < 0x20000 {
+        if ui.tokens.kitty_diacritic_index(mark) is .Some(_) { gallery.marks.push(std.text.from_scalar(mark)) }
+        mark += 1
+    }
+}
+
+fn Gallery.is_open(gallery: Gallery) -> bool { !gallery.marks.is_empty() }
+
+fn Gallery.empty(mut gallery: Gallery) {
+    for held in std.mem.take(mut gallery.hung) { gallery.unhooked.push(held.number) }
+}
+
+fn Gallery.hang(mut gallery: Gallery, pane: Pane, height: u64) -> std.bytes.Bytes {
+    if !gallery.is_open() { return std.bytes.Bytes.new() }
+    gallery.unhook_what_is_gone(pane)
+    let words = gallery.take_down()
+    for patch in pane.patches(height) {
+        let is_known = patch.hanging.columns > 0 && patch.hanging.rows > 0
+        if !is_known || gallery.number_of(patch.hanging) is .Some(_) { continue }
+        let number = gallery.next_number
+        gallery.next_number = if number == LAST_NUMBER { FIRST_NUMBER } else { number + 1 }
+        gallery.hung.push(Hung { hanging: patch.hanging, number })
+        push_picture(mut words, pane, patch.hanging, number)
+    }
+    words
+}
+
+priv fn Gallery.unhook_what_is_gone(mut gallery: Gallery, pane: Pane) {
+    for held in std.mem.take(mut gallery.hung) {
+        if pane.holds(held.hanging) { gallery.hung.push(held) } else { gallery.unhooked.push(held.number) }
+    }
+}
+
+priv fn push_picture(mut words: std.bytes.Bytes, pane: Pane, hanging: Hanging, number: u32) {
+    let .Some(picture) = pane.picture(hanging) else { return }
+    let (format, pixels) = match picture.root {
+        .Rgb(bytes) => (24u32, bytes.view_of())
+        .Rgba(bytes) => (32u32, bytes.view_of())
+        .Png { bytes, .. } => (100u32, bytes.view_of())
+    }
+    let from: u64 = 0
+    while from < pixels.len() {
+        let until = std.num.min(from + CHUNK_BYTES, pixels.len())
+        let more = if until < pixels.len() { 1u32 } else { 0u32 }
+        let header = if from == 0 { "a=t,q=2,i=$number,f=$format,s=${picture.width},v=${picture.height}," } else { "" }
+        words.push_str("\u{1b}_G${header}m=$more;${std.enc.base64_str(pixels[from..until], .Standard)}\u{1b}\\")
+        from = until
+    }
+    words.push_str("\u{1b}_Ga=p,U=1,q=2,i=$number,c=${hanging.columns},r=${hanging.rows}\u{1b}\\")
+}
+
+fn Gallery.take_down(mut gallery: Gallery) -> std.bytes.Bytes {
+    let words = std.bytes.Bytes.new()
+    for number in std.mem.take(mut gallery.unhooked) { words.push_str("\u{1b}_Ga=d,d=I,q=2,i=$number\u{1b}\\") }
+    words
+}
+
+fn Gallery.cell(gallery: Gallery, patch: Patch, across: u64) -> Option<(str, terminal.Style)> {
+    let number = gallery.number_of(patch.hanging)?
+    let row = gallery.marks.get_cloned(patch.picture_row)?
+    let column = gallery.marks.get_cloned(patch.picture_column + across)?
+    let colour = terminal.rgb((number >> 16).to_u8(), (number >> 8 & 0xFF).to_u8(), (number & 0xFF).to_u8())
+    .Some(("${std.text.from_scalar(ui.tokens.KITTY_PLACEHOLDER)}$row$column", terminal.style_full(colour, .Default, terminal.ATTR_NONE)))
+}
+
+priv fn Gallery.number_of(gallery: Gallery, hanging: Hanging) -> Option<u32> {
+    for held in gallery.hung { if held.hanging == hanging { return .Some(held.number) } }
+    .None
+}
