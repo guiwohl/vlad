@@ -1,0 +1,118 @@
+namespace gui.dashboard
+
+struct Label { room: ui.Size, line: Vec<ui.canvas.Pt>, side: Side }
+
+@derive(Copy, Eq, Show)
+enum Side { Above, Below }
+
+struct Drawn { plot: ui.Size, lines: Vec<Vec<ui.canvas.Pt>>, filled_under: Vec<ui.canvas.Pt> }
+
+@derive(Copy)
+priv struct Span { top: f32, bottom: f32 }
+
+priv const STEP: f32 = 4.0
+
+priv const STRIDE: f32 = 8.0
+
+priv const CLEARANCE: f32 = 2.0
+
+priv const BESIDE_ITS_LINE: f32 = 4.0
+
+priv const OTHER_SIDE_COSTS: f32 = 60.0
+
+priv const FARTHER_COSTS: f32 = 80.0
+
+priv const ON_THE_GRID_COSTS: f32 = 30.0
+
+priv const GRID_SHARES: [f32; 3] = [0.25, 0.5, 0.75]
+
+priv const NEARER_TO_ANOTHER_COSTS: f32 = 2_000.0
+
+priv const FARTHER_STEPS: u64 = 12
+
+fn labels_placed(drawn: Drawn, labels: Vec<Label>) -> Vec<Option<ui.Rect>> {
+    let taken: Vec<ui.Rect> = []
+    let places: Vec<Option<ui.Rect>> = []
+    for label in labels {
+        let place = best_place(drawn, taken, label)
+        if place is .Some(at) { taken.push(at) }
+        places.push(place)
+    }
+    places
+}
+
+priv fn best_place(drawn: Drawn, taken: Vec<ui.Rect>, label: Label) -> Option<ui.Rect> {
+    if label.line.is_empty() { return .None }
+    let end = label.line[label.line.len() - 1].x
+    let farthest = drawn.plot.w - label.room.w
+    let best: Option<ui.Rect> = .None
+    let least: f32 = f32.INFINITY
+    for i in 0..std.num.max<f32>(farthest / STRIDE, 0.0).to_u64() + 1 {
+        let x = farthest - i.to_f32() * STRIDE
+        let away = (x + label.room.w - end).abs()
+        if away >= least && x + label.room.w < end { break }
+        if away >= least { continue }
+        let .Some(own) = span_within(label.line, std.num.min(x, end), std.num.max(x + label.room.w, label.line[0].x)) else { continue }
+        for side in [Side.Above, .Below] {
+            for farther in 0..FARTHER_STEPS {
+                let gap = BESIDE_ITS_LINE + farther.to_f32() * STEP
+                let y = if side == .Above { own.top - gap - label.room.h } else { own.bottom + gap }
+                let place = ui.Rect.new(x, y, label.room.w, label.room.h)
+                let cost = away + farther.to_f32() * FARTHER_COSTS + if side == label.side { 0.0 } else { OTHER_SIDE_COSTS } + grid_cost(drawn, place)
+                if cost >= least || !is_free(drawn, taken, place) { continue }
+                cost += if x > end || x + label.room.w < label.line[0].x || is_near_another(drawn, place, gap) { NEARER_TO_ANOTHER_COSTS } else { 0.0 }
+                if cost < least {
+                    least = cost
+                    best = .Some(place)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn grid_cost(drawn: Drawn, place: ui.Rect) -> f32 {
+    for share in GRID_SHARES { if drawn.plot.h * share > place.y && drawn.plot.h * share < place.y + place.h { return ON_THE_GRID_COSTS } }
+    0.0
+}
+
+priv fn is_near_another(drawn: Drawn, place: ui.Rect, gap: f32) -> bool {
+    let nearer = gap - 0.05
+    for line in drawn.lines { if is_crossed(line, place.x, place.x + place.w, place.y - nearer, place.y + place.h + nearer) { return true } }
+    false
+}
+
+priv fn is_free(drawn: Drawn, taken: Vec<ui.Rect>, place: ui.Rect) -> bool {
+    if place.y < 0.0 || place.y + place.h > drawn.plot.h { return false }
+    let (left, right) = (place.x - CLEARANCE, place.x + place.w + CLEARANCE)
+    let (top, bottom) = (place.y - CLEARANCE, place.y + place.h + CLEARANCE)
+    for other in taken { if left < other.x + other.w && right > other.x && top < other.y + other.h && bottom > other.y { return false } }
+    if span_within(drawn.filled_under, left, right) is .Some(use_drawn) && use_drawn.top < bottom { return false }
+    for line in drawn.lines { if is_crossed(line, left, right, top, bottom) { return false } }
+    true
+}
+
+priv fn is_crossed(line: Vec<ui.canvas.Pt>, left: f32, right: f32, top: f32, bottom: f32) -> bool {
+    for i in 1..line.len() {
+        if piece_within(line[i - 1], line[i], left, right) is .Some(piece) && piece.top < bottom && piece.bottom > top { return true }
+    }
+    false
+}
+
+priv fn span_within(line: Vec<ui.canvas.Pt>, left: f32, right: f32) -> Option<Span> {
+    let span: Option<Span> = .None
+    for i in 1..line.len() {
+        let .Some(piece) = piece_within(line[i - 1], line[i], left, right) else { continue }
+        span = .Some(if span is .Some(held) { Span { top: std.num.min(held.top, piece.top), bottom: std.num.max(held.bottom, piece.bottom) } } else { piece })
+    }
+    span
+}
+
+priv fn piece_within(from: ui.canvas.Pt, to: ui.canvas.Pt, left: f32, right: f32) -> Option<Span> {
+    if to.x < left || from.x > right { return .None }
+    let (first, last) = if to.x <= from.x { (from.y, to.y) } else {
+        let slope = (to.y - from.y) / (to.x - from.x)
+        (from.y + slope * (std.num.max(left, from.x) - from.x), from.y + slope * (std.num.min(right, to.x) - from.x))
+    }
+    .Some(Span { top: std.num.min(first, last), bottom: std.num.max(first, last) })
+}

@@ -1,0 +1,100 @@
+namespace gui.dashboard
+
+priv const PLOTS: [ui.Size; 5] = [ui.Size { w: 1184.0, h: 204.0 }, ui.Size { w: 550.0, h: 100.0 }, ui.Size { w: 386.0, h: 185.0 }, ui.Size { w: 550.0, h: 204.0 }, ui.Size { w: 1130.0, h: 100.0 }]
+
+priv const EVEN_ROOM: ui.Size = ui.Size { w: 58.0, h: 18.0 }
+
+priv const HEADING_ROOM: ui.Size = ui.Size { w: 94.0, h: 18.0 }
+
+priv fn at(plot: ui.Size, across: f32, up: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(across * plot.w, (1.0 - up) * plot.h) }
+
+priv fn even_in(plot: ui.Size) -> Vec<ui.canvas.Pt> {
+    let line: Vec<ui.canvas.Pt> = [at(plot, 0.0, 0.0)]
+    for day in 0..7u64 {
+        line.push(at(plot, (day.to_f32() + 0.33) / 7.0, day.to_f32() / 7.0))
+        line.push(at(plot, (day + 1).to_f32() / 7.0, (day + 1).to_f32() / 7.0))
+    }
+    line
+}
+
+priv fn drawn_heading_for(plot: ui.Size, now: f32, heading: f32) -> (Drawn, Vec<Label>) {
+    let used = now * heading
+    let end = if heading > 1.0 { at(plot, now + (1.0 - used) / (heading - used) * (1.0 - now), 1.0) } else { at(plot, 1.0, heading) }
+    let path: Vec<ui.canvas.Pt> = [at(plot, now, used), end]
+    let even = even_in(plot)
+    let now_line: Vec<ui.canvas.Pt> = [at(plot, now, 0.0), at(plot, now, 1.0)]
+    let drawn = Drawn { plot, lines: [even.clone(), path.clone(), now_line], filled_under: [at(plot, 0.0, 0.0), at(plot, now, used)] }
+    (drawn, [Label { room: HEADING_ROOM, line: path, side: .Above }, Label { room: EVEN_ROOM, line: even, side: .Below }])
+}
+
+priv fn height_at(line: Vec<ui.canvas.Pt>, x: f32) -> Option<f32> {
+    for i in 1..line.len() {
+        let (from, to) = (line[i - 1], line[i])
+        if x < from.x || x > to.x || to.x <= from.x { continue }
+        return .Some(from.y + (to.y - from.y) * (x - from.x) / (to.x - from.x))
+    }
+    .None
+}
+
+priv fn is_clear_of(place: ui.Rect, line: Vec<ui.canvas.Pt>) -> bool {
+    for step in 0..place.w.to_u64() + 1 {
+        if height_at(line, place.x + step.to_f32()) is .Some(y) && y > place.y && y < place.y + place.h { return false }
+    }
+    true
+}
+
+test "no label of a chart lies on a line, on the use or on another label, wherever the week is heading" {
+    for plot in PLOTS {
+        for heading in [0.05f32, 0.22, 0.5, 0.82, 0.95, 1.0, 1.4, 3.0] {
+            for now in [0.08f32, 0.35, 0.67, 0.9] {
+                let (drawn, labels) = drawn_heading_for(plot, now, heading)
+                if now * heading >= 1.0 { continue }
+                let places = labels_placed(drawn, labels)
+                for i in 0..places.len() {
+                    let .Some(place) = places[i] else { fail std.NotFound {} }
+                    assert place.x >= 0.0 && place.y >= 0.0 && place.x + place.w <= plot.w && place.y + place.h <= plot.h
+                    for line in drawn.lines { assert is_clear_of(place, line) }
+                    assert is_clear_of(place, drawn.filled_under)
+                    let now_x = now * plot.w
+                    assert now_x <= place.x || now_x >= place.x + place.w
+                }
+                let (.Some(first), .Some(second)) = (places[0], places[1]) else { fail std.NotFound {} }
+                assert first.x + first.w <= second.x || second.x + second.w <= first.x || first.y + first.h <= second.y || second.y + second.h <= first.y
+            }
+        }
+    }
+}
+
+priv const ROUNDING: f32 = 0.1
+
+priv fn distance(place: ui.Rect, line: Vec<ui.canvas.Pt>) -> f32 {
+    let least: f32 = 10_000.0
+    for step in 0..place.w.to_u64() + 1 {
+        if height_at(line, place.x + step.to_f32()) is .Some(y) { least = std.num.min(least, std.num.max(place.y - y, y - place.y - place.h)) }
+    }
+    least
+}
+
+test "a name stands nearer to its own line than to the other, when that line is as long as the name" {
+    for plot in PLOTS {
+        for heading in [0.22f32, 0.82, 0.95, 1.4] {
+            for now in [0.35f32, 0.67] {
+                let (drawn, labels) = drawn_heading_for(plot, now, heading)
+                let path = drawn.lines[1].clone()
+                if path[path.len() - 1].x - path[0].x < HEADING_ROOM.w { continue }
+                let places = labels_placed(drawn, labels)
+                let (.Some(ahead), .Some(even)) = (places[0], places[1]) else { fail std.NotFound {} }
+                assert distance(ahead, drawn.lines[1]) <= distance(ahead, drawn.lines[0]) + ROUNDING
+                assert distance(even, drawn.lines[0]) <= distance(even, drawn.lines[1]) + ROUNDING
+            }
+        }
+    }
+}
+
+test "with room the names stand at the end of their lines, the heading above and the pace below" {
+    let (drawn, labels) = drawn_heading_for(PLOTS[0], 0.35, 0.22)
+    let places = labels_placed(drawn, labels)
+    let (.Some(heading), .Some(even)) = (places[0], places[1]) else { fail std.NotFound {} }
+    assert heading.x + heading.w > 1130.0 && heading.y + heading.h < 204.0 * 0.78 + 1.0
+    assert even.x + even.w > 1080.0 && even.y < 60.0
+}

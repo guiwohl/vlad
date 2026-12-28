@@ -5,7 +5,9 @@ priv const AXIS: f32 = 40.0
 priv const BEYOND_THE_END: f32 = 8.0
 
 @derive(Copy)
-priv struct Plot { width: f32, height: f32 }
+priv struct Plot { width: f32, height: f32, revision: u64 }
+
+priv fn Plot.stamp(plot: Plot, ink: ui.Color, look: gui.parts.Look) -> u64 { drawing_stamp(plot.revision, ui.Size { w: plot.width, h: plot.height }, ink, look.theme) }
 
 priv fn Plot.x(plot: Plot, across: f32) -> f32 { across * plot.width }
 
@@ -21,7 +23,7 @@ fn charts_part(mut v: ui.View<Event>, state: State, stories: Stories, size: ui.S
         for i in 0..count {
             v.col_ix(i, ui.Box { w: .Fixed(width), gap: CHART_TITLE_GAP }) { mut v =>
                 chart_title(mut v, state, stories.weeks[i].provider, look)
-                week_chart(mut v, state, stories.weeks[i], i, Plot { width: width - look.theme.measure.scaled(AXIS) - BEYOND_THE_END, height }, telling, look)
+                week_chart(mut v, state, stories.weeks[i], i, Plot { width: width - look.theme.measure.scaled(AXIS) - BEYOND_THE_END, height, revision: state.revision }, telling, look)
             }
         }
     }
@@ -92,22 +94,57 @@ priv fn rests_and_grid(mut v: ui.View<Event>, week: presenting.spending.WeekStor
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, plot.y(i.to_f32() / 4.0) - 0.5, plot.width, gui.tokens.BORDER_WIDTH), fill: look.theme.hairline().ink() })
         }
         let ink = look.theme.surface.mix(look.theme.quiet_text, 0.5).ink()
-        v.canvas_static("top", ui.Size { w: plot.width, h: gui.tokens.LINE_STRONG }) { mut c => dashed(mut c, ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(plot.width, 0.5), Dash { drawn: 2.0, left: 3.0, width: 1.0 }, ink) }
+        kept(mut v, "kept top", plot.stamp(ink, look)) { mut v =>
+            v.canvas_static("top", ui.Size { w: plot.width, h: gui.tokens.LINE_STRONG }) { mut c => dashed(mut c, ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(plot.width, 0.5), Dash { drawn: 2.0, left: 3.0, width: 1.0 }, ink) }
+        }
     }
 }
 
 priv fn bands(mut v: ui.View<Event>, state: State, week: presenting.spending.WeekStory, plot: Plot, size: ui.Size, shown: f32, look: gui.parts.Look) {
     let window = v.style(ui.Style { clip_children: true })
+    let curve = seen_points(week.curve, plot)
     v.stack("bands", ui.Box { w: .Fixed(plot.x(week.now) * shown), h: .Fixed(size.h), style: window }) { mut v =>
         for part in week.parts {
             let hue = part.hue
             let opacity = standing_out(mut v, state, hue)
-            v.canvas_static_styled("band $hue", size, v.style(ui.Style { opacity })) { mut c => band(mut c, week, hue, plot, look) }
+            v.stack("band $hue", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: v.style(ui.Style { opacity }) }) { mut v =>
+                kept(mut v, "kept", plot.stamp(area_colour(hue, look.theme).ink(), look)) { mut v => v.canvas_static("area", size) { mut c => band(mut c, curve, hue, plot, look) } }
+            }
         }
-        v.canvas_static("edge", size) { mut c =>
-            for i in 1..week.curve.len() { c.line(top_of(week.curve[i - 1], plot), top_of(week.curve[i], plot), ui.canvas.StrokeStyle { width: 1.5, ink: look.theme.text.ink() }) }
+        kept(mut v, "kept edge", plot.stamp(look.theme.text.ink(), look)) { mut v =>
+            v.canvas_static("edge", size) { mut c =>
+                for i in 1..curve.len() { c.line(top_of(curve[i - 1], plot), top_of(curve[i], plot), ui.canvas.StrokeStyle { width: 1.5, ink: look.theme.text.ink() }) }
+            }
         }
     }
+}
+
+priv const UNSEEN: f32 = 0.3
+
+priv fn seen_points(curve: Vec<presenting.spending.CurvePoint>, plot: Plot) -> Vec<presenting.spending.CurvePoint> {
+    if curve.len() < 3 { return curve.clone() }
+    let seen: Vec<presenting.spending.CurvePoint> = [curve[0].clone()]
+    let from: u64 = 0
+    for i in 1..curve.len() - 1 {
+        let is_straight = true
+        for between in from + 1..i + 1 { if !lies_between(curve[between], curve[from], curve[i + 1], plot) { is_straight = false } }
+        if is_straight { continue }
+        seen.push(curve[i].clone())
+        from = i
+    }
+    seen.push(curve[curve.len() - 1].clone())
+    seen
+}
+
+priv fn lies_between(point: presenting.spending.CurvePoint, from: presenting.spending.CurvePoint, to: presenting.spending.CurvePoint, plot: Plot) -> bool {
+    let share = (point.across - from.across) / std.num.max<f32>(to.across - from.across, 0.000_001)
+    let (drawn, told) = (0.0f32, 0.0f32)
+    for hue in 0..point.levels.len() {
+        drawn += from.levels[hue] + (to.levels[hue] - from.levels[hue]) * share
+        told += point.levels[hue]
+        if (drawn - told).abs() * plot.height > UNSEEN { return false }
+    }
+    true
 }
 
 priv fn top_of(point: presenting.spending.CurvePoint, plot: Plot) -> ui.canvas.Pt {
@@ -116,14 +153,18 @@ priv fn top_of(point: presenting.spending.CurvePoint, plot: Plot) -> ui.canvas.P
     ui.canvas.Pt.new(plot.x(point.across), plot.y(level) - 0.5)
 }
 
-priv fn band(mut c: ui.canvas.Ctx, week: presenting.spending.WeekStory, hue: u64, plot: Plot, look: gui.parts.Look) {
+priv fn band(mut c: ui.canvas.Ctx, curve: Vec<presenting.spending.CurvePoint>, hue: u64, plot: Plot, look: gui.parts.Look) {
     let area = area_colour(hue, look.theme).ink()
-    for i in 1..week.curve.len() {
-        let (low_before, high_before) = band_at(week.curve[i - 1], hue, plot)
-        let (low, high) = band_at(week.curve[i], hue, plot)
-        if low_before.y - high_before.y < 0.05 && low.y - high.y < 0.05 { continue }
-        c.tri_solid(low_before, high_before, high, area, 0)
-        c.tri_solid(low_before, high, low, area, 0)
+    if curve.is_empty() { return }
+    let (low_before, high_before) = band_at(curve[0], hue, plot)
+    for i in 1..curve.len() {
+        let (low, high) = band_at(curve[i], hue, plot)
+        if low_before.y - high_before.y >= 0.05 || low.y - high.y >= 0.05 {
+            c.tri_solid(low_before, high_before, high, area, 0)
+            c.tri_solid(low_before, high, low, area, 0)
+        }
+        low_before = low
+        high_before = high
     }
 }
 
@@ -136,8 +177,10 @@ priv fn band_at(point: presenting.spending.CurvePoint, hue: u64, plot: Plot) -> 
 
 priv fn lines(mut v: ui.View<Event>, week: presenting.spending.WeekStory, plot: Plot, size: ui.Size, look: gui.parts.Look) {
     let ink = look.theme.quiet_text.ink().with_alpha(0.75)
-    v.canvas_static("even pace", size) { mut c =>
-        for i in 1..week.even.len() { c.line(plot.point(week.even[i - 1]), plot.point(week.even[i]), ui.canvas.StrokeStyle { width: 1.0, ink }) }
+    kept(mut v, "kept pace", plot.stamp(ink, look)) { mut v =>
+        v.canvas_static("even pace", size) { mut c =>
+            for i in 1..week.even.len() { c.line(plot.point(week.even[i - 1]), plot.point(week.even[i]), ui.canvas.StrokeStyle { width: 1.0, ink }) }
+        }
     }
 }
 
@@ -170,7 +213,9 @@ priv fn future(mut v: ui.View<Event>, week: presenting.spending.WeekStory, plot:
     for part in week.curve[week.curve.len() - 1].levels { level += part }
     let path = week.future_line(level)
     v.stack("future", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: v.style(ui.Style { opacity: shown }) }) { mut v =>
-        v.canvas_static("projection", size) { mut c => for i in 1..path.len() { dashed(mut c, plot.point(path[i - 1]), plot.point(path[i]), PROJECTED, ink.ink()) } }
+        kept(mut v, "kept projection", plot.stamp(ink.ink(), look)) { mut v =>
+            v.canvas_static("projection", size) { mut c => for i in 1..path.len() { dashed(mut c, plot.point(path[i - 1]), plot.point(path[i]), PROJECTED, ink.ink()) } }
+        }
         v.stack("signs", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v => signs(mut v, week, plot, path, level, look) }
     }
 }
@@ -181,36 +226,19 @@ priv fn signs(mut v: ui.View<Event>, week: presenting.spending.WeekStory, plot: 
     let here = ui.canvas.Pt.new(plot.x(week.now), plot.y(level))
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(here.x - 0.5, 0.0, 1.0, plot.height), fill: look.theme.text.ink().with_alpha(NOW_LINE) })
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(here.x - DOT / 2.0, here.y - DOT / 2.0, DOT, DOT), fill: look.theme.text.ink(), radius: DOT / 2.0 })
-    let even_room = v.measure_text("even pace", caption).ceil() + 1.0
-    let end = if path.is_empty() { Option<ui.canvas.Pt>.None } else { Option<ui.canvas.Pt>.Some(plot.point(path[path.len() - 1])) }
-    let is_crowded = if end is .Some(at) { at.y < CROWDED_LINES * caption.line_height } else { false }
-    let even = if is_crowded { below_the_even_line(week, plot) } else { ui.canvas.Pt.new(plot.width - even_room, under_the_path(week.even, plot, plot.width - even_room)) }
-    let _ = v.paint_text("even pace", ui.PaintText { at: ui.Rect.new(even.x, even.y, even_room, caption.line_height), color: look.theme.quiet_text.ink(), font: caption })
-    let .Some(at) = end else { return }
     let words = if week.limit.outlook is .RunsOut { .. } { "runs out" } else { "heading for ${week.heading_words()}" }
-    let room = v.measure_text(words, caption).ceil() + 1.0
-    let left = std.num.clamp<f32>(at.x - room, 0.0, std.num.max<f32>(plot.width - room, 0.0))
-    let top = if is_crowded { under_the_path(path, plot, left) } else { at.y - caption.line_height - gui.tokens.SPACE_TIGHT }
-    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(left, top, room, caption.line_height), color: ink.ink(), font: caption })
-}
-
-priv const CROWDED_LINES: f32 = 2.6
-
-priv const EVEN_NAMED_AT: f32 = 0.4
-
-priv fn below_the_even_line(week: presenting.spending.WeekStory, plot: Plot) -> ui.canvas.Pt {
-    for place in week.even { if place.up >= EVEN_NAMED_AT { let at = plot.point(place); return ui.canvas.Pt.new(at.x + gui.tokens.SPACE_SMALL, at.y + gui.tokens.SPACE_TIGHT) } }
-    ui.canvas.Pt.new(0.0, 0.0)
-}
-
-priv fn under_the_path(path: Vec<presenting.spending.Place>, plot: Plot, x: f32) -> f32 {
-    let lowest = 0.0f32
-    for i in 1..path.len() {
-        let (from, to) = (plot.point(path[i - 1]), plot.point(path[i]))
-        if to.x < x { continue }
-        lowest = std.num.max(lowest, if from.x >= x || to.x <= from.x { from.y } else { from.y + (to.y - from.y) * (x - from.x) / (to.x - from.x) })
-    }
-    lowest + gui.tokens.SPACE_TIGHT
+    let ahead = [plot.point(place) for place in path]
+    let even = [plot.point(place) for place in week.even]
+    let dot: Vec<ui.canvas.Pt> = [ui.canvas.Pt.new(here.x - DOT / 2.0, here.y), ui.canvas.Pt.new(here.x + DOT / 2.0, here.y)]
+    let now_line: Vec<ui.canvas.Pt> = [ui.canvas.Pt.new(here.x, 0.0), ui.canvas.Pt.new(here.x, plot.height)]
+    let drawn = Drawn { plot: ui.Size { w: plot.width, h: plot.height }, lines: [even.clone(), ahead.clone(), now_line, dot], filled_under: [top_of(point, plot) for point in week.curve] }
+    let labels: Vec<Label> = [
+        Label { room: ui.Size { w: v.measure_text(words, caption).ceil() + 1.0, h: caption.line_height }, line: ahead, side: .Above },
+        Label { room: ui.Size { w: v.measure_text("even pace", caption).ceil() + 1.0, h: caption.line_height }, line: even, side: .Below },
+    ]
+    let places = labels_placed(drawn, labels)
+    if places[0] is .Some(at) { let _ = v.paint_text(words, ui.PaintText { at, color: ink.ink(), font: caption }) }
+    if places[1] is .Some(at) { let _ = v.paint_text("even pace", ui.PaintText { at, color: look.theme.quiet_text.ink(), font: caption }) }
 }
 
 priv fn moment_marker(mut v: ui.View<Event>, state: State, week: presenting.spending.WeekStory, position: u64, plot: Plot, look: gui.parts.Look) {
