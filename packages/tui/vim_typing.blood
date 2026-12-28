@@ -1,0 +1,146 @@
+namespace tui
+
+fn State.vim_key(state: State, press: tui.keys.Press) -> Option<vim.Key> {
+    if state.uses_vim() { tui.vim_keys.key_of(press) } else { .None }
+}
+
+fn State.vim_takes_chord(state: State, press: tui.keys.Press) -> bool {
+    state.focus == .Main && state.shows_document() && state.uses_vim() && tui.vim_keys.chord_of(press) is .Some(_)
+}
+
+priv fn State.uses_vim(state: State) -> bool {
+    state.reader is .Some(reader) && reader.keys is .Some(_) && reader.reading == .Source && reader.surface.bar == .Closed
+}
+
+fn State.press_vim(mut state: State, key: vim.Key) {
+    state.run_vim({ mut keys, highlight, viewport =>
+        keys.note = ""
+        keys.engine.press(key.clone(), keys.text, highlight, viewport)
+    })
+    state.resume_vim()
+}
+
+fn State.end_vim_history_step(mut state: State) {
+    state.change_vim({ mut keys => keys.unanswered = keys.unanswered.saturating_sub(1) })
+    state.resume_vim()
+}
+
+fn State.end_insertion(mut state: State) {
+    let .Some(document) = state.watched_document else { return }
+    if state.reader is .Some(reader) && reader.keys is .Some(keys) && keys.engine.mode() is .Insert | .Replace { state.act_in_core(document, .FinishUndoStep) }
+}
+
+priv fn State.resume_vim(mut state: State) {
+    while state.reader is .Some(reader) && reader.keys is .Some(keys) && keys.replay == .Waiting && keys.unanswered == 0 {
+        state.run_vim({ mut keys, highlight, viewport => keys.engine.resume(keys.text, highlight, viewport) })
+    }
+}
+
+fn State.change_vim(mut state: State, change: |mut tui.vim_keys.VimKeys| -> ()) {
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    if std.mem.replace(mut reader.keys, .None) is .Some(held) {
+        let keys = held
+        change(mut keys)
+        reader.keys = .Some(keys)
+    }
+    state.reader = .Some(reader)
+}
+
+priv fn State.run_vim(mut state: State, use: |mut tui.vim_keys.VimKeys, vim.Highlight, vim.Viewport| -> vim.Outcome) {
+    let highlight = state.vim_highlight()
+    let height = state.document_area().height
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    let viewport = vim.Viewport { first_line: reader.surface.top, height: std.num.max<u64>(height, 1) }
+    let answer: Option<vim.Outcome> = .None
+    if std.mem.replace(mut reader.keys, .None) is .Some(held) {
+        let keys = held
+        let outcome = use(mut keys, highlight, viewport)
+        keys.replay = outcome.replay
+        reader.keys = .Some(keys)
+        answer = .Some(outcome)
+    }
+    state.reader = .Some(reader)
+    if answer is .Some(outcome) { state.obey_vim(outcome) }
+}
+
+priv fn State.vim_highlight(state: State) -> vim.Highlight {
+    let .Some(working) = state.document_text() else { return vim.Highlight { anchor: 0, head: 0 } }
+    let selection = selection_of(working)
+    vim.Highlight { anchor: selection.anchor_byte, head: selection.head_byte }
+}
+
+priv fn State.obey_vim(mut state: State, outcome: vim.Outcome) {
+    let .Some(document) = state.watched_document else { return }
+    if outcome.undo_step == .Open || outcome.undo_step == .OpenAndClose { state.act_in_core(document, .BeginUndoStep) }
+    if !outcome.edits.is_empty() && state.document_text() is .Some(working) {
+        state.carry_out_edits([.Edit(tui.vim_keys.one_change(working.text(), outcome.edits))])
+    }
+    if outcome.undo_step == .Close || outcome.undo_step == .OpenAndClose { state.act_in_core(document, .FinishUndoStep) }
+    let selections = [contract.document.Selection { anchor_byte: chosen.anchor, head_byte: chosen.head } for chosen in outcome.selections]
+    if !selections.is_empty() { state.carry_out_edits([.SelectEach(selections)]) }
+    for request in outcome.requests { state.grant_vim(document, request) }
+}
+
+priv fn State.grant_vim(mut state: State, document: contract.DocumentId, request: vim.Request) {
+    match request {
+        .Save { path: .None } => state.act_in_core(document, .Save)
+        .Save { path: .Some(_) } => state.note_vim("Saving under another name is not possible yet.")
+        .SaveAndQuit => {
+            state.act_in_core(document, .Save)
+            state.act_in_core(document, .Close { unsaved_text: .KeepAndRefuse })
+        }
+        .Quit(unsaved) => state.act_in_core(document, .Close { unsaved_text: if unsaved == .Discard { .Discard } else { .KeepAndRefuse } })
+        .Open { path: .Some(path), .. } => state.open_file(state.path_in_space(path))
+        .Open { path: .None, .. } => state.note_vim("This file already follows the disk.")
+        .Undo { count } => state.move_through_history(document, .Undo, count)
+        .Redo { count } => state.move_through_history(document, .Redo, count)
+        .Scroll(scroll) => state.scroll_vim(scroll)
+        .MoveByDisplayLines { direction, count } => state.move_by_lines(if direction == .Forward { count.to_i64() } else { -count.to_i64() })
+        .SetClipboard { content } => state.put_on_clipboard(content)
+        .HighlightSearch { .. } | .ClearSearchHighlight => ()
+        .Rejected(rejection) => state.note_vim(tui.vim_keys.rejection_words(rejection))
+    }
+}
+
+priv fn State.note_vim(mut state: State, words: str) { state.change_vim({ mut keys => keys.note = words.clone() }) }
+
+priv fn State.path_in_space(state: State, path: str) -> contract.Path {
+    if path.starts_with("/") { return contract.Path { text: path.clone() } }
+    let root = if state.organisation() is .Some(organisation) && state.current_space() is .Some(space) {
+        tui.agents.space_of(organisation, space).map({ move held => held.directory.text.clone() }) ?? ""
+    } else {
+        ""
+    }
+    contract.Path { text: "$root/$path" }
+}
+
+priv fn State.move_through_history(mut state: State, document: contract.DocumentId, action: contract.document.Action, count: u64) {
+    state.change_vim({ mut keys => keys.unanswered += count })
+    for _ in 0..count { state.act_in_core(document, action) }
+}
+
+priv fn State.scroll_vim(mut state: State, scroll: vim.Scroll) {
+    let head = state.vim_highlight().head
+    let height = state.document_area().height
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    match scroll {
+        .Lines { direction, count } => reader.surface.roll(if direction == .Forward { count.to_i64() } else { -count.to_i64() })
+        .CursorLine(placement) => {
+            let above = match placement {
+                .Top => 0u64
+                .Center => height / 2
+                .Bottom => height.saturating_sub(1)
+            }
+            reader.surface.top = reader.surface.lines.line_at(head).saturating_sub(above)
+        }
+    }
+    state.reader = .Some(reader)
+}
+
+priv fn State.move_by_lines(mut state: State, steps: i64) {
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    let manner = state.manner(reader)
+    let requests = if state.document_text() is .Some(working) { reader.surface.move_down(working.text(), selection_of(working), steps, .Move, manner) } else { [] }
+    state.reader = .Some(reader)
+    state.carry_out_edits(requests)
+}

@@ -6,6 +6,7 @@ priv const PAGE_MARGIN: u64 = 2
 
 fn State.follow_document(mut state: State) {
     if state.document == state.watched_document { return }
+    state.end_insertion()
     if state.watched_document is .Some(old) { state.connection.unfollow(.Document(old)) }
     state.watched_document = state.document
     state.reader = .None
@@ -19,7 +20,22 @@ fn State.adopt_document(mut state: State, document: contract.DocumentId) {
     let is_page = is_markdown(held.path().text) && state.values.name("markdown.view") != "source"
     let reader = std.mem.replace(mut state.reader, .None) ?? Reader.of(document, "", if is_page { .Page } else { .Source })
     reader.adopt(working.text())
+    let is_unplaced = working.selections().len() == 0
+    reader.keys = if state.values.toggle("editor.vim") { .Some(tui.vim_keys.VimKeys.over(working.text(), state.clipboard)) } else { .None }
     state.reader = .Some(reader)
+    if is_unplaced { state.carry_out_edits([.Select(tui.editing.caret(0))]) }
+}
+
+fn State.follow_text(mut state: State, document: contract.DocumentId, replacements: [contract.document.Replacement]) {
+    if state.watched_document != .Some(document) { return }
+    state.change_text({ mut keys => keys.follow(replacements) })
+}
+
+priv fn State.change_text(mut state: State, change: |mut tui.vim_keys.VimKeys| -> ()) {
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    if state.document_text() is .Some(working) { reader.adopt(working.text()) }
+    state.reader = .Some(reader)
+    state.change_vim(change)
 }
 
 fn State.document_text(state: State) -> Option<view client.WorkingText> {
@@ -35,13 +51,13 @@ fn State.standing(state: State) -> contract.document.Standing {
 
 fn selection_of(text: client.WorkingText) -> contract.document.Selection {
     let own = text.selections()
-    if own.len() == 0 { tui.editing.caret(0) } else { own[own.len() - 1] }
+    if own.len() == 0 { tui.editing.caret(0) } else { own[0] }
 }
 
 fn State.document_area(state: State) -> tui.drawing.Area {
     let area = state.layout().main
     if state.standing() is .Conflicted { .. } { area = area.below(1) }
-    if state.reader is .Some(reader) && reader.surface.bar != .Closed { area = area.above(1) }
+    if state.reader is .Some(reader) && (reader.surface.bar != .Closed || reader.shows_vim()) { area = area.above(1) }
     area
 }
 
@@ -77,6 +93,7 @@ fn State.fit_reader(mut state: State) {
 }
 
 fn State.press_document(mut state: State, press: tui.keys.Press) {
+    if state.vim_key(press) is .Some(key) { return state.press_vim(key) }
     let chord = press.chord()
     let .Some(reader) = std.mem.replace(mut state.reader, .None) else {
         if chord == "Escape" { state.panel = .Closed } else if chord == "Enter" && state.place == .Editor { state.focus = .List }
@@ -121,9 +138,10 @@ fn State.carry_out_edits(mut state: State, requests: [tui.editing.Request]) {
         let outcome: Option<()> = match request {
             .Edit(replacements) => try state.connection.edit(document, replacements)
             .Select(selection) => try state.connection.select(document, [selection])
+            .SelectEach(selections) => try state.connection.select(document, selections)
         }
         if outcome is .None { state.tell("The file changed meanwhile. Try again.") }
-        if request is .Edit(_) { state.adopt_document(document) }
+        if outcome is .Some(_) && request is .Edit(replacements) { state.change_text({ mut keys => keys.change(replacements) }) }
     }
 }
 
