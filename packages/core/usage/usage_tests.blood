@@ -1,0 +1,165 @@
+namespace core
+
+priv const HISTORY: str = "/state/usage-history"
+
+priv const LIMITS: str = "/state/claude-limits"
+
+priv const SESSION_USED: str = r#"{"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":900}}}"#
+
+priv fn places() -> core.usage.Places { core.usage.Places { history: HISTORY, claude_limits: LIMITS } }
+
+priv const SESSIONS: str = "/home/me/.claude/projects/site"
+
+priv fn at_home() -> std.sys.EnvMap {
+    std.sys.EnvMap.from([("HOME", "/home/me")]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+}
+
+priv fn spoken(message: str, output: u64) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"1970-01-02T10:00:00Z\",\"message\":{\"id\":\"$message\",\"model\":\"opus\",\"usage\":{\"input_tokens\":1,\"output_tokens\":$output}}}\n"
+}
+
+priv fn write_session(name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(SESSIONS)?
+    std.sys.Fs.make_dir_all("/state")?
+    std.sys.write_text("$SESSIONS/$name", text)?
+}
+
+priv fn read_everything(mut process: Core, mut ledger: core.usage.Ledger, move requests: Vec<Request>) -> u64
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let slices: u64 = 0
+    let waiting = requests
+    while !waiting.is_empty() {
+        let request = waiting.remove(0) catch { std.NotFound {} => return slices }
+        let .Errand(.Usage(errand)) = request else { continue }
+        if errand is .ReadSlice { slices += 1 }
+        waiting.append_move(process.happened(.Usage(errand.run(mut ledger, places())?), 0))
+    }
+    slices
+}
+
+priv fn started(mut process: Core, mut ledger: core.usage.Ledger) -> u64
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let nothing_saved = core.terminals.SavedTerminals { terminals: [] }
+    read_everything(mut process, mut ledger, process.begin(nobody_left(), nothing_saved, 0))?
+}
+
+priv fn usage_of(mut process: Core) -> contract.usage.Snapshot {
+    let .Some(.Usage(snapshot)) = process.subjects.state(.Usage) else { return contract.usage.Snapshot { providers: [], history: [] } }
+    snapshot.clone()
+}
+
+priv fn output_counted(mut process: Core) -> u64 {
+    let total: u64 = 0
+    for row in usage_of(mut process).history { total += row.tokens.output }
+    total
+}
+
+test "the history of every session is counted at start" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        write_session("one.jsonl", spoken("a", 5))?
+        write_session("two.jsonl", spoken("b", 7))?
+        let process = watching(.Usage)
+        let ledger = core.usage.Ledger.closed()
+        let _ = started(mut process, mut ledger)?
+        assert output_counted(mut process) == 12
+    }
+}
+
+test "a long session is read one slice at a time" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        let filling = "${" ".repeat(core.usage.SLICE_BYTES)}\n"
+        write_session("one.jsonl", "${spoken("a", 5)}$filling${spoken("b", 7)}")?
+        let process = watching(.Usage)
+        let ledger = core.usage.Ledger.closed()
+        assert started(mut process, mut ledger)? == 2 && output_counted(mut process) == 12
+    }
+}
+
+test "what was counted before a restart is neither lost nor read again" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        write_session("one.jsonl", spoken("a", 5))?
+        let before = watching(.Usage)
+        let first_ledger = core.usage.Ledger.closed()
+        let _ = started(mut before, mut first_ledger)?
+        let after = watching(.Usage)
+        let second_ledger = core.usage.Ledger.closed()
+        assert started(mut after, mut second_ledger)? == 0 && output_counted(mut after) == 5
+    }
+}
+
+test "the usage is looked at again only while somebody follows it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        let process = empty_core("")
+        let _ = greet(mut process, FIRST, .None)
+        let ledger = core.usage.Ledger.closed()
+        let _ = started(mut process, mut ledger)?
+        assert process.time_passed(900_000).is_empty()
+        let _ = say(mut process, FIRST, .Subscribe(.Usage), 900_000)
+        assert process.time_passed(900_000) == [.Errand(.Usage(.Look { providers: [.Claude, .Codex] }))]
+    }
+}
+
+test "the limits told by Claude's status line reach everyone who follows the usage" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/state")?
+        let process = watching(.Usage)
+        let ledger = core.usage.Ledger.closed()
+        let _ = read_everything(mut process, mut ledger, ask(mut process, FIRST, 1, .ReportStatusLine(SESSION_USED), 0))?
+        let messages = heard(mut process, FIRST)
+        assert answer_in(messages) == .Some(.Nothing) && messages.len() == 2
+        let .Known { windows, .. } = usage_of(mut process).providers[0].reading else { fail std.NotFound {} }
+        assert windows.len() == 1 && windows[0].window == .Session && windows[0].used.basis_points == contract.BasisPoints(2_000)
+    }
+}
+
+test "a status line that is not Claude's is refused" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        let process = watching(.Usage)
+        let ledger = core.usage.Ledger.closed()
+        let _ = read_everything(mut process, mut ledger, ask(mut process, FIRST, 1, .ReportStatusLine("{"), 0))?
+        assert refusal_in(heard(mut process, FIRST)) == .Some(.Invalid)
+    }
+}
+
+test "only the chosen providers are shown" {
+    let process = empty_core("[usage]\nproviders = [\"codex\"]\n")
+    assert [shown.provider for shown in usage_of(mut process).providers] == [contract.usage.Provider.Codex]
+}
+
+test "Claude's last limits come back after a restart with the moment they were measured" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/state")?
+        let before = watching(.Usage)
+        let first_ledger = core.usage.Ledger.closed()
+        let _ = started(mut before, mut first_ledger)?
+        let _ = read_everything(mut before, mut first_ledger, ask(mut before, FIRST, 1, .ReportStatusLine(SESSION_USED), 0))?
+        let told = usage_of(mut before).providers[0].clone()
+        std.sys.Clock.sleep(std.time.nanos(3_600_000_000_000))
+        let after = watching(.Usage)
+        let second_ledger = core.usage.Ledger.closed()
+        let _ = started(mut after, mut second_ledger)?
+        assert told.reading is .Known { .. } && usage_of(mut after).providers[0] == told
+    }
+}
+
+test "a saved usage history that cannot be read is set aside and said" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        write_session("one.jsonl", spoken("a", 5))?
+        std.sys.write_text(HISTORY, "not a history")?
+        let process = watching(.Usage)
+        let ledger = core.usage.Ledger.closed()
+        let _ = started(mut process, mut ledger)?
+        let troubles = ledger.troubles()
+        assert troubles.len() == 1 && troubles[0].contains(HISTORY) && output_counted(mut process) == 5
+        assert std.sys.Fs.read_text("$HISTORY.unusable")? == "not a history"
+    }
+}
+
+test "a limit that is neither by session nor by week is shown with its length" {
+    let process = watching(.Usage)
+    let window = usage.WindowUsage { window: .Spanning { minutes: 180 }, used: usage.Share { basis_points: 5 }, resets_at: .None }
+    let reading = usage.LimitReading { windows: [window], measured_at: usage.Moment { unix_seconds: 1 } }
+    let _ = process.happened(.Usage(.Looked { restored: [], claude: .None, codex: .Some(reading), course: .CaughtUp }), 0)
+    let .Known { windows, .. } = usage_of(mut process).providers[1].reading else { fail std.NotFound {} }
+    assert windows[0].window == .Spanning(180)
+}

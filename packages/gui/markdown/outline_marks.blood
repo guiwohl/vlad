@@ -1,0 +1,163 @@
+namespace gui.markdown
+
+pub const REST_MILLISECONDS: u64 = 200
+
+@derive(Copy, Eq, Show)
+pub enum HeadingCard { Closed, Awaited, Open { top: f32, first: u64 } }
+
+@derive(Copy, Eq, Show)
+pub struct Marks { pub corner: Dot, pub step: f32, pub shown: u64 }
+
+pub fn Page.marks(page: Page, headings: [markdown.HeadingPlace]) -> Option<Marks> {
+    if headings.len() < FEWEST_HEADINGS || page.column.left - page.number_room < gui.tokens.PAGE_MARK_ROOM { return .None }
+    let room = std.num.max(page.size.h - page.top_room() * 2.0, 0.0)
+    let step = std.num.clamp(room / headings.len().to_f32(), gui.tokens.PAGE_MARK_CLOSEST_STEP, gui.tokens.PAGE_MARK_STEP)
+    let shown = std.num.min(std.f32.floor(room / step).to_u64(), headings.len())
+    if shown == 0 { return .None }
+    let x = std.num.max(page.column.left - page.number_room - gui.tokens.PAGE_MARK_GAP - gui.tokens.PAGE_MARK_CURRENT_LENGTH, gui.tokens.PAGE_MARK_LEFT)
+    .Some(Marks { corner: Dot { x, y: page.top_room() }, step, shown })
+}
+
+pub fn Marks.place(marks: Marks) -> ui.Rect {
+    let reach = gui.tokens.PAGE_MARK_REACH
+    let height = (marks.shown - 1).to_f32() * marks.step + gui.tokens.PAGE_MARK_THICKNESS
+    ui.Rect.new(marks.corner.x - reach, marks.corner.y - reach, gui.tokens.PAGE_MARK_CURRENT_LENGTH + reach * 2.0, height + reach * 2.0)
+}
+
+fn Marks.middle(marks: Marks, at: u64) -> f32 { marks.corner.y + at.to_f32() * marks.step + gui.tokens.PAGE_MARK_THICKNESS / 2.0 }
+
+fn Page.room_for_numbers(page: Page) -> f32 needs { Ruler } {
+    if page.sheet.look.line_numbers == .Hidden || !page.is_editable() { return 0.0 }
+    let digit = Ruler.width("0", Face.Mono.number(), page.sheet.look.size * gui.tokens.CODE_SIZE)
+    std.f32.ceil("${page.lines}".len().to_f32() * digit) + gui.tokens.PAGE_NUMBER_GAP
+}
+
+fn Page.fitted_column(page: Page, available: f32) -> Column {
+    if page.titled_headings().len() < FEWEST_HEADINGS { return page.sheet.look.column(available) }
+    page.sheet.look.column_after(available, gui.tokens.PAGE_MARK_ROOM + page.number_room)
+}
+
+fn Page.approach_marks(mut page: Page) -> Vec<Request> {
+    let headings = page.titled_headings()
+    let over_marks = if page.pointer is .Some(pointer) && page.marks(headings) is .Some(marks) { contains(marks.place(), pointer.x, pointer.y) } else { false }
+    match page.heading_card {
+        .Open { .. } => {
+            if !over_marks && !page.is_over_card(headings) { page.heading_card = .Closed }
+            []
+        }
+        .Awaited => {
+            if !over_marks { page.heading_card = .Closed }
+            []
+        }
+        .Closed => {
+            if !over_marks || page.press is .Some(_) { return [] }
+            page.heading_card = .Awaited
+            [.Rest]
+        }
+    }
+}
+
+priv fn Page.is_over_card(page: Page, headings: [markdown.HeadingPlace]) -> bool {
+    let .Some(pointer) = page.pointer else { return false }
+    let .Some(place) = page.card_place(headings, gui.tokens.HEADING_CARD_WIDEST) else { return false }
+    contains(place, pointer.x, pointer.y)
+}
+
+fn Page.open_headings(mut page: Page) {
+    let headings = page.titled_headings()
+    let .Some(marks) = page.marks(headings) else { return }
+    let rows = page.card_rows(headings.len())
+    let current = page.current_heading(headings)
+    let first = rows_around(headings.len(), current, rows).from
+    let held = if current is .Some(at) && at < marks.shown && at >= first && at < first + rows { at } else { first }
+    let row = gui.tokens.HEADING_CARD_PAD + (held - first).to_f32() * gui.tokens.HEADING_ROW + gui.tokens.HEADING_ROW / 2.0
+    let lowest = page.size.h - gui.tokens.PAGE_PANEL_EDGE - card_height(rows)
+    let top = std.num.max(std.num.min(marks.middle(std.num.min(held, marks.shown - 1)) - row, lowest), gui.tokens.PAGE_PANEL_EDGE)
+    page.heading_card = .Open { top, first }
+}
+
+fn Page.scroll_headings(mut page: Page, down: f32) -> Scrolled {
+    let .Open { top, first } = page.heading_card else { return .Page }
+    let headings = page.titled_headings()
+    if !page.is_over_card(headings) { return .Page }
+    let last = headings.len() - page.card_rows(headings.len())
+    let next = if down > 0.0 { std.num.min(first + 1, last) } else if first > 0 && down < 0.0 { first - 1 } else { first }
+    page.heading_card = .Open { top, first: next }
+    .Headings
+}
+
+@derive(Copy, Eq)
+pub enum Scrolled { Page, Headings }
+
+priv fn Page.card_rows(page: Page, count: u64) -> u64 {
+    let most = ((page.size.h - gui.tokens.PAGE_PANEL_EDGE * 2.0 - gui.tokens.HEADING_CARD_PAD * 2.0) / gui.tokens.HEADING_ROW).to_u64()
+    std.num.min(count, std.num.max(most, 1))
+}
+
+priv fn card_height(rows: u64) -> f32 { rows.to_f32() * gui.tokens.HEADING_ROW + gui.tokens.HEADING_CARD_PAD * 2.0 }
+
+pub fn Page.card_place(page: Page, headings: [markdown.HeadingPlace], width: f32) -> Option<ui.Rect> {
+    let .Open { top, .. } = page.heading_card else { return .None }
+    let marks = page.marks(headings)?
+    let left = std.num.max(marks.corner.x - gui.tokens.HEADING_CARD_PAD - gui.tokens.PAGE_MARK_REACH, gui.tokens.SPACE_TIGHT)
+    let room = page.size.w - left - gui.tokens.PAGE_PANEL_EDGE
+    .Some(ui.Rect.new(left, top, std.num.min(width, room), card_height(page.card_rows(headings.len()))))
+}
+
+priv fn show_marks<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let headings = page.titled_headings()
+    let .Some(marks) = page.marks(headings) else { return }
+    let current = page.current_heading(headings)
+    if page.heading_card is .Open { first, .. } { return show_heading_card(page, mut v, headings, marks, first, current, theme, send) }
+    v.stack("heading marks", ui.Box { h: .Fill }) { mut v =>
+        for at in 0..marks.shown { paint_mark(mut v, Dot { x: marks.corner.x, y: marks.middle(at) }, at, current, theme) }
+    }
+}
+
+priv fn paint_mark<Host>(mut v: ui.View<Host>, start: Dot, at: u64, current: Option<u64>, theme: gui.theme.Theme) {
+    let is_current = current == .Some(at)
+    let thickness = if is_current { gui.tokens.PAGE_MARK_CURRENT_THICKNESS } else { gui.tokens.PAGE_MARK_THICKNESS }
+    let length = if is_current { gui.tokens.PAGE_MARK_CURRENT_LENGTH } else { gui.tokens.PAGE_MARK_LENGTH }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(start.x, start.y - thickness / 2.0, length, thickness), fill: mark_color(at, current, theme).ink(), radius: thickness / 2.0 })
+}
+
+priv fn mark_color(at: u64, current: Option<u64>, theme: gui.theme.Theme) -> gui.theme.Rgb {
+    let .Some(reached) = current else { return theme.surface.mix(theme.quiet_text, gui.tokens.PAGE_NUMBER_SHARE) }
+    if at == reached { return theme.accent }
+    if at < reached { theme.quiet_text } else { theme.surface.mix(theme.quiet_text, gui.tokens.PAGE_NUMBER_SHARE) }
+}
+
+priv fn show_heading_card<Host>(
+    page: Page, mut v: ui.View<Host>, headings: [markdown.HeadingPlace], marks: Marks, first: u64, current: Option<u64>, theme: gui.theme.Theme, send: |move Message| -> Host,
+) {
+    let last = std.num.min(first + page.card_rows(headings.len()), headings.len())
+    let titles = [page.document.heading_title(heading.block) for heading in headings[first..last]]
+    let before_title = gui.tokens.PAGE_MARK_REACH + gui.tokens.PAGE_MARK_LENGTH + gui.tokens.HEADING_TITLE_GAP
+    let widest = gui.tokens.HEADING_CARD_NARROWEST
+    for i in 0..titles.len() {
+        let title = v.measure_text(titles[i], gui.tokens.TextRole.Label.font())
+        widest = std.num.max(widest, title + depth_of(headings, headings[first + i]) * gui.tokens.PAGE_OUTLINE_INDENT + before_title + gui.tokens.PAGE_MARK_REACH + gui.tokens.HEADING_CARD_PAD * 2.0)
+    }
+    let .Some(place) = page.card_place(headings, std.f32.ceil(std.num.min(widest, gui.tokens.HEADING_CARD_WIDEST))) else { return }
+    let style = v.style(panel(theme))
+    v.col("headings", placed(Dot { x: place.x, y: place.y })) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), style }) { mut v =>
+            for i in 0..titles.len() {
+                let at = first + i
+                let start = before_title + depth_of(headings, headings[at]) * gui.tokens.PAGE_OUTLINE_INDENT
+                let row = v.style(ui.Style { pad: ui.Insets { left: start, right: gui.tokens.PAGE_MARK_REACH }, ..pressable(theme, ui.Color.clear()) })
+                v.row_ix(at, ui.Box { h: .Fixed(gui.tokens.HEADING_ROW), align: .Center, style: row }) { mut v =>
+                    v.on_click(send(.HeadingChosen(page.document.range(headings[at].block).start)))
+                    v.describe_click_label(titles[i])
+                    gui.parts.words(mut v, "title", titles[i], if current == .Some(at) { .Label } else { .Body }, theme.text)
+                }
+            }
+        }
+    }
+    v.stack("heading marks", ui.Box { h: .Fill }) { mut v =>
+        for at in first..last {
+            let middle = place.y + gui.tokens.HEADING_CARD_PAD + ((at - first).to_f32() + 0.5) * gui.tokens.HEADING_ROW
+            paint_mark(mut v, Dot { x: marks.corner.x, y: middle }, at, current, theme)
+        }
+    }
+}

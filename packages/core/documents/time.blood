@@ -1,0 +1,103 @@
+namespace core.documents
+
+pub fn State.next_deadline(state: State) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for text in state.texts {
+        for deadline in [recovery_deadline(text), text.pause_ends_ms, text.save_due_ms, first_absence_ends(text.seat)] {
+            earliest = core.sooner(earliest, deadline)
+        }
+    }
+    for file in state.files { earliest = core.sooner(earliest, first_absence_ends(file.seat)) }
+    earliest
+}
+
+pub fn State.time_passed(mut state: State, preferences: Preferences, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for text in mut state.texts {
+        if is_reached(text.pause_ends_ms, now_ms) {
+            if text.open_step.is_none() { text.document.finish_undo_step() }
+            text.pause_ends_ms = .None
+        }
+        if is_reached(text.save_due_ms, now_ms) { save_by_itself(mut text, mut reaction, preferences) }
+        if is_reached(recovery_deadline(text), now_ms) {
+            text.recovery = .Writing
+            reaction.requests.push(.Errand(.Documents(keeping_recovery(text))))
+        }
+    }
+    state.dismiss_the_absent(mut reaction, now_ms)
+    reaction
+}
+
+pub fn State.attend(mut state: State, audience: core.hub.Audience, preferences: Preferences, now_ms: u64) -> core.Reaction {
+    for text in mut state.texts { note_absences(mut text.seat, audience.clients, now_ms) }
+    for file in mut state.files { note_absences(mut file.seat, audience.clients, now_ms) }
+    let reaction = core.Reaction.none()
+    let followed = [text.seat.id for text in state.texts if audience.follows(.Document(text.seat.id))]
+    for document in state.followed {
+        if followed.contains(document) || preferences.save_policy != .WhenFocusLeaves { continue }
+        if text_at(state, document) is .Some(at) { save_by_itself(mut state.texts[at], mut reaction, preferences) }
+    }
+    state.followed = followed
+    reaction
+}
+
+pub fn State.focus_lost(mut state: State, asker: core.Asker, preferences: Preferences) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    if preferences.save_policy == .WhenFocusLeaves {
+        for text in mut state.texts {
+            if text.seat.readers.contains(asker.client) { save_by_itself(mut text, mut reaction, preferences) }
+        }
+    }
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+pub fn State.unsaved(state: State) -> Vec<Errand> {
+    [keeping_recovery(text) for text in state.texts if !is_safe_from_a_crash(text)]
+}
+
+priv fn is_reached(moment: Option<u64>, now_ms: u64) -> bool {
+    if moment is .Some(at_ms) { at_ms <= now_ms } else { false }
+}
+
+priv fn first_absence_ends(seat: Seat) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for absence in seat.absences { earliest = core.sooner(earliest, .Some(absence.until_ms)) }
+    earliest
+}
+
+priv fn note_absences(mut seat: Seat, present: [contract.ClientId], now_ms: u64) {
+    seat.absences.retain { absence => !holds_client(present, absence.client) }
+    for reader in seat.readers {
+        if holds_client(present, reader) || seat.absences.any({ absence => absence.client == reader }) { continue }
+        seat.absences.push(Absence { client: reader, until_ms: now_ms + AWAITED_BACK_FOR_MS })
+    }
+}
+
+priv fn holds_client(clients: [contract.ClientId], wanted: contract.ClientId) -> bool {
+    for client in clients { if client == wanted { return true } }
+    false
+}
+
+priv fn State.dismiss_the_absent(mut state: State, mut reaction: core.Reaction, now_ms: u64) {
+    let left: Vec<contract.DocumentId> = []
+    for text in mut state.texts {
+        for client in gone_from(mut text.seat, now_ms) {
+            leave_text(mut text, client)
+            left.push(text.seat.id)
+        }
+    }
+    for document in left { close_when_unused(mut state, document, mut reaction) }
+    let at: u64 = 0
+    while at < state.files.len() {
+        let gone = gone_from(mut state.files[at].seat, now_ms)
+        state.files[at].seat.readers.retain { reader => !gone.contains(reader) }
+        if !gone.is_empty() && state.files[at].seat.readers.is_empty() { remove_file(mut state, at, mut reaction) } else { at += 1 }
+    }
+}
+
+priv fn gone_from(mut seat: Seat, now_ms: u64) -> Vec<contract.ClientId> {
+    let gone = [absence.client for absence in seat.absences if absence.until_ms <= now_ms]
+    seat.absences.retain { absence => absence.until_ms > now_ms }
+    gone
+}

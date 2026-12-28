@@ -1,0 +1,172 @@
+namespace core.documents
+
+pub const LARGEST_TEXT_BYTES: u64 = 4_000_000
+
+pub const AWAITED_BACK_FOR_MS: u64 = 10_000
+
+@derive(Copy, Eq, Show) pub enum SavePolicy {
+    WhenAsked
+    WhenFocusLeaves
+    AfterPause { milliseconds: u64 }
+}
+
+@derive(Copy, Eq, Show) pub enum TrailingSpaces { Kept, Trimmed }
+
+@derive(Copy, Eq, Show) pub enum LastLine { AsTyped, EndsWithNewline }
+
+@derive(Eq, Show) pub struct Preferences {
+    pub save_policy: SavePolicy
+    pub trailing_spaces: TrailingSpaces
+    pub last_line: LastLine
+    pub picture_folder: str
+    pub largest_text_bytes: u64
+}
+
+@derive(Copy) priv struct Absence { client: contract.ClientId, until_ms: u64 }
+
+pub struct Recovered {
+    pub place: str
+    pub document: documents.Document
+    pub encoding: project.TextEncoding
+    pub on_disk: project.Version
+}
+
+priv struct Seat {
+    id: contract.DocumentId
+    place: str
+    announced: u64
+    readers: Vec<contract.ClientId>
+    absences: Vec<Absence>
+}
+
+priv struct Save { snapshot: documents.Snapshot, asker: Option<core.Asker> }
+
+priv struct EditedText {
+    seat: Seat
+    document: documents.Document
+    encoding: project.TextEncoding
+    on_disk: project.Version
+    edited_at: Vec<u64>
+    recovery: Recovery
+    places_left: Vec<str>
+    saving_trouble: Option<str>
+    save: Option<Save>
+    waiting_to_save: Vec<core.Asker>
+    pause_ends_ms: Option<u64>
+    open_step: Option<contract.ClientId>
+    save_due_ms: Option<u64>
+}
+
+priv struct ShownFile { seat: Seat, content: contract.document.Content }
+
+pub struct State {
+    priv texts: Vec<EditedText>
+    priv files: Vec<ShownFile>
+    priv last_id: u64
+    priv followed: Vec<contract.DocumentId>
+    priv watched: Vec<str>
+}
+
+pub fn State.of(move recovered: Vec<Recovered>, last_id: u64) -> State {
+    let state = State { texts: [], files: [], last_id, followed: [], watched: [] }
+    for text in move recovered {
+        let seat = next_seat(mut state, text.place)
+        let Recovered { document, encoding, on_disk, .. } = move text
+        let returned = edited_text(move seat, move document, encoding, on_disk)
+        returned.recovery = .Kept
+        state.texts.push(move returned)
+    }
+    state
+}
+
+pub fn State.begin(mut state: State) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    follow_places(mut state, mut reaction)
+    reaction
+}
+
+pub fn State.open_documents(state: State) -> Vec<contract.organisation.OpenDocument> {
+    let opened = [open_document(text.seat) for text in state.texts]
+    for file in state.files { opened.push(open_document(file.seat)) }
+    opened.sort_by { left, right => left.document.cmp(right.document) }
+    opened
+}
+
+pub fn State.holds(state: State, document: contract.DocumentId) -> bool {
+    text_at(state, document).is_some() || file_at(state, document).is_some()
+}
+
+pub fn State.standing_notices(state: State) -> Vec<contract.Notice> {
+    let notices: Vec<contract.Notice> = []
+    for text in state.texts {
+        if text.saving_trouble is .Some(explanation) { notices.push(.SavingFailed { document: text.seat.id, explanation: explanation.clone() }) }
+    }
+    notices
+}
+
+pub fn State.snapshot(state: State, document: contract.DocumentId) -> Option<contract.document.Snapshot> {
+    if text_at(state, document) is .Some(at) {
+        let text = state.texts[at]
+        return .Some(contract.document.Snapshot { path: path_of(text.seat), content: .Text(shown_text(text)) })
+    }
+    let .Some(at) = file_at(state, document) else { return .None }
+    .Some(contract.document.Snapshot { path: path_of(state.files[at].seat), content: state.files[at].content.clone() })
+}
+
+priv fn next_seat(mut state: State, place: str) -> Seat {
+    state.last_id += 1
+    Seat { id: contract.DocumentId { number: state.last_id }, place: place.clone(), announced: 0, readers: [], absences: [] }
+}
+
+priv fn edited_text(
+    move seat: Seat, move document: documents.Document, encoding: project.TextEncoding, on_disk: project.Version,
+) -> EditedText {
+    EditedText {
+        seat,
+        document,
+        encoding,
+        on_disk: on_disk.clone(),
+        edited_at: [],
+        recovery: .Unneeded,
+        places_left: [],
+        saving_trouble: .None,
+        save: .None,
+        waiting_to_save: [],
+        pause_ends_ms: .None,
+        open_step: .None,
+        save_due_ms: .None,
+    }
+}
+
+priv fn text_at(state: State, document: contract.DocumentId) -> Option<u64> {
+    state.texts.find_index { text => text.seat.id == document }
+}
+
+priv fn file_at(state: State, document: contract.DocumentId) -> Option<u64> {
+    state.files.find_index { file => file.seat.id == document }
+}
+
+priv fn path_of(seat: Seat) -> contract.Path { contract.Path { text: seat.place.clone() } }
+
+priv fn open_document(seat: Seat) -> contract.organisation.OpenDocument {
+    contract.organisation.OpenDocument { document: seat.id, path: path_of(seat) }
+}
+
+priv fn join(mut seat: Seat, client: contract.ClientId) {
+    if !seat.readers.contains(client) { seat.readers.push(client) }
+}
+
+priv fn tell(mut seat: Seat, mut reaction: core.Reaction, move event: contract.document.Event) {
+    seat.announced += 1
+    reaction.events.push(.Document { document: seat.id, event })
+}
+
+priv fn follow_places(mut state: State, mut reaction: core.Reaction) {
+    let places = [text.seat.place.clone() for text in state.texts]
+    for file in state.files { places.push(file.seat.place.clone()) }
+    if places == state.watched { return }
+    state.watched = places.clone()
+    let files = [relative_place(place) for place in places]
+    let part = core.observing.Part { root: "/", folders: [], files, repository: .Unfollowed }
+    reaction.requests.push(.Errand(.Observing(.Follow { watch: .Documents, part })))
+}

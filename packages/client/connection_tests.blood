@@ -161,7 +161,7 @@ test "a full stream keeps the rest for later without losing a byte" {
     }
 }
 
-test "applied news is acknowledged once up to the last revision" {
+test "news is taken without a word back to the core" {
     provide { ByteStream.Memory } {
         let connection = connected()?
         connection.follow(.Terminal(SHELL))
@@ -170,7 +170,7 @@ test "applied news is acknowledged once up to the last revision" {
         core_message(.Snapshot { revision: at_revision(5), state: terminal_state(1) })?
         core_message(.Event { revision: at_revision(6), event: output(1, [66]) })?
         let _ = connection.step(NOON) { => already_started() }
-        assert heard_by_core()? == [.Acknowledge { subject: .Terminal(SHELL), revision: at_revision(6) }]
+        assert heard_by_core()?.is_empty()
     }
 }
 
@@ -214,5 +214,63 @@ test "an edit too large for a message is taken back and explained" {
         let changes = connection.step(NOON) { => already_started() }
         assert changes.any({ change => change is .DocumentActed { fate: .Answered(.Refused(_)), .. } })
         assert shown_text(connection) == "ab"
+    }
+}
+
+test "what the core said last is told before its goodbye" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        let request = connection.request(.StopCore(.StopAnyway))?
+        let _ = connection.step(NOON) { => already_started() }
+        core_message(.Reply { request, outcome: .Done(.Nothing) })?
+        MemoryCore.cut()
+        assert connection.step(NOON) { => already_started() } == [.CommandEnded { request, fate: .Answered(.Done(.Nothing)) }]
+        assert connection.status() == Status.Connected
+        assert connection.step(NOON) { => already_started() } == [.StatusChanged]
+        assert connection.status() is .Waiting { .. }
+    }
+}
+
+test "a refusal of the version is shown in the core's own words and the core is left alone" {
+    provide { ByteStream.Memory } {
+        MemoryCore.listen()
+        let connection = Connection.new()
+        let _ = connection.step(NOON) { => already_started() }
+        core_message(.Refused { version: contract.Version { major: 2, minor: 0 }, explanation: "Update this program." })?
+        let _ = connection.step(NOON) { => already_started() }
+        assert connection.status() == Status.Refused("Update this program.")
+        let _ = connection.step(after_ms(60_000)) { => already_started() }
+        assert MemoryCore.openings() == 1
+    }
+}
+
+test "a notice of the core is passed on" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        core_message(.Notice(.HolderLost))?
+        assert connection.step(NOON) { => already_started() } == [.Noticed(.HolderLost)]
+    }
+}
+
+test "a subject that does not exist is told and no longer followed" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        let gone: contract.Subject = .Terminal(contract.TerminalId { number: 9 })
+        connection.follow(gone)
+        let _ = connection.step(NOON) { => already_started() }
+        core_message(.Absent(gone))?
+        assert connection.step(NOON) { => already_started() } == [.Absent(gone)]
+        assert !connection.mirror().subjects().contains(gone)
+    }
+}
+
+test "a subject too large to send is told and no longer followed" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        connection.follow(.Usage)
+        let _ = connection.step(NOON) { => already_started() }
+        core_message(.TooLarge(.Usage))?
+        assert connection.step(NOON) { => already_started() } == [.TooLarge(.Usage)]
+        assert !connection.mirror().subjects().contains(.Usage)
     }
 }

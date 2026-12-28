@@ -12,7 +12,8 @@ pub fn Core.new(move subjects: Subjects, last_identity: u64) -> Core {
 pub fn Core.begin(
     mut core: Core, survivors: core.terminals.Survivors, saved: core.terminals.SavedTerminals, now_ms: u64,
 ) -> Vec<Request> {
-    core.subjects.begin(survivors, saved, now_ms).requests
+    let reaction = core.subjects.begin(survivors, saved, now_ms)
+    core.publish(reaction)
 }
 
 pub fn Core.connect(mut core: Core, connection: core.hub.ConnectionId) { core.hub.connect(connection) }
@@ -24,8 +25,9 @@ pub fn Core.disconnect(mut core: Core, connection: core.hub.ConnectionId, now_ms
 pub fn Core.is_listening(core: Core, connection: core.hub.ConnectionId) -> bool { core.hub.is_listening(connection) }
 
 pub fn Core.receive(mut core: Core, connection: core.hub.ConnectionId, payload: [u8], now_ms: u64) -> Vec<Request> {
-    let .Some(asked) = core.hub.receive(connection, payload) else { return [] }
-    let reaction = core.subjects.obey(asked.command, asked.asker, now_ms)
+    let asked = core.hub.receive(connection, payload)
+    let reaction = core.subjects.attend(core.hub.audience(), now_ms)
+    if asked is .Some(question) { reaction.then(core.subjects.obey(question.command, question.asker, now_ms)) }
     core.publish(reaction)
 }
 
@@ -34,10 +36,14 @@ pub fn Core.happened(mut core: Core, happening: Happening, now_ms: u64) -> Vec<R
     core.publish(reaction)
 }
 
-pub fn Core.next_deadline(core: Core) -> Option<u64> { core.subjects.next_deadline() }
+pub fn Core.next_deadline(core: Core) -> Option<u64> {
+    if core.hub.audience() != core.subjects.audience { return .Some(0) }
+    core.subjects.next_deadline()
+}
 
 pub fn Core.time_passed(mut core: Core, now_ms: u64) -> Vec<Request> {
-    let reaction = core.subjects.time_passed(now_ms)
+    let reaction = core.subjects.attend(core.hub.audience(), now_ms)
+    reaction.then(core.subjects.time_passed(now_ms))
     core.publish(reaction)
 }
 
@@ -49,9 +55,17 @@ pub fn Core.unsaved(core: Core) -> Vec<Errand> { core.subjects.unsaved() }
 
 priv fn Core.publish(mut core: Core, move reaction: Reaction) -> Vec<Request> {
     core.hub.deliver(reaction.events, reaction.replies)
+    for subject in reaction.renewed { core.hub.renew(subject) }
+    core.hub.tell_everyone(reaction.notices)
+    core.hub.tell_newcomers(core.subjects.standing_notices())
     move reaction.requests
 }
 
 priv fn next_from(mut hub: core.hub.Hub, mut subjects: Subjects, connection: core.hub.ConnectionId) -> core.hub.Outgoing {
-    hub.next_outgoing(connection) { subject => subjects.state(subject) }
+    hub.next_outgoing(connection) { subject => look_at(mut subjects, subject) }
+}
+
+priv fn look_at(mut subjects: Subjects, subject: contract.Subject) -> core.hub.Look {
+    if subjects.state(subject) is .Some(state) { return .Seen(state.clone()) }
+    if subjects.lacks(subject) { .Absent } else { .NotYet }
 }

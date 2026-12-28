@@ -1,0 +1,90 @@
+namespace core.edges
+
+priv const ANSWERS_WITHIN_NS: u64 = 2_000_000_000
+
+pub bundle HolderReach = { std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+@derive(Eq, Show) pub struct HolderFailure { pub reason: str }
+
+@derive(Eq, Show) pub struct HolderCommand { pub arguments: Vec<str> }
+
+priv linear enum Reach {
+    Made { connection: holder.Connection, found: Vec<core.terminals.Survivor> }
+    Failed { reason: str }
+}
+
+priv fn let_go(move reach: Reach) needs { std.sys.Net } {
+    match move reach {
+        .Made { connection, .. } => holder.Connection.close(move connection)
+        .Failed(_) => {}
+    }
+}
+
+priv fn reach_when_asked(
+    wishes: std.sync.Channel<()>, reaches: std.sync.Channel<Reach>, waker: std.sys.Waker, residence: holder.Residence, command: HolderCommand,
+) needs { HolderReach } {
+    loop {
+        wishes.recv() catch { std.sync.ChannelClosed {} => return }
+        let sent = reaches.send(reach(residence, command))
+        match move sent {
+            .Ok(_) => waker.wake()
+            .Err(.Closed(unwanted)) | .Err(.Full(unwanted)) => let_go(move unwanted)
+        }
+    }
+}
+
+priv fn reach(residence: holder.Residence, command: HolderCommand) -> Reach needs { HolderReach } {
+    let connection = reach_or_start(residence, command) catch { HolderFailure { reason } => return .Failed(reason.clone()) }
+    let listed = try survivors_on(mut connection)
+    match listed {
+        .Ok(found) => .Made { connection: move connection, found: found.clone() }
+        .Err(HolderFailure { reason }) => {
+            holder.Connection.close(move connection)
+            .Failed(reason.clone())
+        }
+    }
+}
+
+priv fn reach_or_start(residence: holder.Residence, command: HolderCommand) -> holder.Connection
+    needs { HolderReach } fails { HolderFailure } {
+    if someone_listens(residence.socket_path()) {
+        let reached = try holder.Connection.open(residence, ANSWERS_WITHIN_NS)
+        match move reached {
+            .Ok(connection) => return move connection
+            .Err(.Unreachable) | .Err(.Disconnected) => {}
+            .Err(error) => fail HolderFailure { reason: "the running holder does not answer as one: $error" }
+        }
+    }
+    start_holder(command)?
+    holder.Connection.open(residence, ANSWERS_WITHIN_NS) catch { error => fail HolderFailure { reason: "the new holder does not answer: $error" } }
+}
+
+priv fn start_holder(command: HolderCommand) needs { std.sys.Process } fails { HolderFailure } {
+    let program = own_program() catch { error => fail HolderFailure { reason: "its own program could not be found: $error" } }
+    let start = std.sys.Command { args: command.arguments.clone(), cwd: "/", ..std.sys.command(program) }
+    let output = std.sys.Process.run_status(start) catch { error => fail HolderFailure { reason: "the holder could not be started: $error" } }
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        fail HolderFailure { reason: "the holder could not start: ${output.stderr}" }
+    }
+}
+
+priv fn survivors_on(mut connection: holder.Connection) -> Vec<core.terminals.Survivor> needs { HolderReach } fails { HolderFailure } {
+    let summaries = list_on(mut connection) catch { error => fail HolderFailure { reason: "the holder did not list its terminals: $error" } }
+    [
+        core.terminals.Survivor {
+            terminal: known(summary.terminal),
+            process: if summary.state is .Running(process) { .Some(process) } else { .None },
+            oldest: summary.oldest,
+            written: summary.written,
+        }
+        for summary in summaries
+    ]
+}
+
+priv fn list_on(mut connection: holder.Connection) -> Vec<holder.TerminalSummary> needs { HolderReach } fails { holder.ConnectionError } {
+    connection.send(.List)?
+    while connection.receive(ANSWERS_WITHIN_NS)? is .Some(event) {
+        if event is .Terminals(summaries) { return summaries.clone() }
+    }
+    fail .Unreachable
+}

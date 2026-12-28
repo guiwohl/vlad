@@ -6,6 +6,8 @@ priv const TALKS_PER_TURN: u64 = 16
 
 @derive(Copy) priv enum Source { Listener, Core, Greeter, Output, Exit }
 
+@derive(Copy, Eq) priv enum Stay { UntilLeftAlone, WhileHolding }
+
 priv linear struct Greeter { socket: std.os.Fd, incoming: FrameQueue }
 
 priv linear struct Keeper {
@@ -18,6 +20,7 @@ priv linear struct Keeper {
     listener: std.os.Fd
     poller: std.sys.Poller
     alone_since: Option<u64>
+    stay: Stay
     scratch: std.bytes.Bytes
 }
 
@@ -38,6 +41,7 @@ priv fn keep(move listener: std.os.Fd, limits: Limits) needs { HolderHost } fail
         listener: move listener,
         poller,
         alone_since: .Some(std.sys.Clock.now()),
+        stay: .UntilLeftAlone,
         scratch: std.bytes.Bytes.new(),
     }
     let attended = try attend(mut keeper)
@@ -53,6 +57,7 @@ priv fn attend(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError 
         let now = std.sys.Clock.now()
         enforce_farewells(mut keeper, now)
         converse(mut keeper, now)?
+        if may_leave_now(keeper) { return }
         note_company(mut keeper, now)
         let departure = keeper.limits.departure(keeper.roster.occupancy(), keeper.alone_since)
         if departure is .Some(at) && now >= at { return }
@@ -60,6 +65,10 @@ priv fn attend(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError 
         let _ = std.sys.Poll.wait(mut keeper.poller, mut events, patience_left(keeper, departure, now))?
         for event in events { react(mut keeper, event)? }
     }
+}
+
+priv fn may_leave_now(keeper: Keeper) -> bool {
+    keeper.stay == .WhileHolding && keeper.roster.occupancy() == .Vacant && keeper.seat.outgoing.is_empty()
 }
 
 priv fn note_company(mut keeper: Keeper, now: u64) {
@@ -198,6 +207,7 @@ priv fn promote_greeter(mut keeper: Keeper, at: u64) needs { HolderHost } fails 
             fail error
         },
     }
+    keeper.stay = .UntilLeftAlone
     seat_core(mut keeper.seat, move socket)
 }
 

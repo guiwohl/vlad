@@ -1,0 +1,118 @@
+namespace core
+
+priv fn obey_terminal(
+    mut subjects: Subjects, terminal: contract.TerminalId, wish: contract.terminal.Command, asker: Asker, now_ms: u64,
+) -> Reaction {
+    match wish {
+        .PasteImage { bytes, format } => {
+            if subjects.terminals.refusal_to_paste(terminal) is .Some(refused) { return Reaction.refusing(asker, refused) }
+            Reaction.asking(.Errand(.Pictures(.Save { terminal, asker, bytes: bytes.clone(), format })))
+        }
+        .Restart => subjects.restart(terminal, asker, now_ms)
+        .Input(_) | .Paste(_) | .Resize(_) | .Attach(_) | .Detach | .End => {
+            let heard = subjects.terminals.obey(terminal, wish, asker, now_ms)
+            subjects.with_signals(terminal, heard, now_ms)
+        }
+    }
+}
+
+priv fn Subjects.restart(mut subjects: Subjects, terminal: contract.TerminalId, asker: Asker, now_ms: u64) -> Reaction {
+    if subjects.terminals.place_of(terminal).is_none() {
+        return Reaction.refusing(asker, refusal(.Missing, "That terminal no longer exists."))
+    }
+    if !subjects.terminals.has_ended(terminal) {
+        return Reaction.refusing(asker, refusal(.Occupied, "The program in that terminal is still running."))
+    }
+    let .Some(launch) = subjects.organisation.resume(terminal, start_commands(subjects.settings), now_ms) else {
+        return Reaction.refusing(asker, refusal(.Missing, "That terminal has no tab any more."))
+    }
+    let reaction = subjects.terminals.start_again(terminal, launch)
+    reaction.then(Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+priv fn picture_happened(mut subjects: Subjects, happening: core.pictures.Happening, now_ms: u64) -> Reaction {
+    match happening {
+        .Saved { terminal, asker, path } => obey_terminal(mut subjects, terminal, .Paste(escaped(path)), asker, now_ms)
+        .NotSaved { asker, explanation } => Reaction.refusing(asker, refusal(.Failed, explanation.clone()))
+        .Forgotten => Reaction.none()
+    }
+}
+
+priv fn escaped(path: str) -> str { std.text.join(path.split(" "), "\\ ") }
+
+priv fn terminal_happened(mut subjects: Subjects, happening: core.terminals.Happening, now_ms: u64) -> Reaction {
+    let terminal = happening.terminal
+    if happening.occurrence is .Ended(ending) {
+        let again = subjects.organisation.launch_after_failed_resume(terminal, ending, start_commands(subjects.settings), now_ms)
+        if again is .Some(launch) { return subjects.terminals.start_again(terminal, launch.clone()) }
+    }
+    subjects.take_note_of(happening, now_ms)
+}
+
+priv fn Subjects.take_note_of(mut subjects: Subjects, happening: core.terminals.Happening, now_ms: u64) -> Reaction {
+    let terminal = happening.terminal
+    let has_tab = subjects.organisation.terminals().contains(terminal)
+    if happening.occurrence == .Gone && has_tab {
+        if subjects.terminals.has_ended(terminal) { return Reaction.none() }
+        return subjects.take_note_of(core.terminals.Happening { terminal, occurrence: .Ended(.Signalled(0)) }, now_ms)
+    }
+    let heard = subjects.terminals.happened(happening, now_ms)
+    let reaction = subjects.organisation.happened(happening, now_ms)
+    reaction.then(subjects.with_signals(terminal, heard, now_ms))
+    if happening.occurrence is .OpeningFailed(_) && !subjects.organisation.terminals().contains(terminal) {
+        subjects.terminals.forget(terminal, now_ms)
+    }
+    if happening.occurrence == .Gone { reaction.requests.push(.Errand(.Pictures(.Forget(terminal)))) }
+    reaction
+}
+
+priv fn terminals_found(mut subjects: Subjects, survivors: [core.terminals.Survivor], now_ms: u64) -> Reaction {
+    let reaction = Reaction.none()
+    for survivor in survivors {
+        if !subjects.organisation.terminals().contains(survivor.terminal) {
+            reaction.requests.push(.Terminal(core.terminals.Request { terminal: survivor.terminal, action: .Discard }))
+            continue
+        }
+        let had_ended = subjects.terminals.has_ended(survivor.terminal)
+        reaction.then(subjects.terminals.rejoin(survivor))
+        if had_ended && survivor.process is .Some(process) {
+            let revived = core.terminals.Happening { terminal: survivor.terminal, occurrence: .Opened(process) }
+            reaction.then(subjects.organisation.happened(revived, now_ms))
+        }
+    }
+    let lost = [running for running in subjects.terminals.running() if !survivors.to_vec().any({ found => found.terminal == running })]
+    if !lost.is_empty() { reaction.then(subjects.lose(lost, now_ms)) }
+    reaction
+}
+
+priv fn terminals_lost(mut subjects: Subjects, now_ms: u64) -> Reaction { subjects.lose(subjects.terminals.living(), now_ms) }
+
+priv fn Subjects.lose(mut subjects: Subjects, terminals: [contract.TerminalId], now_ms: u64) -> Reaction {
+    let reaction = Reaction.none()
+    reaction.notices.push(.HolderLost)
+    for terminal in terminals {
+        subjects.organisation.give_up_resuming(terminal)
+        reaction.then(subjects.take_note_of(core.terminals.Happening { terminal, occurrence: .Ended(.Signalled(1)) }, now_ms))
+    }
+    reaction
+}
+
+priv fn Subjects.with_signals(
+    mut subjects: Subjects, terminal: contract.TerminalId, heard: core.terminals.Heard, now_ms: u64,
+) -> Reaction {
+    let reaction = Reaction.none()
+    reaction.events = heard.reaction.events.clone()
+    reaction.requests = heard.reaction.requests.clone()
+    reaction.notices = heard.reaction.notices.clone()
+    for signal in heard.signals { reaction.then(subjects.organisation.hear(terminal, signal, now_ms)) }
+    reaction.replies.append_move(heard.reaction.replies.clone())
+    reaction
+}
+
+priv fn expecting_terminals(mut subjects: Subjects, move reaction: Reaction) -> Reaction {
+    for request in reaction.requests {
+        if request is .Terminal(asked) && asked.action is .Open(_) { subjects.terminals.expect(asked.terminal) }
+    }
+    reaction
+}

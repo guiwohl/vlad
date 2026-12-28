@@ -4,6 +4,7 @@ pub const PENDING_LIMIT_BYTES: u64 = 1_048_576
 
 @derive(Eq, Show) priv enum Pending {
     Message { frame: Vec<u8> }
+    Notice { notice: contract.Notice, frame: Vec<u8> }
     Event { subject: contract.Subject, frame: Vec<u8> }
     Snapshot { subject: contract.Subject }
 }
@@ -17,6 +18,12 @@ priv fn is_full(queue: Queue) -> bool { queue.bytes >= PENDING_LIMIT_BYTES }
 priv fn add_message(mut queue: Queue, move frame: Vec<u8>) {
     queue.bytes += frame.len()
     queue.pending.push_back(.Message(frame))
+}
+
+priv fn add_notice(mut queue: Queue, notice: contract.Notice, move frame: Vec<u8>) {
+    if awaits_notice(queue, notice) { return }
+    queue.bytes += frame.len()
+    queue.pending.push_back(.Notice { notice: notice.clone(), frame })
 }
 
 priv fn add_snapshot(mut queue: Queue, subject: contract.Subject) {
@@ -56,12 +63,20 @@ priv fn awaits_snapshot(queue: Queue, subject: contract.Subject) -> bool {
     false
 }
 
+priv fn awaits_notice(queue: Queue, notice: contract.Notice) -> bool {
+    for index in 0..queue.pending.len() {
+        if queue.pending.get(index) is .Some(.Notice { notice: awaited, .. }) && awaited == notice { return true }
+    }
+    false
+}
+
 priv fn collapse(mut queue: Queue) {
     let subjects = subjects_pending(queue)
     let collapsed = empty_queue()
     while queue.pending.pop_front() is .Some(pending) {
         match move pending {
             .Message(frame) => add_message(mut collapsed, frame)
+            .Notice { notice, frame } => add_notice(mut collapsed, notice, frame)
             .Event { .. } | .Snapshot { .. } => {
                 for subject in subjects { add_snapshot(mut collapsed, subject) }
             }
@@ -82,7 +97,7 @@ priv fn subjects_pending(queue: Queue) -> Vec<contract.Subject> {
 
 priv fn subject_of(pending: Pending) -> Option<contract.Subject> {
     match pending {
-        .Message(_) => .None
+        .Message(_) | .Notice { .. } => .None
         .Event { subject, .. } => .Some(subject)
         .Snapshot(subject) => .Some(subject)
     }
@@ -91,6 +106,7 @@ priv fn subject_of(pending: Pending) -> Option<contract.Subject> {
 priv fn size_of_pending(pending: Pending) -> u64 {
     match pending {
         .Message(frame) => frame.len()
+        .Notice { frame, .. } => frame.len()
         .Event { frame, .. } => frame.len()
         .Snapshot(_) => 0
     }

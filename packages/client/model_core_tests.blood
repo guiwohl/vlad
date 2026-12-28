@@ -17,8 +17,11 @@ priv struct Link {
 }
 
 priv struct ModelCore {
+    notes: contract.DocumentId
     stale_edits: StaleEdits
     text: str
+    on_disk: str
+    texts: Vec<str>
     history: Vec<Vec<contract.document.Replacement>>
     space_names: Vec<str>
     known: Vec<Known>
@@ -29,7 +32,7 @@ priv struct ModelCore {
 
 priv fn model_core(text: str, stale_edits: StaleEdits, links: u64) -> ModelCore {
     ModelCore {
-        stale_edits, text: text.clone(), history: [], space_names: [], known: [], last_client: 0, edits_done: 0,
+        notes: NOTES, stale_edits, text: text.clone(), on_disk: text.clone(), texts: [text.clone()], history: [], space_names: [], known: [], last_client: 0, edits_done: 0,
         links: [new_link() for _ in 0..links],
     }
 }
@@ -69,8 +72,15 @@ priv fn cut_and_return(mut core: ModelCore, at: u64, mut connection: Connection)
 }
 
 priv fn restart(mut core: ModelCore) {
+    core.notes = contract.DocumentId { number: core.notes.number + 1 }
     core.known = []
     core.history = []
+}
+
+priv fn die_and_recover(mut core: ModelCore, mut t: std.Tape) {
+    restart(mut core)
+    core.text = core.texts[t.pick(core.texts.len())].clone()
+    core.texts = [core.text.clone()]
 }
 
 priv fn carry_everything(mut core: ModelCore, at: u64, mut connection: Connection) -> bool fails { Breach, contract.FrameTooLarge, std.Malformed } {
@@ -96,11 +106,14 @@ priv fn core_hears_message(mut core: ModelCore, at: u64, message: contract.Clien
             core_says(mut core, at, .Greeting { version: contract.CURRENT, client })?
         }
         .Subscribe(subject) => {
+            if subject is .Document(document) && document != core.notes {
+                core_says(mut core, at, .Absent(subject))?
+                return
+            }
             if !core.links[at].follows.contains(subject) { core.links[at].follows.push(subject) }
             core_says(mut core, at, .Snapshot { revision: revision_of(core, subject), state: state_of(core, subject) })?
         }
         .Unsubscribe(subject) => core.links[at].follows.retain { followed => followed != subject }
-        .Acknowledge { .. } => {}
         .Command { request, command } => {
             let client = core.links[at].client ?? contract.ClientId { number: 0 }
             let outcome = outcome_once(mut core, client, request, command)?
@@ -138,6 +151,10 @@ priv fn perform(
             announce(mut core, .Organisation(.SpaceCreated(space)))?
             .Done(.Nothing)
         }
+        .Document(.Open(_)) => .Done(.DocumentOpened(core.notes))
+        .Document(.Act { document, .. }) if document != core.notes => {
+            .Refused(contract.Refusal { kind: .Missing, explanation: "The document is no longer open." })
+        }
         .Document(.Act { action: .Edit { base, replacements }, .. }) => {
             let latest = core.history.len()
             if base.number > latest || (core.stale_edits == .Refused && base.number != latest) { return stale() }
@@ -170,9 +187,10 @@ priv fn change_text(
 ) fails { contract.FrameTooLarge } {
     if replacements.is_empty() { return }
     core.text = edited(core.text, replacements)
+    core.texts.push(core.text.clone())
     core.history.push(replacements.clone())
     let cause = contract.document.Cause.Client { client, request }
-    announce(mut core, .Document { document: NOTES, event: .Edited { cause, replacements: replacements.clone() } })?
+    announce(mut core, .Document { document: core.notes, event: .Edited { cause, replacements: replacements.clone() } })?
 }
 
 priv fn announce(mut core: ModelCore, event: contract.Event) fails { contract.FrameTooLarge } {
@@ -192,7 +210,7 @@ priv fn revision_of(core: ModelCore, subject: contract.Subject) -> contract.Revi
 }
 
 priv fn state_of(core: ModelCore, subject: contract.Subject) -> contract.State {
-    if subject is .Document(document) { return .Document { document, snapshot: notes_holding(core.text) } }
+    if subject is .Document(document) { return .Document { document, snapshot: notes_standing(core.text, standing_in(core)) } }
     .Organisation(model_organisation(core))
 }
 
@@ -221,14 +239,23 @@ priv fn creating_space(name: str) -> contract.Command {
     })
 }
 
-priv fn notes_holding(text: str) -> contract.document.Snapshot {
+priv fn standing_in(core: ModelCore) -> contract.document.Standing {
+    if core.text == core.on_disk { .Saved } else { .Unsaved }
+}
+
+priv fn notes_holding(text: str) -> contract.document.Snapshot { notes_standing(text, .Saved) }
+
+priv fn notes_standing(text: str, standing: contract.document.Standing) -> contract.document.Snapshot {
     contract.document.Snapshot {
         path: contract.Path { text: "/work/notes.md" },
-        content: .Text(contract.document.EditableText { text: text.clone(), standing: .Saved, selections: [] }),
+        content: .Text(contract.document.EditableText { text: text.clone(), standing: standing.clone(), selections: [] }),
     }
 }
 
+priv fn notes_of(connection: Connection) -> Option<contract.DocumentId> { connection.mirror().documents().get_cloned(0) }
+
 priv fn shown_text(connection: Connection) -> str {
-    let .Some(document) = connection.mirror().document(NOTES) else { return "<not loaded>" }
+    let .Some(open) = notes_of(connection) else { return "<not loaded>" }
+    let .Some(document) = connection.mirror().document(open) else { return "<not loaded>" }
     if document.body() is .Text(text) { text.text().to_owned() } else { "<not text>" }
 }

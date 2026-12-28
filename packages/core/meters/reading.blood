@@ -1,0 +1,81 @@
+namespace core.meters
+
+priv const GRAPHICS_FOLDER: str = "/sys/class/drm"
+
+priv const CHIPS_FOLDER: str = "/sys/class/hwmon"
+
+priv const NVIDIA_DRIVER: str = "/proc/driver/nvidia/version"
+
+priv const PATIENCE_WITH_NVIDIA_NS: u64 = 2_000_000_000
+
+pub fn Errand.run(errand: Errand) -> Happening needs { std.sys.Fs, std.sys.Process } {
+    match errand {
+        .ReadMeters => .MetersRead(Readings {
+            processor: processor(),
+            graphics: graphics(),
+            memory: memory(),
+            temperature: temperature(),
+        })
+    }
+}
+
+priv fn processor() -> Option<usage.ProcessorSample> needs { std.sys.Fs } {
+    let .Some(statistics) = read_whole("/proc/stat") else { return .None }
+    (try usage.processor_sample(statistics)).ok()
+}
+
+priv fn memory() -> Option<usage.Memory> needs { std.sys.Fs } {
+    let .Some(information) = read_whole("/proc/meminfo") else { return .None }
+    (try usage.memory_in_use(information)).ok()
+}
+
+priv fn graphics() -> Option<usage.Share> needs { std.sys.Fs, std.sys.Process } {
+    let busiest: Option<usage.Share> = .None
+    for file in usage.graphics_busy_files(GRAPHICS_FOLDER, names_in(GRAPHICS_FOLDER)) {
+        let .Some(percent) = read_whole(file) else { continue }
+        let .Some(load) = (try usage.amdgpu_load(percent)).ok() else { continue }
+        if busiest is .Some(known) && known.basis_points >= load.basis_points { continue }
+        busiest = .Some(load)
+    }
+    if busiest.is_some() || !(std.sys.Fs.exists(NVIDIA_DRIVER) ?? false) { return busiest }
+    nvidia_graphics()
+}
+
+priv fn nvidia_graphics() -> Option<usage.Share> needs { std.sys.Process } {
+    let question = std.sys.Command {
+        args: ["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+        timeout_ns: PATIENCE_WITH_NVIDIA_NS,
+        ..std.sys.command("nvidia-smi"),
+    }
+    let .Some(answer) = (try std.sys.Process.run_status(question)).ok() else { return .None }
+    (try usage.nvidia_load(answer.stdout)).ok() ?? .None
+}
+
+priv fn temperature() -> Option<usage.Temperature> needs { std.sys.Fs } {
+    let readings: Vec<usage.SensorReading> = []
+    for chip in names_in(CHIPS_FOLDER) {
+        let folder = "$CHIPS_FOLDER/$chip"
+        let .Some(files) = usage.chip_files(folder, names_in(folder)) else { continue }
+        let .Some(name) = read_whole(files.name) else { continue }
+        for probe in files.probes {
+            let .Some(degrees) = read_whole(probe.millidegrees) else { continue }
+            let .Some(millidegrees) = (try std.num.parse_i64(degrees.trim())).ok() else { continue }
+            let label: Option<str> = match probe.label {
+                .Some(file) => read_whole(file).map { move text => text.trim().clone() }
+                .None => .None
+            }
+            readings.push(usage.SensorReading { chip: name.trim().clone(), label, millidegrees })
+        }
+    }
+    usage.processor_temperature(readings)
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(entries) = (try std.sys.Fs.list(folder)).ok() else { return [] }
+    [entry.name.clone() for entry in entries]
+}
+
+priv fn read_whole(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}

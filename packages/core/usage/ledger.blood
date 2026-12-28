@@ -1,0 +1,181 @@
+namespace core.usage
+
+pub const SLICE_BYTES: u64 = 1_048_576
+
+pub const REPORTED_EVERY_NS: u64 = 500_000_000
+
+pub const SAVED_EVERY_NS: u64 = 60_000_000_000
+
+const LIMITS_KEPT_EVERY_SECONDS: u64 = 60
+
+@derive(Eq, Show) pub struct Places { pub history: str, pub claude_limits: str }
+
+priv struct Source { provider: usage.Provider, path: str, stamp: usage.FileStamp, modified_ns: i64 }
+
+@derive(Copy, Eq, Show) priv enum Kept { AsSaved, Newer }
+
+pub struct Ledger {
+    priv history: Option<usage.History>
+    priv unread: std.VecDeque<Source>
+    priv reported: Map<str, usage.TokenCounts>
+    priv reported_ns: u64
+    priv saved_ns: u64
+    priv kept: Kept
+    priv claude: Option<usage.LimitReading>
+    priv troubles: Vec<str>
+}
+
+pub fn Ledger.closed() -> Ledger {
+    Ledger { history: .None, unread: std.VecDeque.new(), reported: Map.new(), reported_ns: 0, saved_ns: 0, kept: .AsSaved, claude: .None, troubles: [] }
+}
+
+pub fn Ledger.troubles(mut ledger: Ledger) -> Vec<str> { std.mem.take(mut ledger.troubles) }
+
+pub fn Errand.run(errand: Errand, mut ledger: Ledger, places: Places) -> Happening needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    match errand {
+        .Look { providers } => {
+            open_ledger(mut ledger, places)
+            let sources = sources_of(providers)
+            let codex = latest_codex_limits(sources)
+            ledger.unread = still_unread(mut ledger, move sources)
+            let course: Course = if ledger.unread.is_empty() { .CaughtUp } else { .MoreToRead }
+            .Looked { restored: news(mut ledger), claude: ledger.claude.clone(), codex, course }
+        }
+        .ReadSlice => {
+            read_slice(mut ledger)
+            let now_ns = std.sys.Clock.now()
+            if ledger.unread.is_empty() || now_ns - ledger.saved_ns > SAVED_EVERY_NS { ledger.save(places.history)? }
+            if ledger.unread.is_empty() { return .SliceRead { updated: news(mut ledger), course: .CaughtUp } }
+            if now_ns - ledger.reported_ns < REPORTED_EVERY_NS { return .SliceRead { updated: [], course: .MoreToRead } }
+            .SliceRead { updated: news(mut ledger), course: .MoreToRead }
+        }
+        .HearClaude { asker, document } => {
+            let now = usage.Moment { unix_seconds: (std.time.wall_ns() / 1_000_000_000).to_u64() }
+            let reading = usage.claude_limits(std.bytes.of_str(document), now) catch { usage.Unrecognised { .. } => return .ClaudeMisheard(asker) }
+            if reading is .Some(told) { keep_claude_limits(mut ledger, told, places.claude_limits) }
+            .ClaudeHeard { asker, reading }
+        }
+    }
+}
+
+pub fn Ledger.save(mut ledger: Ledger, saved_at: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    ledger.saved_ns = std.sys.Clock.now()
+    if ledger.kept == .AsSaved { return }
+    if ledger.history is .Some(history) { std.sys.Fs.write(saved_at, history.save())? }
+    ledger.kept = .AsSaved
+}
+
+priv fn keep_claude_limits(mut ledger: Ledger, told: usage.LimitReading, kept_at: str) needs { std.sys.Fs } {
+    if ledger.claude is .Some(kept) && kept.windows == told.windows
+        && told.measured_at.unix_seconds < kept.measured_at.unix_seconds + LIMITS_KEPT_EVERY_SECONDS { return }
+    std.sys.Fs.write(kept_at, told.save()) catch {
+        error => {
+            ledger.troubles.push("Claude's limits could not be saved: $error")
+            return
+        }
+    }
+    ledger.claude = .Some(told.clone())
+}
+
+priv fn open_ledger(mut ledger: Ledger, places: Places) needs { std.sys.Clock, std.sys.Fs } {
+    if ledger.history.is_some() { return }
+    let offset = local_offset()
+    ledger.history = .Some(restored_history(mut ledger, places.history, offset) ?? usage.History.starting(offset))
+    ledger.claude = restored_claude_limits(mut ledger, places.claude_limits)
+    ledger.saved_ns = std.sys.Clock.now()
+}
+
+priv fn restored_history(mut ledger: Ledger, saved_at: str, offset: usage.UtcOffset) -> Option<usage.History> needs { std.sys.Fs } {
+    let .Some(saved) = saved_file(mut ledger, saved_at) else { return .None }
+    match move try usage.History.restore(saved, offset) {
+        .Ok(history) => .Some(history)
+        .Err(reason) => {
+            set_aside(mut ledger, saved_at, "$reason")
+            .None
+        }
+    }
+}
+
+priv fn restored_claude_limits(mut ledger: Ledger, saved_at: str) -> Option<usage.LimitReading> needs { std.sys.Fs } {
+    let .Some(saved) = saved_file(mut ledger, saved_at) else { return .None }
+    match move try usage.LimitReading.restore(saved) {
+        .Ok(reading) => .Some(reading)
+        .Err(reason) => {
+            set_aside(mut ledger, saved_at, "$reason")
+            .None
+        }
+    }
+}
+
+priv fn saved_file(mut ledger: Ledger, saved_at: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(saved_at)? { return .None }
+        .Some(std.sys.Fs.read(saved_at)?)
+    } catch {
+        error => {
+            set_aside(mut ledger, saved_at, "$error")
+            .None
+        }
+    }
+}
+
+priv fn set_aside(mut ledger: Ledger, saved_at: str, reason: str) needs { std.sys.Fs } {
+    let kept_at = "$saved_at.unusable"
+    std.sys.Fs.rename(saved_at, kept_at) catch {
+        error => {
+            ledger.troubles.push("$saved_at could not be used ($reason) nor set aside: $error")
+            return
+        }
+    }
+    ledger.troubles.push("$saved_at could not be used ($reason); it is kept at $kept_at and the usage is read again.")
+}
+
+priv fn local_offset() -> usage.UtcOffset needs { std.sys.Clock } {
+    let seconds = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    usage.UtcOffset { minutes: (seconds / 60).to_i32() }
+}
+
+priv fn still_unread(mut ledger: Ledger, move sources: Vec<Source>) -> std.VecDeque<Source> {
+    let unread = std.VecDeque.new<Source>()
+    let .Some(history) = std.mem.replace(mut ledger.history, .None) else { return unread }
+    for source in move sources {
+        if history.resume_at(source.path, source.stamp) < source.stamp.length { unread.push_back(move source) }
+    }
+    ledger.history = .Some(history)
+    unread
+}
+
+priv fn read_slice(mut ledger: Ledger) needs { std.sys.Fs } {
+    let .Some(source) = ledger.unread.pop_front() else { return }
+    let .Some(history) = std.mem.replace(mut ledger.history, .None) else { return }
+    let position = history.resume_at(source.path, source.stamp)
+    let wanted = std.num.min(source.stamp.length.saturating_sub(position), SLICE_BYTES)
+    let read: Option<Vec<u8>> = try part_of(source.path, position, wanted)
+    let slice = read ?? []
+    history.absorb(source.provider, source.path, slice)
+    ledger.history = .Some(history)
+    if slice.is_empty() { return }
+    ledger.kept = .Newer
+    if position + slice.len() < source.stamp.length { ledger.unread.push_front(move source) }
+}
+
+priv fn part_of(path: str, at: u64, byte_count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, at, byte_count, mut bytes)?
+    bytes.into_vec()
+}
+
+priv fn news(mut ledger: Ledger) -> Vec<usage.DailyUsage> needs { std.sys.Clock } {
+    ledger.reported_ns = std.sys.Clock.now()
+    let updated: Vec<usage.DailyUsage> = []
+    let .Some(history) = ledger.history else { return updated }
+    for row in history.daily() {
+        let key = "${row.day.days_since_unix_epoch} ${row.provider} ${row.model}"
+        if ledger.reported.get_cloned(key) == .Some(row.tokens) { continue }
+        ledger.reported.insert(key, row.tokens)
+        updated.push(row.clone())
+    }
+    updated
+}

@@ -40,20 +40,19 @@ priv fn terminal_seen(mut process: Core) -> contract.terminal.Snapshot fails { s
 }
 
 priv fn restarted(organisation: agents.Organisation, survivors: core.terminals.Survivors, directory: Option<str>) -> (Core, Vec<Request>) {
-    let subjects = Subjects {
-        organisation: core.organisation.State.of(organisation),
-        terminals: core.terminals.State.empty(1_000),
-        settings: core.settings.State.of(""),
-    }
-    let process = Core.new(subjects, 200)
+    let process = Core.new(subjects_holding(organisation, ""), 200)
     let saved = core.terminals.SavedTerminals {
         terminals: [core.terminals.SavedTerminal { terminal: 2, directory: directory.clone(), sizes: [core.terminals.SavedSize { offset: 0, columns: 90, rows: 30 }] }],
     }
-    let requests = process.begin(survivors, saved, 0)
+    let requests = [request.clone() for request in process.begin(survivors, saved, 0) if request is .Terminal(_)]
     (process, requests)
 }
 
 priv fn organisation_with_an_agent() -> agents.Organisation { space_with_a_tab().subjects.organisation.organisation.clone() }
+
+priv fn conversation_of(organisation: agents.Organisation) -> str {
+    if organisation.tab(agents.TabId { number: 2 }) is .Some(seated) { seated.conversation ?? "none" } else { "no tab" }
+}
 
 priv fn nobody_left() -> core.terminals.Survivors { core.terminals.Survivors { found: [], older_holder: .Absent } }
 
@@ -108,16 +107,19 @@ test "output printed before the restart does not make an agent look busy" {
 }
 
 test "an agent whose program is gone resumes its conversation where it last was" {
-    let (_, requests) = restarted(organisation_with_an_agent(), nobody_left(), .Some("/work/site"))
-    let launch = core.terminals.Launch { program: .Command(["claude", "--continue"]), directory: "/work/site", size: core.terminals.SIZE_BEFORE_ATTACHING }
+    let organisation = organisation_with_an_agent()
+    let (_, requests) = restarted(organisation, nobody_left(), .Some("/work/site"))
+    let launch = core.terminals.Launch { program: .Command(["claude", "--resume", conversation_of(organisation)]), directory: "/work/site", size: core.terminals.SIZE_BEFORE_ATTACHING }
     assert requests == [wish(.Open(launch))]
 }
 
 test "an agent with nothing to resume is started afresh" {
     let (process, _) = restarted(organisation_with_an_agent(), nobody_left(), .None)
     let _ = process.happened(occurred(2, .Opened { process: 9 }), 100)
-    let launch = core.terminals.Launch { program: .Command(["claude"]), directory: "/work", size: core.terminals.SIZE_BEFORE_ATTACHING }
-    assert process.happened(occurred(2, .Ended(.Exited(1))), 900) == [wish(.StartAgain(launch))]
+    let requests = process.happened(occurred(2, .Ended(.Exited(1))), 900)
+    let conversation = conversation_of(process.subjects.organisation.organisation)
+    let launch = core.terminals.Launch { program: .Command(["claude", "--session-id", conversation]), directory: "/work", size: core.terminals.SIZE_BEFORE_ATTACHING }
+    assert requests == [wish(.StartAgain(launch))]
     let _ = process.happened(occurred(2, .Opened { process: 10 }), 1_000)
     assert process.happened(occurred(2, .Ended(.Exited(1))), 1_100).is_empty()
     assert terminal_seen(mut process)?.life == .Ended(.Exited(1))
@@ -157,14 +159,103 @@ test "the sizes and the directory of a terminal are kept for the next core" {
 
 test "a terminal that lost its holder is shown as ended" {
     let process = two_at_a_terminal()
-    let _ = process.happened(.TerminalsLost, 0)
-    assert terminal_events_in(heard(mut process, FIRST)) == [.Ended(.Signalled(1))]
+    assert process.happened(.TerminalsLost, 0).is_empty()
+    let messages = heard(mut process, FIRST)
+    assert notices_in(messages) == [.HolderLost]
+    assert terminal_events_in(messages) == [.Ended(.Signalled(1))]
 }
 
-test "an image cannot be pasted yet, and that is said" {
+test "a program found again after its connection was cut goes on where it was" {
     let process = two_at_a_terminal()
-    let _ = ask(mut process, FIRST, 3, at_terminal(.PasteImage { bytes: [1], format: .Png }), 0)
-    assert refusal_in(heard(mut process, FIRST)) == .Some(.Failed)
+    let _ = prints(mut process, 0, "hello", 0)
+    let _ = heard(mut process, FIRST)
+    assert process.happened(.TerminalsFound(one_left(0, 9).found), 0) == [wish(.Follow(5))]
+    assert heard(mut process, FIRST).is_empty()
+}
+
+test "a program that is not found again has ended, and everyone is told" {
+    let process = two_at_a_terminal()
+    assert process.happened(.TerminalsFound([]), 0).is_empty()
+    let messages = heard(mut process, FIRST)
+    assert notices_in(messages) == [.HolderLost]
+    assert terminal_events_in(messages) == [.Ended(.Signalled(1))]
+}
+
+test "a program given up for lost is taken up again once it is found" {
+    let process = two_at_a_terminal()
+    let _ = process.happened(.TerminalsLost, 0)
+    let _ = heard(mut process, FIRST)
+    assert process.happened(.TerminalsFound(one_left(0, 0).found), 0) == [wish(.Follow(0))]
+    assert terminal_events_in(heard(mut process, FIRST)) == [.Restarted]
+    assert terminal_seen(mut process)?.life == .Running
+}
+
+test "a program still waiting to be opened is not taken for lost" {
+    let process = two_at_a_terminal()
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 0)
+    let _ = ask(mut process, FIRST, 3, at_terminal(.Restart), 100)
+    let _ = heard(mut process, FIRST)
+    assert process.happened(.TerminalsFound([]), 100).is_empty()
+    assert heard(mut process, FIRST).is_empty()
+}
+
+test "a program whose tab was closed meanwhile is ended when it is found" {
+    let process = two_at_a_terminal()
+    let _ = organise(mut process, 3, .CloseTab { tab: tab(2), ongoing_work: .End })
+    assert process.happened(.TerminalsFound(one_left(0, 0).found), 0) == [wish(.Discard)]
+}
+
+test "a terminal its holder does not know has ended, and is forgotten once its tab closes" {
+    let process = two_at_a_terminal()
+    let _ = process.happened(occurred(2, .Gone), 0)
+    assert terminal_seen(mut process)?.life == .Ended(.Signalled(0))
+    let _ = organise(mut process, 3, .CloseTab { tab: tab(2), ongoing_work: .End })
+    let _ = process.happened(occurred(2, .Gone), 0)
+    let kept = core.terminals.restore_terminals(process.subjects.terminals.unsaved() ?? "")?
+    assert kept.terminals.is_empty()
+}
+
+test "a pasted picture reaches the program as the path of a file" {
+    let process = two_at_a_terminal()
+    let asker = Asker { client: contract.ClientId { number: 101 }, request: contract.RequestId { number: 3 } }
+    let requests = ask(mut process, FIRST, 3, at_terminal(.PasteImage { bytes: [1], format: .Png }), 0)
+    assert requests == [.Errand(.Pictures(.Save { terminal: terminal(2), asker, bytes: [1], format: .Png }))]
+    assert answer_in(heard(mut process, FIRST)).is_none()
+    let saved: core.pictures.Happening = .Saved { terminal: terminal(2), asker, path: "/run/my pictures/2-1.png" }
+    assert process.happened(.Pictures(saved), 0) == [wish(.Input(std.bytes.of_str("/run/my\\ pictures/2-1.png")))]
+    assert answer_in(heard(mut process, FIRST)) == .Some(.Nothing)
+}
+
+test "the pictures of a terminal go with it" {
+    let process = two_at_a_terminal()
+    let _ = organise(mut process, 3, .CloseTab { tab: tab(2), ongoing_work: .End })
+    assert process.happened(occurred(2, .Gone), 0) == [.Errand(.Pictures(.Forget(terminal(2))))]
+}
+
+test "an ended tab starts again in the same place, blank, and resumes its agent" {
+    let process = two_at_a_terminal()
+    let _ = prints(mut process, 0, "\x1b]7;file://host/work/site\x07old text", 0)
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 0)
+    let _ = heard(mut process, FIRST)
+    let requests = ask(mut process, FIRST, 3, at_terminal(.Restart), 100)
+    let conversation = conversation_of(process.subjects.organisation.organisation)
+    let launch = core.terminals.Launch { program: .Command(["claude", "--resume", conversation]), directory: "/work/site", size: core.terminals.SIZE_BEFORE_ATTACHING }
+    assert requests == [wish(.StartAgain(launch))]
+    let messages = heard(mut process, FIRST)
+    assert answer_in(messages) == .Some(.Nothing)
+    let events = terminal_events_in(messages)
+    assert events[events.len() - 1] == .Restarted
+    let seen = terminal_seen(mut process)?
+    assert seen.life == .Running && !std.text.from_utf8_lossy(seen.replay).contains("old text")
+    let _ = process.happened(occurred(2, .Opened { process: 8 }), 100)
+    let _ = prints(mut process, 0, "new", 100)
+    assert terminal_seen(mut process)?.next_output.bytes == seen.next_output.bytes + 3
+}
+
+test "a running tab is not started again" {
+    let process = two_at_a_terminal()
+    assert ask(mut process, FIRST, 3, at_terminal(.Restart), 0).is_empty()
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Occupied)
 }
 
 test "a size chosen while old output is still being read waits until it has been" {

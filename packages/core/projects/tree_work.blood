@@ -1,0 +1,60 @@
+namespace core.projects
+
+priv fn list(root: str, folders: [str]) -> Happening needs { std.sys.Env, std.sys.Fs } {
+    .Listed { root: root.clone(), folders: [ListedFolder { folder: folder.clone(), listing: listing_of(root, folder) } for folder in folders] }
+}
+
+priv fn listing_of(root: str, folder: str) -> Listing needs { std.sys.Env, std.sys.Fs } {
+    try {
+        .Entries(project.entries_of(project.Directory.open(root)?, project.RelativePath.parse(folder)?)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => .Gone
+        std.sys.IoError { kind, path } => .Unreadable(core.refused_by_system(std.sys.io(kind, path)))
+        project.PathRefused { path, reason } => .Unreadable(core.refused_path(path, reason))
+    }
+}
+
+priv fn change_tree(asker: core.Asker, root: str, wish: TreeWish) -> Happening needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try {
+        let deed = done_to_tree(project.Directory.open(root)?, wish)?
+        .TreeChanged { asker, root: root.clone(), deed }
+    } catch {
+        std.sys.IoError { kind, path } => .Answered { asker, outcome: .Refused(core.refused_by_system(std.sys.io(kind, path))) }
+        project.PathRefused { path, reason } => .Answered { asker, outcome: .Refused(core.refused_path(path, reason)) }
+        project.FileRefused { path, reason } => .Answered { asker, outcome: .Refused(core.refused_file(path.text(), reason)) }
+        project.NoTrash { path } => {
+            .Answered { asker, outcome: .Refused(core.refusal(.Failed, "${path.text()} is on a disk without a trash.")) }
+        }
+    }
+}
+
+priv fn done_to_tree(directory: project.Directory, wish: TreeWish) -> TreeDeed
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { project.PathRefused, project.FileRefused, project.NoTrash, std.sys.IoError } {
+    match wish {
+        .Create { path, entry } => {
+            let place = project.RelativePath.parse(path)?
+            match entry {
+                .File => { let _ = project.create_file(directory, place, [])? }
+                .Folder => project.create_folder(directory, place)?
+            }
+            .Changed(folder_holding(path))
+        }
+        .Rename { path, name } => {
+            let from = project.RelativePath.parse(path)?
+            relocated(directory, from, project.rename_entry(directory, from, name)?)
+        }
+        .Move { path, folder } => {
+            let from = project.RelativePath.parse(path)?
+            relocated(directory, from, project.move_entry(directory, from, project.RelativePath.parse(folder)?)?)
+        }
+        .Trash(path) => {
+            project.trash_entry(directory, project.RelativePath.parse(path)?)?
+            .Changed(folder_holding(path))
+        }
+    }
+}
+
+priv fn relocated(directory: project.Directory, from: project.RelativePath, to: project.RelativePath) -> TreeDeed {
+    .Relocated { from: from.text().to_owned(), to: to.text().to_owned(), old_place: directory.absolute(from), new_place: directory.absolute(to) }
+}

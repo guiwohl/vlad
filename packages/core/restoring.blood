@@ -1,7 +1,9 @@
 namespace core
 
-pub fn Subjects.restore(locations: core.edges.Locations, survivors: core.terminals.Survivors) -> Subjects
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn Subjects.restore(
+    locations: core.edges.Locations, survivors: core.terminals.Survivors, move ids: core.organisation.ConversationIds,
+) -> Subjects
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let organisation = match core.organisation.restore(locations.record(.Organisation))? {
         .Found(found) => found
         .SetAside { reason, kept_at } => {
@@ -11,17 +13,25 @@ pub fn Subjects.restore(locations: core.edges.Locations, survivors: core.termina
     }
     let settings = core.settings.State.of("")
     let _ = settings.happened(core.settings.run(.ReadFile, locations.settings()), 0)
+    let recoveries = core.documents.find_recoveries(locations.recovery())?
+    for damaged in recoveries.damaged { core.edges.note(locations, "a recovered text could not be read; it is kept at $damaged.") }
+    let started_ms = (std.time.wall_ns() / 1_000_000).to_u64()
     Subjects {
-        organisation: core.organisation.State.of(with_orphans(organisation, survivors, locations)),
+        organisation: core.organisation.State.of(with_orphans(organisation, survivors, locations), ids),
         terminals: core.terminals.State.empty(history_lines(settings)),
         settings,
+        documents: core.documents.State.of(move recoveries.recovered, started_ms),
+        projects: core.projects.State.empty(),
+        meters: core.meters.State.unread(),
+        usage: core.usage.State.unread(),
+        audience: core.hub.Audience.nobody(),
     }
 }
 
 pub fn Subjects.begin(
     mut subjects: Subjects, survivors: core.terminals.Survivors, saved: core.terminals.SavedTerminals, now_ms: u64,
 ) -> Reaction {
-    let reaction = subjects.terminals.recover(survivors.found, saved)
+    let reaction = subjects.terminals.recover(survivors, saved)
     for terminal in subjects.organisation.terminals() {
         if subjects.terminals.place_of(terminal).is_some() { continue }
         if survivors.older_holder == .StillServing {
@@ -30,8 +40,12 @@ pub fn Subjects.begin(
         }
         let .Some(launch) = subjects.organisation.resume(terminal, start_commands(subjects.settings), now_ms) else { continue }
         launch.directory = subjects.terminals.directory_of(terminal) ?? launch.directory
+        subjects.terminals.expect(terminal)
         reaction.requests.push(.Terminal(core.terminals.Request { terminal, action: .Open(launch) }))
     }
+    reaction.then(subjects.documents.begin())
+    reaction.then(subjects.usage.begin(core.usage.wanted_providers(subjects.settings)))
+    reaction.requests.push(.Errand(.Pictures(.KeepOnly(subjects.organisation.terminals()))))
     reaction
 }
 

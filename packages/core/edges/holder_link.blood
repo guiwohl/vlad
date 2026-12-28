@@ -1,32 +1,38 @@
 namespace core.edges
 
-priv const ANSWERS_WITHIN_NS: u64 = 2_000_000_000
-
 priv const INPUT_PIECE_BYTES: u64 = 524_288
 
 priv const EVENTS_PER_TURN: u64 = 64
 
-@derive(Eq, Show) pub struct HolderFailure { pub reason: str }
-
-@derive(Eq, Show) pub struct HolderCommand { pub program: str, pub arguments: Vec<str> }
+priv const REACHED_AGAIN_AFTER_NS: u64 = 5_000_000_000
 
 @derive(Copy, Eq) priv enum Backlog { Empty, MoreWaiting }
 
+@derive(Copy, Eq) priv enum Bond {
+    Connected
+    Severed { until_ns: u64 }
+    Reaching
+    Apart
+}
+
+@derive(Copy, Eq) priv enum Telling { Told, Declined, Severed }
+
 priv linear struct HolderLink {
     connection: Option<holder.Connection>
+    bond: Bond
     residence: holder.Residence
     locations: Locations
     command: HolderCommand
     surroundings: Surroundings
     opening: Vec<contract.TerminalId>
     starting_again: Vec<contract.TerminalId>
-    refused: Vec<core.Happening>
+    waiting: Vec<core.terminals.Request>
+    happened: Vec<core.Happening>
     complaints: Vec<str>
     backlog: Backlog
     watched: Option<std.sys.Interest>
+    reached_at_ns: u64
 }
-
-pub bundle HolderReach = { std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 
 priv fn link_to_holder(locations: Locations, command: HolderCommand, surroundings: Surroundings) -> HolderLink
     needs { HolderReach } fails { HolderFailure } {
@@ -36,126 +42,119 @@ priv fn link_to_holder(locations: Locations, command: HolderCommand, surrounding
     let connection = reach_or_start(residence, command)?
     HolderLink {
         connection: .Some(move connection),
+        bond: .Connected,
         residence,
         locations: locations.clone(),
         command: command.clone(),
         surroundings: surroundings.clone(),
         opening: [],
         starting_again: [],
-        refused: [],
+        waiting: [],
+        happened: [],
         complaints: [],
         backlog: .Empty,
         watched: .None,
+        reached_at_ns: std.sys.Clock.now(),
     }
 }
 
-priv fn reach_or_start(residence: holder.Residence, command: HolderCommand) -> holder.Connection
-    needs { HolderReach } fails { HolderFailure } {
-    if someone_listens(residence.socket_path()) {
-        let reached = try holder.Connection.open(residence, ANSWERS_WITHIN_NS)
-        match move reached {
-            .Ok(connection) => return move connection
-            .Err(.Unreachable) | .Err(.Disconnected) => {}
-            .Err(error) => fail HolderFailure { reason: "the running holder does not answer as one: $error" }
-        }
-    }
-    start_holder(command)?
-    holder.Connection.open(residence, ANSWERS_WITHIN_NS) catch { error => fail HolderFailure { reason: "the new holder does not answer: $error" } }
-}
-
-priv fn start_holder(command: HolderCommand) needs { std.sys.Process } fails { HolderFailure } {
-    let start = std.sys.Command { args: command.arguments.clone(), cwd: "/", ..std.sys.command(command.program) }
-    let output = std.sys.Process.run_status(start) catch { error => fail HolderFailure { reason: "the holder could not be started: $error" } }
-    if output.status != (std.sys.Exit.Code { code: 0 }) {
-        fail HolderFailure { reason: "the holder could not start: ${output.stderr}" }
-    }
-}
-
-priv fn survivors_in(mut link: HolderLink, older_holder: core.terminals.OlderHolder) -> core.terminals.Survivors
-    needs { HolderReach } fails { HolderFailure } {
-    let summaries = listed(mut link) catch { error => fail HolderFailure { reason: "the holder did not list its terminals: $error" } }
-    let found = [
-        core.terminals.Survivor {
-            terminal: contract.TerminalId { number: summary.terminal.number },
-            process: if summary.state is .Running(process) { .Some(process) } else { .None },
-            oldest: summary.oldest,
-            written: summary.written,
-        }
-        for summary in summaries
-    ]
-    core.terminals.Survivors { found, older_holder }
-}
-
-priv fn listed(mut link: HolderLink) -> Vec<holder.TerminalSummary> needs { HolderReach } fails { holder.ConnectionError } {
+priv fn survivors_in(mut link: HolderLink) -> Vec<core.terminals.Survivor> needs { HolderReach } fails { HolderFailure } {
     let taken = std.mem.replace(mut link.connection, .None)
     match move taken {
         .Some(connection) => {
-            let summaries = try list_on(mut connection)
+            let found = try survivors_on(mut connection)
             keep(mut link, move connection)
-            summaries?
+            found?
         }
-        .None => fail .Disconnected
+        .None => fail HolderFailure { reason: "the holder is not connected." }
     }
-}
-
-priv fn list_on(mut connection: holder.Connection) -> Vec<holder.TerminalSummary> needs { HolderReach } fails { holder.ConnectionError } {
-    connection.send(.List)?
-    while connection.receive(ANSWERS_WITHIN_NS)? is .Some(event) {
-        if event is .Terminals(summaries) { return summaries.clone() }
-    }
-    fail .Unreachable
 }
 
 priv fn ask_holder(mut link: HolderLink, asked: core.terminals.Request) needs { HolderReach } {
+    if link.bond != .Connected {
+        put_off(mut link, asked)
+        return
+    }
     let terminal = holder.TerminalId { number: asked.terminal.number }
-    match asked.action {
-        .Open(launch) => open_in_holder(mut link, asked.terminal, launch)
-        .StartAgain(launch) => {
-            link.starting_again.push(asked.terminal)
-            tell(mut link, .Close(terminal))
-            open_in_holder(mut link, asked.terminal, launch)
-        }
+    let telling = match asked.action {
+        .Open(launch) => return open_in_holder(mut link, asked.terminal, launch)
+        .StartAgain(launch) => return start_again_in_holder(mut link, asked.terminal, launch)
+        .Input(bytes) => return type_in_holder(mut link, asked.terminal, bytes)
         .Follow(offset) => tell(mut link, .Attach { terminal, offset })
         .Resize(size) => tell(mut link, .Resize { terminal, size: size_in_holder(size) })
         .End => tell(mut link, .Signal { terminal, signal: .Hangup })
         .Discard => tell(mut link, .Close(terminal))
-        .Input(bytes) => {
-            let from: u64 = 0
-            while from < bytes.len() {
-                let until = std.num.min(from + INPUT_PIECE_BYTES, bytes.len())
-                tell(mut link, .Input { terminal, bytes: bytes[from..until].to_vec() })
-                from = until
-            }
+    }
+    if telling != .Told { link.waiting.push(asked.clone()) }
+}
+
+priv fn put_off(mut link: HolderLink, asked: core.terminals.Request) needs { std.sys.Clock } {
+    match asked.action {
+        .Discard if link.bond == .Apart => link.happened.push(happened_to(asked.terminal, .Gone))
+        .Open(_) | .StartAgain(_) | .Discard => {
+            link.waiting.push(asked.clone())
+            if link.bond != .Reaching { link.bond = .Severed(std.sys.Clock.now()) }
         }
+        .Input(_) => if link.bond != .Apart { link.happened.push(happened_to(asked.terminal, .InputDropped)) }
+        .Follow(_) | .Resize(_) | .End => if link.bond != .Apart { link.waiting.push(asked.clone()) }
     }
 }
 
 priv fn open_in_holder(mut link: HolderLink, opened: contract.TerminalId, launch: core.terminals.Launch) needs { HolderReach } {
-    if link.connection.is_none() {
-        let reached = try reach_or_start(link.residence, link.command)
-        match move reached {
-            .Ok(connection) => keep(mut link, move connection)
-            .Err(HolderFailure { reason }) => {
-                link.refused.push(happened_to(opened, .OpeningFailed(reason.clone())))
-                return
-            }
-        }
-    }
     let terminal = holder.TerminalId { number: opened.number }
     link.opening.push(opened)
-    tell(mut link, .Open { terminal, command: command_for(link.surroundings, opened, launch) })
-    tell(mut link, .Attach { terminal, offset: 0 })
+    match tell(mut link, .Open { terminal, command: command_for(link.surroundings, opened, launch) }) {
+        .Told => ask_holder(mut link, core.terminals.Request { terminal: opened, action: .Follow(0) })
+        .Declined => decline_opening(mut link, opened)
+        .Severed => {}
+    }
 }
 
-priv fn tell(mut link: HolderLink, request: holder.Request) needs { HolderReach } {
+priv fn start_again_in_holder(mut link: HolderLink, ended: contract.TerminalId, launch: core.terminals.Launch) needs { HolderReach } {
+    match tell(mut link, .Close(holder.TerminalId { number: ended.number })) {
+        .Told => {
+            link.starting_again.push(ended)
+            ask_holder(mut link, core.terminals.Request { terminal: ended, action: .Open(launch.clone()) })
+        }
+        .Declined => decline_opening(mut link, ended)
+        .Severed => link.waiting.push(core.terminals.Request { terminal: ended, action: .StartAgain(launch.clone()) })
+    }
+}
+
+priv fn decline_opening(mut link: HolderLink, declined: contract.TerminalId) {
+    forget(mut link.opening, declined)
+    link.happened.push(happened_to(declined, .OpeningFailed("the holder is too busy to open it.")))
+}
+
+priv fn type_in_holder(mut link: HolderLink, typed: contract.TerminalId, bytes: [u8]) needs { HolderReach } {
+    let terminal = holder.TerminalId { number: typed.number }
+    let from: u64 = 0
+    while from < bytes.len() {
+        let until = std.num.min(from + INPUT_PIECE_BYTES, bytes.len())
+        if tell(mut link, .Input { terminal, bytes: bytes[from..until].to_vec() }) != .Told {
+            link.happened.push(happened_to(typed, .InputDropped))
+            return
+        }
+        from = until
+    }
+}
+
+priv fn tell(mut link: HolderLink, request: holder.Request) -> Telling needs { HolderReach } {
     let taken = std.mem.replace(mut link.connection, .None)
     match move taken {
         .Some(connection) => {
             let told = try connection.send(request)
             keep(mut link, move connection)
-            if told is .Err(_) { lose_holder(mut link) }
+            match told {
+                .Ok(_) => .Told
+                .Err(.RequestTooLarge) | .Err(.TooManyUnsentRequests) => .Declined
+                .Err(_) => {
+                    lose_connection(mut link)
+                    .Severed
+                }
+            }
         }
-        .None => {}
+        .None => .Severed
     }
 }
 
@@ -164,20 +163,72 @@ priv fn keep(mut link: HolderLink, move connection: holder.Connection) needs { s
     if move before is .Some(stale) { holder.Connection.close(move stale) }
 }
 
-priv fn lose_holder(mut link: HolderLink) needs { std.sys.Net } {
+priv fn lose_connection(mut link: HolderLink) needs { std.sys.Net } {
     let lost = std.mem.replace(mut link.connection, .None)
     if move lost is .Some(connection) { holder.Connection.close(move connection) }
-    for terminal in std.mem.take(mut link.opening) {
-        link.refused.push(happened_to(terminal, .OpeningFailed("the holder ended")))
-    }
-    link.starting_again.clear()
     link.watched = .None
-    link.refused.push(.TerminalsLost)
-    link.complaints.push("the holder was lost, and the programs in it with it.")
+    link.starting_again.clear()
+    link.bond = .Severed(link.reached_at_ns + REACHED_AGAIN_AFTER_NS)
+}
+
+priv fn pursue_holder(mut link: HolderLink, wishes: std.sync.Channel<()>, reaches: std.sync.Channel<Reach>) needs { HolderReach } {
+    if link.bond is .Severed(until_ns) && std.sys.Clock.now() >= until_ns {
+        link.bond = .Reaching
+        link.reached_at_ns = std.sys.Clock.now()
+        let _ = wishes.send(())
+    }
+    let reached = reaches.try_recv()
+    match move reached {
+        .Ok(.Made { connection, found }) => rejoin(mut link, move connection, found)
+        .Ok(.Failed(reason)) => part_from_holder(mut link, reason)
+        .Err(_) => {}
+    }
+}
+
+priv fn rejoin(mut link: HolderLink, move connection: holder.Connection, found: Vec<core.terminals.Survivor>) needs { std.sys.Net } {
+    keep(mut link, move connection)
+    link.bond = .Connected
+    link.happened.push(.TerminalsFound(found.clone()))
+    for terminal in std.mem.take(mut link.opening) {
+        link.happened.push(happened_to(terminal, match process_of(terminal, found) {
+            .Some(process) => .Opened(process)
+            .None => .OpeningFailed("the holder ended.")
+        }))
+    }
+    link.waiting.retain { asked => !is_settled_by(found, asked) }
+}
+
+priv fn is_settled_by(found: [core.terminals.Survivor], asked: core.terminals.Request) -> bool {
+    asked.action is .Follow(_) || (starts_a_program(asked) && process_of(asked.terminal, found).is_some())
+}
+
+priv fn process_of(terminal: contract.TerminalId, found: [core.terminals.Survivor]) -> Option<u32> {
+    for survivor in found {
+        if survivor.terminal == terminal { return survivor.process }
+    }
+    .None
+}
+
+priv fn starts_a_program(asked: core.terminals.Request) -> bool { asked.action is .Open(_) || asked.action is .StartAgain(_) }
+
+priv fn part_from_holder(mut link: HolderLink, reason: str) {
+    link.bond = .Apart
+    link.complaints.push(reason.clone())
+    for terminal in std.mem.take(mut link.opening) { link.happened.push(happened_to(terminal, .OpeningFailed(reason.clone()))) }
+    for asked in std.mem.take(mut link.waiting) {
+        if starts_a_program(asked) { link.happened.push(happened_to(asked.terminal, .OpeningFailed(reason.clone()))) }
+        if asked.action == .Discard { link.happened.push(happened_to(asked.terminal, .Gone)) }
+    }
+    link.happened.push(.TerminalsLost)
+}
+
+priv fn catch_up_with_holder(mut link: HolderLink) needs { HolderReach } {
+    if link.bond != .Connected || link.waiting.is_empty() || !link.happened.is_empty() || owes_holder(link) { return }
+    for asked in std.mem.take(mut link.waiting) { ask_holder(mut link, asked) }
 }
 
 priv fn heard_from_holder(mut link: HolderLink) -> Vec<core.Happening> needs { HolderReach } {
-    let happenings = std.mem.take(mut link.refused)
+    let happenings = std.mem.take(mut link.happened)
     link.backlog = .MoreWaiting
     for _ in 0..EVENTS_PER_TURN {
         match next_event(mut link) {
@@ -187,8 +238,7 @@ priv fn heard_from_holder(mut link: HolderLink) -> Vec<core.Happening> needs { H
                 break
             }
             .Lost => {
-                lose_holder(mut link)
-                happenings.append_move(std.mem.take(mut link.refused))
+                lose_connection(mut link)
                 link.backlog = .Empty
                 break
             }
@@ -241,7 +291,9 @@ priv fn watch_holder(mut link: HolderLink, mut poller: std.sys.Poller, token: st
     link.watched = .Some(wanted)
 }
 
-priv fn has_more_from_holder(link: HolderLink) -> bool { link.backlog == .MoreWaiting || !link.refused.is_empty() }
+priv fn has_more_from_holder(link: HolderLink) -> bool { link.backlog == .MoreWaiting || !link.happened.is_empty() }
+
+priv fn reaches_again_at_ns(link: HolderLink) -> Option<u64> { if link.bond is .Severed(until_ns) { .Some(until_ns) } else { .None } }
 
 priv fn owes_holder(link: HolderLink) -> bool {
     if link.connection is .Some(connection) { connection.has_unsent() } else { false }

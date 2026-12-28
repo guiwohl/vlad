@@ -1,0 +1,122 @@
+namespace core.usage
+
+@derive(Copy, Eq, Show) pub enum Course { MoreToRead, CaughtUp }
+
+@derive(Eq) pub enum Errand {
+    Look { providers: Vec<usage.Provider> }
+    ReadSlice
+    HearClaude { asker: core.Asker, document: str }
+}
+
+@derive(Eq, Show) pub enum Happening {
+    Looked { restored: Vec<usage.DailyUsage>, claude: Option<usage.LimitReading>, codex: Option<usage.LimitReading>, course: Course }
+    SliceRead { updated: Vec<usage.DailyUsage>, course: Course }
+    ClaudeHeard { asker: core.Asker, reading: Option<usage.LimitReading> }
+    ClaudeMisheard { asker: core.Asker }
+}
+
+@derive(Copy, Eq, Show) priv enum Attention { Unfollowed, Followed }
+
+@derive(Copy, Eq, Show) priv enum Stage { Unread, Reading, Rested { at_ms: u64 } }
+
+pub struct State {
+    priv attention: Attention
+    priv stage: Stage
+    priv claude: Option<usage.LimitReading>
+    priv codex: Option<usage.LimitReading>
+    priv history: Vec<contract.usage.DailyUsage>
+}
+
+pub fn State.unread() -> State {
+    State { attention: .Unfollowed, stage: .Unread, claude: .None, codex: .None, history: [] }
+}
+
+pub fn State.snapshot(state: State, providers: [usage.Provider]) -> contract.usage.Snapshot {
+    let shown = [contract.usage.ProviderUsage { provider: shown_provider(provider), reading: reading_of(state, provider) } for provider in providers]
+    contract.usage.Snapshot { providers: shown, history: state.history.clone() }
+}
+
+pub fn State.attend(mut state: State, audience: core.hub.Audience) {
+    state.attention = if audience.follows(.Usage) { .Followed } else { .Unfollowed }
+}
+
+pub fn State.begin(mut state: State, providers: [usage.Provider]) -> core.Reaction { look(mut state, providers) }
+
+pub fn State.next_deadline(state: State, interval_ms: u64) -> Option<u64> {
+    let .Rested(at_ms) = state.stage else { return .None }
+    if state.attention == .Followed { .Some(at_ms + interval_ms) } else { .None }
+}
+
+pub fn State.time_passed(mut state: State, providers: [usage.Provider], interval_ms: u64, now_ms: u64) -> core.Reaction {
+    let .Some(due_ms) = state.next_deadline(interval_ms) else { return core.Reaction.none() }
+    if due_ms > now_ms { return core.Reaction.none() }
+    look(mut state, providers)
+}
+
+pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    match happening {
+        .Looked { restored, claude, codex, course } => {
+            learn_history(mut state, mut reaction, restored)
+            if claude is .Some(reading) && state.claude.is_none() { learn_limits(mut state, mut reaction, .Claude, reading) }
+            if codex is .Some(reading) && state.codex != codex { learn_limits(mut state, mut reaction, .Codex, reading) }
+            proceed(mut state, mut reaction, course, now_ms)
+        }
+        .SliceRead { updated, course } => {
+            learn_history(mut state, mut reaction, updated)
+            proceed(mut state, mut reaction, course, now_ms)
+        }
+        .ClaudeHeard { asker, reading } => {
+            if reading is .Some(heard) { learn_limits(mut state, mut reaction, .Claude, heard) }
+            reaction.then(core.Reaction.answering(asker, .Nothing))
+        }
+        .ClaudeMisheard(asker) => reaction.then(core.Reaction.refusing(asker, core.refusal(.Invalid, "That is not the document of Claude's status line.")))
+    }
+    reaction
+}
+
+pub fn State.unreadable(mut state: State, now_ms: u64) -> core.Reaction {
+    state.stage = .Rested(now_ms)
+    core.Reaction.none()
+}
+
+priv fn look(mut state: State, providers: [usage.Provider]) -> core.Reaction {
+    state.stage = .Reading
+    core.Reaction.asking(.Errand(.Usage(.Look { providers: providers.to_vec() })))
+}
+
+priv fn proceed(mut state: State, mut reaction: core.Reaction, course: Course, now_ms: u64) {
+    if course == .MoreToRead {
+        reaction.requests.push(.Errand(.Usage(.ReadSlice)))
+        return
+    }
+    state.stage = .Rested(now_ms)
+}
+
+priv fn learn_limits(mut state: State, mut reaction: core.Reaction, provider: usage.Provider, reading: usage.LimitReading) {
+    match provider {
+        .Claude => { state.claude = .Some(reading.clone()) }
+        .Codex => { state.codex = .Some(reading.clone()) }
+    }
+    let shown = contract.usage.ProviderUsage { provider: shown_provider(provider), reading: shown_reading(reading) }
+    reaction.events.push(.Usage(.Measured(shown)))
+}
+
+priv fn learn_history(mut state: State, mut reaction: core.Reaction, updated: [usage.DailyUsage]) {
+    if updated.is_empty() { return }
+    let rows = [shown_row(row) for row in updated]
+    for row in rows {
+        state.history.retain { held => held.day != row.day || held.provider != row.provider || held.model != row.model }
+        state.history.push(row.clone())
+    }
+    reaction.events.push(.Usage(.HistoryUpdated(rows)))
+}
+
+priv fn reading_of(state: State, provider: usage.Provider) -> contract.usage.Reading {
+    let known = if provider == .Claude { state.claude.clone() } else { state.codex.clone() }
+    if known is .Some(reading) { return shown_reading(reading) }
+    .Unavailable(match provider {
+        .Claude => "Claude has not told its limits yet."
+        .Codex => "No Codex session has told its limits yet."
+    })
+}

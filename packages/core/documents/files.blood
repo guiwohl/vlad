@@ -1,0 +1,61 @@
+namespace core.documents
+
+pub fn Errand.run(errand: Errand, recovery_folder: str) -> Happening needs { std.sys.Fs } {
+    match errand {
+        .Read { opening, path } => {
+            let place = std.sys.Fs.resolve(path) ?? path.clone()
+            .FileRead { opening, place, finding: found_at(place) }
+        }
+        .Look { document, place } => .FileLookedAt { document, finding: found_at(place) }
+        .Write { document, place, text, encoding, replaced } => try {
+            let version = write_place(place, text, encoding, replaced)?
+            .Written { document, version }
+        } catch { contract.Refusal { kind, explanation } => .WritingRefused { document, refusal: core.refusal(kind, explanation) } }
+        .KeepRecovery { document, place, record, places_left } => try {
+            keep_recovery(recovery_folder, place, record)?
+            for left in places_left { forget_recovery(recovery_folder, left)? }
+            .RecoveryKept { document, place: place.clone() }
+        } catch { error => .KeepingRecoveryFailed { document, explanation: "$error" } }
+        .ForgetRecovery(place) => try {
+            forget_recovery(recovery_folder, place)?
+            .RecoveryForgotten
+        } catch { error => .ForgettingRecoveryFailed("$error") }
+        .ReadImage { asker, place, reference } => .Answered { asker, outcome: outcome_of(try read_image(place, reference)) }
+        .SaveImage { asker, place, folder, bytes, format } => {
+            .Answered { asker, outcome: outcome_of(try save_image(place, folder, bytes, format)) }
+        }
+    }
+}
+
+priv fn outcome_of(move answered: Result<contract.Answer, contract.Refusal>) -> contract.Outcome {
+    match move answered {
+        .Ok(answer) => .Done(answer)
+        .Err(refusal) => .Refused(refusal)
+    }
+}
+
+priv fn found_at(place: str) -> Finding needs { std.sys.Fs } {
+    try {
+        let facts = std.sys.Fs.stat(place)?
+        if facts.kind is .Dir { return .Folder }
+        let path = project.RelativePath.parse(relative_place(place))?
+        .Contents(project.read_file(project.Directory.open("/")?, path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => .Nothing
+        std.sys.IoError { kind, path } => .Unreadable(core.refused_by_system(std.sys.io(kind, path)))
+        project.PathRefused { reason, .. } => .Unreadable(core.refused_path(place, reason))
+        project.FileRefused { reason, .. } => .Unreadable(core.refused_file(place, reason))
+    }
+}
+
+priv fn write_place(place: str, text: str, encoding: project.TextEncoding, replaced: project.Version) -> project.Version
+    needs { std.sys.Fs } fails { contract.Refusal } {
+    try {
+        let path = project.RelativePath.parse(relative_place(place))?
+        project.write_text(project.Directory.open("/")?, path, text, encoding, replaced)?
+    } catch {
+        std.sys.IoError { kind, path } => fail core.refused_by_system(std.sys.io(kind, path))
+        project.PathRefused { reason, .. } => fail core.refused_path(place, reason)
+        project.FileRefused { reason, .. } => fail core.refused_file(place, reason)
+    }
+}

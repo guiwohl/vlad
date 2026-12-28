@@ -1,0 +1,55 @@
+namespace core.usage
+
+priv const LIMITS_LOOKED_FOR_IN: u64 = 5
+
+priv const DEEPEST_FOLDER: u64 = 8
+
+priv fn sources_of(providers: [usage.Provider]) -> Vec<Source> needs { std.sys.Env, std.sys.Fs } {
+    let sources: Vec<Source> = []
+    for provider in providers {
+        if records_folder(provider) is .Some(folder) { gather(mut sources, provider, folder, 0) }
+    }
+    sources.sort_by { left, right => left.modified_ns.cmp(right.modified_ns) }
+    sources
+}
+
+priv fn records_folder(provider: usage.Provider) -> Option<str> needs { std.sys.Env } {
+    let (variable, usual, inside) = match provider {
+        .Claude => ("CLAUDE_CONFIG_DIR", ".claude", "projects")
+        .Codex => ("CODEX_HOME", ".codex", "sessions")
+    }
+    if std.sys.Env.var_non_empty(variable) is .Some(folder) { return .Some("$folder/$inside") }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    .Some("$home/$usual/$inside")
+}
+
+priv fn gather(mut sources: Vec<Source>, provider: usage.Provider, folder: str, depth: u64) needs { std.sys.Fs } {
+    let .Some(entries) = (try std.sys.Fs.list(folder)).ok() else { return }
+    for entry in entries {
+        let path = "$folder/${entry.name}"
+        if entry.kind is .Dir && depth < DEEPEST_FOLDER { gather(mut sources, provider, path, depth + 1) }
+        if !(entry.kind is .File) || !is_record(provider, entry.name) { continue }
+        let .Some(facts) = (try std.sys.Fs.lstat(path)).ok() else { continue }
+        let stamp = usage.FileStamp { identity: facts.inode, length: facts.len }
+        sources.push(Source { provider, path, stamp, modified_ns: facts.modified.ns })
+    }
+}
+
+priv fn is_record(provider: usage.Provider, name: str) -> bool {
+    name.ends_with(".jsonl") && (provider == .Claude || name.starts_with("rollout-"))
+}
+
+priv fn latest_codex_limits(sources: [Source]) -> Option<usage.LimitReading> needs { std.sys.Fs } {
+    let looked_in: u64 = 0
+    let at = sources.len()
+    while at > 0 && looked_in < LIMITS_LOOKED_FOR_IN {
+        at -= 1
+        if sources[at].provider != .Codex { continue }
+        looked_in += 1
+        let length = sources[at].stamp.length
+        let from = length.saturating_sub(SLICE_BYTES)
+        let .Some(ending) = (try part_of(sources[at].path, from, length - from)).ok() else { continue }
+        if usage.codex_limits(ending).latest is .Some(reading) { return .Some(reading) }
+    }
+    .None
+}

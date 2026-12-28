@@ -1,0 +1,119 @@
+namespace core.edges
+
+priv fn git_in(folder: str, words: [str]) needs { std.sys.Process } fails { TrialError, std.sys.IoError } {
+    let command = std.sys.Command {
+        args: words.to_vec(), cwd: folder.clone(),
+        env: .Some(["PATH=/usr/bin:/bin", "HOME=$folder", "GIT_CONFIG_SYSTEM=/dev/null"]), ..std.sys.command("git"),
+    }
+    let done = std.sys.Process.run_status(command)?
+    if done.status != (std.sys.Exit.Code { code: 0 }) { fail .Building(done.stderr.clone()) }
+}
+
+priv fn create_space_at(directory: str) -> contract.Command {
+    let place = contract.organisation.ItemPlace { parent: .None, index: 0 }
+    .Organisation(.CreateSpace { name: "Site", directory: contract.Path { text: directory.clone() }, place })
+}
+
+priv fn changes_seen(mut call: Call, are_awaited: |[contract.git.Change]| -> bool)
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    loop {
+        match next_heard(mut call)? {
+            .Snapshot { state: .Git { snapshot: .Repository { changes, .. }, .. }, .. } => if are_awaited(changes) { return }
+            .Event { event: .Git { event: .ChangesUpdated(changes), .. }, .. } => if are_awaited(changes) { return }
+            _ => {}
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+@tag("processes")
+test "a commit is seen by everyone who follows the repository" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-commit")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let site = "${folder.path()}/site"
+        std.sys.Fs.create_dir(site)?
+        git_in(site, ["init", "--quiet", "--initial-branch", "main"])?
+        git_in(site, ["config", "user.name", "Ana"])?
+        git_in(site, ["config", "user.email", "ana@example.com"])?
+        std.sys.write_text("$site/a.txt", "one\n")?
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let first = call_core(trial)?
+        defer hang_up(move first)
+        let second = call_core(trial)?
+        defer hang_up(move second)
+        let space = contract.SpaceId { number: 1 }
+        let _ = ask_core(mut first, create_space_at(site))?
+        say(mut first, .Subscribe(.Git(space)))?
+        say(mut second, .Subscribe(.Git(space)))?
+        changes_seen(mut first) { changes => changes.len() == 1 && changes[0].kind == .Untracked }?
+        let path = contract.Path { text: "$site/a.txt" }
+        assert ask_core(mut second, .Git { space, command: .Stage([path]) })? == .Done(.Nothing)
+        changes_seen(mut first) { changes => changes.len() == 1 && changes[0].area == .Staged }?
+        assert ask_core(mut second, .Git { space, command: .Commit("first") })? == .Done(.Nothing)
+        changes_seen(mut first) { changes => changes.is_empty() }?
+        std.sys.write_text("$site/a.txt", "two\n")?
+        changes_seen(mut second) { changes => changes.len() == 1 && changes[0].kind == .Modified }?
+        git_in(site, ["commit", "--quiet", "--all", "--message", "second"])?
+        changes_seen(mut first) { changes => changes.is_empty() }?
+    }
+}
+
+@timeout(ms: 180_000)
+@tag("processes")
+test "a file created by another program appears in an open folder" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-tree")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let site = "${folder.path()}/site"
+        std.sys.Fs.create_dir(site)?
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let _ = ask_core(mut call, create_space_at(site))?
+        say(mut call, .Subscribe(.Tree(contract.SpaceId { number: 1 })))?
+        while !(next_heard(mut call)? is .Snapshot { state: .Tree { .. }, .. }) {}
+        std.sys.write_text("$site/new.txt", "")?
+        assert next_heard(mut call)? is .Event { event: .Tree { event: .Created { entry, .. }, .. }, .. } && entry.name == "new.txt"
+    }
+}
+
+@timeout(ms: 60_000)
+@tag("processes")
+test "a git that never ends does not keep unsaved text from being saved" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-endless")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let site = "${folder.path()}/site"
+        std.sys.Fs.create_dir(site)?
+        git_in(site, ["init", "--quiet", "--initial-branch", "main"])?
+        std.sys.write_text("$site/a.txt", "one\n")?
+        let programs = "${folder.path()}/programs"
+        std.sys.Fs.create_dir(programs)?
+        std.sys.write_text("$programs/git", "#!/bin/sh\necho begun > '${folder.path()}/begun'\nexec sleep 600\n")?
+        let _ = std.sys.Process.run_status(std.sys.Command { args: ["755", "$programs/git"], ..std.sys.command("chmod") })?
+        trial.environment.retain { entry => !entry.starts_with("PATH=") }
+        trial.environment.push("PATH=$programs:/usr/bin:/bin")
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let _ = ask_core(mut call, create_space_at(site))?
+        let document = open_in(mut call, "$site/a.txt")?
+        let stage: contract.Command = .Git { space: contract.SpaceId { number: 1 }, command: .Stage([contract.Path { text: "$site/a.txt" }]) }
+        say(mut call, .Command { request: contract.RequestId { number: 90 }, command: stage })?
+        await_file("${folder.path()}/begun")?
+        call.last_request = 90
+        assert ask_core(mut call, typing(document, 0, 0, "a "))? == .Done(.Nothing)
+        assert end_with(15, mut server)?.is_some()
+        await_recovery(trial)?
+    }
+}
