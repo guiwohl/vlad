@@ -11,42 +11,80 @@ priv struct BlockColumn {
 
 @derive(Copy, Eq) priv enum Edge { Column(ShortLines), LineEnds }
 
-priv fn block_rows(buffer: Buffer, memory: Memory, anchor: u64, head: u64) -> Vec<Range> {
+priv struct BlockRow { priv range: Range, priv content: str, priv outside: str, priv lead: u64 }
+
+priv fn block_rows(buffer: Buffer, memory: Memory, anchor: u64, head: u64) -> Vec<BlockRow> {
     let first = buffer.line_number(std.num.min(anchor, head))
     let last = buffer.line_number(std.num.max(anchor, head))
-    let left = std.num.min(buffer.column(anchor), buffer.column(head))
-    let right = std.num.max(buffer.column(anchor), buffer.column(head))
-    let to_end = memory.column == .Some(LAST_COLUMN)
-    let rows: Vec<Range> = []
+    let (left, right) = block_edges(buffer, anchor, head)
+    let right = if memory.column == .Some(LAST_COLUMN) { LAST_COLUMN } else { right }
+    let rows: Vec<BlockRow> = []
     let line = buffer.line_offset(first)
     for _ in first..=last {
-        let start = buffer.at_column(line, left)
-        let end = if to_end { buffer.line_end(line) } else { buffer.at_column(line, right + 1) }
-        rows.push(Range { start, end, shape: .Blockwise })
+        rows.push(block_row(buffer, line, left, right))
         let .Some(next) = buffer.next_line(line) else { break }
         line = next
     }
     rows
 }
 
-priv fn block_register(buffer: Buffer, rows: Vec<Range>) -> Register {
+priv fn block_edges(buffer: Buffer, anchor: u64, head: u64) -> (u64, u64) {
+    let from = buffer.cells(anchor)
+    let to = buffer.cells(head)
+    (std.num.min(from.first, to.first), std.num.max(from.last, to.last))
+}
+
+priv fn block_row(buffer: Buffer, line: u64, left: u64, right: u64) -> BlockRow {
+    let start = buffer.at_column(line, left)
+    let line_end = buffer.line_end(line)
+    let lead: u64 = 0
+    let trail: u64 = 0
+    let end = start
+    let content = ""
+    let column = buffer.cells(start).first
+    while end < line_end && column <= right {
+        let glyph = glyph_from(buffer, end, column)
+        let before = left - std.num.min(left, glyph.cells.first)
+        let after = glyph.cells.last - std.num.min(glyph.cells.last, right)
+        if before == 0 && after == 0 {
+            content.push(buffer.slice(glyph.at, glyph.after))
+        } else {
+            content.push(std.text.repeat(" ", glyph.cells.last - glyph.cells.first + 1 - before - after))
+        }
+        lead += before
+        trail += after
+        column = glyph.cells.last + 1
+        end = glyph.after
+    }
+    let outside = std.text.repeat(" ", lead + trail)
+    BlockRow { range: Range { start, end, shape: .Blockwise }, content, outside, lead }
+}
+
+priv fn block_register(rows: Vec<BlockRow>) -> Register {
     let widest: u64 = 0
-    for row in rows { widest = std.num.max(widest, std.text.grapheme_count(buffer.slice(row.start, row.end))) }
+    for row in rows { widest = std.num.max(widest, std.text.str_width(row.content)) }
     let lines: Vec<str> = []
     for row in rows {
-        let content = buffer.slice(row.start, row.end)
-        let padding = std.text.repeat(" ", widest - std.text.grapheme_count(content))
-        lines.push("${content}${padding}")
+        let padding = std.text.repeat(" ", widest - std.text.str_width(row.content))
+        lines.push("${row.content}${padding}")
     }
     Register { content: std.text.join(lines, "\n"), shape: .Blockwise }
 }
 
-priv fn rewrite_rows(mut vim: Vim, mut work: Work, rows: Vec<Range>, rewritten: |str| -> str) {
+priv fn remove_rows(mut vim: Vim, mut work: Work, rows: Vec<BlockRow>) {
     let replacements: Vec<documents.Replacement> = []
     for row in rows {
-        let text = rewritten(work.buffer.slice(row.start, row.end))
-        if text == work.buffer.slice(row.start, row.end) { continue }
-        replacements.push(documents.Replacement { start: row.start, end: row.end, text })
+        replacements.push(documents.Replacement { start: row.range.start, end: row.range.end, text: row.outside.clone() })
+    }
+    change_all(mut vim, mut work, move replacements)
+}
+
+priv fn rewrite_rows(mut vim: Vim, mut work: Work, rows: Vec<BlockRow>, rewritten: |str| -> str) {
+    let replacements: Vec<documents.Replacement> = []
+    for row in rows {
+        let text = rewritten(work.buffer.slice(row.range.start, row.range.end))
+        if text == work.buffer.slice(row.range.start, row.range.end) { continue }
+        replacements.push(documents.Replacement { start: row.range.start, end: row.range.end, text })
     }
     change_all(mut vim, mut work, move replacements)
 }
@@ -56,22 +94,22 @@ priv fn operate_block(
 ) {
     let rows = block_rows(work.buffer, vim.memory, visual.anchor, vim.head)
     let lines = selected_range(work.buffer, VisualState { shape: .Linewise, anchor: visual.anchor }, vim.head)
-    let column = std.num.min(work.buffer.column(visual.anchor), work.buffer.column(vim.head))
+    let (column, _) = block_edges(work.buffer, visual.anchor, vim.head)
     leave_visual(mut vim)
     if rows.is_empty() { return }
-    let corner = rows[0].start
+    let corner = rows[0].range.start + rows[0].lead
     vim.head = corner
     match operator {
-        .Yank => store(mut vim, mut work, chosen, block_register(work.buffer, rows), .Yanked),
+        .Yank => store(mut vim, mut work, chosen, block_register(rows), .Yanked),
         .Delete => {
-            store(mut vim, mut work, chosen, block_register(work.buffer, rows), .Deleted)
-            rewrite_rows(mut vim, mut work, rows, |_| "")
+            store(mut vim, mut work, chosen, block_register(rows), .Deleted)
+            remove_rows(mut vim, mut work, rows)
             vim.head = work.buffer.on_character(corner)
         }
         .Change => {
-            store(mut vim, mut work, chosen, block_register(work.buffer, rows), .Deleted)
+            store(mut vim, mut work, chosen, block_register(rows), .Deleted)
             let numbers = row_numbers(work.buffer, rows)
-            rewrite_rows(mut vim, mut work, rows, |_| "")
+            remove_rows(mut vim, mut work, rows)
             start_block(mut vim, corner, BlockColumn { rows: numbers, column, left: column, edge: .Column(.Skipped) })
         }
         .Lowercase => rewrite_rows(mut vim, mut work, rows, |content| std.text.lower(content)),
@@ -85,9 +123,9 @@ priv fn operate_block(
     vim.memory.column = .None
 }
 
-priv fn row_numbers(buffer: Buffer, rows: Vec<Range>) -> Vec<u64> {
+priv fn row_numbers(buffer: Buffer, rows: Vec<BlockRow>) -> Vec<u64> {
     let numbers: Vec<u64> = []
-    for index in 1..rows.len() { numbers.push(buffer.line_number(rows[index].start)) }
+    for index in 1..rows.len() { numbers.push(buffer.line_number(rows[index].range.start)) }
     numbers
 }
 
@@ -101,8 +139,7 @@ priv fn start_block(mut vim: Vim, at: u64, move block: BlockColumn) {
 priv fn begin_block_insert(mut vim: Vim, mut work: Work, side: Side) fails { Rejection } {
     let .Visual(visual) = vim.state else { return }
     if visual.shape != .Blockwise { fail Rejection.NothingThere }
-    let left = std.num.min(work.buffer.column(visual.anchor), work.buffer.column(vim.head))
-    let right = std.num.max(work.buffer.column(visual.anchor), work.buffer.column(vim.head))
+    let (left, right) = block_edges(work.buffer, visual.anchor, vim.head)
     let top = work.buffer.line_number(std.num.min(visual.anchor, vim.head))
     let bottom = work.buffer.line_number(std.num.max(visual.anchor, vim.head))
     let edge = match side {
@@ -120,17 +157,26 @@ priv fn begin_block_insert(mut vim: Vim, mut work: Work, side: Side) fails { Rej
 
 priv fn place_in_row(mut vim: Vim, mut work: Work, start: u64, column: u64, edge: Edge) -> Option<u64> {
     let end = work.buffer.line_end(start)
-    let width = work.buffer.column(end)
+    let width = work.buffer.cells(end).first
     match edge {
         .LineEnds => .Some(end),
         .Column(short) => {
-            if column <= width { return .Some(work.buffer.at_column(start, column)) }
+            if column <= width { return .Some(split_tab(mut vim, mut work, start, column)) }
             if short == .Skipped { return .None }
             let padding = std.text.repeat(" ", column - width)
             change(mut vim, mut work, end, end, padding)
             .Some(end + padding.len())
         }
     }
+}
+
+priv fn split_tab(mut vim: Vim, mut work: Work, start: u64, column: u64) -> u64 {
+    let at = work.buffer.at_column(start, column)
+    if at >= work.buffer.line_end(start) || work.buffer.byte(at) != '\t' { return at }
+    let cells = work.buffer.cells(at)
+    if cells.first == column { return at }
+    change(mut vim, mut work, at, at + 1, std.text.repeat(" ", cells.last - cells.first + 1))
+    at + (column - cells.first)
 }
 
 priv fn replicate_block(mut vim: Vim, mut work: Work, block: BlockColumn, began: u64) {

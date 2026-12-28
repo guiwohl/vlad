@@ -2,111 +2,79 @@ namespace vim
 
 @derive(Copy, Eq) priv enum Case { Exact, Folded }
 
-priv enum Atom {
+@derive(Copy, Eq) priv enum Membership { Listed, Excluded }
+
+priv enum Test {
     Literal(u32)
     Any
-    Set { members: Vec<(u32, u32)>, membership: Membership }
+    Listed { members: Vec<(u32, u32)>, membership: Membership }
     Digit
     WordCharacter
     Space
-    LineStart
-    LineEnd
-    WordStart
-    WordEnd
 }
 
-@derive(Copy, Eq) priv enum Membership { Listed, Excluded }
+@derive(Copy, Eq) priv enum Anchor { LineStart, LineEnd, WordStart, WordEnd }
 
-@derive(Copy, Eq) priv enum Times { Once, AnyNumber, AtLeastOnce, AtMostOnce }
+priv enum Step {
+    Consume(Test)
+    Assert(Anchor)
+    Split { other: u64 }
+    Skip { over: u64 }
+    Mark(u64)
+    Again { slot: u64, back: u64 }
+    Accept
+}
 
-priv struct Piece { priv atom: Atom, priv times: Times }
+priv struct Pattern { priv steps: Vec<Step>, priv case: Case, priv literal: str }
 
-priv struct Pattern { priv pieces: Vec<Piece>, priv case: Case }
+priv const CAPTURE_SLOTS: u64 = 20
+priv const MOST_STEPS: u64 = 200000
 
-priv fn compile_pattern(source: str, case: Case) -> Option<Pattern> {
-    let scalars: Vec<u32> = []
-    for scalar in source.chars() {
-        let value: u32 = scalar
-        scalars.push(value)
-    }
-    let pieces: Vec<Piece> = []
-    let chosen = case
-    let at: u64 = 0
-    while at < scalars.len() {
-        let scalar = scalars[at]
-        at += 1
-        if scalar == '*' && !pieces.is_empty() {
-            pieces[pieces.len() - 1].times = .AnyNumber
-            continue
-        }
-        if scalar == '\\' {
-            if at >= scalars.len() { return .None }
-            let escaped = scalars[at]
-            at += 1
-            match escaped {
-                '+' => {
-                    if pieces.is_empty() { return .None }
-                    pieces[pieces.len() - 1].times = .AtLeastOnce
+priv fn match_end(pattern: Pattern, line: str, at: u64) -> Option<u64> {
+    let .Some(found) = match_at(pattern, line, at) else { return .None }
+    .Some(found.end)
+}
+
+priv struct Found { priv end: u64, priv slots: Vec<u64> }
+
+priv struct Thread { priv step: u64, priv at: u64, priv slots: Vec<u64> }
+
+priv fn match_at(pattern: Pattern, line: str, at: u64) -> Option<Found> {
+    let waiting: Vec<Thread> = [Thread { step: 0, at, slots: Vec.filled(CAPTURE_SLOTS + pattern.steps.len(), u64.MAX) }]
+    let taken: u64 = 0
+    while (try waiting.pop()).ok() is .Some(thread) {
+        let step = thread.step
+        let here = thread.at
+        let slots = thread.slots.clone()
+        while taken < MOST_STEPS {
+            taken += 1
+            match pattern.steps[step] {
+                .Consume(expected) => {
+                    if here >= line.len() || !fits(expected, std.text.scalar_at(line, here), pattern.case) { break }
+                    here = after_scalar(line, here)
+                    step += 1
                 }
-                '=' | '?' => {
-                    if pieces.is_empty() { return .None }
-                    pieces[pieces.len() - 1].times = .AtMostOnce
+                .Assert(anchor) => {
+                    if !holds_at(anchor, line, here) { break }
+                    step += 1
                 }
-                'c' => { chosen = .Folded }
-                'C' => { chosen = .Exact }
-                '(' | ')' | '|' | '{' => return .None,
-                _ => { pieces.push(Piece { atom: escaped_atom(escaped), times: .Once }) }
+                .Split { other } => {
+                    waiting.push(Thread { step: step + other, at: here, slots: slots.clone() })
+                    step += 1
+                }
+                .Skip { over } => { step += over }
+                .Mark(slot) => {
+                    slots[slot] = here
+                    step += 1
+                }
+                .Again { slot, back } => {
+                    if slots[slot] == here { step += 1 } else { step -= back }
+                }
+                .Accept => return .Some(Found { end: here, slots }),
             }
-            continue
         }
-        let atom = match scalar {
-            '.' => Atom.Any,
-            '^' => if at == 1 { Atom.LineStart } else { Atom.Literal(scalar) },
-            '$' => if at == scalars.len() { Atom.LineEnd } else { Atom.Literal(scalar) },
-            '[' => match set_from(scalars, mut at) {
-                .Some(set) => set,
-                .None => Atom.Literal(scalar),
-            },
-            _ => Atom.Literal(scalar),
-        }
-        pieces.push(Piece { atom, times: .Once })
     }
-    .Some(Pattern { pieces, case: chosen })
-}
-
-priv fn escaped_atom(scalar: u32) -> Atom {
-    match scalar {
-        'd' => .Digit,
-        'w' => .WordCharacter,
-        's' => .Space,
-        '<' => .WordStart,
-        '>' => .WordEnd,
-        't' => .Literal('\t'),
-        _ => .Literal(scalar),
-    }
-}
-
-priv fn set_from(scalars: Vec<u32>, mut at: u64) -> Option<Atom> {
-    let index = at
-    let membership = Membership.Listed
-    if index < scalars.len() && scalars[index] == '^' {
-        membership = .Excluded
-        index += 1
-    }
-    let members: Vec<(u32, u32)> = []
-    while index < scalars.len() && (scalars[index] != ']' || members.is_empty()) {
-        let low = scalars[index]
-        let high = low
-        if index + 2 < scalars.len() && scalars[index + 1] == '-' && scalars[index + 2] != ']' {
-            high = scalars[index + 2]
-            index += 2
-        }
-        members.push((low, high))
-        index += 1
-    }
-    if index >= scalars.len() { return .None }
-    at = index + 1
-    .Some(.Set { members, membership })
+    .None
 }
 
 priv fn folded(scalar: u32, case: Case) -> u32 {
@@ -118,11 +86,11 @@ priv fn is_word_scalar(scalar: u32) -> bool {
     std.text.is_alphanumeric(as_char(scalar)) || scalar == '_'
 }
 
-priv fn fits(atom: Atom, scalar: u32, case: Case) -> bool {
-    match atom {
+priv fn fits(expected: Test, scalar: u32, case: Case) -> bool {
+    match expected {
         .Literal(wanted) => folded(wanted, case) == folded(scalar, case),
         .Any => true,
-        .Set { members, membership } => {
+        .Listed { members, membership } => {
             let listed = false
             for member in members {
                 let (low, high) = member
@@ -135,55 +103,18 @@ priv fn fits(atom: Atom, scalar: u32, case: Case) -> bool {
         .Digit => scalar >= '0' && scalar <= '9',
         .WordCharacter => is_word_scalar(scalar),
         .Space => scalar == ' ' || scalar == '\t',
-        .LineStart | .LineEnd | .WordStart | .WordEnd => false,
     }
 }
 
-priv fn holds_at(atom: Atom, line: str, at: u64) -> bool {
+priv fn holds_at(anchor: Anchor, line: str, at: u64) -> bool {
     let before = at > 0 && is_word_scalar(std.text.scalar_at(line, std.text.char_start_before(line, at)))
     let after = at < line.len() && is_word_scalar(std.text.scalar_at(line, at))
-    match atom {
+    match anchor {
         .LineStart => at == 0,
         .LineEnd => at == line.len(),
         .WordStart => !before && after,
         .WordEnd => before && !after,
-        _ => false,
     }
-}
-
-priv fn is_anchor(atom: Atom) -> bool {
-    match atom {
-        .LineStart | .LineEnd | .WordStart | .WordEnd => true,
-        _ => false,
-    }
-}
-
-priv fn match_end(pattern: Pattern, line: str, at: u64) -> Option<u64> {
-    match_from(pattern, 0, line, at)
-}
-
-priv fn match_from(pattern: Pattern, index: u64, line: str, at: u64) -> Option<u64> {
-    if index == pattern.pieces.len() { return .Some(at) }
-    if is_anchor(pattern.pieces[index].atom) {
-        if !holds_at(pattern.pieces[index].atom, line, at) { return .None }
-        return match_from(pattern, index + 1, line, at)
-    }
-    let times = pattern.pieces[index].times
-    let ends: Vec<u64> = [at]
-    let reached = at
-    while reached < line.len() {
-        if !fits(pattern.pieces[index].atom, std.text.scalar_at(line, reached), pattern.case) { break }
-        reached = after_scalar(line, reached)
-        ends.push(reached)
-        if times == .Once || times == .AtMostOnce { break }
-    }
-    let fewest: u64 = if times == .Once || times == .AtLeastOnce { 1u64 } else { 0u64 }
-    let count = ends.len()
-    while count > fewest {
-        count -= 1
-        if match_from(pattern, index + 1, line, ends[count]) is .Some(end) { return .Some(end) }
-    }
-    .None
 }
 
 priv fn after_scalar(line: str, at: u64) -> u64 {

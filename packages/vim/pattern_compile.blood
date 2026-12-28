@@ -1,0 +1,218 @@
+namespace vim
+
+priv const MOST_REPEATS: u64 = 100
+
+priv struct Source { priv scalars: Vec<u32>, priv at: u64, priv groups: u64, priv case: Case }
+
+@derive(Copy) priv struct Repetition { priv fewest: u64, priv most: Option<u64> }
+
+priv fn compile_pattern(content: str, case: Case) -> Option<Pattern> {
+    let scalars: Vec<u32> = []
+    for scalar in content.chars() {
+        let value: u32 = scalar
+        scalars.push(value)
+    }
+    let source = Source { scalars, at: 0, groups: 0, case }
+    let .Some(steps) = alternation(mut source) else { return .None }
+    if source.at < source.scalars.len() { return .None }
+    let loops: u64 = 0
+    for index in 0..steps.len() {
+        if steps[index] is .Again { .. } { loops += 1 }
+    }
+    steps.push(.Accept)
+    let literal = leading_literal(steps, source.case)
+    .Some(Pattern { steps, case: source.case, literal })
+}
+
+priv fn leading_literal(steps: Vec<Step>, case: Case) -> str {
+    let literal = ""
+    if case == .Folded { return literal }
+    for index in 0..steps.len() {
+        let .Consume(expected) = steps[index] else { break }
+        let .Literal(scalar) = expected else { break }
+        literal.push_scalar(scalar)
+    }
+    literal
+}
+
+priv fn Source.peek(source: Source, ahead: u64) -> u32 {
+    if source.at + ahead < source.scalars.len() { source.scalars[source.at + ahead] } else { 0u32 }
+}
+
+priv fn closes_branch(source: Source) -> bool {
+    source.at >= source.scalars.len() || (source.peek(0) == '\\' && (source.peek(1) == '|' || source.peek(1) == ')'))
+}
+
+priv fn alternation(mut source: Source) -> Option<Vec<Step>> {
+    let .Some(first) = sequence(mut source) else { return .None }
+    if !(source.peek(0) == '\\' && source.peek(1) == '|') { return .Some(first) }
+    source.at += 2
+    let .Some(others) = alternation(mut source) else { return .None }
+    let steps: Vec<Step> = [.Split { other: first.len() + 2 }]
+    steps.append_move(move first)
+    steps.push(.Skip { over: others.len() + 1 })
+    steps.append_move(move others)
+    .Some(steps)
+}
+
+priv fn sequence(mut source: Source) -> Option<Vec<Step>> {
+    let steps: Vec<Step> = []
+    let opening = true
+    while !closes_branch(source) {
+        if source.peek(0) == '\\' && (source.peek(1) == 'c' || source.peek(1) == 'C') {
+            source.case = if source.peek(1) == 'c' { Case.Folded } else { Case.Exact }
+            source.at += 2
+            continue
+        }
+        let .Some(fragment) = atom(mut source, opening) else { return .None }
+        opening = false
+        let .Some(bounds) = quantifier(mut source) else {
+            steps.append_move(move fragment)
+            continue
+        }
+        if bounds.fewest > MOST_REPEATS || (bounds.most ?? 0) > MOST_REPEATS { return .None }
+        repeated_into(mut steps, fragment, bounds, source.groups)
+    }
+    .Some(steps)
+}
+
+priv fn repeated_into(mut steps: Vec<Step>, fragment: Vec<Step>, bounds: Repetition, unique: u64) {
+    for _ in 0..bounds.fewest { steps.append_move(fragment.clone()) }
+    let length = fragment.len()
+    let .Some(most) = bounds.most else {
+        let slot = CAPTURE_SLOTS + steps.len()
+        steps.push(.Split { other: length + 3 })
+        steps.push(.Mark(slot))
+        steps.append_move(fragment.clone())
+        steps.push(.Again { slot, back: length + 2 })
+        return
+    }
+    for index in bounds.fewest..most {
+        let remaining = most - index
+        steps.push(.Split { other: remaining * (length + 1) })
+        steps.append_move(fragment.clone())
+    }
+}
+
+priv fn quantifier(mut source: Source) -> Option<Repetition> {
+    if source.peek(0) == '*' {
+        source.at += 1
+        return .Some(Repetition { fewest: 0, most: .None })
+    }
+    if source.peek(0) != '\\' { return .None }
+    let symbol = source.peek(1)
+    if symbol == '+' {
+        source.at += 2
+        return .Some(Repetition { fewest: 1, most: .None })
+    }
+    if symbol == '=' || symbol == '?' {
+        source.at += 2
+        return .Some(Repetition { fewest: 0, most: .Some(1) })
+    }
+    if symbol != '{' { return .None }
+    source.at += 2
+    let fewest = number(mut source)
+    let most = fewest
+    if source.peek(0) == ',' {
+        source.at += 1
+        most = number(mut source)
+    }
+    if source.peek(0) == '\\' { source.at += 1 }
+    if source.peek(0) == '}' { source.at += 1 }
+    if fewest.is_none() && most == fewest { return .Some(Repetition { fewest: 0, most: .None }) }
+    .Some(Repetition { fewest: fewest ?? 0, most })
+}
+
+priv fn number(mut source: Source) -> Option<u64> {
+    let found: Option<u64> = .None
+    while source.peek(0) >= '0' && source.peek(0) <= '9' {
+        let digit: u64 = (source.peek(0) - '0').to_u64()
+        found = .Some(std.num.min((found ?? 0) * 10 + digit, LARGEST_COUNT))
+        source.at += 1
+    }
+    found
+}
+
+priv fn atom(mut source: Source, opening: bool) -> Option<Vec<Step>> {
+    let scalar = source.peek(0)
+    source.at += 1
+    if scalar == '\\' { return escaped(mut source) }
+    let step = if scalar == '.' {
+        Step.Consume(.Any)
+    } else if scalar == '^' && opening {
+        Step.Assert(.LineStart)
+    } else if scalar == '$' && closes_branch(source) {
+        Step.Assert(.LineEnd)
+    } else if scalar == '[' {
+        match listed(mut source) {
+            .Some(expected) => Step.Consume(expected),
+            .None => Step.Consume(.Literal(scalar)),
+        }
+    } else {
+        Step.Consume(.Literal(scalar))
+    }
+    .Some([step])
+}
+
+priv fn escaped(mut source: Source) -> Option<Vec<Step>> {
+    if source.at >= source.scalars.len() { return .None }
+    let scalar = source.peek(0)
+    source.at += 1
+    if scalar == '(' { return group(mut source, .Captured) }
+    if scalar == '%' && source.peek(0) == '(' {
+        source.at += 1
+        return group(mut source, .Plain)
+    }
+    if scalar == '+' || scalar == '=' || scalar == '?' || scalar == '{' { return .None }
+    let step = match scalar {
+        'd' => Step.Consume(.Digit),
+        'w' => Step.Consume(.WordCharacter),
+        's' => Step.Consume(.Space),
+        '<' => Step.Assert(.WordStart),
+        '>' => Step.Assert(.WordEnd),
+        't' => Step.Consume(.Literal('\t')),
+        _ => Step.Consume(.Literal(scalar)),
+    }
+    .Some([step])
+}
+
+@derive(Copy, Eq) priv enum Capturing { Captured, Plain }
+
+priv fn group(mut source: Source, capturing: Capturing) -> Option<Vec<Step>> {
+    let number: u64 = 0
+    if capturing == .Captured {
+        source.groups += 1
+        number = source.groups
+    }
+    let .Some(inner) = alternation(mut source) else { return .None }
+    if !(source.peek(0) == '\\' && source.peek(1) == ')') { return .None }
+    source.at += 2
+    if number == 0 || number * 2 + 1 >= CAPTURE_SLOTS { return .Some(inner) }
+    let steps: Vec<Step> = [.Mark(number * 2)]
+    steps.append_move(move inner)
+    steps.push(.Mark(number * 2 + 1))
+    .Some(steps)
+}
+
+priv fn listed(mut source: Source) -> Option<Test> {
+    let index = source.at
+    let membership = Membership.Listed
+    if index < source.scalars.len() && source.scalars[index] == '^' {
+        membership = .Excluded
+        index += 1
+    }
+    let members: Vec<(u32, u32)> = []
+    while index < source.scalars.len() && (source.scalars[index] != ']' || members.is_empty()) {
+        let low = source.scalars[index]
+        let high = low
+        if index + 2 < source.scalars.len() && source.scalars[index + 1] == '-' && source.scalars[index + 2] != ']' {
+            high = source.scalars[index + 2]
+            index += 2
+        }
+        members.push((low, high))
+        index += 1
+    }
+    if index >= source.scalars.len() { return .None }
+    source.at = index + 1
+    .Some(.Listed { members, membership })
+}
