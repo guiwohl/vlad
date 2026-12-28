@@ -1,0 +1,79 @@
+namespace core.terminals
+
+pub fn State.obey(
+    mut state: State, terminal: contract.TerminalId, command: contract.terminal.Command, asker: core.Asker, now_ms: u64,
+) -> Heard {
+    let .Some(at) = state.place_of(terminal) else { return refused(asker, .Missing, "That terminal no longer exists.") }
+    if state.held[at].condition == .OutOfReach && !is_about_viewing(command) {
+        return refused(asker, .Failed, "That program runs in an older vlad holder, which this version cannot reach.")
+    }
+    if command is .PasteImage { .. } { return refused(asker, .Failed, "This core cannot paste images yet.") }
+    let sizes = state.held[at].sizes.len()
+    let last = size_of(state.held[at])
+    let heard = carry_out(mut state.held[at], command, asker.client)
+    if state.held[at].sizes.len() != sizes || size_of(state.held[at]) != last {
+        state.saving = state.saving.after_change(now_ms)
+    }
+    heard.reaction.then(core.Reaction.answering(asker, .Nothing))
+    heard
+}
+
+pub fn State.left_by(mut state: State, client: contract.ClientId) {
+    for held in mut state.held { stop_viewing(mut held, client) }
+}
+
+priv fn carry_out(mut held: Held, command: contract.terminal.Command, client: contract.ClientId) -> Heard {
+    let heard = unheard()
+    match command {
+        .Input(bytes) => type_in(mut held, mut heard, client, bytes)
+        .Paste(text) => {
+            let pasted = held.screen.pasted(text)
+            type_in(mut held, mut heard, client, pasted)
+        }
+        .Resize(size) => {
+            view_with(mut held, client, size)
+            if held.leading.is_none() || held.leading == .Some(client) { take_size(mut held, mut heard, size) }
+        }
+        .Attach(size) => {
+            view_with(mut held, client, size)
+            lead(mut held, mut heard, client)
+        }
+        .Detach => stop_viewing(mut held, client)
+        .End => heard.reaction.requests.push(request_to(held, .End))
+        .PasteImage { .. } => {}
+    }
+    heard
+}
+
+priv fn type_in(mut held: Held, mut heard: Heard, client: contract.ClientId, bytes: Vec<u8>) {
+    lead(mut held, mut heard, client)
+    heard.reaction.requests.push(request_to(held, .Input(bytes.clone())))
+    heard.signals.push(.InputSent)
+}
+
+priv fn lead(mut held: Held, mut heard: Heard, client: contract.ClientId) {
+    let .Some(viewer) = held.viewers.find { viewer => viewer.client == client } else { return }
+    held.leading = .Some(client)
+    take_size(mut held, mut heard, viewer.size)
+}
+
+priv fn view_with(mut held: Held, client: contract.ClientId, size: contract.terminal.Size) {
+    held.viewers.retain { viewer => viewer.client != client }
+    held.viewers.push(Viewer { client, size })
+}
+
+priv fn stop_viewing(mut held: Held, client: contract.ClientId) {
+    held.viewers.retain { viewer => viewer.client != client }
+    if held.leading == .Some(client) { held.leading = .None }
+}
+
+priv fn is_about_viewing(command: contract.terminal.Command) -> bool {
+    match command {
+        .Attach(_) | .Detach | .Resize(_) => true
+        .Input(_) | .Paste(_) | .PasteImage { .. } | .End => false
+    }
+}
+
+priv fn refused(asker: core.Asker, kind: contract.RefusalKind, explanation: str) -> Heard {
+    Heard { reaction: core.Reaction.refusing(asker, core.refusal(kind, explanation.clone())), signals: [] }
+}
