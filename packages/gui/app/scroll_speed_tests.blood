@@ -1,0 +1,67 @@
+namespace gui.app
+
+priv fn Room.chooses_speed(mut room: Room, core: std.os.Fd, lines: i64)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let chosen = contract.settings.Snapshot { settings: [setting("terminal.scroll_speed", .Whole(lines))], problems: [] }
+    room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(chosen) })?
+    let _ = room.rest(200)
+}
+
+priv fn Room.reports_of_a_flick(mut room: Room, core: std.os.Fd) -> u64
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.turn(core)?
+    room.told.clear()
+    room.flicks(10.0)
+    let _ = room.rest(2_500)
+    room.turn(core)?
+    let reports: u64 = 0
+    for message in room.told {
+        if message is .Command { command: .Terminal { command: .Input(_), .. }, .. } { reports += 1 }
+    }
+    reports
+}
+
+@tag("processes")
+test "a finger scrolls farther at a higher speed, in the history and in a program that takes the wheel" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_scroll")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let socket = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(socket) } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let text = std.text.repeat("line\r\n", 5000)
+            let written = contract.terminal.Event.OutputProduced { offset: contract.terminal.OutputOffset { bytes: 19 }, bytes: std.bytes.of_str(text) }
+            room.says(core, .Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: written } })?
+            let _ = room.rest(300)
+            room.points_at(room.shell.scene.rect_of(terminal_id()) ?? ui.Rect.zero())
+
+            room.chooses_speed(core, 3)?
+            room.flicks(20.0)
+            let _ = room.rest(3_000)
+            let ordinary = room.shell.state.screen.lines_back()
+            room.chooses_speed(core, 9)?
+            room.flicks(20.0)
+            let _ = room.rest(3_000)
+            let quick = room.shell.state.screen.lines_back() - ordinary
+            assert ordinary > 10 && quick > ordinary * 5 / 2
+
+            let taking = contract.terminal.Event.OutputProduced { offset: contract.terminal.OutputOffset { bytes: 19 + text.len() }, bytes: std.bytes.of_str("\x1b[?1000h\x1b[?1006h") }
+            room.says(core, .Event { revision: contract.Revision { number: 3 }, event: .Terminal { terminal: terminal_of(1), event: taking } })?
+            room.chooses_speed(core, 3)?
+            let plain_reports = room.reports_of_a_flick(core)?
+            room.chooses_speed(core, 9)?
+            assert plain_reports >= 3 && room.reports_of_a_flick(core)? >= plain_reports * 2
+            close_shell(mut room.shell)
+        }
+    }
+}

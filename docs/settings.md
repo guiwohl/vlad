@@ -30,7 +30,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.cursor_shape` | Cursor shape | `block` | one of block, bar, underline | How the cursor looks unless a program asks for another. |
 | `terminal.cursor_blink` | Blinking cursor | `true` | true or false | Whether the cursor blinks while the terminal has focus. |
 | `terminal.history_lines` | History | `10000` | a whole number from 0 to 200000 in steps of 1000 | How many lines each terminal keeps above the screen. |
-| `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. |
+| `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. A touchpad scrolls faster or slower with it. |
 | `terminal.copy_on_select` | Copy on select | `false` | true or false | Puts selected text on the clipboard without a shortcut. |
 | `terminal.programs_may_copy` | Programs may copy | `true` | true or false | Programs in a terminal may write the clipboard. They can never read it. |
 | `terminal.shell` | Shell | empty | text of at most 1024 bytes | What a new terminal runs. Empty uses your login shell. |
