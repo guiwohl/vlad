@@ -23,6 +23,7 @@ pub struct Shell {
     grip: Option<Ground>
     haste: Haste
     framed_at: Option<std.time.Instant>
+    drawing_time: u64
     painted: Option<gui.theme.Appearance>
     theme_text: Option<str>
     theme_checked_at: Option<std.time.Instant>
@@ -33,6 +34,8 @@ pub struct Shell {
 priv const SMALLEST_WINDOW: ui.Size = ui.Size { w: 640.0, h: 400.0 }
 
 priv const FRAME_TIME: u64 = 8_000_000
+
+priv const REST_PER_DRAWING: u64 = 3
 
 priv const MOVING_FRAME_TIME: u64 = 16_000_000
 
@@ -67,6 +70,7 @@ pub fn Shell.open(home_directory: str, size: ui.Size, surface: Surface) -> Shell
         grip: .None,
         haste: .Now,
         framed_at: .None,
+        drawing_time: 0,
         painted: .None,
         theme_text: .None,
         theme_checked_at: .None,
@@ -116,9 +120,14 @@ priv fn Shell.patience(shell: Shell, now: std.time.Instant) -> u64 {
 
 priv fn Shell.frame_due(shell: Shell, now: std.time.Instant) -> Option<std.time.Instant> {
     let last = shell.framed_at ?? now
-    if shell.haste == .WhenPaced || shell.pane_changed() { return .Some(after(last, FRAME_TIME)) }
+    if shell.haste == .WhenPaced || shell.pane_changed() { return .Some(after(last, shell.frame_time())) }
     if shell.scene.wants_frame() { return .Some(after(last, MOVING_FRAME_TIME)) }
     if shell.scene.next_deadline_ns() is .Some(ns) { .Some(std.time.Instant { ns }) } else { .None }
+}
+
+priv fn Shell.frame_time(shell: Shell) -> u64 {
+    if shell.haste != .WhenPaced { return FRAME_TIME }
+    std.num.max<u64>(FRAME_TIME, shell.drawing_time * REST_PER_DRAWING)
 }
 
 priv fn Shell.awaits_submission(shell: Shell) -> bool {
@@ -187,7 +196,7 @@ fn Shell.forget_line(mut shell: Shell) needs { ui.WindowHost } {
 
 priv fn Shell.draw_frame(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
     let moment = now()
-    let is_early = shell.framed_at is .Some(last) && moment < after(last, FRAME_TIME)
+    let is_early = shell.framed_at is .Some(last) && moment < after(last, shell.frame_time())
     if shell.haste != .Now && is_early && !shell.awaits_submission() { return }
     shell.prepare_pane()
     if shell.scene.wants_frame() || shell.scene.next_deadline_ns() is .Some(_) { shell.pass_scene_time(moment) }
@@ -195,7 +204,10 @@ priv fn Shell.draw_frame(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock,
     shell.state.screen.pane.dirty = false
     shell.haste = .None
     let kind = shell.scene.step_host_with(shell.state, mut shell.window) { state, mut v => draw(state, mut v) }
-    if kind != .Idle || shell.awaits_submission() { shell.present(kind, moment) }
+    if kind != .Idle || shell.awaits_submission() {
+        shell.present(kind, moment)
+        shell.drawing_time = now().ns - moment.ns
+    }
     shell.focus_field()
     shell.place_terminal()
 }
