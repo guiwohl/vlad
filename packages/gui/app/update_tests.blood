@@ -1,0 +1,259 @@
+namespace gui.app
+
+priv fn organised(command: contract.organisation.Command) -> contract.Command { .Organisation(command.clone()) }
+
+priv fn typed(bytes: str) -> contract.Command {
+    .Terminal { terminal: terminal_of(1), command: .Input(std.bytes.of_str(bytes)) }
+}
+
+priv fn two_tabs() -> Vec<contract.organisation.Tab> {
+    [tab(1, 0, .Shell, .Idle), tab(2, 1, .Agent(.Claude), .Idle)]
+}
+
+test "opening the window follows only the terminal on screen" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        assert stage.told.contains(.Subscribe(.Terminal(terminal_of(1))))
+        assert !stage.told.contains(.Subscribe(.Terminal(terminal_of(2))))
+    }
+}
+
+test "a terminal is told the size of its place before it is replayed" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        let size = contract.terminal.Size { columns: 100, rows: 24 }
+        assert stage.asked(.Terminal { terminal: terminal_of(1), command: .Attach(size) })
+    }
+}
+
+test "leaving a tab stops its terminal and returning replays it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.replays(1, "first")?
+        stage.told.clear()
+        stage.send(.Pressed(.GoToTab(2)))?
+        assert stage.told.contains(.Unsubscribe(.Terminal(terminal_of(1))))
+        assert stage.told.contains(.Subscribe(.Terminal(terminal_of(2))))
+        assert stage.shows("first")
+        stage.replays(2, "second")?
+        assert stage.shows("second") && !stage.shows("first")
+    }
+}
+
+test "keys typed before the replay arrives reach the program" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.Typed(.Commit { text: "l", composed: false }))?
+        assert !stage.asked(typed("l"))
+        stage.replays(1, "$ ")?
+        assert stage.asked(typed("l"))
+    }
+}
+
+test "questions a program asked in the past are not answered again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.told.clear()
+        stage.replays(1, "\u{1b}[6n\u{1b}[c")?
+        assert !stage.told.any({ message => message is .Command { .. } })
+    }
+}
+
+test "switching to the editor stops the terminal and switching back brings it again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.told.clear()
+        stage.send(.Pressed(.SwitchView))?
+        assert stage.state.view == .Editor
+        assert stage.told.contains(.Unsubscribe(.Terminal(terminal_of(1))))
+        stage.send(.Pressed(.SwitchView))?
+        assert stage.told.contains(.Subscribe(.Terminal(terminal_of(1))))
+    }
+}
+
+test "a new terminal is selected as soon as it exists" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.Pressed(.NewTerminal))?
+        let place = contract.organisation.TabPlace { space: WORK, index: 2 }
+        assert stage.asked(organised(.CreateTab { place, program: .Shell }))
+        stage.happens(.TabCreated(tab(3, 2, .Shell, .Idle)))?
+        stage.answer(.Done(.TabCreated { tab: id(3), terminal: terminal_of(3) }))?
+        assert stage.state.current_tab_id() == .Some(id(3))
+    }
+}
+
+test "closing a tab at work asks first and closes on a clear yes" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.Pressed(.CloseTerminal))?
+        assert stage.asked(organised(.CloseTab { tab: id(1), ongoing_work: .KeepAndRefuse }))
+        assert !stage.asked(organised(.CloseTab { tab: id(1), ongoing_work: .End }))
+        stage.answer(.Refused(contract.Refusal { kind: .Occupied, explanation: "make is running" }))?
+        assert stage.state.panel == .Closing(id(1))
+        stage.send(.ClosingAnswered(.CloseAnyway))?
+        assert stage.asked(organised(.CloseTab { tab: id(1), ongoing_work: .End }))
+        assert stage.state.panel == .Closed
+    }
+}
+
+test "keeping a tab open ends nothing" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.Pressed(.CloseTerminal))?
+        stage.answer(.Refused(contract.Refusal { kind: .Occupied, explanation: "make is running" }))?
+        stage.send(.ClosingAnswered(.KeepOpen))?
+        assert !stage.asked(organised(.CloseTab { tab: id(1), ongoing_work: .End }))
+    }
+}
+
+test "a dropped tab moves to where it was let go" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.StripUsed(.Carried { tab: id(1), places: 1 }))?
+        stage.send(.StripUsed(.Dropped))?
+        let place = contract.organisation.TabPlace { space: WORK, index: 1 }
+        assert stage.asked(organised(.MoveTab { tab: id(1), place }))
+        stage.happens(.TabMoved { tab: id(1), place })?
+        assert stage.state.strip.carried == .None
+    }
+}
+
+test "a name is kept only when it says something" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.StripUsed(.RenameStarted { tab: id(1), name: "tab 1" }))?
+        stage.send(.StripUsed(.RenameTyped("  ")))?
+        stage.send(.StripUsed(.RenameKept))?
+        assert !stage.told.any({ message => message is .Command { command: .Organisation(.RenameTab { .. }), .. } })
+        stage.send(.StripUsed(.RenameStarted { tab: id(1), name: "tab 1" }))?
+        stage.send(.StripUsed(.RenameTyped("server ")))?
+        stage.send(.StripUsed(.RenameKept))?
+        assert stage.asked(organised(.RenameTab { tab: id(1), name: "server" }))
+    }
+}
+
+test "an agent waiting out of sight is announced and one in sight is not" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.happens(.TabStatusChanged { tab: id(1), status: .Waiting })?
+        assert stage.effects.is_empty()
+        stage.happens(.TabStatusChanged { tab: id(2), status: .Waiting })?
+        assert stage.effects == [.AnnounceNews(AgentNews { title: "tab 2 is waiting for you", text: "vlad", sound: .Silent })]
+    }
+}
+
+test "an agent in the selected tab is announced while the window is elsewhere" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.FocusMoved(.Elsewhere))?
+        stage.happens(.TabStatusChanged { tab: id(1), status: .Finished })?
+        assert stage.effects.len() == 1
+    }
+}
+
+test "a finished tab counts as seen after it was looked at for a moment" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Agent(.Claude), .Finished)])?
+        assert stage.state.wakes_at() is .Some(_)
+        stage.clock = 999
+        stage.send(.TimePassed)?
+        assert !stage.asked(organised(.MarkTabSeen(id(1))))
+        stage.clock = 1000
+        stage.send(.TimePassed)?
+        assert stage.asked(organised(.MarkTabSeen(id(1))))
+    }
+}
+
+test "a chosen setting applies while the window is open" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        let setting = contract.settings.Setting {
+            key: contract.settings.Key { name: "terminal.font_size" }, value: .Whole(18), source: .Chosen,
+        }
+        let snapshot = contract.settings.Snapshot { settings: [setting], problems: [] }
+        stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(snapshot) })?
+        assert stage.state.preferences.terminal.text_size == 18.0
+        assert stage.effects.contains(.Measure)
+    }
+}
+
+test "larger text is asked of the settings and stays within their range" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.Pressed(.LargerText))?
+        let key = contract.settings.Key { name: "terminal.font_size" }
+        assert stage.asked(.Settings(.Set { key, value: .Whole(14) }))
+        stage.told.clear()
+        stage.state.preferences.terminal.text_size = 72.0
+        stage.send(.Pressed(.LargerText))?
+        assert !stage.told.any({ message => message is .Command { .. } })
+    }
+}
+
+test "a file opened from a terminal appears over the agents and goes away again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        let document = contract.DocumentId { number: 5 }
+        stage.happens(.PathOpened(.Document(document)))?
+        assert stage.state.panel == .LastFile
+        assert stage.told.contains(.Subscribe(.Document(document)))
+        stage.send(.Pressed(.LastFile))?
+        assert stage.state.panel == .Closed
+        assert stage.told.contains(.Unsubscribe(.Document(document)))
+        assert stage.state.keyboard_reach() == .Terminal
+    }
+}
+
+test "an ended program starts again in its place" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Agent(.Claude), .Idle)])?
+        stage.replays(1, "bye")?
+        stage.send(.ProgramRestarted)?
+        assert !stage.told.any({ message => message is .Command { command: .Organisation(.CreateTab { .. }), .. } })
+        let ended: contract.Event = .Terminal { terminal: terminal_of(1), event: .Ended(.Exited(0)) }
+        stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: ended })?
+        stage.send(.ProgramRestarted)?
+        let place = contract.organisation.TabPlace { space: WORK, index: 0 }
+        assert stage.asked(organised(.CreateTab { place, program: .Agent(.Claude) }))
+        stage.happens(.TabCreated(tab(2, 0, .Agent(.Claude), .Idle)))?
+        stage.answer(.Done(.TabCreated { tab: id(2), terminal: terminal_of(2) }))?
+        assert stage.asked(organised(.CloseTab { tab: id(1), ongoing_work: .End }))
+    }
+}
+
+test "a new space is named after its folder" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.NewSpaceAsked)?
+        assert stage.state.panel == .NewSpace("/home/ana")
+        stage.send(.NewSpaceTyped("/work/paper/"))?
+        stage.send(.NewSpaceKept)?
+        assert stage.told.any({ message => message is .Command { command: .Organisation(.CreateSpace { name: "paper", .. }), .. } })
+    }
+}
+
+test "what a lost connection showed stays on screen" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.replays(1, "still here")?
+        client.MemoryCore.cut()
+        stage.exchange()?
+        assert stage.state.connection.status() is .Waiting { .. }
+        assert stage.shows("still here")
+        assert stage.state.current_tab_id() == .Some(id(1))
+    }
+}
+
+test "a bell flashes the terminal for a moment" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.replays(1, "")?
+        let bell: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 0 }, bytes: [7] }
+        stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: bell } })?
+        assert stage.state.flash_until is .Some(_)
+        stage.clock = 200
+        stage.send(.TimePassed)?
+        assert stage.state.flash_until == .None
+    }
+}

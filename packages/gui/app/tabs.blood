@@ -1,0 +1,129 @@
+namespace gui.app
+
+fn State.go_to_tab(mut state: State, position: u64) {
+    let tabs = state.tabs()
+    if position > tabs.len() { return }
+    state.select_tab(tabs[position - 1].tab)
+}
+
+fn State.go_to_neighbour(mut state: State, direction: Direction) {
+    let .Some(organisation) = state.organisation() else { return }
+    let steps: i64 = if direction == .Next { 1 } else { -1 }
+    if state.desk.neighbour(organisation, steps) is .Some(tab) { state.select_tab(tab) }
+}
+
+fn State.select_tab(mut state: State, tab: contract.TabId) {
+    let .Some(organisation) = state.organisation() else { return }
+    let desk = state.desk.clone()
+    desk.choose_tab(organisation, tab)
+    state.desk = desk
+    state.view = .Agents
+}
+
+fn State.use_strip(mut state: State, message: gui.agents.StripMessage) {
+    match message {
+        .Chosen(tab) => {
+            state.keep_name()
+            state.select_tab(tab)
+        }
+        .RenameStarted { tab, name } => {
+            state.strip.renaming = .Some(gui.agents.Renaming { tab, name: name.clone() })
+            state.effects.push(.FocusOn(gui.agents.rename_field(tab)))
+        }
+        .RenameTyped(name) => state.strip.type_name(name)
+        .RenameKept => state.keep_name()
+        .RenameLeft => state.strip.renaming = .None
+        .CloseAsked(tab) => state.close_tab(tab)
+        .Carried { tab, places } => {
+            let tabs = state.tabs()
+            state.strip.carry(tabs, tab, places)
+        }
+        .Dropped => state.drop_tab()
+        .PutBack => state.strip.carried = .None
+        .NewAsked(program) => state.open_tab(program)
+    }
+}
+
+fn State.keep_name(mut state: State) {
+    let .Some(renaming) = std.mem.take(mut state.strip.renaming) else { return }
+    let name = renaming.name.trim()
+    if name.is_empty() { return }
+    state.ask(.Organisation(.RenameTab { tab: renaming.tab, name }), .Other)
+}
+
+fn State.drop_tab(mut state: State) {
+    let tabs = state.tabs()
+    let .Some((tab, index)) = state.strip.drop(tabs) else { return }
+    let place = contract.organisation.TabPlace { space: tabs[0].place.space, index: index.to_u32() }
+    state.ask(.Organisation(.MoveTab { tab, place }), .Other)
+}
+
+fn State.open_tab(mut state: State, program: contract.organisation.Program) {
+    let .Some(organisation) = state.organisation() else { return }
+    let .Some(space) = state.desk.current_space(organisation) else {
+        state.ask_for_space()
+        return
+    }
+    let place = contract.organisation.TabPlace { space, index: state.tabs().len().to_u32() }
+    state.ask(.Organisation(.CreateTab { place, program: program.clone() }), .NewTab)
+}
+
+fn State.close_tab(mut state: State, tab: contract.TabId) {
+    match state.preferences.closing_question {
+        .Always => state.panel = .Closing(tab)
+        .WhenWorking => state.end_tab(tab, .KeepAndRefuse)
+        .Never => state.end_tab(tab, .End)
+    }
+}
+
+fn State.end_tab(mut state: State, tab: contract.TabId, ongoing_work: contract.organisation.OngoingWork) {
+    state.ask(.Organisation(.CloseTab { tab, ongoing_work }), .Closing(tab))
+}
+
+fn State.answer_closing(mut state: State, answer: ClosingAnswer) {
+    let .Closing(tab) = state.panel else { return }
+    state.panel = .Closed
+    if answer == .CloseAnyway { state.end_tab(tab, .End) }
+}
+
+fn State.restart_program(mut state: State) {
+    let .Some(tab) = state.current_tab() else { return }
+    if state.ending() is .None { return }
+    let command: contract.organisation.Command = .CreateTab { place: tab.place, program: tab.program.clone() }
+    state.ask(.Organisation(command), .ReplacementFor(tab.tab))
+}
+
+fn State.ask_for_space(mut state: State) {
+    state.panel = .NewSpace(state.home_directory.clone())
+    state.effects.push(.FocusOn(new_space_field()))
+}
+
+fn State.create_space(mut state: State) {
+    let .NewSpace(directory) = state.panel else { return }
+    let chosen = directory.trim()
+    if chosen.is_empty() { return }
+    let count = if state.organisation() is .Some(organisation) { organisation.spaces.len() } else { 0u64 }
+    let command: contract.organisation.Command = .CreateSpace {
+        name: last_folder(chosen),
+        directory: contract.Path { text: chosen.clone() },
+        place: contract.organisation.ItemPlace { parent: .None, index: count.to_u32() },
+    }
+    state.ask(.Organisation(command), .NewSpace)
+}
+
+priv fn last_folder(directory: str) -> str {
+    let name = ""
+    for part in directory.split("/") {
+        if !part.is_empty() { name = part.clone() }
+    }
+    if name.is_empty() { directory.clone() } else { name }
+}
+
+fn State.resize_text(mut state: State, points: i64) {
+    let key = "terminal.font_size"
+    let .Some(setting) = settings.find(key) else { return }
+    let next: settings.Value = .Whole { number: state.preferences.terminal.text_size.to_i64() + points }
+    if (try setting.check(next)).is_err() { return }
+    let number = state.preferences.terminal.text_size.to_i64() + points
+    state.ask(.Settings(.Set { key: contract.settings.Key { name: key.clone() }, value: .Whole(number) }), .Other)
+}

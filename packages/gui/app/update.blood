@@ -1,0 +1,101 @@
+namespace gui.app
+
+pub fn State.update(mut state: State, message: Message, now: std.time.Instant) -> Vec<Effect> {
+    state.now = now
+    match message {
+        .CoreChanged(change) => state.learn(change)
+        .CoreStartFailed(explanation) => state.start_failure = .Some(explanation.clone())
+        .Pressed(action) => state.act(action)
+        .LineBroken => state.type_bytes(std.bytes.of_str("\n").view_of())
+        .Typed(input) => state.type_into_terminal(input)
+        .WheelTurned { points, pointer, held } => state.turn_wheel(points, pointer, held)
+        .TerminalPlaced(area) => state.place_terminal(area)
+        .TerminalMeasured(cell) => state.measure_terminal(cell)
+        .TextPasted(text) => state.type_into_terminal(.Paste(text.clone()))
+        .DesktopThemeRead(palette) => state.repaint(palette)
+        .FocusMoved(focus) => state.move_focus(focus)
+        .TimePassed => state.pass_time()
+        .StripUsed(used) => state.use_strip(used)
+        .SpaceChosen(space) => state.desk.choose_space(space)
+        .DocumentChosen(document) => state.document = .Some(document)
+        .NewSpaceAsked => state.ask_for_space()
+        .NewSpaceTyped(directory) => state.panel = .NewSpace(directory.clone())
+        .NewSpaceKept => state.create_space()
+        .ProgramRestarted => state.restart_program()
+        .ClosingAnswered(answer) => state.answer_closing(answer)
+        .Dismissed => state.panel = .Closed
+        .WindowClosed => state.effects.push(.CloseWindow)
+    }
+    state.follow_what_is_shown()
+    std.mem.take(mut state.effects)
+}
+
+fn State.act(mut state: State, action: Action) {
+    match action {
+        .SwitchView => state.switch_view()
+        .GoToTab(position) => state.go_to_tab(position)
+        .GoToNeighbour(direction) => state.go_to_neighbour(direction)
+        .NewTerminal => state.open_tab(.Shell)
+        .CloseTerminal => if state.current_tab_id() is .Some(tab) { state.close_tab(tab) }
+        .LastFile => state.turn_last_file()
+        .ToggleSidebar => state.sidebar = if state.sidebar == .Visible { .Hidden } else { .Visible }
+        .LargerText => state.resize_text(1)
+        .SmallerText => state.resize_text(-1)
+        .Copy => state.type_into_terminal(.Copy)
+        .Paste => state.effects.push(.ReadClipboard)
+        .SearchHistory => state.type_into_terminal(.OpenFind)
+        .ScrollPage(direction) => state.scroll_page(direction)
+    }
+}
+
+fn State.switch_view(mut state: State) {
+    state.panel = .Closed
+    state.view = if state.view == .Agents { .Editor } else { .Agents }
+}
+
+fn State.turn_last_file(mut state: State) {
+    if state.view == .Editor { return }
+    state.panel = if state.panel == .LastFile { .Closed } else { .LastFile }
+}
+
+fn State.repaint(mut state: State, palette: Option<gui.theme.Palette>) {
+    state.desktop_palette = palette
+    state.restyle()
+}
+
+fn State.restyle(mut state: State) {
+    state.theme = theme_for(state.preferences, state.desktop_palette)
+    state.screen.dress(state.look(), state.now)
+}
+
+fn State.measure_terminal(mut state: State, cell: ui.terminal.CellMetrics) {
+    state.cell = cell
+    state.restyle()
+}
+
+fn State.move_focus(mut state: State, focus: WindowFocus) {
+    state.focus = focus
+    state.type_into_terminal(.Focus(focus == .Focused))
+}
+
+fn State.pass_time(mut state: State) {
+    if state.notice is .Some(notice) && state.now >= notice.until { state.notice = .None }
+    if state.flash_until is .Some(end) && state.now >= end { state.flash_until = .None }
+    state.pass_terminal_time()
+    state.see_finished_tab()
+}
+
+fn State.ask(mut state: State, command: contract.Command, asked: Asked) {
+    match (try state.connection.request(command)) {
+        .Ok(request) => {
+            let _ = state.asked.insert(request, asked.clone())
+        }
+        .Err(_) => state.tell("That is too large to send at once.")
+    }
+}
+
+priv const NOTICE_TIME: u64 = 6_000_000_000
+
+fn State.tell(mut state: State, text: str) {
+    state.notice = .Some(Notice { text: text.clone(), until: std.time.Instant { ns: state.now.ns + NOTICE_TIME } })
+}

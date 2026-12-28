@@ -1,0 +1,151 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+pub enum View { Agents, Editor }
+
+@derive(Copy, Eq, Show)
+pub enum Shown { Visible, Hidden }
+
+@derive(Eq, Show)
+pub enum Panel {
+    Closed
+    LastFile
+    NewSpace { directory: str }
+    Closing { tab: contract.TabId }
+}
+
+@derive(Eq, Show)
+priv enum Asked {
+    NewTab
+    ReplacementFor { tab: contract.TabId }
+    NewSpace
+    Closing { tab: contract.TabId }
+    Other
+}
+
+@derive(Copy, Eq, Show)
+priv struct Seeing { tab: contract.TabId, since: std.time.Instant }
+
+@derive(Eq, Show)
+pub struct Notice { pub text: str, pub until: std.time.Instant }
+
+pub struct Start { pub home_directory: str, pub cell: ui.terminal.CellMetrics }
+
+pub struct State {
+    pub connection: client.Connection
+    pub preferences: Preferences
+    pub theme: gui.theme.Theme
+    pub view: View
+    pub sidebar: Shown
+    pub desk: gui.agents.Desk
+    pub strip: gui.agents.Strip
+    pub screen: gui.terminal.Screen
+    pub panel: Panel
+    pub notice: Option<Notice>
+    pub start_failure: Option<str>
+    pub document: Option<contract.DocumentId>
+    pub focus: WindowFocus
+    pub flash_until: Option<std.time.Instant>
+    pub home_directory: str
+    pub now: std.time.Instant
+    priv cell: ui.terminal.CellMetrics
+    priv desktop_palette: Option<gui.theme.Palette>
+    priv watched_terminal: Option<contract.TerminalId>
+    priv watched_document: Option<contract.DocumentId>
+    priv asked: Map<contract.RequestId, Asked>
+    priv seeing: Option<Seeing>
+    priv effects: Vec<Effect>
+}
+
+pub fn State.starting(start: Start, now: std.time.Instant) -> State {
+    let connection = client.Connection.new()
+    connection.follow(.Organisation)
+    connection.follow(.Settings)
+    let preferences = Preferences.standard()
+    let theme = theme_for(preferences, .None)
+    let look = gui.terminal.Look { theme, choices: preferences.terminal, cell: start.cell }
+    State {
+        connection,
+        theme,
+        preferences,
+        view: .Agents,
+        sidebar: .Visible,
+        desk: gui.agents.Desk.new(),
+        strip: gui.agents.Strip.still(),
+        screen: gui.terminal.Screen.empty(look),
+        panel: .Closed,
+        notice: .None,
+        start_failure: .None,
+        document: .None,
+        focus: .Focused,
+        flash_until: .None,
+        home_directory: start.home_directory.clone(),
+        now,
+        cell: start.cell,
+        desktop_palette: .None,
+        watched_terminal: .None,
+        watched_document: .None,
+        asked: Map.new(),
+        seeing: .None,
+        effects: [],
+    }
+}
+
+pub fn State.organisation(state: State) -> Option<view contract.organisation.Snapshot> {
+    state.connection.mirror().organisation()
+}
+
+pub fn State.current_tab(state: State) -> Option<view contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation() else { return .None }
+    let .Some(tab) = state.desk.current_tab(organisation) else { return .None }
+    gui.agents.tab_of(organisation, tab)
+}
+
+pub fn State.current_tab_id(state: State) -> Option<contract.TabId> {
+    if state.current_tab() is .Some(tab) { .Some(tab.tab) } else { .None }
+}
+
+pub fn State.tabs(state: State) -> Vec<contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation() else { return [] }
+    state.desk.current_tabs(organisation)
+}
+
+pub fn State.ending(state: State) -> Option<contract.terminal.Ending> {
+    let .Some(terminal) = state.watched_terminal else { return .None }
+    let .Some(held) = state.connection.mirror().terminal(terminal) else { return .None }
+    if held.life is .Ended(ending) { .Some(ending) } else { .None }
+}
+
+pub fn State.keyboard_reach(state: State) -> Reach {
+    let typing_elsewhere = state.panel != .Closed || state.strip.renaming is .Some(_)
+    if state.view == .Agents && !typing_elsewhere && !state.screen.is_empty() { .Terminal } else { .Window }
+}
+
+pub fn State.look(state: State) -> gui.terminal.Look {
+    gui.terminal.Look { theme: state.theme, choices: state.preferences.terminal, cell: state.cell }
+}
+
+pub fn State.wakes_at(state: State) -> Option<std.time.Instant> {
+    let screen = state.screen.wakes_at(state.now)
+    let notice: Option<std.time.Instant> = if state.notice is .Some(notice) { .Some(notice.until) } else { .None }
+    let connection = gui.terminal.earliest(state.connection.wake_at(), notice)
+    let marks = gui.terminal.earliest(state.flash_until, state.seen_at())
+    gui.terminal.earliest(screen, gui.terminal.earliest(connection, marks))
+}
+
+fn State.seen_at(state: State) -> Option<std.time.Instant> {
+    let .Some(seeing) = state.seeing else { return .None }
+    .Some(std.time.Instant { ns: seeing.since.ns + state.preferences.seen_after.ns.to_u64() })
+}
+
+fn theme_for(preferences: Preferences, desktop: Option<gui.theme.Palette>) -> gui.theme.Theme {
+    let palette = match preferences.theme {
+        .Dark => gui.theme.DARK_PALETTE
+        .Light => gui.theme.LIGHT_PALETTE
+        .Omarchy => desktop ?? gui.theme.DARK_PALETTE
+    }
+    match preferences.accent {
+        .FromTheme => gui.theme.Theme.from_palette(palette)
+        .Custom(color) => gui.theme.Theme.from_palette(gui.theme.Palette { accent: color, ..palette })
+    }
+}

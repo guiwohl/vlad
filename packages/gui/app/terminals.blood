@@ -1,0 +1,152 @@
+namespace gui.app
+
+priv const FLASH_TIME: u64 = 120_000_000
+
+fn State.follow_what_is_shown(mut state: State) {
+    state.follow_terminal()
+    state.follow_document()
+    state.notice_seeing()
+}
+
+fn State.follow_terminal(mut state: State) {
+    let wanted = state.shown_terminal()
+    if wanted == state.watched_terminal { return }
+    if state.watched_terminal is .Some(old) { state.leave_terminal(old) }
+    state.watched_terminal = wanted
+    let .Some(terminal) = wanted else {
+        if state.view == .Agents { state.screen.clear(state.look()) }
+        return
+    }
+    state.screen.await_replay(state.now)
+    state.attach()
+    state.connection.follow(.Terminal(terminal))
+}
+
+fn State.shown_terminal(state: State) -> Option<contract.TerminalId> {
+    if state.view == .Editor || state.screen.area is .None { return .None }
+    if state.organisation() is .None { return state.watched_terminal }
+    if state.current_tab() is .Some(held) { .Some(held.terminal) } else { .None }
+}
+
+fn State.leave_terminal(mut state: State, terminal: contract.TerminalId) {
+    state.connection.unfollow(.Terminal(terminal))
+    state.ask(.Terminal { terminal, command: .Detach }, .Other)
+}
+
+fn State.attach(mut state: State) {
+    let .Some(terminal) = state.watched_terminal else { return }
+    state.ask(.Terminal { terminal, command: .Attach(state.screen.size_for_area()) }, .Other)
+}
+
+fn State.follow_document(mut state: State) {
+    let wanted = if state.view == .Editor || state.panel == .LastFile { state.document } else { Option<contract.DocumentId>.None }
+    if wanted == state.watched_document { return }
+    if state.watched_document is .Some(old) { state.connection.unfollow(.Document(old)) }
+    if wanted is .Some(document) { state.connection.follow(.Document(document)) }
+    state.watched_document = wanted
+}
+
+fn State.replay_terminal(mut state: State, terminal: contract.TerminalId, replay: [u8]) {
+    if state.watched_terminal != .Some(terminal) { return }
+    let .Some(held) = state.connection.mirror().terminal(terminal) else { return }
+    let size = held.size
+    let actions = state.screen.replay(size, replay, state.look(), state.now)
+    state.carry_out(move actions)
+}
+
+fn State.hear_terminal(mut state: State, terminal: contract.TerminalId, event: contract.terminal.Event) {
+    if state.watched_terminal != .Some(terminal) { return }
+    match event {
+        .OutputProduced { bytes, .. } => {
+            let actions = state.screen.show_output(bytes, state.now)
+            state.carry_out(move actions)
+        }
+        .Resized(size) => state.screen.adopt(size, state.now)
+        .TitleChanged(_) | .BellRang | .Ended(_) => ()
+    }
+}
+
+fn State.type_into_terminal(mut state: State, input: ui.terminal.PaneInput) {
+    let actions = state.screen.take_input(input, state.now)
+    if input is .Key(_) | .Commit { .. } | .Paste(_) { state.claim_terminal() }
+    state.carry_out(move actions)
+}
+
+fn State.type_bytes(mut state: State, bytes: [u8]) {
+    state.claim_terminal()
+    state.send_input(bytes)
+}
+
+fn State.claim_terminal(mut state: State) {
+    if state.preferences.seen == .WhenTyped { state.mark_seen() }
+    if state.screen.is_live() && state.screen.size() != state.screen.size_for_area() { state.screen.fit(state.now) }
+}
+
+fn State.send_input(mut state: State, bytes: [u8]) {
+    let .Some(terminal) = state.watched_terminal else { return }
+    if state.ending() is .Some(_) { return }
+    state.ask(.Terminal { terminal, command: .Input(bytes.to_vec()) }, .Other)
+}
+
+fn State.carry_out(mut state: State, move actions: Vec<ui.terminal.PaneAction>) {
+    for action in actions {
+        match action {
+            .SendBytes(bytes) => state.send_input(bytes.view_of())
+            .ResizePty { .. } => state.report_size()
+            .CopyText(text) => state.effects.push(.WriteClipboard(text.clone()))
+            .OpenLink(target) => state.effects.push(.OpenLink(target.clone()))
+            .RequestPaste => state.effects.push(.ReadClipboard)
+            .Bell => state.ring()
+            .TitleChanged(_) | .CwdChanged(_) | .OscExt(_) | .TmuxControl(_) => ()
+        }
+    }
+}
+
+fn State.report_size(mut state: State) {
+    let .Some(terminal) = state.watched_terminal else { return }
+    let size = state.screen.size()
+    if state.connection.mirror().terminal(terminal) is .Some(held) && held.size == size { return }
+    state.ask(.Terminal { terminal, command: .Resize(size) }, .Other)
+}
+
+fn State.ring(mut state: State) {
+    match state.preferences.bell {
+        .Silent => ()
+        .Sound => state.effects.push(.RingBell)
+        .Flash => state.flash_until = .Some(std.time.Instant { ns: state.now.ns + FLASH_TIME })
+    }
+}
+
+fn State.place_terminal(mut state: State, area: ui.Size) {
+    state.screen.place(area, state.now)
+}
+
+fn State.turn_wheel(mut state: State, points: f32, pointer: Pointer, held: vt.KeyMods) {
+    let pace = state.wheel_pace()
+    let lines = state.screen.wheel.turn(points, pace, state.now)
+    state.scroll_lines(lines, pointer, held)
+}
+
+fn State.wheel_pace(state: State) -> gui.terminal.WheelPace {
+    gui.terminal.WheelPace { line_height: state.cell.cell_h, lines_per_notch: state.preferences.scroll_speed }
+}
+
+fn State.scroll_lines(mut state: State, lines: i64, pointer: Pointer, held: vt.KeyMods) {
+    if lines == 0 { return }
+    state.type_into_terminal(.Scroll {
+        delta_lines: lines, mods: held, col: pointer.column, row: pointer.row, x_pt: pointer.x, y_pt: pointer.y,
+    })
+}
+
+fn State.scroll_page(mut state: State, direction: Direction) {
+    state.screen.scroll_page(if direction == .Previous { .Older } else { .Newer })
+}
+
+fn State.pass_terminal_time(mut state: State) {
+    let pace = state.wheel_pace()
+    let motion = state.preferences.motion
+    let lines = if state.screen.wheel_is_due(state.now) { state.screen.wheel.settle(motion, pace, state.now) } else { 0i64 }
+    let actions = state.screen.pass_time(state.now)
+    state.carry_out(move actions)
+    state.scroll_lines(lines, Pointer { column: 0, row: 0, x: 0.0, y: 0.0 }, vt.KeyMods.none())
+}
