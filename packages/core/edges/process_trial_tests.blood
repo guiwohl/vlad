@@ -8,7 +8,7 @@ priv const BUILT_IN: str = "build/core-trial"
 
 priv const A_MOMENT_NS: u64 = 1_000_000
 
-priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.SystemEnv }
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio }
 
 @derive(Eq, Show) priv enum TrialError {
     Building { output: str }
@@ -18,9 +18,17 @@ priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.L
 
 priv struct Trial { folder: str, program: str, environment: Vec<str> }
 
-priv linear struct Call { socket: std.os.Fd, reader: contract.FrameReader, last_request: u64 }
+priv linear struct Call {
+    socket: std.os.Fd
+    reader: contract.FrameReader
+    last_request: u64
+    folder: str
+    core: u64
+    last_said: str
+    last_heard: str
+}
 
-priv fn begin_trial(folder: str) -> Trial needs { std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
+priv fn begin_trial(folder: str) -> Trial needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
     let program = built_core()?
     guard_trial(folder)?
     let environment: Vec<str> = [
@@ -36,7 +44,7 @@ priv fn begin_trial(folder: str) -> Trial needs { std.sys.Fs, std.sys.Process } 
     Trial { folder: folder.clone(), program, environment }
 }
 
-priv fn built_core() -> str needs { std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
+priv fn built_core() -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
     let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
     defer std.sys.Fs.Lock.release(move one_at_a_time)
     let program = "$BUILT_IN/core"
@@ -46,7 +54,7 @@ priv fn built_core() -> str needs { std.sys.Fs, std.sys.Process } fails { TrialE
     std.sys.write_text("$BUILT_IN/begun", "")?
     let arguments: Vec<str> = ["build", "core.main.main", "--dev", "-o", program.clone()]
     let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
-    if built.status != (std.sys.Exit.Code { code: 0 }) { fail .Building("${built.stdout}${built.stderr}") }
+    if built.status != (std.sys.Exit.Code { code: 0 }) { fail unbuilt("${built.stdout}${built.stderr}") }
     program
 }
 
@@ -83,19 +91,28 @@ priv fn command_in(trial: Trial, arguments: [str]) -> std.sys.Command {
 
 priv fn serve_in(trial: Trial) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let options = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+        stdin: .Null, stdout: .Null, stderr: .File { path: errors_file(trial.folder), append: true }, own_group: true, reset_sigpipe: true,
     }
     std.sys.spawn_io(command_in(trial, ["serve"]), options)?
 }
 
 priv fn call_core(trial: Trial) -> Call
-    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    needs { std.sys.Unix, Calling } fails { TrialError, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + SOON_NS
     loop {
         let reached = try std.sys.Unix.connect("${trial.folder}/vlad/trial/core.sock")
         match move reached {
             .Ok(socket) => {
-                let call = Call { socket: move socket, reader: contract.FrameReader.new(), last_request: 0 }
+                let core = process_behind(socket)
+                let call = Call {
+                    socket: move socket,
+                    reader: contract.FrameReader.new(),
+                    last_request: 0,
+                    folder: trial.folder.clone(),
+                    core,
+                    last_said: "",
+                    last_heard: "",
+                }
                 greet_core(mut call) catch {
                     error => {
                         hang_up(move call)
@@ -106,12 +123,20 @@ priv fn call_core(trial: Trial) -> Call
             }
             .Err(_) => {}
         }
-        if std.sys.Clock.now() > deadline { fail .TooLate("the core's socket") }
+        if std.sys.Clock.now() > deadline {
+            show_evidence(trial.folder)
+            fail late("the core's socket")
+        }
         std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
     }
 }
 
-priv fn greet_core(mut call: Call) needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+priv fn process_behind(socket: std.os.Fd) -> u64 needs { std.sys.Unix } {
+    let peer = std.sys.Unix.peer(socket) catch { std.sys.IoError { .. } => return 0 }
+    (peer.pid() ?? 0).to_u64()
+}
+
+priv fn greet_core(mut call: Call) needs { Calling } fails { TrialError, std.sys.IoError } {
     std.sys.Net.set_nonblocking(call.socket, true)?
     say(mut call, .Greeting { version: contract.CURRENT, returning: .None })?
     let _ = next_heard(mut call)?
@@ -122,35 +147,46 @@ priv fn hang_up(move call: Call) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move socket)
 }
 
-priv fn say(mut call: Call, message: contract.ClientMessage) needs { std.sys.Net } fails { TrialError, std.sys.IoError } {
-    let frame = contract.frame(message.encode()) catch { contract.FrameTooLarge { .. } => fail .Severed("a frame of a fair size") }
-    std.sys.Net.send(call.socket, frame)?
+priv fn say(mut call: Call, message: contract.ClientMessage) needs { Calling } fails { TrialError, std.sys.IoError } {
+    call.last_said = "$message"
+    let frame = contract.frame(message.encode()) catch { contract.FrameTooLarge { .. } => fail witnessed(call, .Severed("a frame of a fair size")) }
+    std.sys.Net.send(call.socket, frame) catch {
+        error => {
+            explain(call, "nothing could be said: $error")
+            fail error
+        }
+    }
 }
 
-priv fn next_heard(mut call: Call) -> contract.CoreMessage needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+priv fn next_heard(mut call: Call) -> contract.CoreMessage needs { Calling } fails { TrialError, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + SOON_NS
     loop {
-        let waiting = call.reader.next_payload() catch { contract.FrameTooLarge { .. } => fail .Severed("a frame of a fair size") }
+        let waiting = call.reader.next_payload() catch { contract.FrameTooLarge { .. } => fail witnessed(call, .Severed("a frame of a fair size")) }
         if waiting is .Some(payload) {
             let message: Option<contract.CoreMessage> = try contract.CoreMessage.decode(payload)
-            return message ?? fail .Severed("a readable message")
+            let .Some(heard) = message else { fail witnessed(call, .Severed("a readable message")) }
+            call.last_heard = "$heard"
+            return heard
         }
         let bytes = std.bytes.Bytes.new()
         let count = std.sys.Net.recv_upto(call.socket, mut bytes, 65_536) catch {
             std.sys.IoError { kind, path } => {
-                if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }
-                if std.sys.Clock.now() > deadline { fail .TooLate("a message from the core") }
+                if !(kind is .WouldBlock) {
+                    explain(call, "nothing could be heard: ${kind.message()}")
+                    fail std.sys.IoError { kind, path }
+                }
+                if std.sys.Clock.now() > deadline { fail witnessed(call, .TooLate("a message from the core")) }
                 std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS / 10))
                 continue
             }
         }
-        if count == 0 { fail .Severed("a message from the core") }
+        if count == 0 { fail witnessed(call, .Severed("a message from the core")) }
         call.reader.receive(bytes.view_of())
     }
 }
 
 priv fn ask_core(mut call: Call, command: contract.Command) -> contract.Outcome
-    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    needs { Calling } fails { TrialError, std.sys.IoError } {
     call.last_request += 1
     let asked = contract.RequestId { number: call.last_request }
     say(mut call, .Command { request: asked, command: command.clone() })?
@@ -160,7 +196,7 @@ priv fn ask_core(mut call: Call, command: contract.Command) -> contract.Outcome
 }
 
 priv fn organisation_seen(mut call: Call) -> contract.organisation.Snapshot
-    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    needs { Calling } fails { TrialError, std.sys.IoError } {
     say(mut call, .Subscribe(.Organisation))?
     loop {
         if next_heard(mut call)? is .Snapshot { state: .Organisation(snapshot), .. } { return snapshot.clone() }
@@ -176,10 +212,10 @@ priv fn rename_first(name: str) -> contract.Command {
     .Organisation(.Rename { item: .Space(contract.SpaceId { number: 1 }), name: name.clone() })
 }
 
-priv fn await_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+priv fn await_file(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { TrialError, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + SOON_NS
     while !std.sys.Fs.exists(path)? {
-        if std.sys.Clock.now() > deadline { fail .TooLate(path.clone()) }
+        if std.sys.Clock.now() > deadline { fail late(path) }
         std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
     }
 }

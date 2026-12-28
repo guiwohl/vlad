@@ -4,44 +4,49 @@ priv const COUNTING: str = "i=0; while [ $$i -lt 400 ]; do i=$$((i+1)); echo lin
 
 priv const SHAPE: contract.terminal.Size = contract.terminal.Size { columns: 80, rows: 24 }
 
-priv struct Seen { screen: core.terminals.Screen, next: u64 }
+priv struct Seen { screen: vt.Terminal, next: u64 }
 
 priv fn open_shell(mut call: Call) -> contract.TerminalId
-    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
-    let .Done(.SpaceCreated(space)) = ask_core(mut call, create_space("Site"))? else { fail .TooLate("a space") }
+    needs { Calling } fails { TrialError, std.sys.IoError } {
+    let .Done(.SpaceCreated(space)) = ask_core(mut call, create_space("Site"))? else { fail witnessed(call, .TooLate("a space")) }
     let place = contract.organisation.TabPlace { space, index: 0 }
     let answer = ask_core(mut call, .Organisation(.CreateTab { place, program: .Shell }))?
-    let .Done(.TabCreated { terminal, .. }) = answer else { fail .TooLate("a tab") }
+    let .Done(.TabCreated { terminal, .. }) = answer else { fail witnessed(call, .TooLate("a tab")) }
     terminal
 }
 
 priv fn look_at(mut call: Call, terminal: contract.TerminalId) -> Seen
-    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    needs { Calling } fails { TrialError, std.sys.IoError } {
     say(mut call, .Subscribe(.Terminal(terminal)))?
     loop {
         if next_heard(mut call)? is .Snapshot { state: .Terminal { snapshot, .. }, .. } {
-            let screen = core.terminals.Screen.blank(snapshot.size, 1_000)
-            let _ = screen.show(snapshot.replay)
-            return Seen { screen, next: snapshot.next_output.bytes }
+            return seen_first(snapshot.size, snapshot.replay, snapshot.next_output.bytes)
         }
     }
 }
 
 priv fn watch_until(mut call: Call, mut seen: Seen, sign: str)
-    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
-    while !text_of(mut seen).contains(sign) {
+    needs { Calling } fails { TrialError, std.sys.IoError } {
+    while !text_of(seen).contains(sign) {
         if next_heard(mut call)? is .Event { event: .Terminal { event: .OutputProduced { offset, bytes }, .. }, .. } {
-            if offset.bytes != seen.next { fail .Severed("output without gaps") }
+            if offset.bytes != seen.next { fail witnessed(call, .Severed("output at ${seen.next}, not ${offset.bytes}")) }
             seen.next += bytes.len()
-            let _ = seen.screen.show(bytes)
+            seen.screen.feed(bytes)
         }
     }
 }
 
-priv fn text_of(mut seen: Seen) -> str { std.text.from_utf8_lossy(seen.screen.replay(1_000)) }
+priv fn seen_first(size: contract.terminal.Size, replay: [u8], next: u64) -> Seen {
+    let grid = vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64())
+    let screen = vt.Terminal.with_config(vt.Config { size: grid, scrollback: .Lines(1_000), color_scheme: .Dark })
+    screen.feed(replay)
+    Seen { screen, next }
+}
+
+priv fn text_of(seen: Seen) -> str { seen.screen.format_plain(1_000) }
 
 priv fn type_text(mut call: Call, terminal: contract.TerminalId, text: str)
-    needs { std.sys.Net } fails { TrialError, std.sys.IoError } {
+    needs { Calling } fails { TrialError, std.sys.IoError } {
     call.last_request += 1
     let command: contract.Command = .Terminal { terminal, command: .Input(std.bytes.of_str(text)) }
     say(mut call, .Command { request: contract.RequestId { number: call.last_request }, command })?
@@ -49,7 +54,7 @@ priv fn type_text(mut call: Call, terminal: contract.TerminalId, text: str)
 
 priv fn lines_until(last: u64) -> str {
     let lines = ""
-    for line in 1..last + 1 { lines.push("line $line\r\n") }
+    for line in 1..last + 1 { lines.push("line $line\n") }
     lines
 }
 
@@ -69,7 +74,7 @@ test "a program keeps printing while its core is killed, and the next core shows
         assert ask_core(mut before, .Terminal { terminal, command: .Attach(SHAPE) })? == .Done(.Nothing)
         let seen = look_at(mut before, terminal)?
         type_text(mut before, terminal, COUNTING)?
-        watch_until(mut before, mut seen, "line 50\r")?
+        watch_until(mut before, mut seen, "line 50\n")?
         await_file(organisation_file(trial))?
         let _ = end_with(9, mut child)?
         let next = serve_in(trial)?
@@ -78,7 +83,7 @@ test "a program keeps printing while its core is killed, and the next core shows
         defer hang_up(move after)
         let found = look_at(mut after, terminal)?
         watch_until(mut after, mut found, "\nall done")?
-        assert text_of(mut found).contains(lines_until(400))
+        assert text_of(found).contains(lines_until(400))
         type_text(mut after, terminal, "echo typed $$((40+2))\n")?
         watch_until(mut after, mut found, "typed 42")?
     }
@@ -106,7 +111,16 @@ test "a holder of another version is left alone and its tabs say so" {
         let after = call_core(trial)?
         defer hang_up(move after)
         let found = look_at(mut after, terminal)?
-        assert text_of(mut found).contains("older vlad holder")
+        assert text_of(found).contains("older vlad holder")
         assert ask_core(mut after, .Terminal { terminal, command: .Input([120]) })? is .Refused(_)
     }
+}
+
+test "what a trial reads on a screen does not depend on its colours or on where a line wraps" {
+    let shell = core.terminals.Screen.blank(SHAPE, 1_000)
+    let path = "/${std.text.repeat("x", 74)}/pictures/2-1.png"
+    let _ = shell.show(std.bytes.of_str("> \x1b[7m$path\x1b[27m"))
+    let replay = shell.replay(1_000)
+    assert !std.text.from_utf8_lossy(replay).contains("pictures")
+    assert text_of(seen_first(SHAPE, replay, 0)).contains(path)
 }
