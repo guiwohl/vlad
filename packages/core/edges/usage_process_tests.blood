@@ -1,0 +1,36 @@
+namespace core.edges
+
+priv fn outputs_seen(mut call: Call) -> Vec<u64> needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    loop {
+        let rows: Vec<contract.usage.DailyUsage> = match next_heard(mut call)? {
+            .Snapshot { state: .Usage(usage), .. } => usage.history.clone()
+            .Event { event: .Usage(.HistoryUpdated(updated)), .. } => updated.clone()
+            _ => []
+        }
+        if !rows.is_empty() { return [row.tokens.output for row in rows] }
+    }
+}
+
+@timeout(ms: 180_000)
+@tag("processes")
+test "whoever follows the meters and the usage sees the machine and the past sessions" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-usage")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let sessions = "${folder.path()}/.claude/projects/site"
+        std.sys.Fs.make_dir_all(sessions)?
+        let spoken = r#"{"type":"assistant","timestamp":"2026-01-02T10:00:00Z","message":{"id":"a","model":"opus","usage":{"input_tokens":1,"output_tokens":5}}}"#
+        std.sys.write_text("$sessions/one.jsonl", "$spoken\n")?
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        say(mut call, .Subscribe(.Meters))?
+        while !(next_heard(mut call)? is .Event { event: .Meters(.Measured(readings)), .. } && readings.processor.is_some() && readings.memory.is_some()) {}
+        await_file("${folder.path()}/state/vlad/trial/usage-history")?
+        say(mut call, .Subscribe(.Usage))?
+        assert outputs_seen(mut call)? == [5u64]
+    }
+}
