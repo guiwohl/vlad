@@ -1,0 +1,103 @@
+namespace core.pictures
+
+pub const KEPT_FOR_EACH_TERMINAL: u64 = 16
+
+priv const OWNER_ONLY: u32 = 0o600
+
+@derive(Eq) pub enum Errand {
+    Save { terminal: contract.TerminalId, asker: core.Asker, bytes: Vec<u8>, format: contract.ImageFormat }
+    Forget { terminal: contract.TerminalId }
+    KeepOnly { terminals: Vec<contract.TerminalId> }
+}
+
+@derive(Eq, Show) pub enum Happening {
+    Saved { terminal: contract.TerminalId, asker: core.Asker, path: str }
+    NotSaved { asker: core.Asker, explanation: str }
+    Forgotten
+}
+
+priv struct Picture { path: str, terminal: u64, turn: u64 }
+
+pub fn run(errand: Errand, locations: core.edges.Locations) -> Happening needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = locations.pictures()
+    match errand {
+        .Save { terminal, asker, bytes, format } => try {
+            .Saved { terminal, asker, path: save(folder, terminal.number, bytes, format)? }
+        } catch {
+            std.sys.IoError { kind, .. } => .NotSaved { asker, explanation: "the picture could not be saved: ${kind.message()}" }
+        }
+        .Forget(terminal) => {
+            forget_noting(locations) { picture => picture.terminal == terminal.number }
+            .Forgotten
+        }
+        .KeepOnly(terminals) => {
+            forget_noting(locations) { picture => !terminals.contains(contract.TerminalId { number: picture.terminal }) }
+            .Forgotten
+        }
+    }
+}
+
+priv fn save(folder: str, terminal: u64, bytes: Vec<u8>, format: contract.ImageFormat) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let turn: u64 = 0
+    for picture in pictures_in(folder)? {
+        if picture.terminal == terminal { turn = std.num.max(turn, picture.turn) }
+    }
+    turn += 1
+    let path = "$folder/$terminal-$turn.${ending_of(format)}"
+    write_private(path, bytes)?
+    forget_where(folder) { picture => picture.terminal == terminal && picture.turn + KEPT_FOR_EACH_TERMINAL <= turn }?
+    path
+}
+
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let draft = std.sys.AtomicFile.create(path, OWNER_ONLY)?
+    let written = try std.sys.AtomicFile.write_all(draft, bytes)
+    match written {
+        .Ok(_) => std.sys.AtomicFile.commit(move draft)?
+        .Err(error) => {
+            std.sys.AtomicFile.abort(move draft)
+            fail error
+        }
+    }
+}
+
+priv fn forget_noting(locations: core.edges.Locations, is_unwanted: Picture -> bool) needs { std.sys.Fs, std.sys.Stdio } {
+    forget_where(locations.pictures(), is_unwanted) catch {
+        error => core.edges.note(locations, "old pictures could not be removed: $error")
+    }
+}
+
+priv fn forget_where(folder: str, is_unwanted: Picture -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for picture in pictures_in(folder)? {
+        if is_unwanted(picture) { std.sys.Fs.remove(picture.path)? }
+    }
+}
+
+priv fn pictures_in(folder: str) -> Vec<Picture> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pictures: Vec<Picture> = []
+    if !std.sys.Fs.exists(folder)? { return pictures }
+    for entry in std.sys.Fs.list(folder)? {
+        if picture_named(folder, entry.name) is .Some(picture) { pictures.push(picture) }
+    }
+    pictures
+}
+
+priv fn picture_named(folder: str, name: str) -> Option<Picture> {
+    let numbers = name.split(".").get_cloned(0)?.split("-")
+    let terminal: Option<u64> = try std.num.parse_u64(numbers.get_view(0)?)
+    let turn: Option<u64> = try std.num.parse_u64(numbers.get_view(1)?)
+    .Some(Picture { path: "$folder/$name", terminal: terminal?, turn: turn? })
+}
+
+priv fn ending_of(format: contract.ImageFormat) -> str {
+    match format {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Gif => "gif"
+        .WebP => "webp"
+        .Bmp => "bmp"
+        .Svg => "svg"
+    }
+}
