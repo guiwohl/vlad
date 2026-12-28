@@ -1,64 +1,86 @@
-# Vlad
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/cover-dark.svg">
+    <img src="docs/pictures/cover-light.svg" alt="Vlad" width="600">
+  </picture>
+</p>
 
-A manager for coding agents, with a Markdown editor, written in [Blood](https://github.com/anomalyco/blood).
+A manager for coding agents, with a Markdown editor, for Linux.
 
-One background process owns everything: terminals, spaces, documents, settings. The desktop app, the
-terminal app and the command line are views of it. Closing a window never ends an agent.
-
-Linux only. Version 0.1: see [the plan](docs/specs/08-plan.md) for what works today and what does not.
-
-## What it does
-
-- **Agents:** spaces and tabs for Claude, Codex, OpenCode or any shell. Their state, their limits and the
-  load of the machine stay in sight.
-- **Nothing dies:** close the window, or lose the core itself, and the programs go on.
-- **Files:** the tree of the project, code with its colours, and git changes.
-- **Markdown:** you write on the finished page, or beside its source.
-- **Three ways in:** the window, `vlad tui` in a terminal, and the command line. All show the same core.
-- **Yours:** almost everything is a setting, changed in any of the three. Vim keys are one of them.
+- **Agents do not end with the window.** Close it, or let Vlad's core crash: they go on.
+- **One core, three ways in.** The window, the terminal and the command line show the same sessions.
+- **Two keys to any session.** Press `=`, then its letter.
 
 ## Install
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.25, [just](https://just.systems), a C compiler and
-wgpu-native 29 in `~/.local/wgpu-native`.
+Version 0.1, built from source. It needs [Blood](https://github.com/anomalyco/blood) 0.0.25,
+[just](https://just.systems), a C compiler and wgpu-native 29 in `~/.local/wgpu-native`.
 
 ```sh
-just install
+just install   # puts vlad and vlad-window in ~/.local/bin
+vlad doctor    # says what is missing
 ```
 
-It puts `vlad` and `vlad-window` in `~/.local/bin`, and Vlad among your applications. `just uninstall`
-takes them out. `vlad doctor` says what is missing.
+## First five minutes
 
 ```sh
-vlad                     # opens the window
-vlad notes.md            # opens a file
-vlad tui                 # the same inside this terminal
-vlad agent hooks install # lets Claude and Codex tell their state
+vlad agent hooks install               # lets Claude and Codex tell what they are doing
+vlad space add notes ~/notes           # a space is a folder with its sessions
+vlad tab open notes --agent claude     # or codex, opencode; without --agent, a shell
+vlad                                   # opens the window
 ```
 
-## Use
-
-| Guide | About |
+| Keys | |
 |---|---|
-| [Commands](docs/commands.md) | The command line |
-| [Settings](docs/settings.md) | Every setting and its default |
-| [The window](docs/window.md) | How the window works |
-| [The terminal interface](docs/terminal.md) | Keys, and what is left to the window |
+| `=` then a letter | Go to that session |
+| `=` `Space` | Go to the next agent that needs you |
+| `Ctrl+Shift+T` | New terminal |
+| `Ctrl+E` | Show the last file, hide it again |
+| `Ctrl+Q` | Switch between agents and editor |
 
-## Design
+## How it works
 
-| Document | Answers |
+```mermaid
+flowchart TD
+    window["<b>vlad-window</b><br/>the window"]
+    subgraph vlad["vlad"]
+        tui["vlad tui<br/>in a terminal"]
+        command["vlad ...<br/>one command"]
+        core["<b>core</b><br/>every rule, all state"]
+        holder["<b>holder</b><br/>keeps the terminals open"]
+    end
+    agents["claude, codex, opencode, shells"]
+
+    window <-->|"local socket"| core
+    tui <-->|"local socket"| core
+    command <-->|"local socket"| core
+    core <-->|"local socket"| holder
+    holder <-->|"keys and output"| agents
+```
+
+There are two programs, `vlad` and `vlad-window`. The core and the holder are `vlad` running in the background.
+The core decides and remembers; the others show and ask. The holder only keeps terminals open, so the core can
+crash or be updated while your agents work. [How Vlad works](docs/how-it-works.md) tells the rest.
+
+## Find your answer
+
+| I want to... | |
 |---|---|
-| [Vision](docs/specs/00-vision.md) | What Vlad is, and what it refuses to be |
-| [Architecture](docs/specs/01-architecture.md) | Processes, packages and who may depend on whom |
-| [Contract](docs/specs/02-contract.md) | What travels between the core and its clients |
-| [Settings](docs/specs/03-settings.md) | How everything is configured |
-| [Agents](docs/specs/04-agents.md) | Spaces, tabs, status, meters, usage |
-| [Editor](docs/specs/05-editor.md) | Files, code colours, Markdown |
-| [Terminal app](docs/specs/06-tui.md) | The same product inside a terminal |
-| [Quality](docs/specs/07-quality.md) | Rules a machine enforces |
-| [Plan](docs/specs/08-plan.md) | Build order, checkpoints and risks |
-| [Licensing](docs/specs/09-licensing.md) | What may be reused, and from where |
+| do it from a script | [Commands](docs/commands.md) |
+| change a key, a colour or a behaviour | [Settings](docs/settings.md) |
+| use it over `ssh` or inside tmux | [The terminal interface](docs/terminal.md) |
+| reach the sessions of another machine | [Remote](docs/specs/01-architecture.md#remote) |
+| know where the usage numbers come from | [Usage](docs/usage.md) |
+
+| How does... | |
+|---|---|
+| an agent survive a crash, an update, a power cut? | [How Vlad works](docs/how-it-works.md) |
+| Vlad know that an agent waits for me? | [Agents](docs/specs/04-agents.md#status) |
+| each session get its letter? | [Jumping](docs/specs/12-jumping.md) |
+| the window work inside? | [The window](docs/window.md) |
+| the code stay in separate parts? | [Architecture](docs/specs/01-architecture.md) |
+
+What is not proven yet: [the plan](docs/specs/08-plan.md#status). Every design document: [docs/specs](docs/specs).
 
 ## Licence
 
