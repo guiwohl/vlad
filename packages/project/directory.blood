@@ -1,0 +1,105 @@
+namespace project
+
+@derive(Copy, Eq, Show) pub enum PathRefusal {
+    Absolute
+    EmptyName
+    CurrentFolder
+    ParentFolder
+    ForbiddenCharacter
+    TheDirectoryItself
+    LeadsOutside
+}
+
+@derive(Eq, Show) pub struct PathRefused { pub path: str, pub reason: PathRefusal }
+
+@derive(Eq, Ord, Hash, Show) pub struct RelativePath { priv text: str }
+
+pub struct Directory { priv root: str }
+
+pub fn RelativePath.directory_itself() -> RelativePath { RelativePath { text: "" } }
+
+pub fn RelativePath.parse(text: str) -> RelativePath fails { PathRefused } {
+    if text.is_empty() { return RelativePath.directory_itself() }
+    if text.starts_with("/") { fail PathRefused { path: text.clone(), reason: .Absolute } }
+    for name in text.split("/") { require_name(name, text)? }
+    RelativePath { text: text.clone() }
+}
+
+pub fn RelativePath.text(path: RelativePath) -> view str { path.text }
+
+pub fn RelativePath.is_directory_itself(path: RelativePath) -> bool { path.text.is_empty() }
+
+pub fn RelativePath.child(folder: RelativePath, name: str) -> RelativePath fails { PathRefused } {
+    if name.contains("/") { fail PathRefused { path: name.clone(), reason: .ForbiddenCharacter } }
+    require_name(name, name)?
+    entry_path(folder, name)
+}
+
+pub fn RelativePath.name(path: RelativePath) -> str {
+    match std.bytes.rfind_byte(path.text, '/') {
+        .Some(slash) => path.text[slash + 1..].clone(),
+        .None => path.text.clone(),
+    }
+}
+
+pub fn RelativePath.folder(path: RelativePath) -> RelativePath {
+    match std.bytes.rfind_byte(path.text, '/') {
+        .Some(slash) => RelativePath { text: path.text[..slash].clone() },
+        .None => RelativePath.directory_itself(),
+    }
+}
+
+pub fn RelativePath.is_within(path: RelativePath, folder: RelativePath) -> bool {
+    folder.is_directory_itself() || path == folder || path.text.starts_with("${folder.text}/")
+}
+
+pub fn Directory.open(path: str) -> Directory needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(path)?
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) { fail std.sys.io(.NotDir, root) }
+    Directory { root }
+}
+
+pub fn Directory.root(directory: Directory) -> view str { directory.root }
+
+pub fn Directory.absolute(directory: Directory, path: RelativePath) -> str {
+    if path.is_directory_itself() { return directory.root.clone() }
+    joined_path(directory.root, path.text)
+}
+
+pub fn Directory.place_of_entry(directory: Directory, path: RelativePath) -> str
+    needs { std.sys.Fs } fails { PathRefused, std.sys.IoError } {
+    if path.is_directory_itself() { fail PathRefused { path: "", reason: .TheDirectoryItself } }
+    joined_path(directory.place_of_contents(path.folder())?, path.name())
+}
+
+pub fn Directory.place_of_contents(directory: Directory, path: RelativePath) -> str
+    needs { std.sys.Fs } fails { PathRefused, std.sys.IoError } {
+    let place = std.sys.Fs.resolve(directory.absolute(path))?
+    if !directory.holds(place) { fail PathRefused { path: path.text.clone(), reason: .LeadsOutside } }
+    place
+}
+
+priv fn Directory.holds(directory: Directory, place: str) -> bool {
+    place == directory.root || place.starts_with(joined_path(directory.root, ""))
+}
+
+priv fn entry_path(folder: RelativePath, name: str) -> RelativePath {
+    if folder.is_directory_itself() { return RelativePath { text: name.clone() } }
+    RelativePath { text: joined_path(folder.text, name) }
+}
+
+priv fn joined_path(folder: str, name: str) -> str {
+    if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" }
+}
+
+priv fn require_name(name: str, path: str) fails { PathRefused } {
+    if refusal_of_name(name) is .Some(reason) { fail PathRefused { path: path.clone(), reason } }
+}
+
+priv fn refusal_of_name(name: str) -> Option<PathRefusal> {
+    if name.is_empty() { return .Some(.EmptyName) }
+    if name == "." { return .Some(.CurrentFolder) }
+    if name == ".." { return .Some(.ParentFolder) }
+    if name.contains("\0") { return .Some(.ForbiddenCharacter) }
+    .None
+}

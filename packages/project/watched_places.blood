@@ -1,0 +1,127 @@
+namespace project
+
+@derive(Eq, Hash, Show) pub enum DirectoryEvent {
+    FolderChanged { folder: RelativePath }
+    IgnoreRulesChanged { folder: RelativePath }
+    ContentsTouched { folder: RelativePath }
+    FileChanged { path: RelativePath }
+    GitHeadMoved
+    GitIndexChanged
+}
+
+@derive(Eq, Show) priv enum Interest {
+    ListingOf { folder: RelativePath }
+    OpenFile { name: str, path: RelativePath }
+    GitHead { name: str }
+    GitIndex { name: str }
+}
+
+@derive(Eq, Show) priv enum Notice {
+    EverythingMayHaveChanged
+    PlaceItselfMoved { watch: u32 }
+    NameCameOrWent { watch: u32, name: str }
+    NameWritten { watch: u32, name: str }
+}
+
+priv const NOTICE_HEADER_BYTES: u64 = 16
+
+priv const WRITTEN: u32 = 0x2 | 0x8
+
+priv const CAME_OR_WENT: u32 = 0x40 | 0x80 | 0x100 | 0x200
+
+priv const PLACE_ITSELF_MOVED: u32 = 0x400 | 0x800
+
+priv const NOTICES_WERE_LOST: u32 = 0x4000
+
+priv const ONLY_FOLDERS: u32 = 0x0100_0000
+
+priv const NOT_DELETED_FILES: u32 = 0x0400_0000
+
+priv const WANTED_NOTICES: u32 = WRITTEN | CAME_OR_WENT | PLACE_ITSELF_MOVED | ONLY_FOLDERS | NOT_DELETED_FILES
+
+priv fn notices_in(bytes: [u8]) -> Vec<Notice> {
+    let notices: Vec<Notice> = []
+    let at: u64 = 0
+    while at + NOTICE_HEADER_BYTES <= bytes.len() {
+        let name_start = at + NOTICE_HEADER_BYTES
+        let name_end = name_start + std.bytes.load_u32_le(bytes, at + 12).to_u64()
+        if name_end > bytes.len() { break }
+        let watch = std.bytes.load_u32_le(bytes, at)
+        let name = std.text.from_utf8_lossy(bytes[name_start..std.bytes.find_byte(bytes, name_start, name_end, 0)])
+        if notice_from(watch, std.bytes.load_u32_le(bytes, at + 4), name) is .Some(notice) { notices.push(notice) }
+        at = name_end
+    }
+    notices
+}
+
+priv fn notice_from(watch: u32, facts: u32, name: str) -> Option<Notice> {
+    if (facts & NOTICES_WERE_LOST) != 0 { return .Some(.EverythingMayHaveChanged) }
+    if (facts & PLACE_ITSELF_MOVED) != 0 { return .Some(.PlaceItselfMoved { watch }) }
+    if (facts & CAME_OR_WENT) != 0 { return .Some(.NameCameOrWent { watch, name: name.clone() }) }
+    if (facts & WRITTEN) != 0 { return .Some(.NameWritten { watch, name: name.clone() }) }
+    .None
+}
+
+priv fn events_of(notice: Notice, interests: Map<u32, Vec<Interest>>) -> Vec<DirectoryEvent> {
+    match notice {
+        .EverythingMayHaveChanged => events_of_everything(interests),
+        .PlaceItselfMoved(watch) => events_in_place(interests, watch, event_when_place_moved),
+        .NameCameOrWent { watch, name } => events_in_place(interests, watch) { interest => event_when_name_came_or_went(interest, name) },
+        .NameWritten { watch, name } => events_in_place(interests, watch) { interest => event_when_name_written(interest, name) },
+    }
+}
+
+priv fn events_in_place(interests: Map<u32, Vec<Interest>>, watch: u32, event_for: (Interest) -> Option<DirectoryEvent>) -> Vec<DirectoryEvent> {
+    let events: Vec<DirectoryEvent> = []
+    let .Some(present) = interests.get_view(watch) else { return [] }
+    for interest in present {
+        if event_for(interest) is .Some(event) { events.push(event) }
+    }
+    events
+}
+
+priv fn events_of_everything(interests: Map<u32, Vec<Interest>>) -> Vec<DirectoryEvent> {
+    let events: Vec<DirectoryEvent> = []
+    for watch in interests.keys() {
+        events.append_move(events_in_place(interests, watch, event_when_place_moved))
+        events.append_move(events_in_place(interests, watch) { interest => event_when_name_came_or_went(interest, ".gitignore") })
+    }
+    events
+}
+
+priv fn event_when_place_moved(interest: Interest) -> Option<DirectoryEvent> {
+    match interest {
+        .ListingOf(folder) => .Some(.FolderChanged { folder: folder.clone() }),
+        .OpenFile { path, .. } => .Some(.FileChanged { path: path.clone() }),
+        .GitHead { .. } => .Some(.GitHeadMoved),
+        .GitIndex { .. } => .Some(.GitIndexChanged),
+    }
+}
+
+priv fn event_when_name_came_or_went(interest: Interest, name: str) -> Option<DirectoryEvent> {
+    match interest {
+        .ListingOf(folder) if name == ".gitignore" => .Some(.IgnoreRulesChanged { folder: folder.clone() }),
+        .ListingOf(folder) => .Some(.FolderChanged { folder: folder.clone() }),
+        _ => event_when_name_written(interest, name),
+    }
+}
+
+priv fn event_when_name_written(interest: Interest, name: str) -> Option<DirectoryEvent> {
+    match interest {
+        .ListingOf(folder) if name == ".gitignore" => .Some(.IgnoreRulesChanged { folder: folder.clone() }),
+        .ListingOf(folder) => .Some(.ContentsTouched { folder: folder.clone() }),
+        .OpenFile { name: watched, path } if watched == name => .Some(.FileChanged { path: path.clone() }),
+        .GitHead(watched) if watched == name => .Some(.GitHeadMoved),
+        .GitIndex(watched) if watched == name => .Some(.GitIndexChanged),
+        _ => .None,
+    }
+}
+
+priv fn without_repetitions(events: [DirectoryEvent]) -> Vec<DirectoryEvent> {
+    let told: Set<DirectoryEvent> = Set.new()
+    let distinct: Vec<DirectoryEvent> = []
+    for event in events {
+        if told.insert(event.clone()) { distinct.push(event.clone()) }
+    }
+    distinct
+}

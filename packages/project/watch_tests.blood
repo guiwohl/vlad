@@ -1,0 +1,62 @@
+namespace project
+
+priv const FIRST_WATCH: u32 = 1
+
+priv fn kernel_notice(facts: u32, name: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for word in [1u32, facts, 0u32, 16u32] {
+        for shift in [0u32, 8u32, 16u32, 24u32] { bytes.push(((word >> shift) & 0xFF).to_u8()) }
+    }
+    bytes.push_bytes(name)
+    for _ in name.len()..16 { bytes.push(0) }
+    bytes
+}
+
+priv fn events_when(facts: u32, name: str, interest: Interest) -> Vec<DirectoryEvent> {
+    let interests: Map<u32, Vec<Interest>> = Map.new()
+    interests.insert(FIRST_WATCH, [interest.clone()])
+    let events: Vec<DirectoryEvent> = []
+    for notice in notices_in(kernel_notice(facts, name)) { events.append_move(events_of(notice, interests)) }
+    events
+}
+
+priv fn top_folder() -> RelativePath { RelativePath.directory_itself() }
+
+test "a name that came or went changes its folder" {
+    let listing = Interest.ListingOf { folder: top_folder() }
+    for facts in [0x40u32, 0x80u32, 0x100u32, 0x200u32] {
+        assert events_when(facts, "a.md", listing) == [.FolderChanged { folder: top_folder() }]
+    }
+}
+
+test "writing into a file leaves the listing of its folder alone" {
+    assert events_when(0x8, "a.md", .ListingOf { folder: top_folder() }) == [.ContentsTouched { folder: top_folder() }]
+}
+
+test "a written ignore file changes what is ignored" {
+    assert events_when(0x8, ".gitignore", .ListingOf { folder: top_folder() }) == [.IgnoreRulesChanged { folder: top_folder() }]
+}
+
+test "only the open file is told as changed, not its neighbours" {
+    let path = RelativePath.parse("a.md")?
+    let interest = Interest.OpenFile { name: "a.md", path: path.clone() }
+    assert events_when(0x80, "a.md", interest) == [.FileChanged { path }]
+    assert events_when(0x80, "b.md", interest) == []
+}
+
+test "the lock files of git are not changes" {
+    assert events_when(0x100, "index.lock", .GitIndex { name: "index" }) == []
+    assert events_when(0x80, "index", .GitIndex { name: "index" }) == [.GitIndexChanged]
+    assert events_when(0x80, "HEAD", .GitHead { name: "HEAD" }) == [.GitHeadMoved]
+}
+
+test "when notices were lost everything watched is told as changed" {
+    assert events_when(0x4000, "", .ListingOf { folder: top_folder() })
+        == [.FolderChanged { folder: top_folder() }, .IgnoreRulesChanged { folder: top_folder() }]
+    assert events_when(0x4000, "", .GitIndex { name: "index" }) == [.GitIndexChanged]
+}
+
+test "many equal changes are told once" {
+    let changed = DirectoryEvent.FolderChanged { folder: top_folder() }
+    assert without_repetitions([changed.clone(), .GitHeadMoved, changed.clone(), .GitHeadMoved]) == [changed, .GitHeadMoved]
+}
