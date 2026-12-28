@@ -166,7 +166,7 @@ Changes made here:
 
 ## Drawn for Vlad
 
-`agent.claude`, `agent.codex`, `agent.working`, `agent.waiting`, `agent.finished`, `agent.idle`, `meter.graphics`, `meter.memory`, `meter.temperature`, `meter.usage`, `space.sun`, `file.rust`, `file.type_script`, `file.java_script`, `file.python`, `file.go`, `file.c`, `file.cplus_plus`, `file.cheader`.
+`agent.claude`, `agent.codex`, `agent.working`, `agent.waiting`, `agent.finished`, `agent.idle`, `meter.graphics`, `meter.memory`, `meter.temperature`, `meter.usage`, `space.sun`, `file.rust`, `file.typescript`, `file.javascript`, `file.python`, `file.go`, `file.c`, `file.cpp`, `file.c_header`.
 
 `space.sun` follows the measures of the cpui-icons `Sun`. `agent.claude` and `agent.codex` are simple
 sketches that identify those products; their marks belong to Anthropic and OpenAI.
