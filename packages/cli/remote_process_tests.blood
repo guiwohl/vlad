@@ -1,0 +1,191 @@
+namespace cli
+
+priv const FARAWAY: str = "ana@faraway"
+
+priv const CLOSED_HOST: str = "closed.example"
+
+priv const SETTLED_WITHIN_NS: u64 = 20_000_000_000
+
+priv bundle RemoteHost = { TrialHost, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live }
+
+priv fn stand_in_for_ssh(folder: str) -> str {
+    """
+    #!/bin/sh
+    echo "$$@" >> $folder/asked
+    while [ "$$1" != -- ]; do shift; done
+    host=$$2
+    shift 3
+    if [ "$$host" = $CLOSED_HOST ]; then
+        echo "ssh: connect to host $$host port 22: Connection refused" >&2
+        exit 255
+    fi
+    echo $$$$ > $folder/crossing
+    exec env -i PATH=/usr/bin:/bin HOME=$folder VLAD_INSTANCE=clitrial XDG_RUNTIME_DIR=$folder/far XDG_STATE_HOME=$folder/far/state XDG_CONFIG_HOME=$folder/far/config $folder/program "$$@"
+
+    """
+}
+
+priv fn prepared_in(folder: str) -> Trial needs { TrialHost } fails { std.sys.IoError } {
+    let trial = built_in(folder)?
+    for place in ["bin", "near", "far"] { std.sys.Fs.make_dir_all("$folder/$place")? }
+    std.sys.write_text("$folder/bin/ssh", stand_in_for_ssh(folder))?
+    let allowed = std.sys.Process.run_status(std.sys.Command { args: ["700", "$folder/bin/ssh", "$folder/far"], ..std.sys.command("chmod") })?
+    assert allowed.status == .Code(0)
+    trial
+}
+
+priv fn from_here(trial: Trial, host: str, words: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let environment: Vec<str> = [
+        "PATH=${trial.folder}/bin:/usr/bin:/bin",
+        "HOME=${trial.folder}",
+        "PWD=${trial.folder}",
+        "VLAD_HOST=$host",
+        "VLAD_INSTANCE=clitrial",
+        "VLAD_TERMINAL=2",
+        "XDG_RUNTIME_DIR=${trial.folder}/near",
+        "XDG_STATE_HOME=${trial.folder}/near/state",
+        "XDG_CONFIG_HOME=${trial.folder}/near/config",
+    ]
+    let command = std.sys.Command { args: words.clone(), env: .Some(environment), cwd: trial.folder.clone(), ..std.sys.command(trial.program) }
+    let output = std.sys.Process.run_status(command)?
+    let code: u8 = if output.status is .Code(number) { number } else { 255 }
+    Ran { code, said: output.stdout.clone(), complained: output.stderr.clone() }
+}
+
+priv fn stop_faraway(trial: Trial) needs { std.sys.Process, std.sys.Stdio } {
+    try { let _ = from_here(trial, FARAWAY, ["core", "stop", "--stop-working-agents"])? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the trial core was not stopped: ${kind.message()}")
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "every command reaches a core behind ssh and leaves this machine without one" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = prepared_in(folder.path())?
+        defer stop_faraway(trial)
+
+        assert from_here(trial, FARAWAY, ["space", "add", "web", "/tmp"])?.code == 0
+        assert from_here(trial, FARAWAY, ["tab", "open", "web"])?.code == 0
+        assert from_here(trial, FARAWAY, ["tab", "list"])?.said.contains("shell")
+        assert from_here(trial, FARAWAY, ["config", "set", "terminal.font_size", "17"])?.code == 0
+        assert from_here(trial, FARAWAY, ["config", "get", "terminal.font_size"])?.said.contains("= 17")
+        assert from_here(trial, FARAWAY, ["core", "status"])?.code == 0
+        assert std.sys.Fs.exists("${trial.folder}/far/vlad/clitrial/core.sock")?
+        assert !std.sys.Fs.exists("${trial.folder}/near/vlad")?
+        let asked = std.sys.Fs.read_text("${trial.folder}/asked")?
+        assert asked.starts_with("-T -o BatchMode=yes -- ana@faraway vlad bridge\n")
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a host that refuses is reported in the words of ssh" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = prepared_in(folder.path())?
+
+        let listed = from_here(trial, CLOSED_HOST, ["space", "list"])?
+        assert listed.code == 3
+        assert listed.complained.contains("ssh: connect to host closed.example port 22: Connection refused")
+        assert from_here(trial, CLOSED_HOST, ["config", "set", "terminal.font_size", "17"])?.code == 3
+        assert !std.sys.Fs.exists("${trial.folder}/near/config")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a host that reads as an option is never handed to ssh" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = prepared_in(folder.path())?
+
+        let listed = from_here(trial, "-oProxyCommand=reboot", ["space", "list"])?
+        assert listed.code == 2
+        assert listed.complained.contains("Use a host name or user@host.")
+        assert !std.sys.Fs.exists("${trial.folder}/asked")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "what only the machine of the core can answer is refused here and hooks stay here" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = prepared_in(folder.path())?
+        defer stop_faraway(trial)
+
+        let only_there: Vec<Vec<str>> = [["config", "path"], ["config", "edit"], ["space", "add", "web"], ["notes.md"]]
+        for words in only_there {
+            let refused = from_here(trial, FARAWAY, words)?
+            assert refused.code == 1
+            assert refused.complained.contains(FARAWAY)
+        }
+        std.sys.Fs.remove("${trial.folder}/asked")?
+        let reported = from_here(trial, FARAWAY, ["agent", "report", "working"])?
+        assert reported.code == 0 && reported.said == "" && reported.complained == ""
+        assert !std.sys.Fs.exists("${trial.folder}/asked")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "the bridge says nothing of its own and ends when its input closes" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = prepared_in(folder.path())?
+        defer stop_faraway(trial)
+
+        let script = "sleep 1 | $$0/bin/ssh -- $FARAWAY vlad bridge"
+        let ran = std.sys.Process.run_status(std.sys.Command { args: ["-c", script, trial.folder.clone()], ..std.sys.command("sh") })?
+        assert ran.status == .Code(0)
+        assert ran.stdout == "" && ran.stderr == ""
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a cut connection is opened again and the same program carries on" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = prepared_in(folder.path())?
+        defer stop_faraway(trial)
+        let ssh = client.BridgeCommand { program: "${trial.folder}/bin/ssh", arguments: ["--", FARAWAY.clone(), "vlad", "bridge"] }
+
+        provide { client.ByteStream.Toward(.Elsewhere(ssh)) } {
+            let connection = client.Connection.new()
+            connection.follow(.Organisation)
+            settle(mut connection, .Connected)?
+            let crossing = std.sys.Fs.read_text("${trial.folder}/crossing")?
+            let cut = std.sys.Process.run_status(std.sys.Command { args: [crossing.trim().clone()], ..std.sys.command("kill") })?
+            assert cut.status == .Code(0)
+            settle(mut connection, .Lost)?
+            settle(mut connection, .Connected)?
+            assert std.sys.Fs.read_text("${trial.folder}/crossing")? != crossing
+        }
+    }
+}
+
+@derive(Copy) priv enum Awaited { Connected, Lost }
+
+priv fn settle(mut connection: client.Connection, awaited: Awaited)
+    needs { client.ByteStream, std.sys.Clock } fails { Failure } {
+    let deadline = std.sys.Clock.now() + SETTLED_WITHIN_NS
+    while std.sys.Clock.now() < deadline {
+        let _ = connection.step(std.time.Instant { ns: std.sys.Clock.now() }) { => client.CoreStart.Failed("ssh starts the core") }
+        let reached = match awaited {
+            .Connected => connection.status() == client.Status.Connected
+            .Lost => connection.status() is .Waiting { .. }
+        }
+        if reached { return }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+    fail not_done("The connection never settled.")
+}
