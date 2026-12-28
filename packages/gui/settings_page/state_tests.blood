@@ -99,3 +99,74 @@ test "a shortcut of the whole window that takes one of the editor is explained a
     let snapshot = snapshot_with([(window[0].clone(), .Text { text: "Ctrl+Alt+F9" }), (editor[0].clone(), .Text { text: "Ctrl+Alt+F9" })])
     assert problem_of(snapshot, window[0]).is_some() && problem_of(snapshot, editor[0]).is_some()
 }
+
+test "the arrow keys walk the sections and stop at both ends" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    assert state.receive(.SectionStepped(.Up), snapshot).is_empty()
+    assert state.receive(.SectionStepped(.Down), snapshot) == [Request.Scroll(0.0)]
+    assert state.section == .Terminal
+    let _ = state.receive(.SectionPicked(.Keys), snapshot)
+    assert state.receive(.SectionStepped(.Down), snapshot).is_empty()
+    assert state.section == .Keys
+}
+
+test "a page remembers which way it was reached, however far it was" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    let _ = state.receive(.SectionPicked(.Keys), snapshot)
+    assert (state.turns, state.heading()) == (1, 1.0)
+    let _ = state.receive(.SectionPicked(.Keys), snapshot)
+    let _ = state.receive(.SectionPicked(.Terminal), snapshot)
+    assert (state.turns, state.heading()) == (2, -1.0)
+}
+
+test "an accent picked from the swatches is used at once" {
+    let state = State.new()
+    assert state.receive(.AccentPicked(.Colour("#3bb8a8")), snapshot_with([])) == [
+        Request.Change(.Set { key: contract.settings.Key { name: "appearance.custom_accent" }, value: .Text { text: "#3bb8a8" } }),
+        Request.Change(.Set { key: contract.settings.Key { name: "appearance.accent_source" }, value: .Text { text: "custom" } }),
+    ]
+}
+
+test "the accent of the theme comes back without forgetting the custom one" {
+    let state = State.new()
+    let custom = snapshot_with([("appearance.accent_source", .Text { text: "custom" }), ("appearance.custom_accent", .Text { text: "#3bb8a8" })])
+    assert state.receive(.AccentPicked(.FromTheme), custom) == change_to("appearance.accent_source", .Text { text: "theme" })
+    assert chosen_accent(lines_of(custom)) == .Colour("#3bb8a8")
+}
+
+test "the way back of the accent forgets the choice and the colour" {
+    let state = State.new()
+    assert state.receive(.ResetAsked { key: "appearance.accent_source" }, snapshot_with([])).len() == 2
+}
+
+test "a change the core refused is told at its line until the line changes again" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    state.take_refusal("terminal.bell", "The disk is full.")
+    state.take_refusal("terminal.bell", "The disk is still full.")
+    assert state.explanation_of_failure("terminal.bell") == .Some("This was not saved. The disk is still full.")
+    assert state.explanation_of_failure("terminal.font").is_none()
+    let _ = state.receive(.OptionPicked { key: "terminal.bell", name: "sound" }, snapshot)
+    assert state.explanation_of_failure("terminal.bell").is_none()
+}
+
+test "Escape first leaves what is being typed, then the search, then the panel" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    let _ = state.receive(.QueryTyped("font"), snapshot)
+    let _ = state.receive(.Typed { key: "terminal.font", text: "x" }, snapshot)
+    assert state.meaning_of_escape() == .Some(.TypingAbandoned)
+    let _ = state.receive(.TypingAbandoned, snapshot)
+    assert state.meaning_of_escape() == .Some(.QueryTyped(""))
+    let _ = state.receive(.QueryTyped(""), snapshot)
+    assert !state.holds_escape()
+}
+
+test "a setting another one switches off is known to have no effect" {
+    let lines = lines_of(snapshot_with([]))
+    let .Some(column) = line_named(lines, "editor.wrap_column") else { fail std.NotFound {} }
+    assert column.effect(lines) == .WithoutEffect
+    assert column.effect(lines_of(snapshot_with([("editor.wrap", .Text { text: "column" })]))) == .InUse
+}

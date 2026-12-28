@@ -1,0 +1,124 @@
+namespace gui.settings_page
+
+fn setting_line(mut v: ui.View<Event>, page: Page, line: Line) {
+    let look = page.look
+    let unused = line.effect(page.lines) == .WithoutEffect
+    v.col(line.setting.key(), ui.Box { style: v.style(ui.Style { opacity: if unused { gui.theme.DISABLED_OPACITY } else { 1.0 } }) }) { mut v =>
+        if page.is_narrow() && is_tall(line) {
+            v.col("line", ui.Box { gap: gui.tokens.SPACE_TIGHT, pad: ui.Insets.xy(LINE_INSET, gui.tokens.SPACE_TIGHT) }) { mut v => line_parts(mut v, page, line) }
+        } else {
+            v.row("line", ui.Box { align: if is_tall(line) { .Start } else { .Center }, gap: gui.tokens.SPACE_WIDE, pad: ui.Insets.xy(LINE_INSET, line_edge(line)), style: line_ground(mut v, line, look) }) { mut v => line_parts(mut v, page, line) }
+        }
+        trouble(mut v, page, line)
+    }
+}
+
+priv fn line_parts(mut v: ui.View<Event>, page: Page, line: Line) {
+    v.col("words", ui.Box {}) { mut v => line_words(mut v, page, line) }
+    v.row("control", ui.Box { w: .Hug, align: .Center }) { mut v => control(mut v, page, line, page.width * CHOICE_SHARE) }
+}
+
+priv fn is_tall(line: Line) -> bool {
+    let key = line.setting.key()
+    if key == THEME || key == ACCENT_SOURCE { return true }
+    line.setting.kind is .TextList { members: .OnlyThese { .. }, .. }
+}
+
+priv fn line_edge(line: Line) -> f32 { if line.setting.section == .Keys { 0.0 } else { gui.tokens.SPACE_TIGHT } }
+
+priv fn line_ground(mut v: ui.View<Event>, line: Line, look: gui.parts.Look) -> ui.StyleId {
+    if line.setting.section != .Keys { return ui.StyleId.none() }
+    row_ground(mut v, v.scope_id().child("line"), look)
+}
+
+fn row_ground(mut v: ui.View<Event>, row: ui.Id, look: gui.parts.Look) -> ui.StyleId {
+    let ground = if v.hover_within(row) { look.theme.hover_ink() } else { ui.Color.clear() }
+    v.style(ui.Style { bg: .Some(ground), radius: gui.tokens.RADIUS_SMALL })
+}
+
+priv fn trouble(mut v: ui.View<Event>, page: Page, line: Line) {
+    let look = page.look
+    let problem = problem_of_line(page.state, line)
+    let text = problem ?? ""
+    let font = look.theme.measure.font(.Body)
+    let rows = wrapped(text, page.width - gui.tokens.SPACE_VAST, { words => v.measure_text(words, font) }).len()
+    let height = std.num.max<u64>(rows, 1).to_f32() * look.theme.measure.line(.Body) + gui.tokens.SPACE_SMALL
+    gui.parts.disclosure(mut v, "trouble", if problem.is_some() { .Unfolded } else { .Folded }, height) { mut v =>
+        if !text.is_empty() { v.row("told", ui.Box { pad: ui.Insets.xy(LINE_INSET, 0.0) }) { mut v => gui.parts.notice(mut v, "problem", .Failure, text, look) } }
+    }
+}
+
+fn problem_of_line(state: State, line: Line) -> Option<str> {
+    if line.setting.key() != ACCENT_SOURCE { return refused_text(state, line) }
+    if state.typing is .Some(typing) { if typing.key == CUSTOM_ACCENT { return typing.refused.clone() } }
+    if state.explanation_of_failure(CUSTOM_ACCENT) is .Some(failure) { return .Some(failure) }
+    state.explanation_of_failure(ACCENT_SOURCE)
+}
+
+priv fn line_words(mut v: ui.View<Event>, page: Page, line: Line) {
+    let look = page.look
+    let query = page.query()
+    v.row("name", ui.Box { h: .Fixed(name_height(line, look)), align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        marked_words(mut v, "title", line.setting.title, query, .Body, look.theme.text, look)
+        if is_changed(page.lines, line) { way_back(mut v, line, look) }
+    }
+    if !needs_explanation(line, query) { return }
+    let font = look.theme.measure.font(.Caption)
+    let room = page.width - control_width(mut v, page, line) - gui.tokens.SPACE_WIDE
+    let rows = wrapped(line.setting.explanation, room, { text => v.measure_text(text, font) })
+    v.col("explanation", ui.Box { pad: ui.Insets { bottom: gui.tokens.SPACE_HAIR } }) { mut v =>
+        for i in 0..rows.len() { v.row_ix(i, ui.Box {}) { mut v => marked_words(mut v, "text", rows[i], query, .Caption, look.theme.quiet_text, look) } }
+    }
+}
+
+priv fn name_height(line: Line, look: gui.parts.Look) -> f32 {
+    let measure = look.theme.measure
+    if line.setting.key() == ACCENT_SOURCE || line.setting.kind is .TextList { members: .OnlyThese { .. }, .. } { measure.control() } else { measure.line(.Body) + gui.tokens.SPACE_TIGHT }
+}
+
+fn needs_explanation(line: Line, query: str) -> bool {
+    if line.setting.wording == .Explained { return true }
+    !query.is_empty() && line.setting.section != .Keys && pieces(line.setting.explanation, query).any({ piece => piece.tone == .Found }) && !pieces(line.setting.title, query).any({ piece => piece.tone == .Found })
+}
+
+fn wrapped(text: str, room: f32, measure: |str| -> f32) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row = ""
+    for word in text.split(" ") {
+        let longer = if row.is_empty() { word.clone() } else { "$row $word" }
+        if row.is_empty() || measure(longer) <= room {
+            row = longer
+        } else {
+            rows.push(row)
+            row = word.clone()
+        }
+    }
+    if !row.is_empty() { rows.push(row) }
+    rows
+}
+
+fn marked_words(mut v: ui.View<Event>, key: str, text: str, query: str, role: gui.tokens.TextRole, ink: gui.theme.Rgb, look: gui.parts.Look) {
+    let shown = pieces(text, query)
+    v.row(key, ui.Box { w: .Hug }) { mut v =>
+        for i in 0..shown.len() {
+            let mark = if shown[i].tone == .Found { look.theme.selection.ink() } else { ui.Color.clear() }
+            v.row_ix(i, ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(mark), radius: gui.tokens.MARK_GAP }) }) { mut v =>
+                gui.parts.words(mut v, "words", shown[i].text, role, if shown[i].tone == .Found { look.theme.text } else { ink }, look.theme.measure)
+            }
+        }
+    }
+}
+
+priv fn way_back(mut v: ui.View<Event>, line: Line, look: gui.parts.Look) {
+    let side = ui.Sizing.Fixed(look.theme.measure.line(.Body) + gui.tokens.SPACE_TIGHT)
+    v.stack("reset", ui.Box { w: side, h: side }) { mut v =>
+        let owner = v.scope_id().child("press")
+        let ground = ui.Style { radius: gui.tokens.RADIUS_SMALL, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }
+        v.row("press", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ground.with_focus_for(owner)) }) { mut v =>
+            v.on_click(.ResetAsked(line.setting.key()))
+            v.describe_click_label("Set ${line.setting.title} back to ${line.default_text()}")
+            icons.show(mut v, "icon", .Action(.Undo), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+        }
+        gui.parts.hint(mut v, owner, "Back to ${line.default_text()}", .Start, look)
+    }
+}

@@ -1,22 +1,100 @@
 namespace gui.settings_page
 
-pub struct Group { pub section: settings.Section, pub lines: Vec<Line> }
+@derive(Copy, Eq, Show)
+pub enum PieceTone { Plain, Found }
 
-pub fn shown_groups(lines: Vec<Line>, section: settings.Section, query: str) -> Vec<Group> {
-    let sought = query.trim().lower()
-    let groups: Vec<Group> = []
-    for candidate in settings.Section.all() {
-        if sought.is_empty() && candidate != section { continue }
-        let found = [line.clone() for line in lines if line.setting.section == candidate && matches(line.setting, sought)]
-        if !found.is_empty() { groups.push(Group { section: candidate, lines: found }) }
-    }
-    groups
+@derive(Eq, Show)
+pub struct Piece { pub text: str, pub tone: PieceTone }
+
+pub struct Cluster { pub title: str, pub lines: Vec<Line> }
+
+pub struct Chapter { pub section: settings.Section, pub clusters: Vec<Cluster> }
+
+fn sought_words(query: str) -> Vec<str> { [word.clone() for word in std.text.ascii_lower_str(query).split(" ") if !word.is_empty()] }
+
+pub fn section_chapter(lines: Vec<Line>, section: settings.Section) -> Chapter {
+    Chapter { section, clusters: clusters_of([line.clone() for line in lines if line.setting.section == section && line.setting.key() != CUSTOM_ACCENT]) }
 }
 
-priv fn matches(setting: settings.Setting, sought: str) -> bool {
-    let words = "${setting.section.title()} ${setting.title} ${setting.explanation} ${setting.key()}".lower()
-    for word in sought.split(" ") {
-        if !word.is_empty() && !words.contains(word) { return false }
+pub fn found_chapters(lines: Vec<Line>, query: str) -> Vec<Chapter> {
+    let words = sought_words(query)
+    let chapters: Vec<Chapter> = []
+    for section in settings.Section.all() {
+        let found = [line.clone() for line in lines if line.setting.section == section && line.setting.key() != CUSTOM_ACCENT && is_found(lines, line, words)]
+        if !found.is_empty() { chapters.push(Chapter { section, clusters: clusters_of(found) }) }
     }
+    chapters
+}
+
+pub fn Chapter.count(chapter: Chapter) -> u64 {
+    let count: u64 = 0
+    for cluster in chapter.clusters { count += cluster.lines.len() }
+    count
+}
+
+priv fn clusters_of(lines: Vec<Line>) -> Vec<Cluster> {
+    let clusters: Vec<Cluster> = []
+    for line in lines {
+        let last = clusters.len()
+        if last > 0 && clusters[last - 1].title == line.setting.group {
+            clusters[last - 1].lines.push(line.clone())
+        } else {
+            clusters.push(Cluster { title: line.setting.group.clone(), lines: [line.clone()] })
+        }
+    }
+    clusters
+}
+
+priv fn is_found(lines: Vec<Line>, line: Line, words: Vec<str>) -> bool {
+    if holds_every(searched_text(line), words) { return true }
+    if line.setting.key() != ACCENT_SOURCE { return false }
+    let .Some(custom) = line_named(lines, CUSTOM_ACCENT) else { return false }
+    holds_every(searched_text(custom), words)
+}
+
+priv fn searched_text(line: Line) -> str {
+    let setting = line.setting
+    std.text.ascii_lower_str("${setting.section.title()} ${setting.group} ${setting.title} ${setting.explanation} ${setting.key()} ${option_titles(setting.kind)} ${line.value.text()}")
+}
+
+priv fn option_titles(kind: settings.Kind) -> str {
+    let .Choice { options, .. } = kind else { return "" }
+    std.text.join([option.title.clone() for option in options], " ")
+}
+
+priv fn holds_every(text: str, words: Vec<str>) -> bool {
+    for word in words { if !text.contains(word) { return false } }
+    true
+}
+
+pub fn pieces(text: str, query: str) -> Vec<Piece> {
+    let found = found_bytes(text, sought_words(query))
+    let pieces: Vec<Piece> = []
+    let start: u64 = 0
+    for at in 1..found.len() + 1 {
+        if at < found.len() && found[at] == found[start] { continue }
+        pieces.push(Piece { text: text[start..at].clone(), tone: found[start] })
+        start = at
+    }
+    pieces
+}
+
+priv fn found_bytes(text: str, words: Vec<str>) -> Vec<PieceTone> {
+    let tones: Vec<PieceTone> = Vec.filled(text.len(), PieceTone.Plain)
+    let lowered = std.text.ascii_lower_str(text)
+    let letters = std.bytes.of_str(lowered)
+    for word in words {
+        let sought = std.bytes.of_str(word)
+        for at in 0..letters.len() {
+            if at + sought.len() > letters.len() { break }
+            if !begins_at(letters, at, sought) { continue }
+            for i in at..at + sought.len() { tones[i] = .Found }
+        }
+    }
+    tones
+}
+
+priv fn begins_at(letters: [u8], at: u64, sought: [u8]) -> bool {
+    for i in 0..sought.len() { if letters[at + i] != sought[i] { return false } }
     true
 }
