@@ -1,0 +1,85 @@
+namespace gui.settings_page
+
+fn installed() -> Vec<gui.fonts.Family> {
+    gui.fonts.families_in("Inter\t\nIosevka\t100\nNoto Serif\t\nHack\t100\nAdwaita Sans\t\nCantarell\t\nLato\t\nOpen Sans\t\nRoboto\t\n")
+}
+
+priv const FIELD: FontPlace = FontPlace { right: 300.0, top: 0.0, bottom: 28.0 }
+
+fn with_fonts(key: str) -> State {
+    let state = State.new()
+    let _ = state.receive(.FontsOpened { key: key.clone(), place: FIELD }, snapshot_with([]))
+    let _ = state.receive(.FontsListed(installed()), snapshot_with([]))
+    state
+}
+
+test "a terminal is offered the fonts of fixed pitch first and none is hidden" {
+    let fonts = offered_fonts(installed(), "terminal.font", "")
+    assert fonts[0..4].to_vec() == ["monospace", "Hack", "Iosevka", "Adwaita Sans"]
+    assert fonts.len() == 10
+    assert offered_fonts(installed(), "markdown.font", "no ser") == ["Noto Serif"]
+}
+
+test "the list of fonts is asked for when a field opens for the first time" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    assert state.receive(.FontsOpened { key: "terminal.font", place: FIELD }, snapshot) == [Request.ListFonts]
+    let samples = state.receive(.FontsListed(installed()), snapshot)
+    let .SampleFonts(faces) = samples[0] else { assert false }
+    assert faces.len() == FONT_ROWS
+    assert faces[1] == (gui.fonts.Sample { slot: gui.fonts.FIRST_SAMPLE + 1, family: "Hack" })
+    let _ = state.receive(.FontsClosed, snapshot)
+    assert state.receive(.FontsOpened { key: "terminal.font", place: FIELD }, snapshot).is_empty()
+}
+
+test "a font is chosen with the arrows and the way down shows the faces it reaches" {
+    let state = with_fonts("terminal.font")
+    let snapshot = snapshot_with([])
+    for _ in 0..6 { assert state.receive(.FontStepped(.Down), snapshot).is_empty() }
+    assert state.receive(.FontStepped(.Down), snapshot).len() == 1
+    let _ = state.receive(.Typed { key: "terminal.font", text: "ios" }, snapshot)
+    assert state.receive(.FontTaken, snapshot) == change_to("terminal.font", .Text { text: "Iosevka" })
+    assert state.fonts.is_none()
+    assert state.typing.is_none()
+}
+
+test "a half typed name is never saved as a font" {
+    let state = with_fonts("terminal.font")
+    let snapshot = snapshot_with([])
+    let _ = state.receive(.Typed { key: "terminal.font", text: "iose" }, snapshot)
+    assert state.receive(.TypingFinished, snapshot).is_empty()
+    let .Some(line) = line_named(lines_of(snapshot), "terminal.font") else { fail std.NotFound {} }
+    assert refused_text(state, line) == .Some("No installed font is called “iose”.")
+    let _ = state.receive(.Typed { key: "terminal.font", text: "iosevka" }, snapshot)
+    assert state.receive(.TypingFinished, snapshot) == change_to("terminal.font", .Text { text: "Iosevka" })
+}
+
+test "where fonts cannot be listed any name is taken" {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    let _ = state.receive(.FontsListed([]), snapshot)
+    let _ = state.receive(.Typed { key: "terminal.font", text: "Iosevka" }, snapshot)
+    assert state.receive(.TypingFinished, snapshot) == change_to("terminal.font", .Text { text: "Iosevka" })
+}
+
+test "the list opens under its field, and over it where the window ends" {
+    let list = FontList.opened("terminal.font", FontPlace { right: 300.0, top: 500.0, bottom: 528.0 }, "monospace")
+    assert list.top(200.0, 1_000.0) == 528.0 + gui.tokens.SPACE_TIGHT
+    assert list.top(200.0, 600.0) == 300.0 - gui.tokens.SPACE_TIGHT
+}
+
+test "typing after a font was taken offers the fonts again" {
+    let state = with_fonts("terminal.font")
+    let snapshot = snapshot_with([])
+    let _ = state.receive(.FontTaken, snapshot)
+    let _ = state.receive(.Typed { key: "terminal.font", text: "h" }, snapshot)
+    assert state.fonts.is_some()
+}
+
+test "samples reuse the oldest face when there is no room for more" {
+    let samples = FontSamples.none()
+    for i in 0..gui.fonts.SAMPLES { let _ = samples.want(["Font $i"]) }
+    assert samples.want(["Font 3"]).is_empty()
+    assert samples.want(["Another"]) == [gui.fonts.Sample { slot: gui.fonts.FIRST_SAMPLE, family: "Another" }]
+    assert samples.slot("Font 0").is_none()
+}

@@ -1,6 +1,6 @@
 namespace gui.settings_page
 
-priv struct Stage { state: State, snapshot: contract.settings.Snapshot, width: f32, requests: Vec<Request> }
+priv struct Stage { state: State, snapshot: contract.settings.Snapshot, width: f32, motion: gui.tokens.MotionChoice = .Reduced, requests: Vec<Request> }
 
 priv const PAGE_HEIGHT: f32 = 1_600.0
 
@@ -12,9 +12,9 @@ fn staged(section: settings.Section, width: f32) -> Stage {
 }
 
 fn draw_stage(stage: Stage, mut v: ui.View<Event>) {
-    let look = gui.parts.Look { theme: gui.theme.Theme.dark(), motion: .Reduced }
+    let look = gui.parts.Look { theme: gui.theme.Theme.dark(), motion: stage.motion }
     v.stack("window", ui.Box { h: .Fill }) { mut v =>
-        settings_page(mut v, "settings", stage.state, .Some(stage.snapshot.clone()), stage.width, look)
+        settings_page(mut v, "settings", stage.state, Contents { snapshot: .Some(stage.snapshot.clone()), desktop: .None }, ui.Size { w: stage.width, h: PAGE_HEIGHT }, gui.motion.Telling.over(), look)
         over(mut v, "over", stage.state, look)
     }
 }
@@ -26,7 +26,8 @@ fn hear(mut stage: Stage, move event: Event, move commands: ui.Cmds<Event>) -> u
 
 fn control_of(key: str) -> ui.Id {
     let section = key.split(".")[0].clone()
-    page_area(ui.key("window").child("settings")).child("scroll").child("content").child("column").child(section).child(key).child("line").child("control")
+    let .Some(setting) = settings.catalogue().find({ setting => setting.key() == key }) else { assert false }
+    page_area(ui.key("window").child("settings")).child("scroll").child("content").child(section).child(setting.group).child(key).child("line").child("control")
 }
 
 fn press(mut scene: ui.Scene<Event>, mut stage: Stage, key: ui.KeyIn) {
@@ -50,11 +51,11 @@ test "leaving a field applies what was typed in it" {
 }
 
 test "a list of options opens and is picked from with the keyboard alone" {
-    let stage = staged(.Files, 1_000.0)
+    let stage = staged(.Markdown, 640.0)
     let scene = ui.Scene.open<Event>(4096, 1_000.0, PAGE_HEIGHT)
     let shell = ui.FakeShell {}
     let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
-    let options = control_of("files.sort_order").child("options")
+    let options = control_of("markdown.view").child("options")
     assert scene.rect_of(options).is_some()
     scene.input_with(mut stage, .Focus { id: options }, draw_stage, hear)
     press(mut scene, mut stage, .Enter)
@@ -62,7 +63,7 @@ test "a list of options opens and is picked from with the keyboard alone" {
     press(mut scene, mut stage, .Down)
     press(mut scene, mut stage, .Down)
     press(mut scene, mut stage, .Enter)
-    assert stage.requests == change_to("files.sort_order", .Text { text: "mixed" })
+    assert stage.requests == change_to("markdown.view", .Text { text: "source" })
     assert stage.state.choosing.is_none()
 }
 
@@ -80,5 +81,56 @@ test "the Tab key reaches every control and each one shows that it has the keybo
         visited.push(scene.eph.focus)
         assert scene.slab.shown.focus_anchor != ui.NO_NODE
     }
-    assert visited.len() == 29
+    assert visited.len() == 25
+}
+
+test "a font is chosen from the list with the pointer while the field holds the keyboard" {
+    let stage = staged(.Terminal, 1_000.0)
+    let scene = ui.Scene.open<Event>(4096, 1_000.0, PAGE_HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    scene.input_with(mut stage, .Focus { id: control_of("terminal.font").child("text") }, draw_stage, hear)
+    assert stage.requests.is_empty()
+    press(mut scene, mut stage, .Down)
+    assert stage.requests == [Request.ListFonts]
+    let _ = stage.state.receive(.FontsListed(installed()), stage.snapshot)
+    let _ = stage.state.receive(.Typed { key: "terminal.font", text: "o" }, stage.snapshot)
+    scene.invalidate()
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    let .Some(panel) = scene.rect_of(ui.key("window").child("fonts").child("panel")) else { assert false }
+    stage.requests = []
+    scene.input_with(mut stage, .Move { x: panel.x + 40.0, y: panel.y + 40.0 }, draw_stage, hear)
+    scene.input_with(mut stage, .Down { x: panel.x + 40.0, y: panel.y + 40.0 }, draw_stage, hear)
+    let fonts = offered_fonts(installed(), "terminal.font", "o")
+    assert stage.requests == change_to("terminal.font", .Text { text: fonts[1].clone() })
+}
+
+priv fn pass(mut scene: ui.Scene<Event>, mut stage: Stage, mut shell: ui.FakeShell, now: u64) {
+    scene.input_with(mut stage, .Tick { now_ns: now }, draw_stage, hear)
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+}
+
+test "a turned page comes to rest and then nothing is drawn, and reduced motion never slides it" {
+    for motion in [gui.tokens.MotionChoice.Full, gui.tokens.MotionChoice.Reduced] {
+        let stage = Stage { motion, ..staged(.Appearance, 1_000.0) }
+        let scene = ui.Scene.open<Event>(4096, 1_000.0, PAGE_HEIGHT)
+        scene.prefer(motion.preference())
+        let shell = ui.FakeShell {}
+        let now: u64 = 1_000_000_000
+        scene.rebase_clock(now)
+        let page = page_area(ui.key("window").child("settings"))
+        let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+        for _ in 0..3 { now += 1_000_000_000; pass(mut scene, mut stage, mut shell, now) }
+        let _ = stage.state.receive(.SectionPicked(.Agents), stage.snapshot)
+        scene.invalidate()
+        let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+        let leaving = (scene.rect_of(page) ?? ui.Rect.zero()).y
+        for _ in 0..3 { now += 1_000_000_000; pass(mut scene, mut stage, mut shell, now) }
+        let resting = (scene.rect_of(page) ?? ui.Rect.zero()).y
+        assert (leaving != resting) == (motion == .Full)
+        assert !scene.wants_frame()
+        let shown = shell.presented
+        for _ in 0..10 { now += 16_000_000; pass(mut scene, mut stage, mut shell, now) }
+        assert shell.presented == shown
+    }
 }

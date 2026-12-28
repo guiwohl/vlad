@@ -24,8 +24,8 @@ priv fn wait_to_retry(mut connection: Connection, now: std.time.Instant, move ex
 
 priv fn hear(mut connection: Connection, bytes: [u8]) fails { Breach } {
     connection.frames.receive(bytes)
-    while next_message(mut connection)? is .Some(message) {
-        hear_message(mut connection, message)?
+    while next_payload(mut connection)? is .Some(payload) {
+        hear_payload(mut connection, payload)?
         if connection.status is .Refused(_) { return }
     }
 }
@@ -44,16 +44,19 @@ priv fn retry_delay_ns(failures: u64) -> u64 {
     std.num.min(FIRST_RETRY_NS << doublings, LONGEST_RETRY_NS)
 }
 
-priv fn next_message(mut connection: Connection) -> Option<contract.CoreMessage> fails { Breach } {
-    try {
-        let .Some(payload) = connection.frames.next_payload()? else { return .None }
-        .Some(contract.CoreMessage.decode(payload)?)
-    } catch {
+priv fn next_payload(mut connection: Connection) -> Option<Vec<u8>> fails { Breach } {
+    connection.frames.next_payload() catch {
         contract.FrameTooLarge { payload_bytes } => {
             fail Breach { explanation: "The core sent a message of $payload_bytes bytes, which is over the limit." }
         }
-        std.Malformed { .. } => fail Breach { explanation: "The core sent a message this program cannot read." }
     }
+}
+
+priv fn hear_payload(mut connection: Connection, payload: [u8]) fails { Breach } {
+    let message = try { contract.CoreMessage.decode(payload)? } catch {
+        contract.FrameTooLarge { .. } | std.Malformed { .. } => return meet_the_unknown(mut connection, payload)?
+    }
+    hear_message(mut connection, message)?
 }
 
 priv fn hear_message(mut connection: Connection, message: contract.CoreMessage) fails { Breach } {
@@ -118,10 +121,11 @@ priv fn hear_greeting(
         change_status(mut connection, .Refused(version_refusal(contract.CURRENT, version)))
         return
     }
+    connection.core = version
     if connection.us != .Some(client) { take_new_identity(mut connection, client) }
     connection.failures = 0
     change_status(mut connection, .Connected)
-    for subject in connection.mirror.subjects() { enqueue_message(mut connection, .Subscribe(subject)) }
+    for subject in connection.mirror.subjects() { subscribe(mut connection, subject) }
     let resent = [unanswered.request for unanswered in connection.requests.unanswered()]
     for request in resent { enqueue_request(mut connection, request) }
 }

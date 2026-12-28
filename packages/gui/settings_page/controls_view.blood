@@ -1,63 +1,79 @@
 namespace gui.settings_page
 
-fn control(mut v: ui.View<Event>, state: State, line: Line, room: f32, look: gui.parts.Look) {
+fn control(mut v: ui.View<Event>, page: Page, line: Line, room: f32) {
     let key = line.setting.key()
+    let state = page.state
+    let look = page.look
+    if key == THEME { return theme_pictures(mut v, page, line) }
+    if key == ACCENT_SOURCE { return accent_swatches(mut v, page) }
     let title = line.setting.title.clone()
     match line.setting.kind {
         .Toggle { .. } => gui.parts.switch(mut v, "switch", title, if line.value == .Toggle(true) { .On } else { .Off }, look, .Flipped(key)),
         .Choice { options, .. } => option_control(mut v, state, line, options, room, look),
         .Whole { .. } | .Decimal { .. } => {
-            let less = Event.Nudged { key: key.clone(), nudge: .Down }
+            let fewer = Event.Nudged { key: key.clone(), nudge: .Down }
             let more = Event.Nudged { key: key.clone(), nudge: .Up }
-            gui.parts.stepper(mut v, "number", title, typed_text(state, line), field_state(state, line), look, less, more, { move text => .Typed { key: key.clone(), text } }, { => .TypingFinished })
+            gui.parts.stepper(mut v, "number", title, typed_text(state, line), field_state(state, line), look, fewer, more, { move text => .Typed { key: key.clone(), text } }, { => .TypingFinished })
         }
+        .FontFamily { .. } => font_field(mut v, page, line),
         .Colour { .. } => gui.parts.colour_field(mut v, "colour", title, typed_text(state, line), field_state(state, line), look, { move text => .Typed { key: key.clone(), text } }, { => .TypingFinished }),
-        .KeyChord { .. } => shortcut_control(mut v, state, line, look),
+        .KeyChord { .. } => shortcut_control(mut v, page, line),
         .TextList { members: .OnlyThese { .. }, .. } => member_control(mut v, line, look),
-        .Text { .. } | .FontFamily { .. } | .TextList { .. } | .Duration { .. } => {
+        .Text { .. } | .TextList { .. } | .Duration { .. } => {
             gui.parts.text_field(mut v, "text", title, typed_text(state, line), .Fixed(look.theme.measure.scaled(gui.tokens.FIELD_WIDTH)), field_state(state, line), look, { move text => .Typed { key: key.clone(), text } })
             gui.parts.when_left(mut v, { => .TypingFinished })
         }
     }
 }
 
-priv fn typed_text(state: State, line: Line) -> str {
+fn control_width(mut v: ui.View<Event>, page: Page, line: Line) -> f32 {
+    let measure = page.look.theme.measure
+    match line.setting.kind {
+        .Toggle { .. } => measure.control() * 2.0,
+        .Whole { .. } | .Decimal { .. } => measure.scaled(gui.tokens.NUMBER_WIDTH) + 2.0 * measure.control(),
+        .Choice { options, .. } => {
+            let titles = [option_label(line.setting.key(), option) for option in options]
+            let width = gui.parts.choice_width(mut v, titles, measure)
+            if width > page.width * CHOICE_SHARE { measure.scaled(gui.tokens.FIELD_WIDTH) } else { width }
+        }
+        _ => measure.scaled(gui.tokens.FIELD_WIDTH),
+    }
+}
+
+fn typed_text(state: State, line: Line) -> str {
     if state.typing is .Some(typing) { if typing.key == line.setting.key() { return typing.text.clone() } }
     line.value.text()
 }
 
 fn refused_text(state: State, line: Line) -> Option<str> {
     if state.typing is .Some(typing) { if typing.key == line.setting.key() { return typing.refused.clone() } }
+    if state.explanation_of_failure(line.setting.key()) is .Some(failure) { return .Some(failure) }
     line.problem.clone()
 }
 
-priv fn field_state(state: State, line: Line) -> gui.parts.FieldState { if refused_text(state, line).is_some() { .Refused } else { .Accepted } }
+fn field_state(state: State, line: Line) -> gui.parts.FieldState { if refused_text(state, line).is_some() { .Refused } else { .Accepted } }
 
 priv fn option_control(mut v: ui.View<Event>, state: State, line: Line, options: Vec<settings.NamedOption>, room: f32, look: gui.parts.Look) {
     let .Choice { name: chosen } = line.value else { return }
     let key = line.setting.key()
     let at = options.find_index({ option => option.name == chosen }) ?? 0
-    let titles = [option.title.clone() for option in options]
+    let titles = [option_label(key, option) for option in options]
     if gui.parts.choice_width(mut v, titles, look.theme.measure) > room {
         return gui.parts.dropdown(mut v, "options", line.setting.title, options[at].title, dropdown_state(state, key), look, { place => .OptionsOpened { key: key.clone(), at: place } })
     }
     gui.parts.choice(mut v, "options", titles, at, look, { picked => .OptionPicked { key: key.clone(), name: options[picked].name.clone() } })
 }
 
+priv const LIST_MARKERS: [(str, str); 3] = [("dash", "-"), ("asterisk", "*"), ("plus", "+")]
+
+fn option_label(key: str, option: settings.NamedOption) -> str {
+    if key == "markdown.list_marker" { for (name, sign) in LIST_MARKERS { if option.name == name { return "$sign  ${option.title}" } } }
+    option.title.clone()
+}
+
 priv fn dropdown_state(state: State, key: str) -> gui.parts.DropdownState {
     let .Some(choosing) = state.choosing else { return .Closed }
     if choosing.key == key { .Open } else { .Closed }
-}
-
-priv fn shortcut_control(mut v: ui.View<Event>, state: State, line: Line, look: gui.parts.Look) {
-    let .KeyChord { chord } = line.value else { return }
-    let key = line.setting.key()
-    let recorder: gui.parts.RecorderState = if state.recording == .Some(key.clone()) { .Recording } else if refused_text(state, line).is_some() { .Refused } else { .Resting }
-    let shortcut: Option<str> = match chord {
-        .Some(held) => .Some(held.text()),
-        .None => .None,
-    }
-    gui.parts.shortcut_recorder(mut v, "shortcut", line.setting.title, shortcut, recorder, look, { move event => .Recorder { key: key.clone(), event } })
 }
 
 priv fn member_control(mut v: ui.View<Event>, line: Line, look: gui.parts.Look) {
@@ -69,11 +85,11 @@ priv fn member_control(mut v: ui.View<Event>, line: Line, look: gui.parts.Look) 
             let name = names[at].clone()
             let shown = items.contains(name)
             v.row(name, ui.Box { h: .Fixed(look.theme.measure.control()), align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
-                gui.parts.switch(mut v, "shown", member_title(name), if shown { .On } else { .Off }, look, .MemberFlipped { key: key.clone(), name: name.clone() })
                 gui.parts.words(mut v, "name", member_title(name), .Body, if shown { look.theme.text } else { look.theme.quiet_text }, look.theme.measure)
                 v.space()
                 if shown && at > 0 { gui.parts.icon_button(mut v, "up", "Move ${member_title(name)} up", .View(.MoveUp), .End, look, .MemberMoved { key: key.clone(), name: name.clone(), nudge: .Up }) }
                 if shown && at + 1 < items.len() { gui.parts.icon_button(mut v, "down", "Move ${member_title(name)} down", .View(.MoveDown), .End, look, .MemberMoved { key: key.clone(), name: name.clone(), nudge: .Down }) } else { v.spacer("no down", .Fixed(look.theme.measure.control()), .Hug) }
+                gui.parts.switch(mut v, "shown", member_title(name), if shown { .On } else { .Off }, look, .MemberFlipped { key: key.clone(), name: name.clone() })
             }
         }
     }

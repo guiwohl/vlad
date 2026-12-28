@@ -1,0 +1,173 @@
+namespace gui.app
+
+priv const SHIFT_CONTROL: u32 = 3
+
+priv const PLAIN: u32 = 0
+
+@derive(Copy, Eq, Show)
+priv enum Asking { ClosingATab, DeletingASpace, TrashingAFile, ClosingUnsavedText, LeavingTheWindow }
+
+priv fn Room.hits(mut room: Room, core: std.os.Fd, mods: u32, key: i32)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: key, b: 0, t_ns: now().ns })
+    room.turn(core)?
+    room.turn(core)?
+}
+
+priv fn Asking.key(asking: Asking) -> i32 {
+    match asking {
+        .DeletingASpace | .TrashingAFile => ui.engine.HOST_KEY_DELETE
+        _ => 'w'
+    }
+}
+
+priv fn Room.prepares(mut room: Room, core: std.os.Fd, asking: Asking)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let one = contract.Revision { number: 1 }
+    let always = contract.settings.Snapshot { settings: [setting("agents.confirm_close", .Text("always"))], problems: [] }
+    if asking == .ClosingATab { return room.says(core, .Snapshot { revision: one, state: .Settings(always) })? }
+    if asking == .DeletingASpace { return }
+    room.open_notes(core, [])?
+    if asking == .TrashingAFile {
+        let entry = contract.tree.Entry { name: "notes.txt", kind: .File, visibility: .Shown, git_attention: .Considered }
+        let snapshot = contract.tree.Snapshot { root: path("/work/vlad"), expanded: [contract.tree.ExpandedFolder { folder: path("/work/vlad"), entries: [entry] }] }
+        room.says(core, .Snapshot { revision: one, state: .Tree { space: WORK, snapshot } })?
+    }
+    if asking == .LeavingTheWindow {
+        room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 'x', t_ns: now().ns })
+    }
+}
+
+priv fn Room.brings_up(mut room: Room, core: std.os.Fd, asking: Asking)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    match asking {
+        .ClosingATab => room.hits(core, SHIFT_CONTROL, 'w')?
+        .DeletingASpace => {
+            if room.shell.state.keyboard != .Sidebar { room.hits(core, SHIFT_CONTROL, 's')? }
+            room.hits(core, PLAIN, ui.engine.HOST_KEY_HOME)?
+            room.hits(core, PLAIN, ui.engine.HOST_KEY_DELETE)?
+        }
+        .TrashingAFile => {
+            room.shell.field_to_focus = .Some(gui.code.rows_id(tree_id()))
+            room.turn(core)?
+            room.hits(core, PLAIN, ui.engine.HOST_KEY_DELETE)?
+        }
+        .ClosingUnsavedText => {
+            room.told.clear()
+            room.hits(core, CONTROL, 'w')?
+            for message in room.told.clone() {
+                if message is .Command { request, command: .Document(.Act { action: .Close(_), .. }) } {
+                    room.says(core, .Reply { request, outcome: .Refused(contract.Refusal { kind: .UnsavedText, explanation: "Unsaved." }) })?
+                }
+            }
+        }
+        .LeavingTheWindow => {
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0, a: 0, b: 0, t_ns: now().ns })
+            let _ = room.rest(2_100)
+        }
+    }
+    room.turn(core)?
+}
+
+priv fn Room.has_done(room: Room, asking: Asking) -> bool {
+    match asking {
+        .ClosingATab => room.asked(.Organisation(.CloseTab { tab: id(1), ongoing_work: .End }))
+        .DeletingASpace => room.asked(.Organisation(.Delete { item: .Space(WORK), running_tabs: .End }))
+        .TrashingAFile => room.asked(.Tree { space: WORK, command: .Trash(path("/work/vlad/notes.txt")) })
+        .ClosingUnsavedText => room.told.any { message => message is .Command { command: .Document(.Act { action: .Save, .. }), .. } }
+        .LeavingTheWindow => room.shell.closing
+    }
+}
+
+priv fn Room.answers_rightly(mut room: Room, core: std.os.Fd, asking: Asking)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.brings_up(core, asking)?
+    let answers = room.shell.state.answers()
+    assert answers.len() >= 2
+    let going_ahead = answers[answers.len() - 1]
+    assert room.shell.scene.focused() == going_ahead && room.shell.scene.focus_visible()
+
+    for held in [ui.engine.HOST_KEY_ENTER, asking.key(), ui.engine.HOST_KEY_SPACE] { room.hits(core, ui.engine.MOD_REPEAT, held)? }
+    assert !room.shell.state.answers().is_empty() && !room.has_done(asking)
+
+    room.hits(core, PLAIN, ui.engine.HOST_KEY_LEFT)?
+    assert room.shell.scene.focused() == answers[answers.len() - 2]
+    room.hits(core, PLAIN, ui.engine.HOST_KEY_TAB)?
+    assert room.shell.scene.focused() == going_ahead
+    room.hits(core, PLAIN, ui.engine.HOST_KEY_TAB)?
+    assert room.shell.scene.focused() == answers[0]
+    room.hits(core, PLAIN, ui.engine.HOST_KEY_ENTER)?
+    assert room.shell.state.answers().is_empty() && !room.has_done(asking)
+
+    room.brings_up(core, asking)?
+    assert room.shell.scene.focused() == going_ahead
+    room.hits(core, PLAIN, ui.engine.HOST_KEY_ESCAPE)?
+    assert room.shell.state.answers().is_empty() && !room.has_done(asking)
+
+    room.brings_up(core, asking)?
+    room.hits(core, PLAIN, ui.engine.HOST_KEY_ENTER)?
+    assert room.shell.state.answers().is_empty() && room.has_done(asking)
+}
+
+priv fn is_answered_rightly(asking: Asking)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Stdio, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let folder = std.r#test.TempDir.new_in("/tmp", "vlad_question")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let socket = folder.join("core.sock")?
+    let listener = std.sys.Unix.listen(socket, 1)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { client.ByteStream.UnixSocket(socket) } {
+        let shell = window_of("/home/ana")
+        take_turn(mut shell) { => client.CoreStart.Started }
+        let core = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move core)
+        std.sys.Net.set_nonblocking(core, true)?
+        let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+        room.settle(core)?
+        room.prepares(core, asking)?
+        room.answers_rightly(core, asking)?
+        close_shell(mut room.shell)
+    }
+}
+
+@tag("processes")
+test "the question about closing a tab starts on going ahead and is never answered by a held key" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { is_answered_rightly(.ClosingATab)? }
+}
+
+@tag("processes")
+test "the question about deleting a space in the sidebar starts on going ahead and is never answered by a held key" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { is_answered_rightly(.DeletingASpace)? }
+}
+
+@tag("processes")
+test "the question about moving a file to the trash starts on going ahead and is never answered by a held key" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { is_answered_rightly(.TrashingAFile)? }
+}
+
+@tag("processes")
+test "the question about closing a file with unsaved text starts on going ahead and is never answered by a held key" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { is_answered_rightly(.ClosingUnsavedText)? }
+}
+
+@tag("processes")
+test "the question about closing the window too early starts on going ahead and is never answered by a held key" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { is_answered_rightly(.LeavingTheWindow)? }
+}
+
+test "with three answers the arrows go through all of them and around" {
+    let answers = [ui.key("keep"), ui.key("discard"), ui.key("save")]
+    let (first, middle, last) = (answers[0], answers[1], answers[2])
+    assert answer_key(answers, last, .Left, ui.Mods {}, .Fresh) == .Step(1)
+    assert answer_key(answers, middle, .Left, ui.Mods {}, .Fresh) == .Step(0)
+    assert answer_key(answers, first, .Left, ui.Mods {}, .Fresh) == .Step(2)
+    assert answer_key(answers, last, .Tab, ui.Mods { shift: true }, .Fresh) == .Step(1)
+    assert answer_key(answers, middle, .Enter, ui.Mods {}, .Fresh) == .Free
+    assert answer_key(answers, middle, .Enter, ui.Mods {}, .Repeated) == .Held
+    assert answer_key(answers, ui.key("elsewhere"), .Enter, ui.Mods {}, .Fresh) == .Held
+}

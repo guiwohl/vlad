@@ -1,0 +1,164 @@
+namespace presenting.spending
+
+@derive(Eq, Show)
+pub struct WeekStory {
+    pub provider: contract.usage.Provider,
+    pub limit: presenting.figures.LimitLine,
+    pub age: str,
+    pub freshness: presenting.figures.Freshness,
+    pub headline: str,
+    pub advice: str,
+    pub standing: str,
+    pub reset: str,
+    pub parts: Vec<Part>,
+    pub curve: Vec<CurvePoint>,
+    pub even: Vec<Place>,
+    pub rests: Vec<Stretch>,
+    pub days: Vec<DayMark>,
+    pub now: f32,
+    pub seen: f32,
+    pub projection: Option<Projection>,
+    pub percent_worth: Option<u64>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place { pub across: f32, pub up: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Stretch { pub from: f32, pub to: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Projection { pub from: Place, pub to: Place }
+
+@derive(Eq, Show)
+pub struct DayMark { pub across: f32, pub pace: f32, pub label: str, pub is_today: bool }
+
+@derive(Copy, Eq, Show)
+struct Week { start: contract.Timestamp, reset: contract.Timestamp, now: contract.Timestamp, rest: presenting.figures.Rest }
+
+priv const WEEK_LENGTH: u64 = 604_800_000
+
+priv const FEWEST_PERCENT_TO_WEIGH: f32 = 0.05
+
+fn Week.ending(reset: contract.Timestamp, now: contract.Timestamp, rest: presenting.figures.Rest) -> Week {
+    Week { start: contract.Timestamp { unix_milliseconds: reset.unix_milliseconds.saturating_sub(WEEK_LENGTH) }, reset, now, rest }
+}
+
+fn Week.across(week: Week, moment: contract.Timestamp) -> f32 {
+    ui_share(moment.unix_milliseconds.saturating_sub(week.start.unix_milliseconds), WEEK_LENGTH)
+}
+
+fn Week.pace(week: Week, moment: contract.Timestamp) -> f32 {
+    ui_share(week.rest.active_between(week.start, moment), std.num.max<u64>(week.rest.active_between(week.start, week.reset), 1))
+}
+
+priv fn ui_share(part: u64, whole: u64) -> f32 { std.num.min<f32>((part.to_f64() / whole.to_f64()).to_f32(), 1.0) }
+
+pub fn week_stories(detail: contract.usage.Detail, usage: contract.usage.Snapshot, choices: presenting.figures.Choices, hues: Hues, now: contract.Timestamp) -> Vec<WeekStory> {
+    let book = Book.of(detail)
+    let stories: Vec<WeekStory> = []
+    let rest = choices.resting.at(detail.offset_minutes)
+    for limits in presenting.figures.provider_limits(.Some(usage.clone()), choices, now) {
+        let .Known { lines, age, freshness } = limits.reading else { continue }
+        let .Some((window, measured_at)) = week_of(usage, limits.provider) else { continue }
+        let .Some(reset) = window.resets_at else { continue }
+        let .Some(line) = lines.find({ line => line.name == "Week" }) else { continue }
+        if line.outlook == .Reset { continue }
+        let week = Week.ending(reset, now, rest)
+        let used = window.used.basis_points.to_u64().to_f32() / 10_000.0
+        let course = course_in(detail, limits.provider, reset, measured_at, used)
+        let spent = spent_in(book, week, limits.provider, hues.by_project(detail))
+        let curve = curve_of(week, course, spent)
+        stories.push(WeekStory {
+            provider: limits.provider,
+            limit: line.clone(),
+            age: age.clone(),
+            freshness,
+            headline: headline(limits.provider, line, week),
+            advice: advice(line, week, measured_at, used),
+            standing: standing(line),
+            reset: moment_text(reset, now, rest.offset_minutes),
+            parts: parts_at(curve),
+            curve,
+            even: even_line(week),
+            rests: rests_of(week),
+            days: days_of(week),
+            now: week.across(now),
+            seen: week.across(measured_at),
+            projection: projection(line, week, measured_at, used),
+            percent_worth: percent_worth(book, week, limits.provider, used),
+        })
+    }
+    stories
+}
+
+priv fn week_of(usage: contract.usage.Snapshot, provider: contract.usage.Provider) -> Option<(contract.usage.WindowUsage, contract.Timestamp)> {
+    for held in usage.providers {
+        if held.provider != provider { continue }
+        let .Known { windows, measured_at } = held.reading else { continue }
+        for window in windows { if window.window == .Week { return .Some((window.clone(), measured_at)) } }
+    }
+    .None
+}
+
+priv fn headline(provider: contract.usage.Provider, line: presenting.figures.LimitLine, week: Week) -> str {
+    let owner = presenting.figures.provider_name(provider)
+    let offset = week.rest.offset_minutes
+    match line.outlook {
+        .Exhausted { .. } => "$owner is used up",
+        .RunsOut { left_milliseconds, .. } => {
+            let moment = to_half_hour(contract.Timestamp { unix_milliseconds: week.now.unix_milliseconds + left_milliseconds })
+            "$owner runs out ${moment_text(moment, week.now, offset)}"
+        }
+        .Lasts { percent } => "$owner is heading for $percent%",
+        .Fresh | .Untold | .Reset => "$owner has only just begun its week",
+    }
+}
+
+priv fn advice(line: presenting.figures.LimitLine, week: Week, measured_at: contract.Timestamp, used: f32) -> str {
+    let resets = "Resets ${moment_text(week.reset, week.now, week.rest.offset_minutes)}"
+    if line.outlook is .Exhausted { .. } { return "It comes back ${moment_text(week.reset, week.now, week.rest.offset_minutes)}, in ${presenting.figures.time_text(week.reset.unix_milliseconds.saturating_sub(week.now.unix_milliseconds))}." }
+    let day = std.num.max<u64>(week.rest.active_day(), 1).to_f32()
+    let length = week.rest.active_between(week.start, week.reset).to_f32()
+    let gone = std.num.max<f32>(week.rest.active_between(week.start, measured_at).to_f32(), day)
+    let left = length - week.rest.active_between(week.start, week.now).to_f32()
+    let daily = percent_text(used * day / gone)
+    if left < day { return "About $daily a day so far. $resets." }
+    let lasting = ((1.0 - used) * day / left * 100.0).floor().to_u64()
+    if line.outlook is .RunsOut { early_milliseconds, .. } { return "About $daily a day, ${presenting.figures.time_text(early_milliseconds)} too fast. $lasting% a day would last." }
+    "About $daily a day. Up to $lasting% a day would still last."
+}
+
+priv fn percent_text(share: f32) -> str {
+    let tenths = (share * 1_000.0).round().to_u64()
+    if tenths >= 100 || tenths % 10 == 0 { return "${(tenths + 5) / 10}%" }
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn standing(line: presenting.figures.LimitLine) -> str {
+    let .Some(even) = line.even_pace else { return "" }
+    let ahead = ((line.share - even) * 100.0).round().to_i64()
+    if ahead > 1 { return "$ahead over pace" }
+    if ahead < 0 - 1 { return "${0 - ahead} under pace" }
+    "On pace"
+}
+
+priv fn projection(line: presenting.figures.LimitLine, week: Week, measured_at: contract.Timestamp, used: f32) -> Option<Projection> {
+    let from = Place { across: week.across(measured_at), up: used }
+    match line.outlook {
+        .Lasts { .. } => .Some(Projection { from, to: Place { across: 1.0, up: line.heading ?? used } }),
+        .RunsOut { left_milliseconds, .. } => {
+            let moment = contract.Timestamp { unix_milliseconds: week.now.unix_milliseconds + left_milliseconds }
+            .Some(Projection { from, to: Place { across: week.across(moment), up: 1.0 } })
+        }
+        .Untold | .Fresh | .Exhausted { .. } | .Reset => .None,
+    }
+}
+
+fn percent_worth(book: Book, week: Week, provider: contract.usage.Provider, used: f32) -> Option<u64> {
+    if used < FEWEST_PERCENT_TO_WEIGH { return .None }
+    let cost: u64 = 0
+    for entry in book.entries { if entry.provider == provider && week.holds(entry.hour) { cost += entry.cost.nanodollars } }
+    if cost == 0 { return .None }
+    .Some((cost.to_f64() / (used.to_f64() * 100.0)).to_u64())
+}

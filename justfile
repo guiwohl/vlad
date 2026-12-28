@@ -20,7 +20,7 @@ test *targets:
 
 test-processes: (tagged "processes")
 
-pace: (tagged "pace")
+pace: (tagged "pace" "--release")
 
 pictures *request:
     {{blood}} run gui.pictures.main -- {{request}}
@@ -45,5 +45,5 @@ clean:
     rm -rf build .blood
 
 [private]
-tagged tag:
-    if grep -rqF '@tag("{{tag}}")' packages; then {{blood}} test --tag {{tag}}; else echo "no {{tag}} tests yet"; fi
+tagged tag *flags:
+    if grep -rqF '@tag("{{tag}}")' packages; then {{blood}} test --tag {{tag}} {{flags}}; else echo "no {{tag}} tests yet"; fi

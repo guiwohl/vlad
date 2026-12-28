@@ -1,0 +1,281 @@
+namespace gui.dashboard
+
+priv const PLOT_HEIGHT: f32 = 204.0
+
+priv const HEAD_ROOM: f32 = 20.0
+
+priv const REST_SHARE: f32 = 0.7
+
+priv const CLOSER_LOOK: f32 = 0.25
+
+@derive(Copy)
+priv struct Plot { width: f32, top: f32 }
+
+priv fn Plot.x(plot: Plot, across: f32) -> f32 { across * plot.width }
+
+priv fn Plot.y(plot: Plot, up: f32) -> f32 { HEAD_ROOM + PLOT_HEIGHT * (1.0 - up / plot.top) }
+
+priv fn Plot.point(plot: Plot, place: presenting.spending.Place) -> ui.canvas.Pt { ui.canvas.Pt.new(plot.x(place.across), plot.y(place.up)) }
+
+priv fn scale_top(weeks: Vec<presenting.spending.WeekStory>) -> f32 {
+    for week in weeks { if std.num.max(week.limit.heading ?? 0.0, week.limit.share) >= CLOSER_LOOK { return 1.0 } }
+    CLOSER_LOOK
+}
+
+fn week_chart(mut v: ui.View<Event>, state: State, stories: Stories, position: u64, width: f32, telling: gui.motion.Telling, look: gui.parts.Look) {
+    let week = stories.weeks[position].clone()
+    let axis = v.measure_text("100%", look.theme.measure.font(.Caption)).ceil() + gui.tokens.SPACE_SMALL
+    let plot = Plot { width: width - axis, top: scale_top(stories.weeks) }
+    let size = ui.Size { w: plot.width, h: HEAD_ROOM + PLOT_HEIGHT }
+    let shown = telling.tell(mut v, "week", 1.0)
+    let future_shown = ui.clamp01((shown - CURVE_DRAWN) / (1.0 - CURVE_DRAWN))
+    v.row("chart", ui.Box {}) { mut v =>
+        axis_words(mut v, plot, axis, look)
+        v.col("plot", ui.Box { w: .Fixed(plot.width), style: v.style(ui.Style { radius: gui.tokens.RADIUS_SMALL, focus_for: v.scope_id().child("plot") }) }) { mut v =>
+            v.stack("drawing", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+                v.decorative()
+                rests_and_grid(mut v, week, plot, look)
+                bands(mut v, state, week, plot, size, shown, look)
+                lines(mut v, week, plot, size, look)
+                band_names(mut v, state, stories, week, plot, future_shown, look)
+                future(mut v, week, plot, size, future_shown, look)
+                moment_marker(mut v, state, week, position, plot, look)
+            }
+            day_names(mut v, week, plot, look)
+        }
+        v.describe(0, "${week.headline}. ${week.advice}")
+        v.on_input { move event => moment_pointed(event, position) }
+    }
+}
+
+priv fn axis_words(mut v: ui.View<Event>, plot: Plot, width: f32, look: gui.parts.Look) {
+    let line = look.theme.measure.line(.Caption)
+    v.stack("axis", ui.Box { w: .Fixed(width) }) { mut v =>
+        v.decorative()
+        for i in 0..3u64 {
+            let up = plot.top * i.to_f32() / 2.0
+            v.row_ix(i, ui.Box { justify: .End, pad: ui.Insets { top: plot.y(up) - line / 2.0, right: gui.tokens.SPACE_SMALL } }) { mut v =>
+                gui.parts.words(mut v, "value", presenting.spending.percent_of(up), .Caption, look.theme.quiet_text, look.theme.measure)
+            }
+        }
+    }
+}
+
+priv fn rests_and_grid(mut v: ui.View<Event>, week: presenting.spending.WeekStory, plot: Plot, look: gui.parts.Look) {
+    v.stack("ground", ui.Box { w: .Fixed(plot.width), h: .Fixed(HEAD_ROOM + PLOT_HEIGHT) }) { mut v =>
+        for rest in week.rests {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(plot.x(rest.from), HEAD_ROOM, plot.x(rest.to - rest.from), PLOT_HEIGHT), fill: look.theme.hover_ink().with_alpha(REST_SHARE * look.theme.hover_ink().a) })
+        }
+        for i in 0..3u64 {
+            let ink = if i == 0 { look.theme.border.ink() } else { look.theme.hairline().ink() }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, plot.y(plot.top * i.to_f32() / 2.0) - 0.5, plot.width, gui.tokens.BORDER_WIDTH), fill: ink })
+        }
+    }
+}
+
+priv fn bands(mut v: ui.View<Event>, state: State, week: presenting.spending.WeekStory, plot: Plot, size: ui.Size, shown: f32, look: gui.parts.Look) {
+    let window = v.style(ui.Style { clip_children: true })
+    v.stack("bands", ui.Box { w: .Fixed(plot.x(week.now) * shown), h: .Fixed(size.h), style: window }) { mut v =>
+        for part in week.parts {
+            let hue = part.hue
+            let opacity = standing_out(mut v, state, hue)
+            v.canvas_static_styled("band $hue", size, v.style(ui.Style { opacity })) { mut c => band(mut c, week, hue, plot, look) }
+        }
+    }
+}
+
+priv fn band(mut c: ui.canvas.Ctx, week: presenting.spending.WeekStory, hue: u64, plot: Plot, look: gui.parts.Look) {
+    let ink = hue_colour(hue, look.theme).ink()
+    let area = area_colour(hue, look.theme).ink()
+    let edge = ui.canvas.StrokeStyle { width: 1.5, ink }
+    for i in 1..week.curve.len() {
+        let (low_before, high_before) = band_at(week.curve[i - 1], hue, plot)
+        let (low, high) = band_at(week.curve[i], hue, plot)
+        if low_before.y - high_before.y < 0.05 && low.y - high.y < 0.05 { continue }
+        c.tri_solid(low_before, high_before, high, area, 0)
+        c.tri_solid(low_before, high, low, area, 0)
+        c.line(high_before, high, edge)
+    }
+}
+
+priv const NAMED_BANDS: u64 = 2
+
+priv const NAME_STEPS: u64 = 24
+
+priv fn band_names(mut v: ui.View<Event>, state: State, stories: Stories, week: presenting.spending.WeekStory, plot: Plot, shown: f32, look: gui.parts.Look) {
+    let caption = look.theme.measure.font(.Caption)
+    let ranked = week.parts.clone()
+    ranked.sort_by { a, b => b.share.cmp(a.share) }
+    for part in ranked[0..std.num.min(NAMED_BANDS, ranked.len())] {
+        let name = stories.hue_names[part.hue].clone()
+        let width = v.measure_text(name, caption).ceil()
+        let .Some(place) = name_place(week, part.hue, ui.Size { w: width, h: caption.line_height }, plot) else { continue }
+        let opacity = shown * standing_out(mut v, state, part.hue)
+        v.stack("name ${part.hue}", ui.Box { w: .Fixed(plot.width), h: .Fixed(HEAD_ROOM + PLOT_HEIGHT), style: v.style(ui.Style { opacity }) }) { mut v =>
+            let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(place.x, place.y, width + 1.0, caption.line_height), color: look.theme.text.ink(), font: caption })
+        }
+    }
+}
+
+priv fn name_place(week: presenting.spending.WeekStory, hue: u64, size: ui.Size, plot: Plot) -> Option<ui.canvas.Pt> {
+    let end = plot.x(week.now) - gui.tokens.SPACE_SMALL
+    for step in 0..NAME_STEPS {
+        let right = end - step.to_f32() * end / NAME_STEPS.to_f32()
+        let left = right - size.w
+        if left < 0.0 { return .None }
+        let highest = 0.0f32
+        let lowest = plot.y(0.0)
+        for point in week.curve {
+            let (low, high) = band_at(point, hue, plot)
+            if low.x < left - gui.tokens.SPACE_SMALL || low.x > right + gui.tokens.SPACE_SMALL { continue }
+            highest = std.num.max(highest, high.y)
+            lowest = std.num.min(lowest, low.y)
+        }
+        if lowest - highest >= size.h { return .Some(ui.canvas.Pt.new(left, (lowest + highest - size.h) / 2.0)) }
+    }
+    .None
+}
+
+priv fn band_at(point: presenting.spending.CurvePoint, hue: u64, plot: Plot) -> (ui.canvas.Pt, ui.canvas.Pt) {
+    let below: f32 = 0.0
+    for i in 0..hue { below += point.levels[i] }
+    let x = plot.x(point.across)
+    (ui.canvas.Pt.new(x, plot.y(below)), ui.canvas.Pt.new(x, plot.y(below + point.levels[hue])))
+}
+
+priv fn lines(mut v: ui.View<Event>, week: presenting.spending.WeekStory, plot: Plot, size: ui.Size, look: gui.parts.Look) {
+    let ink = look.theme.quiet_text.ink().with_alpha(0.7)
+    v.canvas_static("even pace", size) { mut c =>
+        c.set_clip(ui.Rect.new(0.0, HEAD_ROOM, size.w, PLOT_HEIGHT))
+        for i in 1..week.even.len() { c.line(plot.point(week.even[i - 1]), plot.point(week.even[i]), ui.canvas.StrokeStyle { width: 1.0, ink }) }
+    }
+}
+
+priv const DOT: f32 = 9.0
+
+priv const DASH: f32 = 5.0
+
+priv const DASH_AND_GAP: f32 = 9.0
+
+priv fn dashed(mut c: ui.canvas.Ctx, from: ui.canvas.Pt, to: ui.canvas.Pt, ink: ui.Color) {
+    let length = from.dist(to)
+    if length <= 0.0 { return }
+    let (across, down) = ((to.x - from.x) / length, (to.y - from.y) / length)
+    for i in 0..(length / DASH_AND_GAP).ceil().to_u64() {
+        let start = i.to_f32() * DASH_AND_GAP
+        let end = std.num.min(start + DASH, length)
+        c.line(from.translate(across * start, down * start), from.translate(across * end, down * end), ui.canvas.StrokeStyle { width: 1.5, ink })
+    }
+}
+
+priv const CURVE_DRAWN: f32 = 0.88
+
+priv fn future(mut v: ui.View<Event>, week: presenting.spending.WeekStory, plot: Plot, size: ui.Size, shown: f32, look: gui.parts.Look) {
+    let caption = look.theme.measure.font(.Caption)
+    let top = week.curve[week.curve.len() - 1].levels.clone()
+    let level: f32 = 0.0
+    for part in top { level += part }
+    let here = ui.canvas.Pt.new(plot.x(week.now), plot.y(level))
+    let ink = if week.limit.outlook is .RunsOut { .. } { look.theme.danger } else { look.theme.text }
+    if week.projection is .Some(projection) {
+        let end = plot.point(projection.to)
+        let slope = ui.canvas.Pt.new(here.x + (end.x - here.x) * shown, here.y + (end.y - here.y) * shown)
+        v.canvas_static("projection", size) { mut c => dashed(mut c, here, slope, ink.ink()) }
+    }
+    v.stack("dot", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: v.style(ui.Style { opacity: shown }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(here.x - DOT / 2.0, here.y - DOT / 2.0, DOT, DOT), fill: look.theme.text.ink(), radius: DOT / 2.0, border_w: 2.0, border_color: look.theme.surface.ink() })
+        let even = if plot.top < 1.0 { "Even pace, beyond this scale" } else { "Even pace" }
+        let even_width = v.measure_text(even, caption)
+        let place = even_place(week, plot, level, even_width, caption.line_height)
+        let _ = v.paint_text(even, ui.PaintText { at: ui.Rect.new(place.x, place.y, even_width + 1.0, caption.line_height), color: look.theme.quiet_text.ink(), font: caption })
+        if week.projection is .Some(projection) {
+            let words = if projection.to.up >= 1.0 && week.limit.outlook is .RunsOut { .. } { "Runs out" } else { "Heading for ${week.heading_words()}" }
+            let width = v.measure_text(words, caption)
+            let end = plot.point(projection.to)
+            let left = std.num.clamp<f32>(end.x - width, 0.0, std.num.max<f32>(plot.width - width, 0.0))
+            let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(left, heading_top(week, plot, ui.Rect.new(left, end.y - caption.line_height - gui.tokens.SPACE_TIGHT, width, caption.line_height), here, end), width + 1.0, caption.line_height), color: ink.ink(), font: caption })
+        }
+    }
+}
+
+priv fn heading_top(week: presenting.spending.WeekStory, plot: Plot, above: ui.Rect, here: ui.canvas.Pt, end: ui.canvas.Pt) -> f32 {
+    let crosses = false
+    for place in week.even {
+        let at = plot.point(place)
+        if at.x >= above.x - gui.tokens.SPACE_SMALL && at.x <= above.x + above.w && at.y > above.y && at.y < above.y + above.h { crosses = true }
+    }
+    if !crosses || end.x <= here.x { return clear_of_the_top(above.y, above.h) }
+    end.y + (here.y - end.y) * (end.x - above.x) / (end.x - here.x) + gui.tokens.SPACE_TIGHT
+}
+
+priv fn clear_of_the_top(top: f32, height: f32) -> f32 {
+    if top > HEAD_ROOM + gui.tokens.SPACE_HAIR { return top }
+    std.num.max<f32>(HEAD_ROOM - height - gui.tokens.SPACE_HAIR, 0.0)
+}
+
+priv const EVEN_LABEL_UP: f32 = 0.62
+
+priv fn even_place(week: presenting.spending.WeekStory, plot: Plot, level: f32, width: f32, height: f32) -> ui.canvas.Pt {
+    let up = plot.top * if plot.top < 1.0 { 1.0 } else { EVEN_LABEL_UP }
+    let across: f32 = 1.0
+    for i in 1..week.even.len() {
+        let (before, after) = (week.even[i - 1], week.even[i])
+        if after.up < up { continue }
+        across = if after.up <= before.up { before.across } else { before.across + (after.across - before.across) * (up - before.up) / (after.up - before.up) }
+        break
+    }
+    let line = ui.canvas.Pt.new(plot.x(across), plot.y(up))
+    if plot.top < 1.0 { return ui.canvas.Pt.new(line.x + gui.tokens.SPACE_SMALL, line.y + gui.tokens.SPACE_TIGHT) }
+    if level > (week.limit.even_pace ?? 1.0) { return ui.canvas.Pt.new(std.num.min(line.x + gui.tokens.SPACE_SMALL, plot.width - width), line.y) }
+    ui.canvas.Pt.new(std.num.max<f32>(line.x - width - gui.tokens.SPACE_SMALL, 0.0), line.y - height)
+}
+
+priv fn day_names(mut v: ui.View<Event>, week: presenting.spending.WeekStory, plot: Plot, look: gui.parts.Look) {
+    let caption = look.theme.measure.font(.Caption)
+    v.stack("days", ui.Box { w: .Fixed(plot.width), h: .Fixed(caption.line_height + gui.tokens.SPACE_TIGHT) }) { mut v =>
+        v.decorative()
+        for i in 0..week.days.len() {
+            let left = plot.x(week.days[i].across)
+            let right = if i + 1 < week.days.len() { plot.x(week.days[i + 1].across) } else { plot.width }
+            let name = if week.days[i].is_today { "Today" } else { week.days[i].label.clone() }
+            let width = v.measure_text(name, caption)
+            if right - left < width { continue }
+            let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new((left + right - width) / 2.0, gui.tokens.SPACE_TIGHT, width + 1.0, caption.line_height), color: (if week.days[i].is_today { look.theme.text } else { look.theme.quiet_text }).ink(), font: caption })
+        }
+    }
+}
+
+priv fn moment_marker(mut v: ui.View<Event>, state: State, week: presenting.spending.WeekStory, position: u64, plot: Plot, look: gui.parts.Look) {
+    let pointed = if state.pointed_moment is .Some(moment) { moment.week == position } else { false }
+    let across = if state.pointed_moment is .Some(moment) && moment.week == position { std.num.min(moment.across, week.now) } else { week.now }
+    let x = gui.motion.travel(mut v, "moment", plot.x(across), .Touch)
+    let opacity = gui.motion.travel(mut v, "moment shows", if pointed { 1.0 } else { 0.0 }, .Touch)
+    if opacity <= 0.01 { return }
+    let caption = look.theme.measure.font(.Caption)
+    v.stack("moment", ui.Box { w: .Fixed(plot.width), h: .Fixed(HEAD_ROOM + PLOT_HEIGHT), style: v.style(ui.Style { opacity }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, HEAD_ROOM, 1.0, PLOT_HEIGHT), fill: look.theme.text.ink() })
+        let words = week.moment_words(across)
+        let width = v.measure_text(words, caption)
+        let left = std.num.clamp<f32>(x + gui.tokens.SPACE_SMALL, 0.0, std.num.max<f32>(plot.width - width - gui.tokens.SPACE_MEDIUM, 0.0))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left - 6.0, HEAD_ROOM + 2.0, width + 12.0, caption.line_height + 6.0), fill: look.theme.raised.ink(), radius: gui.tokens.RADIUS_SMALL, border_w: 1.0, border_color: look.theme.border.ink() })
+        let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(left, HEAD_ROOM + 5.0, width + 1.0, caption.line_height), color: look.theme.text.ink(), font: caption })
+    }
+}
+
+priv fn moment_pointed(event: ui.InputEvent, week: u64) -> ui.Reply<Event> {
+    match event.kind {
+        .Move | .Down { .. } => {
+            if event.rect.w <= 0.0 { return .Pass }
+            let axis = AXIS_SHARE_ROOM
+            let across = (event.x - axis) / std.num.max<f32>(event.rect.w - axis, 1.0)
+            if across < 0.0 || across > 1.0 { return .Send(.MomentLeft) }
+            .Send(.MomentPointed(Moment { week, across }))
+        }
+        .Leave | .Blur => .Send(.MomentLeft),
+        .Key { key: .Left, .. } => .Send(.MomentStepped { week, step: .Earlier }),
+        .Key { key: .Right, .. } => .Send(.MomentStepped { week, step: .Later }),
+        _ => .Pass,
+    }
+}
+
+priv const AXIS_SHARE_ROOM: f32 = 40.0

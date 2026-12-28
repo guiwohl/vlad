@@ -1,0 +1,149 @@
+namespace gui.app
+
+@derive(Eq, Show)
+pub enum Question { CloseTab { tab: contract.TabId }, CloseUnsaved { document: contract.DocumentId }, Leave, Trash { path: contract.Path }, InSidebar }
+
+fn State.question(state: State) -> Option<Question> {
+    match state.panel {
+        .Closing(tab) => .Some(.CloseTab(tab))
+        .Discarding(document) => .Some(.CloseUnsaved(document))
+        .Leaving => .Some(.Leave)
+        _ => {
+            if state.sidebar.is_confirming() { return .Some(.InSidebar) }
+            if state.view == .Editor && state.editor.tree.trashing() is .Some(path) { return .Some(.Trash(path)) }
+            .None
+        }
+    }
+}
+
+priv fn asked_id() -> ui.Id { ui.key("window").child("question").child("confirmation") }
+
+pub fn State.answers(state: State) -> Vec<ui.Id> {
+    match state.question() {
+        .None => []
+        .Some(.InSidebar) => two_answers(over_id().child("confirmation"))
+        .Some(.CloseUnsaved(_)) => [gui.parts.answer_id(asked_id(), "keep"), gui.parts.answer_id(asked_id(), "discard"), gui.parts.answer_id(asked_id(), "act")]
+        .Some(_) => two_answers(asked_id())
+    }
+}
+
+priv fn two_answers(question: ui.Id) -> Vec<ui.Id> { [gui.parts.answer_id(question, "keep"), gui.parts.answer_id(question, "act")] }
+
+fn show_question(state: State, mut v: ui.View<Message>, openness: f32) {
+    match state.question() {
+        .None | .Some(.InSidebar) => ()
+        .Some(.CloseTab(tab)) => ask(state, mut v, close_tab_question(tab_name(state, tab)), openness)
+        .Some(.Leave) => ask(state, mut v, leave_question(), openness)
+        .Some(.Trash(path)) => ask(state, mut v, trash_question(gui.code.name_of(path.text)), openness)
+        .Some(.CloseUnsaved(document)) => ask_about_unsaved(state, mut v, document, openness)
+    }
+}
+
+priv fn ask(state: State, mut v: ui.View<Message>, question: presenting.Question, openness: f32) {
+    v.scope("question", { move verdict: gui.parts.Verdict => Message.QuestionAnswered(verdict) }) { mut v =>
+        gui.parts.confirmation(mut v, "confirmation", question, openness, state.parts_look())
+    }
+}
+
+fn State.answer_question(mut state: State, verdict: gui.parts.Verdict) {
+    match state.question() {
+        .Some(.CloseTab(tab)) => state.answer_closing(tab, verdict)
+        .Some(.Leave) => state.answer_leaving(verdict)
+        .Some(.Trash(_)) => state.use_tree(.Chosen(if verdict == .Confirmed { .ConfirmTrash } else { .KeepFile }))
+        _ => ()
+    }
+}
+
+priv fn ask_about_unsaved(state: State, mut v: ui.View<Message>, document: contract.DocumentId, openness: f32) {
+    let look = state.parts_look()
+    let name = if state.document_path(document) is .Some(path) { gui.code.name_of(path.text) } else { "" }
+    v.scope("question", { move answer: DiscardAnswer => Message.DiscardingAnswered(answer) }) { mut v =>
+        gui.parts.question_frame(mut v, "confirmation", openness, look, DiscardAnswer.KeepOpen) { mut v =>
+            gui.parts.question_words(mut v, "Save “$name”?", "It has changes that are not on the disk yet.", look)
+            gui.parts.answers(mut v) { mut v =>
+                gui.parts.button(mut v, "keep", "Keep open", .Secondary, look, DiscardAnswer.KeepOpen)
+                gui.parts.button(mut v, "discard", "Discard changes", .Destructive, look, DiscardAnswer.Discard)
+                gui.parts.button(mut v, "act", "Save and close", .Primary, look, DiscardAnswer.SaveAndClose)
+            }
+        }
+    }
+}
+
+priv fn close_tab_question(name: str) -> presenting.Question {
+    presenting.Question {
+        title: "Close “$name”?", consequence: "A program is still running in this tab. Closing the tab ends it.",
+        act: "End and close", keep: "Keep open",
+    }
+}
+
+priv fn leave_question() -> presenting.Question {
+    presenting.Question {
+        title: "Close the window?",
+        consequence: "The core has not confirmed the last things you did here. If you close now, text you typed may be lost.",
+        act: "Close anyway", keep: "Keep open",
+    }
+}
+
+priv fn trash_question(name: str) -> presenting.Question {
+    presenting.Question { title: "Move “$name” to the trash?", consequence: "It leaves the project and stays in the trash.", act: "Move to trash", keep: "Keep it" }
+}
+
+priv fn tab_name(state: State, tab: contract.TabId) -> str {
+    let .Some(organisation) = state.organisation() else { return "" }
+    if presenting.spaces.tab_of(organisation, tab) is .Some(held) { held.name.clone() } else { "" }
+}
+
+@derive(Copy, Eq, Show)
+enum AnswerKey { Held, Step { to: u64 }, Free }
+
+fn answer_key(answers: [ui.Id], focused: ui.Id, key: ui.KeyIn, mods: ui.Mods, press: Press) -> AnswerKey {
+    let last = answers.len() - 1
+    let at: Option<u64> = position_of_answer(answers, focused)
+    match key {
+        .Enter | .Space => if press == .Repeated || at is .None { .Held } else { .Free }
+        .Left | .Up => .Step(before(at ?? last, last))
+        .Right | .Down => .Step(following(at ?? last, last))
+        .Tab => .Step(if mods.shift { before(at ?? last, last) } else { following(at ?? last, last) })
+        _ => .Free
+    }
+}
+
+priv fn position_of_answer(answers: [ui.Id], focused: ui.Id) -> Option<u64> {
+    for i in 0..answers.len() { if answers[i] == focused { return .Some(i) } }
+    .None
+}
+
+priv fn before(at: u64, last: u64) -> u64 { if at == 0 { last } else { at - 1 } }
+
+priv fn following(at: u64, last: u64) -> u64 { if at == last { 0 } else { at + 1 } }
+
+@derive(Copy, Eq, Show)
+enum Press { Fresh, Repeated }
+
+fn Shell.keeps_for_question(mut shell: Shell, event: ui.engine.HostEvent) -> bool {
+    let answers = shell.state.answers()
+    if answers.is_empty() { return false }
+    let press: Press = if (event.mods & ui.engine.MOD_REPEAT) != 0 { .Repeated } else { .Fresh }
+    if event.kind != ui.engine.EV_KEY { return press == .Repeated || !answers.contains(shell.scene.focused()) }
+    match answer_key(answers, shell.scene.focused(), ui.engine.mac_key(event.a), ui.engine.mac_mods(event.mods), press) {
+        .Free => false
+        .Held => true
+        .Step(to) => {
+            shell.field_to_focus = .Some(answers[to])
+            true
+        }
+    }
+}
+
+fn Shell.mind_question(mut shell: Shell) {
+    let answers = shell.state.answers()
+    if answers.is_empty() {
+        let before = std.mem.take(mut shell.focus_to_return)
+        if shell.field_to_focus is .None { shell.field_to_focus = before }
+        return
+    }
+    let focused = shell.scene.focused()
+    if answers.contains(focused) { return }
+    if shell.focus_to_return is .None { shell.focus_to_return = .Some(focused) }
+    shell.field_to_focus = .Some(answers[answers.len() - 1])
+}

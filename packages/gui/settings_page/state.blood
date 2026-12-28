@@ -5,6 +5,9 @@ priv struct Typing { key: str, text: str, refused: Option<str> }
 
 priv struct Choosing { key: str, menu: gui.parts.Menu }
 
+@derive(Eq, Show)
+priv struct Unsaved { key: str, explanation: str }
+
 pub struct State {
     pub place: gui.parts.ScrollPlace,
     priv section: settings.Section,
@@ -12,6 +15,14 @@ pub struct State {
     priv typing: Option<Typing>,
     priv recording: Option<str>,
     priv choosing: Option<Choosing>,
+    priv unsaved: Vec<Unsaved>,
+    priv turns: u64,
+    priv left: settings.Section,
+    priv tab_shortcuts: gui.parts.Fold,
+    priv fonts: Option<FontList>,
+    priv font_field: Option<(str, FontPlace)>,
+    priv families: Option<Vec<gui.fonts.Family>>,
+    priv samples: FontSamples,
 }
 
 @derive(Copy, Eq, Show)
@@ -20,7 +31,19 @@ pub enum Nudge { Down, Up }
 @derive(Eq, Show)
 pub enum Event {
     SectionPicked { section: settings.Section },
+    SectionStepped { nudge: Nudge },
     QueryTyped { query: str },
+    TabShortcutsTurned,
+    FontsOpened { key: str, place: FontPlace },
+    FontsListed { families: Vec<gui.fonts.Family> },
+    FontStepped { nudge: Nudge },
+    FontsScrolled { nudge: Nudge },
+    FontPointed { row: u64 },
+    FontListLeft,
+    FontPicked { key: str, name: str },
+    FontTaken,
+    FontsClosed,
+    AccentPicked { accent: Accent },
     Flipped { key: str },
     OptionPicked { key: str, name: str },
     OptionsOpened { key: str, at: ui.canvas.Pt },
@@ -40,62 +63,159 @@ pub enum Event {
 pub enum Request {
     Change { command: contract.settings.Command },
     Scroll { offset: f32 },
+    ListFonts,
+    SampleFonts { faces: Vec<gui.fonts.Sample> },
 }
 
 pub fn State.new() -> State {
-    State { place: gui.parts.ScrollPlace.top(), section: .Appearance, query: "", typing: .None, recording: .None, choosing: .None }
+    State { place: gui.parts.ScrollPlace.top(), section: .Appearance, query: "", typing: .None, recording: .None, choosing: .None, unsaved: [], turns: 0, left: .Appearance, tab_shortcuts: .Folded, fonts: .None, font_field: .None, families: .None, samples: FontSamples.none() }
 }
 
 pub fn State.receive(mut state: State, move event: Event, snapshot: contract.settings.Snapshot) -> Vec<Request> {
     let lines = lines_of(snapshot)
     match event {
-        .SectionPicked { section } => {
-            state.section = section
-            state.query = ""
-            [.Scroll(0.0)]
-        }
+        .SectionPicked { section } => state.go_to(section),
+        .SectionStepped { nudge } => state.go_to(neighbour(state.section, nudge)),
         .QueryTyped { query } => { state.query = query.clone(); [.Scroll(0.0)] }
+        .TabShortcutsTurned => { state.tab_shortcuts = if state.tab_shortcuts == .Folded { .Unfolded } else { .Folded }; [] }
+        .FontsOpened { key, place } => state.open_fonts(lines, key, place),
+        .FontsListed { families } => {
+            state.families = .Some(families.clone())
+            state.find_chosen_font()
+            state.show_fonts()
+        }
+        .FontStepped { nudge } => state.move_fonts({ mut list, rows => list.step(nudge, rows) }),
+        .FontsScrolled { nudge } => state.move_fonts({ mut list, rows => list.scroll(nudge, rows) }),
+        .FontPointed { row } => state.move_fonts({ mut list, rows => list.point_at(row, rows) }),
+        .FontListLeft => state.move_fonts({ mut list, _ => list.pointer = .Elsewhere }),
+        .FontPicked { key, name } => state.pick_font(lines, key, name),
+        .FontTaken => state.take_font(lines),
+        .FontsClosed => { state.fonts = .None; [] }
+        .AccentPicked { accent } => state.pick_accent(lines, accent),
         .Flipped { key } => state.change(lines, key, flipped),
         .OptionPicked { key, name } => state.change(lines, key, { _ => .Some(.Choice(name.clone())) }),
         .OptionsOpened { key, at } => state.open_options(lines, key, at),
         .OptionMenu { event: heard } => state.on_options(lines, heard),
         .Nudged { key, nudge } => state.change(lines, key, { line => nudged(line, nudge) }),
-        .Typed { key, text } => { state.typing = .Some(Typing { key: key.clone(), text: text.clone(), refused: .None }); [] }
-        .TypingFinished => state.finish_typing(lines),
-        .TypingAbandoned => { state.typing = .None; [] }
+        .Typed { key, text } => {
+            state.typing = .Some(Typing { key: key.clone(), text: text.clone(), refused: .None })
+            state.seek_fonts(lines, key)
+        }
+        .TypingFinished => if state.fonts is .Some(list) && list.pointer == .Inside { [] } else { state.finish_typing(lines) },
+        .TypingAbandoned => { state.typing = .None; state.fonts = .None; [] }
         .Recorder { key, event: heard } => state.on_recorder(lines, key, heard),
         .MemberFlipped { key, name } => state.change(lines, key, { line => with_member_flipped(line, name) }),
         .MemberMoved { key, name, nudge } => state.change(lines, key, { line => with_member_moved(line, name, nudge) }),
-        .ResetAsked { key } => {
-            state.typing = .None
-            [.Change(.Reset(contract.settings.Key { name: key.clone() }))]
-        }
+        .ResetAsked { key } => state.reset(key),
         .Scrolled { offset } => [.Scroll(offset)],
     }
 }
 
-priv fn line_named(lines: Vec<Line>, key: str) -> Option<Line> {
-    for line in lines { if line.setting.key() == key { return .Some(line.clone()) } }
+pub fn State.take_refusal(mut state: State, key: str, explanation: str) {
+    state.forget_unsaved(key)
+    state.unsaved.push(Unsaved { key: key.clone(), explanation: explanation.clone() })
+}
+
+pub fn State.holds_escape(state: State) -> bool { state.recording.is_some() || state.choosing.is_some() || state.meaning_of_escape().is_some() }
+
+fn State.meaning_of_escape(state: State) -> Option<Event> {
+    if state.fonts.is_some() && state.typing.is_none() { return .Some(.FontsClosed) }
+    if state.typing.is_some() { return .Some(.TypingAbandoned) }
+    if !state.query.is_empty() { return .Some(.QueryTyped("")) }
     .None
 }
 
-priv fn set(key: str, value: settings.Value) -> Request { .Change(.Set { key: contract.settings.Key { name: key.clone() }, value: sent_value(value) }) }
+fn State.is_searching(state: State) -> bool { !state.query.trim().is_empty() }
+
+fn State.explanation_of_failure(state: State, key: str) -> Option<str> {
+    for unsaved in state.unsaved { if unsaved.key == key { return .Some("This was not saved. ${unsaved.explanation}") } }
+    .None
+}
+
+priv fn State.forget_unsaved(mut state: State, key: str) { state.unsaved = [unsaved.clone() for unsaved in state.unsaved if unsaved.key != key] }
+
+fn State.before_turning(state: State) -> State {
+    let before = state.clone()
+    before.section = state.left
+    before.typing = .None
+    before.recording = .None
+    before.choosing = .None
+    before.fonts = .None
+    before
+}
+
+fn State.heading(state: State) -> f32 { if section_place(state.section) >= section_place(state.left) { 1.0 } else { -1.0 } }
+
+fn section_place(section: settings.Section) -> u64 { settings.Section.all().find_index({ other => other == section }) ?? 0 }
+
+priv fn neighbour(section: settings.Section, nudge: Nudge) -> settings.Section {
+    let sections = settings.Section.all()
+    let at = section_place(section)
+    if nudge == .Up { return sections[at.saturating_sub(1)] }
+    sections[std.num.min(at + 1, sections.len() - 1)]
+}
+
+priv fn State.go_to(mut state: State, section: settings.Section) -> Vec<Request> {
+    if state.section == section && state.query.is_empty() { return [] }
+    if state.section != section {
+        state.left = state.section
+        state.turns += 1
+    }
+    state.section = section
+    state.query = ""
+    [.Scroll(0.0)]
+}
+
+priv fn State.set(mut state: State, key: str, value: settings.Value) -> Request {
+    state.forget_unsaved(key)
+    .Change(.Set { key: contract.settings.Key { name: key.clone() }, value: sent_value(value) })
+}
+
+priv fn State.reset(mut state: State, key: str) -> Vec<Request> {
+    state.typing = .None
+    let requests: Vec<Request> = []
+    let names: Vec<str> = if key == ACCENT_SOURCE { [ACCENT_SOURCE.clone(), CUSTOM_ACCENT.clone()] } else { [key.clone()] }
+    for name in names {
+        state.forget_unsaved(name)
+        requests.push(.Change(.Reset(contract.settings.Key { name: name.clone() })))
+    }
+    requests
+}
+
+priv fn State.pick_accent(mut state: State, lines: Vec<Line>, accent: Accent) -> Vec<Request> {
+    let .Colour { code } = accent else { return state.change(lines, ACCENT_SOURCE, { _ => .Some(.Choice("theme")) }) }
+    state.typing = .Some(Typing { key: CUSTOM_ACCENT.clone(), text: code.clone(), refused: .None })
+    state.finish_typing(lines)
+}
+
+priv fn State.use_custom_accent(mut state: State, lines: Vec<Line>) -> Vec<Request> {
+    if value_of(lines, ACCENT_SOURCE).text() == "custom" { return [] }
+    [state.set(ACCENT_SOURCE, .Choice("custom"))]
+}
 
 priv fn State.change(mut state: State, lines: Vec<Line>, key: str, decide: Line -> Option<settings.Value>) -> Vec<Request> {
     state.typing = .None
     let .Some(line) = line_named(lines, key) else { return [] }
     let .Some(value) = decide(line) else { return [] }
     if value == line.value { return [] }
-    [set(key, value)]
+    [state.set(key, value)]
 }
 
 priv fn State.finish_typing(mut state: State, lines: Vec<Line>) -> Vec<Request> {
+    state.fonts = .None
     let .Some(typing) = state.typing.clone() else { return [] }
     let .Some(line) = line_named(lines, typing.key) else { return [] }
+    if line.setting.kind is .FontFamily { .. } && state.knows_fonts() {
+        if font_named(state.known_fonts(), typing.key, typing.text) is .Some(name) { return state.pick_font(lines, typing.key, name) }
+        state.typing = .Some(Typing { refused: .Some("No installed font is called “${typing.text.trim()}”."), ..typing })
+        return []
+    }
     match try line.setting.parse(typing.text.trim()) {
         .Ok(value) => {
             state.typing = .None
-            if value == line.value { [] } else { [set(typing.key, value)] }
+            let requests: Vec<Request> = if value == line.value { [] } else { [state.set(typing.key, value)] }
+            if typing.key == CUSTOM_ACCENT { requests.append_move(state.use_custom_accent(lines)) }
+            requests
         }
         .Err(refused) => {
             state.typing = .Some(Typing { refused: .Some(refusal(refused)), ..typing })
@@ -139,4 +259,68 @@ priv fn State.on_recorder(mut state: State, lines: Vec<Line>, key: str, event: g
         .Cleared => state.change(lines, key, { _ => .Some(.KeyChord(.None)) }),
         .Begin | .Abandoned => [],
     }
+}
+
+pub fn State.font_samples(state: State) -> Vec<gui.fonts.Sample> { state.samples.all() }
+
+fn State.known_fonts(state: State) -> Vec<gui.fonts.Family> { state.families.clone() ?? [] }
+
+priv fn State.knows_fonts(state: State) -> bool { !state.known_fonts().is_empty() }
+
+fn State.fonts_offered(state: State, key: str) -> Vec<str> {
+    let sought = if state.typing is .Some(typing) { if typing.key == key { typing.text.clone() } else { "" } } else { "" }
+    offered_fonts(state.known_fonts(), key, sought)
+}
+
+priv fn State.open_fonts(mut state: State, lines: Vec<Line>, key: str, place: FontPlace) -> Vec<Request> {
+    let .Some(line) = line_named(lines, key) else { return [] }
+    state.font_field = .Some((key.clone(), place))
+    state.fonts = .Some(FontList.opened(key, place, line.value.text()))
+    if state.families.is_none() { return [.ListFonts] }
+    state.find_chosen_font()
+    state.show_fonts()
+}
+
+priv fn State.seek_fonts(mut state: State, lines: Vec<Line>, key: str) -> Vec<Request> {
+    let .Some((field, place)) = state.font_field.clone() else { return [] }
+    if field != key { return [] }
+    if state.fonts.is_none() {
+        let requests = state.open_fonts(lines, key, place)
+        if state.families.is_none() { return requests }
+    }
+    state.move_fonts({ mut list, rows => list.go_to(0, rows) })
+}
+
+priv fn State.find_chosen_font(mut state: State) {
+    let .Some(list) = state.fonts.clone() else { return }
+    let fonts = state.fonts_offered(list.key)
+    let row = fonts.find_index({ name => name == list.chosen }) ?? 0
+    list.go_to(row, fonts.len())
+    state.fonts = .Some(list)
+}
+
+priv fn State.move_fonts(mut state: State, move_list: |mut FontList, u64| -> ()) -> Vec<Request> {
+    let .Some(list) = state.fonts.clone() else { return [] }
+    let rows = state.fonts_offered(list.key).len()
+    move_list(mut list, rows)
+    state.fonts = .Some(list)
+    state.show_fonts()
+}
+
+priv fn State.show_fonts(mut state: State) -> Vec<Request> {
+    let .Some(list) = state.fonts.clone() else { return [] }
+    let faces = state.samples.want(list.visible(state.fonts_offered(list.key)))
+    if faces.is_empty() { [] } else { [.SampleFonts(faces)] }
+}
+
+priv fn State.take_font(mut state: State, lines: Vec<Line>) -> Vec<Request> {
+    let .Some(list) = state.fonts.clone() else { return [] }
+    let fonts = state.fonts_offered(list.key)
+    if list.row >= fonts.len() { return state.finish_typing(lines) }
+    state.pick_font(lines, list.key, fonts[list.row])
+}
+
+priv fn State.pick_font(mut state: State, lines: Vec<Line>, key: str, name: str) -> Vec<Request> {
+    state.fonts = .None
+    state.change(lines, key, { _ => .Some(.FontFamily(name.clone())) })
 }

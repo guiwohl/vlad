@@ -1,0 +1,113 @@
+namespace gui.app
+
+priv fn character(text: str) -> presenting.jumping.Press { fresh(.Character(text.clone())) }
+
+priv fn fresh(key: presenting.jumping.Key) -> presenting.jumping.Press { presenting.jumping.Press { key: key.clone(), stroke: .Fresh } }
+
+priv fn Stage.with_codes(tabs: [contract.organisation.Tab], guidance: contract.jumping.Guidance) -> Stage
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let stage = Stage.with_tabs(tabs)?
+    let given = ["a", "b", "qa"]
+    let codes: Vec<contract.jumping.TabCode> = []
+    for index in 0..tabs.len() { codes.push(contract.jumping.TabCode { tab: tabs[index].tab, code: given[index].clone() }) }
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Jumping(contract.jumping.Snapshot { codes, guidance }) })?
+    stage.replays(1, "ready")?
+    stage.told.clear()
+    stage
+}
+
+priv fn Stage.presses(mut stage: Stage, presses: [presenting.jumping.Press]) -> Vec<presenting.jumping.Step>
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let steps: Vec<presenting.jumping.Step> = []
+    for press in presses {
+        let step = stage.state.weigh_for_jumping(press)
+        stage.send(.JumpStepped(step))?
+        steps.push(step)
+    }
+    steps
+}
+
+priv fn three() -> Vec<contract.organisation.Tab> {
+    [tab(1, 0, .Agent(.Claude), .Idle), tab(2, 1, .Agent(.Claude), .Waiting), tab(3, 2, .Shell, .Idle)]
+}
+
+test "the prefix and a letter show that session, and a code of two takes both its keys" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_codes(three(), .Over)?
+        assert stage.presses([character("="), character("b")])? == [.Hold, .Jump(id(2))]
+        assert stage.state.current_tab_id() == .Some(id(2)) && stage.state.letters().is_none()
+        assert stage.presses([character("="), character("q")])? == [.Hold, .Hold]
+        assert [letter.standing for letter in stage.state.letters() ?? []] == [.Faded, .Faded, .Offered]
+        let _ = stage.presses([character("a")])?
+        assert stage.state.current_tab_id() == .Some(id(3))
+        let _ = stage.presses([character("="), fresh(.Tab)])?
+        assert stage.state.current_tab_id() == .Some(id(2))
+        let _ = stage.presses([character("="), fresh(.Tab), character("="), character(" ")])?
+        assert stage.state.current_tab_id() == .Some(id(2))
+    }
+}
+
+test "anywhere but in a terminal of the Agents view the prefix is an ordinary character" {
+    provide { client.ByteStream.Memory } {
+        for elsewhere in [Action.SwitchView, .FocusSidebar, .RenameTab, .FindFile, .TurnPage(.Settings), .LastFile, .SearchHistory] {
+            let stage = Stage.with_codes(three(), .Over)?
+            stage.send(.Pressed(elsewhere))?
+            assert stage.presses([character("=")])? == [.Pass]
+        }
+    }
+}
+
+test "losing the focus of the window ends the waiting, and so does a question of the core" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_codes(three(), .Over)?
+        let _ = stage.presses([character("=")])?
+        stage.send(.FocusMoved(.Elsewhere))?
+        assert stage.state.letters().is_none()
+        let _ = stage.presses([character("=")])?
+        stage.state.panel = .Closing(id(1))
+        stage.send(.TimePassed)?
+        assert stage.state.letters().is_none()
+    }
+}
+
+test "the guidance is offered while letters are shown, and each jump is counted until it is over" {
+    provide { client.ByteStream.Memory } {
+        let learning = Stage.with_codes(three(), .Offered)?
+        let _ = learning.presses([character("=")])?
+        assert learning.state.offers_guidance()
+        let _ = learning.presses([character("b")])?
+        assert !learning.state.offers_guidance() && learning.asked(.Organisation(.CountJump))
+        let learnt = Stage.with_codes(three(), .Over)?
+        let _ = learnt.presses([character("="), character("b")])?
+        assert !learnt.asked(.Organisation(.CountJump))
+    }
+}
+
+test "the search over sessions finds one by the words of its name and shows it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_codes(three(), .Over)?
+        assert stage.presses([character("="), character("/")])? == [.Hold, .Search]
+        assert stage.state.panel == .Seeking && stage.effects.contains(.FocusOn(gui.agents.seeking_field(seeker_id())))
+        stage.send(.SeekingUsed(.Typed("3")))?
+        stage.send(.SeekingUsed(.Confirmed))?
+        assert stage.state.panel == .Closed && stage.state.current_tab_id() == .Some(id(3))
+    }
+}
+
+priv fn host_event(kind: u32, mods: u32, a: i32, b: i32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 0 } }
+
+test "what counts is the character typed, never a composed text, and a chord is not the prefix" {
+    let equals: i32 = '='.to_i32()
+    assert press_for_jumping(host_event(ui.engine.EV_TEXT, 0, 0, equals), "") == .Some(character("="))
+    assert press_for_jumping(host_event(ui.engine.EV_TEXT, ui.engine.MOD_REPEAT, 0, equals), "") == .Some(presenting.jumping.Press { key: .Character("="), stroke: .Repeated })
+    assert press_for_jumping(host_event(ui.engine.EV_COMMIT, 0, 0, 0), "=") == .Some(character("="))
+    assert press_for_jumping(host_event(ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, 0, 0), "=") == .Some(fresh(.Other))
+    assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, equals, 0), "").is_none()
+    assert press_for_jumping(host_event(ui.engine.EV_KEY, CONTROL, equals, 0), "") == .Some(fresh(.Other))
+    assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0), "") == .Some(fresh(.Tab))
+    assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_SPACE, 0), "") == .Some(character(" "))
+    assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_ENTER, 0), "") == .Some(fresh(.Other))
+    assert press_for_jumping(host_event(ui.engine.EV_KEY_UP, 0, equals, 0), "").is_none()
+}

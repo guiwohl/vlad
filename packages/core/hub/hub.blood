@@ -27,6 +27,7 @@ pub const REMEMBERED_CLIENTS: u64 = 64
 priv struct Link {
     connection: ConnectionId
     standing: Standing
+    reader: contract.Version
     subscriptions: Vec<contract.Subject>
     queue: Queue
 }
@@ -44,7 +45,7 @@ pub fn Hub.issuing_after(last_identity: u64) -> Hub {
 }
 
 pub fn Hub.connect(mut hub: Hub, connection: ConnectionId) {
-    hub.links.push(Link { connection, standing: .Unidentified, subscriptions: [], queue: empty_queue() })
+    hub.links.push(Link { connection, standing: .Unidentified, reader: contract.CURRENT, subscriptions: [], queue: empty_queue() })
 }
 
 pub fn Hub.disconnect(mut hub: Hub, connection: ConnectionId) -> Option<contract.ClientId> {
@@ -64,7 +65,7 @@ pub fn Hub.receive(mut hub: Hub, connection: ConnectionId, payload: [u8]) -> Opt
     let .Some(at) = link_of(hub, connection) else { return .None }
     let message = try { contract.ClientMessage.decode(payload)? } catch {
         contract.FrameTooLarge { .. } | std.Malformed { .. } => {
-            hub.links[at].standing = .Dismissed
+            meet_the_unknown(mut hub, at, payload)
             return .None
         }
     }
@@ -113,7 +114,7 @@ pub fn Hub.next_outgoing(
             }
         }
         let revision = contract.Revision { number: revision_of(hub, subject) }
-        match framed(.Snapshot { revision, state }) {
+        match framed_for(hub.links[at].reader, .Snapshot { revision, state }) {
             .Some(frame) => return .Frame(frame.clone())
             .None => let_go(mut hub, at, subject, .TooLarge(subject))
         }
@@ -141,6 +142,7 @@ priv fn greet(mut hub: Hub, at: u64, message: contract.ClientMessage) {
         hub.links[at].standing = .Dismissed
         return
     }
+    hub.links[at].reader = version
     if !contract.CURRENT.speaks_with(version) {
         hub.links[at].standing = .Dismissed
         send(mut hub, at, .Refused { version: contract.CURRENT, explanation: version_refusal(contract.CURRENT, version) })
@@ -215,12 +217,12 @@ priv fn announce(mut hub: Hub, event: contract.Event) {
     let number = revision_of(hub, subject) + 1
     hub.revisions.insert(subject, number)
     if !hub.links.any({ link => follows(link, subject) }) { return }
-    let frame = framed(.Event { revision: contract.Revision { number }, event: event.clone() })
+    let frame = framed_for(contract.CURRENT, .Event { revision: contract.Revision { number }, event: event.clone() })
     for link in mut hub.links {
         if !follows(link, subject) { continue }
         match frame {
-            .Some(bytes) => add_event(mut link.queue, subject, bytes)
-            .None => add_snapshot(mut link.queue, subject)
+            .Some(bytes) if bytes.len() <= link.reader.longest_payload() => add_event(mut link.queue, subject, bytes)
+            _ => add_snapshot(mut link.queue, subject)
         }
     }
 }
@@ -234,26 +236,21 @@ priv fn answer(mut hub: Hub, reply: core.Reply) {
     }
     let .Some(at) = link_of_client(hub, client) else { return }
     let request = reply.asker.request
-    match framed(.Reply { request, outcome: reply.outcome.clone() }) {
+    match framed_for(hub.links[at].reader, .Reply { request, outcome: reply.outcome.clone() }) {
         .Some(frame) => add_message(mut hub.links[at].queue, frame.clone())
         .None => send(mut hub, at, .Reply { request, outcome: .Refused(core.refusal(.Failed, "The answer is too large to send.")) })
     }
 }
 
 priv fn send(mut hub: Hub, at: u64, move message: contract.CoreMessage) {
-    match framed(message) {
+    match framed_for(hub.links[at].reader, message) {
         .Some(frame) => add_message(mut hub.links[at].queue, frame.clone())
         .None => { hub.links[at].standing = .Dismissed }
     }
 }
 
 priv fn notify(mut hub: Hub, at: u64, notice: contract.Notice) {
-    if framed(.Notice(notice.clone())) is .Some(frame) { add_notice(mut hub.links[at].queue, notice, frame.clone()) }
-}
-
-priv fn framed(move message: contract.CoreMessage) -> Option<Vec<u8>> {
-    let outcome = try contract.frame(message.encode())
-    outcome.ok()
+    if framed_for(hub.links[at].reader, .Notice(notice.clone())) is .Some(frame) { add_notice(mut hub.links[at].queue, notice, frame.clone()) }
 }
 
 priv fn forget_oldest_absent(mut hub: Hub) {
