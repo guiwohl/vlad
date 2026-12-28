@@ -1,0 +1,153 @@
+namespace core.projects
+
+@derive(Eq, Show) pub struct Home { pub space: contract.SpaceId, pub root: str }
+
+@derive(Copy, Eq, Show) priv enum Attention { Unfollowed, Followed }
+
+@derive(Copy, Eq, Show) priv enum Look { Fresh, Stale, Underway, UnderwayOutdated }
+
+priv struct OpenFolder {
+    folder: str
+    entries: Option<Vec<project.Entry>>
+    look: Look
+    askers: Vec<core.Asker>
+}
+
+priv struct Project {
+    root: str
+    tree: Attention
+    git: Attention
+    folders: Vec<OpenFolder>
+    sight: Sight
+    git_look: Look
+    git_due_ms: Option<u64>
+}
+
+pub struct State {
+    priv homes: Vec<Home>
+    priv projects: Vec<Project>
+}
+
+pub fn State.empty() -> State { State { homes: [], projects: [] } }
+
+pub fn State.tree(state: State, space: contract.SpaceId) -> Option<contract.tree.Snapshot> {
+    let .Some(at) = place_of_space(state, space) else { return .None }
+    let open_project = state.projects[at]
+    if open_project.folders[0].entries.is_none() { return .None }
+    let expanded: Vec<contract.tree.ExpandedFolder> = []
+    for open in open_project.folders {
+        if open.entries is .Some(entries) { expanded.push(shown_folder(open_project.root, open.folder, entries)) }
+    }
+    .Some(contract.tree.Snapshot { root: contract.Path { text: open_project.root.clone() }, expanded })
+}
+
+pub fn State.git(state: State, space: contract.SpaceId) -> Option<contract.git.Snapshot> {
+    let .Some(at) = place_of_space(state, space) else { return .None }
+    match state.projects[at].sight {
+        .Unknown => .None
+        .NoRepository => .Some(.NoRepository)
+        .Seen { head, changes } => .Some(.Repository { head: head.clone(), changes: changes.clone() })
+    }
+}
+
+pub fn State.settle(mut state: State, move homes: Vec<Home>, audience: core.hub.Audience) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for home in homes {
+        if state.homes.contains(home) { continue }
+        reaction.renewed.push(.Tree(home.space))
+        reaction.renewed.push(.Git(home.space))
+    }
+    state.homes = homes
+    drop_homeless(mut state, mut reaction)
+    for home in state.homes.clone() {
+        if audience.follows(.Tree(home.space)) || audience.follows(.Git(home.space)) { let _ = ensure_project(mut state, home.root) }
+    }
+    for at in 0..state.projects.len() {
+        let tree = attention(state, at, audience) { space => .Tree(space) }
+        let git = attention(state, at, audience) { space => .Git(space) }
+        attend_project(mut state.projects[at], mut reaction, tree, git)
+    }
+    reaction
+}
+
+priv fn attention(state: State, at: u64, audience: core.hub.Audience, subject_of: |contract.SpaceId| -> contract.Subject) -> Attention {
+    for home in state.homes {
+        if home.root == state.projects[at].root && audience.follows(subject_of(home.space)) { return .Followed }
+    }
+    .Unfollowed
+}
+
+priv fn attend_project(mut open_project: Project, mut reaction: core.Reaction, tree: Attention, git: Attention) {
+    if tree == open_project.tree && git == open_project.git { return }
+    if tree == .Followed && open_project.tree == .Unfollowed { for open in mut open_project.folders { make_stale(mut open.look) } }
+    if git == .Followed && open_project.git == .Unfollowed { make_stale(mut open_project.git_look) }
+    open_project.tree = tree
+    open_project.git = git
+    if tree == .Unfollowed && git == .Unfollowed {
+        open_project.git_due_ms = .None
+        reaction.requests.push(.Errand(.Observing(.Unfollow(.Project(open_project.root.clone())))))
+        return
+    }
+    watch(open_project, mut reaction)
+}
+
+priv fn watch(open_project: Project, mut reaction: core.Reaction) {
+    let folders: Vec<str> = if open_project.tree == .Followed { [open.folder.clone() for open in open_project.folders] } else { [""] }
+    let part = core.observing.Part {
+        root: open_project.root.clone(),
+        folders,
+        files: [],
+        repository: if open_project.git == .Followed { .Followed } else { .Unfollowed },
+    }
+    reaction.requests.push(.Errand(.Observing(.Follow { watch: .Project(open_project.root.clone()), part })))
+}
+
+priv fn drop_homeless(mut state: State, mut reaction: core.Reaction) {
+    let at: u64 = 0
+    while at < state.projects.len() {
+        let root = state.projects[at].root.clone()
+        if state.homes.any({ home => home.root == root }) {
+            at += 1
+            continue
+        }
+        let _ = state.projects.remove(at) catch { std.NotFound {} => return }
+        reaction.requests.push(.Errand(.Observing(.Unfollow(.Project(root)))))
+    }
+}
+
+priv fn ensure_project(mut state: State, root: str) -> u64 {
+    if place_of_root(state, root) is .Some(at) { return at }
+    state.projects.push(Project {
+        root: root.clone(),
+        tree: .Unfollowed,
+        git: .Unfollowed,
+        folders: [OpenFolder { folder: "", entries: .None, look: .Stale, askers: [] }],
+        sight: .Unknown,
+        git_look: .Stale,
+        git_due_ms: .None,
+    })
+    state.projects.len() - 1
+}
+
+priv fn place_of_root(state: State, root: str) -> Option<u64> { state.projects.find_index { open_project => open_project.root == root } }
+
+priv fn root_of(state: State, space: contract.SpaceId) -> Option<str> {
+    for home in state.homes { if home.space == space { return .Some(home.root.clone()) } }
+    .None
+}
+
+priv fn place_of_space(state: State, space: contract.SpaceId) -> Option<u64> {
+    let .Some(root) = root_of(state, space) else { return .None }
+    place_of_root(state, root)
+}
+
+priv fn spaces_at(homes: [Home], root: str) -> Vec<contract.SpaceId> { [home.space for home in homes if home.root == root] }
+
+priv fn make_stale(mut look: Look) {
+    look = match look {
+        .Fresh | .Stale => .Stale
+        .Underway | .UnderwayOutdated => .UnderwayOutdated
+    }
+}
+
+priv fn conclude_look(mut look: Look) { look = if look == .UnderwayOutdated { .Stale } else { .Fresh } }

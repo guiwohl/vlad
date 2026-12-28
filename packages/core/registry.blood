@@ -11,6 +11,7 @@ namespace core
     Settings { errand: core.settings.Errand }
     Documents { errand: core.documents.Errand }
     Observing { errand: core.observing.Errand }
+    Projects { errand: core.projects.Errand }
 }
 
 @derive(Eq, Show) pub enum Happening {
@@ -20,9 +21,10 @@ namespace core
     Settings { happening: core.settings.Happening }
     Documents { happening: core.documents.Happening }
     Observing { happening: core.observing.Happening }
+    Projects { happening: core.projects.Happening }
 }
 
-pub const LANES: u64 = 4
+pub const LANES: u64 = 7
 
 pub fn Errand.lane(errand: Errand) -> u64 {
     match errand {
@@ -30,6 +32,11 @@ pub fn Errand.lane(errand: Errand) -> u64 {
         .Settings { .. } => 1
         .Documents { .. } => 2
         .Observing { .. } => 3
+        .Projects(work) => match work.trade() {
+            .Tree => 4
+            .Git => 5
+            .Search => 6
+        }
     }
 }
 
@@ -37,13 +44,16 @@ pub struct Subjects {
     pub organisation: core.organisation.State
     pub settings: core.settings.State
     pub documents: core.documents.State
+    pub projects: core.projects.State
     pub audience: core.hub.Audience
 }
 
 pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: Asker, now_ms: u64) -> Reaction {
     match command {
         .Organisation(change) => {
-            subjects.organisation.obey(change, asker, start_commands(subjects.settings), now_ms)
+            let reaction = subjects.organisation.obey(change, asker, start_commands(subjects.settings), now_ms)
+            reaction.then(subjects.projects.settle(subjects.organisation.homes(), subjects.audience))
+            reaction
         }
         .Agent(report) => subjects.organisation.report(report, asker, now_ms)
         .Settings(change) => subjects.settings.obey(change, asker)
@@ -52,7 +62,9 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
             subjects.documents.obey(change, asker, core.documents.Preferences.chosen(subjects.settings), now_ms)
         }
         .OpenPath(path) => subjects.documents.open(path, asker, .ShowWhateverIsThere)
-        .Terminal { .. } | .Tree { .. } | .Git { .. } => {
+        .Tree { space, command: wish } => subjects.projects.obey_tree(space, wish, asker)
+        .Git { space, command: wish } => subjects.projects.obey_git(space, wish, asker)
+        .Terminal { .. } => {
             Reaction.refusing(asker, refusal(.Failed, "This core cannot do that yet."))
         }
     }
@@ -71,7 +83,8 @@ pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u
         }
         .Settings(file) => subjects.settings.happened(file, now_ms)
         .Documents(happened) => subjects.documents.happened(happened, core.documents.Preferences.chosen(subjects.settings), now_ms)
-        .Observing(noticed) => subjects.observed(noticed)
+        .Observing(noticed) => subjects.observed(noticed, now_ms)
+        .Projects(done) => subjects.project_happened(done, now_ms)
     }
 }
 
@@ -83,7 +96,15 @@ pub fn Subjects.state(subjects: Subjects, subject: contract.Subject) -> Option<c
             .Some(snapshot) => .Some(.Document { document, snapshot })
             .None => .None
         }
-        .Terminal { .. } | .Tree { .. } | .Git { .. } | .Meters | .Usage => .None
+        .Tree(space) => match subjects.projects.tree(space) {
+            .Some(snapshot) => .Some(.Tree { space, snapshot })
+            .None => .None
+        }
+        .Git(space) => match subjects.projects.git(space) {
+            .Some(snapshot) => .Some(.Git { space, snapshot })
+            .None => .None
+        }
+        .Terminal { .. } | .Meters | .Usage => .None
     }
 }
 
@@ -104,12 +125,13 @@ pub fn Subjects.restore(locations: core.edges.Locations) -> Subjects needs { std
         organisation: core.organisation.State.of(organisation),
         settings,
         documents: core.documents.State.of(move recoveries.recovered, started_ms),
+        projects: core.projects.State.empty(),
         audience: core.hub.Audience.nobody(),
     }
 }
 
 pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: core.edges.Locations) -> Happening
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     match errand {
         .StoreOrganisation(text) => try {
             core.organisation.store(locations.organisation(), text)?
@@ -127,6 +149,11 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
             .Documents(done)
         }
         .Observing(work) => .Observing(workshop.lookout.run(work))
+        .Projects(work) => {
+            let done = work.run(mut workshop.indexes)
+            if done.trouble() is .Some(trouble) { core.edges.note(locations, trouble) }
+            .Projects(done)
+        }
     }
 }
 
@@ -138,13 +165,14 @@ pub fn Subjects.begin(mut subjects: Subjects) -> Reaction {
 
 pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
     let earliest = sooner(subjects.organisation.next_deadline(), subjects.settings.next_deadline())
-    sooner(earliest, subjects.documents.next_deadline())
+    sooner(sooner(earliest, subjects.documents.next_deadline()), subjects.projects.next_deadline())
 }
 
 pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     let reaction = subjects.organisation.time_passed(now_ms)
     reaction.then(subjects.settings.time_passed(now_ms))
     reaction.then(subjects.documents.time_passed(core.documents.Preferences.chosen(subjects.settings), now_ms))
+    reaction.then(subjects.projects.time_passed(now_ms))
     reaction
 }
 

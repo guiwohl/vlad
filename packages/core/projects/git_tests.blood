@@ -1,0 +1,95 @@
+namespace core
+
+priv fn on_branch(name: str, changed: [str]) -> core.projects.Sight {
+    let changes = [contract.git.Change { path: at_path(path), area: .Unstaged, kind: .Modified } for path in changed]
+    .Seen { head: .Branch(name.clone()), changes }
+}
+
+priv fn read_as(mut process: Desk, sight: core.projects.Sight, now_ms: u64) -> Vec<Request> {
+    process.served.happened(.Projects(.GitRead { root: "/site", sight: sight.clone(), took_ms: 1 }), now_ms)
+}
+
+priv fn git_events(messages: Vec<contract.CoreMessage>) -> Vec<contract.git.Event> {
+    let events: Vec<contract.git.Event> = []
+    for message in messages {
+        if message is .Event { event: .Git { event, .. }, .. } { events.push(event.clone()) }
+    }
+    events
+}
+
+priv fn asks_for_git(requests: Vec<Request>) -> u64 {
+    let count: u64 = 0
+    for request in requests { if request == .Errand(.Projects(.ReadGit("/site"))) { count += 1 } }
+    count
+}
+
+priv fn follow_git() -> Desk needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let process = site_desk()
+    let _ = say(mut process.served, FIRST, .Subscribe(.Git(SITE)), 0)
+    let _ = process.served.happened(.Observing(.Following(.Project("/site"))), 0)
+    process
+}
+
+test "the first reading of a repository is a snapshot and later ones are what changed" {
+    provide { ProjectInMemory } {
+        let process = follow_git()
+        assert heard(mut process.served, FIRST).is_empty()
+        let _ = read_as(mut process, on_branch("main", []), 0)
+        let messages = heard(mut process.served, FIRST)
+        assert messages.len() == 1 && messages[0] is .Snapshot { state: .Git { .. }, .. }
+        let _ = read_as(mut process, on_branch("main", ["/site/a"]), 0)
+        let updated = git_events(heard(mut process.served, FIRST))
+        assert updated.len() == 1 && updated[0] is .ChangesUpdated(changes) && changes[0].path == at_path("/site/a")
+        let _ = read_as(mut process, on_branch("next", ["/site/a"]), 0)
+        assert git_events(heard(mut process.served, FIRST)) == [.HeadMoved(.Branch("next"))]
+    }
+}
+
+test "a repository that appears is told with a new snapshot" {
+    provide { ProjectInMemory } {
+        let process = follow_git()
+        let _ = read_as(mut process, .NoRepository, 0)
+        let _ = heard(mut process.served, FIRST)
+        let _ = read_as(mut process, on_branch("main", []), 0)
+        let messages = heard(mut process.served, FIRST)
+        assert messages.len() == 1 && messages[0] is .Snapshot { state: .Git { .. }, .. }
+    }
+}
+
+test "a burst of file changes reads the repository once" {
+    provide { ProjectInMemory } {
+        let process = follow_git()
+        let _ = read_as(mut process, on_branch("main", []), 0)
+        for moment in [10u64, 20, 30] {
+            let noticed: core.observing.Happening = .Noticed { watch: .Project("/site"), events: [.GitIndexChanged] }
+            assert asks_for_git(process.served.happened(.Observing(noticed), moment)) == 0
+        }
+        assert asks_for_git(process.served.time_passed(109)) == 0
+        assert asks_for_git(process.served.time_passed(110)) == 1 && asks_for_git(process.served.time_passed(111)) == 0
+    }
+}
+
+test "a change during a reading leads to one more reading" {
+    provide { ProjectInMemory } {
+        let process = follow_git()
+        for moment in [10u64, 20] {
+            let noticed: core.observing.Happening = .Noticed { watch: .Project("/site"), events: [.GitHeadMoved] }
+            let _ = process.served.happened(.Observing(noticed), moment)
+            assert asks_for_git(process.served.time_passed(moment + 100)) == 0
+        }
+        assert asks_for_git(read_as(mut process, on_branch("main", []), 200)) == 1
+        assert asks_for_git(read_as(mut process, on_branch("main", []), 300)) == 0
+    }
+}
+
+test "folders nobody opened are still looked at now and then, only while followed" {
+    provide { ProjectInMemory } {
+        let process = follow_git()
+        let _ = read_as(mut process, on_branch("main", []), 0)
+        assert asks_for_git(process.served.time_passed(core.projects.GIT_LOOKED_AT_EVERY_MS - 1)) == 0
+        assert asks_for_git(process.served.time_passed(core.projects.GIT_LOOKED_AT_EVERY_MS)) == 1
+        let _ = read_as(mut process, on_branch("main", []), 4_000)
+        let _ = say(mut process.served, FIRST, .Unsubscribe(.Git(SITE)), 4_000)
+        assert asks_for_git(process.served.time_passed(60_000)) == 0
+    }
+}
