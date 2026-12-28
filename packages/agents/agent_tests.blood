@@ -1,0 +1,184 @@
+namespace agents
+
+priv struct Step {
+    at_ms: u64
+    signal: Signal
+}
+
+priv fn step(at_ms: u64, move signal: Signal) -> Step { Step { at_ms, signal } }
+
+priv fn spinner() -> Signal { .TitleChanged("⠂ Refactor") }
+
+priv fn resting_title() -> Signal { .TitleChanged("✳ Refactor") }
+
+priv fn permission() -> Signal { .NotificationReceived("Claude needs your permission to use Bash") }
+
+priv fn turn_over() -> Signal { .NotificationReceived("Agent turn complete") }
+
+priv fn after(program: str, steps: Vec<Step>) -> Status {
+    let agent = Agent.running(program)
+    for one in steps {
+        agent = agent.after(Observation { at_ms: one.at_ms, signal: one.signal.clone() })
+    }
+    agent.status()
+}
+
+priv struct Case {
+    rule: str
+    program: str = "claude"
+    steps: Vec<Step>
+    expected: Status
+}
+
+priv fn broken(cases: Vec<Case>) -> Vec<str> {
+    [case.rule.clone() for case in cases if after(case.program, case.steps) != case.expected]
+}
+
+test "a program at rest is idle, or unknown when it is not recognised" {
+    assert broken([
+        Case { rule: "agent", steps: [], expected: .Idle },
+        Case { rule: "shell", program: "zsh", steps: [], expected: .Idle },
+        Case { rule: "other", program: "vim", steps: [], expected: .UnknownProgram },
+    ]) == []
+}
+
+test "a hook report is believed from any program" {
+    assert broken([
+        Case { rule: "working", steps: [step(0, .HookReported(.Working))], expected: .Working },
+        Case { rule: "waiting", steps: [step(0, .HookReported(.Waiting))], expected: .Waiting },
+        Case { rule: "finished", steps: [step(0, .HookReported(.Finished))], expected: .Finished },
+        Case { rule: "unknown program", program: "vim", steps: [step(0, .HookReported(.Working))], expected: .Working },
+    ]) == []
+}
+
+test "a hook-driven agent is never overruled by anything weaker" {
+    let waiting = step(0, .HookReported(.Waiting))
+    assert broken([
+        Case { rule: "output", steps: [waiting.clone(), step(60_000, .OutputSeen)], expected: .Waiting },
+        Case { rule: "title", steps: [waiting.clone(), step(60_000, spinner())], expected: .Waiting },
+        Case { rule: "notification", steps: [waiting.clone(), step(60_000, turn_over())], expected: .Waiting },
+        Case { rule: "silence", steps: [step(0, .HookReported(.Working)), step(60_000, .TimePassed)], expected: .Working },
+    ]) == []
+}
+
+test "a notification says whether the agent asks or is done" {
+    assert broken([
+        Case { rule: "asks", steps: [step(0, permission())], expected: .Waiting },
+        Case { rule: "asks for approval", program: "codex", steps: [step(0, .NotificationReceived("Approval requested: rm"))], expected: .Waiting },
+        Case { rule: "done while working", steps: [step(0, spinner()), step(1, turn_over())], expected: .Finished },
+        Case { rule: "done after asking", steps: [step(0, permission()), step(9_000, turn_over())], expected: .Finished },
+        Case { rule: "nothing was going on", steps: [step(0, turn_over())], expected: .Idle },
+    ]) == []
+}
+
+test "a title says whether the agent is producing or at rest" {
+    assert broken([
+        Case { rule: "spinner", steps: [step(0, spinner())], expected: .Working },
+        Case { rule: "rest after work", steps: [step(0, spinner()), step(1, resting_title())], expected: .Finished },
+        Case { rule: "rest keeps a question open", steps: [step(0, permission()), step(9_000, resting_title())], expected: .Waiting },
+        Case { rule: "plain title", steps: [step(0, .TitleChanged("~/work"))], expected: .Idle },
+    ]) == []
+}
+
+test "a stronger source holds against a weaker one for a while" {
+    assert broken([
+        Case { rule: "title over notification", steps: [step(0, permission()), step(4_999, spinner())], expected: .Waiting },
+        Case { rule: "output over notification", steps: [step(0, permission()), step(4_999, .OutputSeen)], expected: .Waiting },
+        Case { rule: "output over title", steps: [step(0, spinner()), step(1, resting_title()), step(5_000, .OutputSeen)], expected: .Finished },
+        Case { rule: "notification over title at once", steps: [step(0, spinner()), step(1, permission())], expected: .Waiting },
+        Case { rule: "title after the hold", steps: [step(0, permission()), step(5_000, spinner())], expected: .Working },
+        Case { rule: "output after the hold", steps: [step(0, permission()), step(5_000, .OutputSeen)], expected: .Working },
+    ]) == []
+}
+
+test "without anything better an agent works while it prints and finishes when it falls silent" {
+    assert broken([
+        Case { rule: "printing", steps: [step(0, .OutputSeen)], expected: .Working },
+        Case { rule: "short pause", steps: [step(0, .OutputSeen), step(2_000, .OutputSeen), step(4_999, .TimePassed)], expected: .Working },
+        Case { rule: "silence", steps: [step(0, .OutputSeen), step(2_000, .OutputSeen), step(5_000, .TimePassed)], expected: .Finished },
+        Case { rule: "a silent title claim stays", steps: [step(0, spinner()), step(60_000, .TimePassed)], expected: .Working },
+    ]) == []
+}
+
+test "a shell or unknown program is not judged by what it prints" {
+    assert broken([
+        Case { rule: "shell output", program: "bash", steps: [step(0, .OutputSeen)], expected: .Idle },
+        Case { rule: "shell title", program: "bash", steps: [step(0, spinner())], expected: .Idle },
+        Case { rule: "unknown notification", program: "vim", steps: [step(0, permission())], expected: .UnknownProgram },
+    ]) == []
+}
+
+test "finished becomes idle only when viewed" {
+    let done = step(0, .HookReported(.Finished))
+    assert broken([
+        Case { rule: "viewed", steps: [done.clone(), step(1, .Viewed)], expected: .Idle },
+        Case { rule: "time", steps: [done.clone(), step(60_000, .TimePassed)], expected: .Finished },
+        Case { rule: "program ended", steps: [done.clone(), step(1, .ProgramEnded)], expected: .Finished },
+        Case { rule: "another program", steps: [done.clone(), step(1, .ForegroundProgramChanged("zsh"))], expected: .Finished },
+        Case { rule: "viewed unknown", program: "vim", steps: [done.clone(), step(1, .Viewed)], expected: .UnknownProgram },
+    ]) == []
+}
+
+test "viewing does not answer a question or stop work" {
+    assert broken([
+        Case { rule: "waiting", steps: [step(0, .HookReported(.Waiting)), step(1, .Viewed)], expected: .Waiting },
+        Case { rule: "working", steps: [step(0, .HookReported(.Working)), step(1, .Viewed)], expected: .Working },
+    ]) == []
+}
+
+test "an agent that leaves while busy is left as finished" {
+    assert broken([
+        Case { rule: "ended while working", steps: [step(0, .HookReported(.Working)), step(1, .ProgramEnded)], expected: .Finished },
+        Case { rule: "replaced while waiting", steps: [step(0, .HookReported(.Waiting)), step(1, .ForegroundProgramChanged("zsh"))], expected: .Finished },
+    ]) == []
+}
+
+test "hooks of an agent that left no longer drive the tab" {
+    let left: Vec<Step> = [step(0, .HookReported(.Working)), step(1, .ProgramEnded), step(2, .Viewed)]
+    let back: Vec<Step> = left.clone()
+    back.push(step(3, .ForegroundProgramChanged("codex")))
+    back.push(step(4, .OutputSeen))
+    assert after("claude", back) == .Working
+}
+
+test "a hook report that arrives before the agent is noticed is kept" {
+    assert broken([
+        Case { rule: "from a shell", program: "zsh", steps: [step(0, .HookReported(.Waiting)), step(1, .ForegroundProgramChanged("claude")), step(60_000, .OutputSeen)], expected: .Waiting },
+    ]) == []
+}
+
+test "the same program seen again changes nothing" {
+    assert broken([
+        Case { rule: "still claude", steps: [step(0, .HookReported(.Working)), step(1, .ForegroundProgramChanged("/usr/bin/claude"))], expected: .Working },
+    ]) == []
+}
+
+priv fn any_signal(mut tape: std.Tape) -> Signal {
+    match tape.pick(12) {
+        0 => .HookReported(.Working)
+        1 => .HookReported(.Waiting)
+        2 => .HookReported(.Finished)
+        3 => spinner()
+        4 => resting_title()
+        5 => permission()
+        6 => turn_over()
+        7 => .ForegroundProgramChanged("zsh")
+        8 => .ForegroundProgramChanged("claude")
+        9 => .Viewed
+        10 => .ProgramEnded
+        _ => if tape.pick(2) == 0 { .OutputSeen } else { .TimePassed }
+    }
+}
+
+test "no sequence of observations turns finished into idle without a view" (seed: u64, mut tape: std.Tape) {
+    let agent = Agent.running("claude")
+    let at_ms: u64 = 0
+    for _ in 0..80 {
+        at_ms += tape.pick(8_000)
+        let signal = any_signal(mut tape)
+        let viewed = signal is .Viewed
+        let before = agent.status()
+        agent = agent.after(Observation { at_ms, signal: move signal })
+        assert viewed || before != .Finished || agent.status() != .Idle
+    }
+}
