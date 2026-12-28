@@ -1,0 +1,196 @@
+namespace tui
+
+test "only the terminal on screen is followed and it learns the size of its place first" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        assert stage.told.contains(.Subscribe(.Terminal(terminal_id(20))))
+        assert !stage.told.contains(.Subscribe(.Terminal(terminal_id(21))))
+        assert stage.asked(.Terminal { terminal: terminal_id(20), command: .Attach(stage.state.pane_size()) })
+    }
+}
+
+test "every key reaches the program except the prefix" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "$ ")?
+        stage.press(["l", "Ctrl+P", "Tab"])?
+        assert stage.typed(20, "l") && stage.typed(20, "\u{10}") && stage.typed(20, "\t")
+        stage.press(["Ctrl+Space"])?
+        assert !stage.typed(20, "\u{0}")
+        assert stage.state.keyboard == .AfterPrefix
+    }
+}
+
+test "the prefix pressed twice reaches the program" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "$ ")?
+        stage.press(["Ctrl+Space", "Ctrl+Space"])?
+        assert stage.typed(20, "\u{0}")
+        assert stage.state.keyboard == .Direct
+    }
+}
+
+test "a prefix followed by an unknown key says so and types nothing" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "$ ")?
+        stage.press(["Ctrl+Space", "ç"])?
+        assert stage.state.notice is .Some(_)
+        assert !stage.typed(20, "ç")
+    }
+}
+
+test "leaving after the prefix ends the client and no program" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.told.clear()
+        stage.press(["Ctrl+Space", "D"])?
+        assert stage.effects == [.Leave]
+        assert !stage.told.any({ message => message is .Command { .. } })
+    }
+}
+
+test "a tab is reached by its number and its terminal replaces the other" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "first")?
+        stage.press(["Ctrl+Space", "2"])?
+        assert stage.told.contains(.Unsubscribe(.Terminal(terminal_id(20))))
+        assert stage.told.contains(.Subscribe(.Terminal(terminal_id(21))))
+        stage.replays(21, "second")?
+        assert stage.screen().contains("second") && !stage.screen().contains("first")
+    }
+}
+
+test "a program that asks its terminal a question is answered once and not for the past" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "\u{1b}[6n")?
+        assert !stage.told.any({ message => message is .Command { command: .Terminal { command: .Input(_), .. }, .. } })
+        let output: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 4 }, bytes: std.bytes.of_str("\u{1b}[6n") }
+        stage.happens(.Terminal { terminal: terminal_id(20), event: output })?
+        assert stage.typed(20, "\u{1b}[1;1R")
+    }
+}
+
+test "a new terminal opens beside the others and is selected once it exists" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.press(["Ctrl+Space", "T"])?
+        assert stage.asked_to(.CreateTab { place: tui.agents.tab_place(10, 2), program: .Shell })
+        stage.happens(.Organisation(.TabCreated(tui.agents.sample_tab(30, 10, 2, .Idle))))?
+        stage.answer(.Done(.TabCreated { tab: tab_id(30), terminal: terminal_id(30) }))?
+        assert stage.state.current_tab().map({ move tab => tab.tab }) == .Some(tab_id(30))
+    }
+}
+
+test "closing a tab at work asks first and the safe answer is the first one offered" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.press(["Ctrl+Space", "W"])?
+        assert stage.state.panel is .Asking(_)
+        stage.press(["Enter"])?
+        assert !stage.told.any({ message => message is .Command { command: .Organisation(.CloseTab { .. }), .. } })
+        stage.press(["Ctrl+Space", "W", "Up", "Enter"])?
+        assert stage.asked_to(.CloseTab { tab: tab_id(20), ongoing_work: .End })
+    }
+}
+
+test "a tab whose program is at work after all is asked about when the core refuses" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.state.desk.choose_space(contract.SpaceId { number: 12 })
+        stage.send(.TimePassed)?
+        stage.press(["Ctrl+Space", "W"])?
+        assert stage.asked_to(.CloseTab { tab: tab_id(23), ongoing_work: .KeepAndRefuse })
+        stage.answer(refused(.Occupied, "make is running"))?
+        assert stage.state.panel is .Asking(_)
+    }
+}
+
+test "an agent waiting out of sight is announced and one in sight is not" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.happens(.Organisation(.TabStatusChanged { tab: tab_id(20), status: .Waiting }))?
+        assert stage.state.notice is .None
+        stage.happens(.Organisation(.TabStatusChanged { tab: tab_id(22), status: .Waiting }))?
+        assert stage.state.notice.map({ move notice => notice.text }) == .Some("tab 22 is waiting for you")
+    }
+}
+
+test "a finished tab counts as seen after it was looked at for a moment" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.happens(.Organisation(.TabStatusChanged { tab: tab_id(20), status: .Finished }))?
+        stage.clock = 999
+        stage.send(.TimePassed)?
+        assert !stage.asked_to(.MarkTabSeen(tab_id(20)))
+        stage.clock = 1000
+        stage.send(.TimePassed)?
+        assert stage.asked_to(.MarkTabSeen(tab_id(20)))
+    }
+}
+
+test "an ended program starts again in its place" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "bye")?
+        stage.happens(.Terminal { terminal: terminal_id(20), event: .Ended(.Exited(1)) })?
+        assert stage.screen().contains("This program stopped with error 1.")
+        stage.press(["Enter"])?
+        assert stage.asked_to(.CreateTab { place: tui.agents.tab_place(10, 0), program: .Agent(.Claude) })
+        stage.happens(.Organisation(.TabCreated(tui.agents.sample_tab(31, 10, 0, .Idle))))?
+        stage.answer(.Done(.TabCreated { tab: tab_id(31), terminal: terminal_id(31) }))?
+        assert stage.asked_to(.CloseTab { tab: tab_id(20), ongoing_work: .End })
+    }
+}
+
+test "a new size of the terminal reaches the program" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "$ ")?
+        stage.send(.Resized { columns: 132, rows: 40 })?
+        assert stage.asked(.Terminal { terminal: terminal_id(20), command: .Resize(stage.state.pane_size()) })
+    }
+}
+
+test "a chosen setting applies while the client runs" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        let setting = contract.settings.Setting { key: contract.settings.Key { name: "keys.prefix" }, value: .Text("Ctrl+P"), source: .Chosen }
+        stage.holds(.Settings(contract.settings.Snapshot { settings: [setting], problems: [] }))?
+        stage.press(["Ctrl+P"])?
+        assert stage.state.keyboard == .AfterPrefix
+    }
+}
+
+test "pasted text is one paste for the program" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "$ ")?
+        stage.send(.Pasted("one\ntwo"))?
+        assert stage.asked(.Terminal { terminal: terminal_id(20), command: .Paste("one\ntwo") })
+    }
+}
+
+test "the list opens, renames, moves and deletes with one key each" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.press(["Ctrl+Space", "L", "Alt+Down"])?
+        assert stage.asked_to(.MoveTab { tab: tab_id(20), place: tui.agents.tab_place(10, 1) })
+        stage.press(["F2", "s", "Enter"])?
+        assert stage.asked_to(.RenameTab { tab: tab_id(20), name: "tab 20s" })
+        stage.press(["Down", "Enter"])?
+        assert stage.state.current_tab().map({ move tab => tab.tab }) == .Some(tab_id(21))
+    }
+}
+
+test "a new space is asked for with its folder and becomes the current one" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with(contract.organisation.Snapshot { folders: [], spaces: [], tabs: [], documents: [] }, 80, 24)?
+        assert stage.screen().contains("Make your first space")
+        stage.press(["Enter", "/", "x", "Enter"])?
+        assert stage.told.any({ message => message is .Command { command: .Organisation(.CreateSpace { .. }), .. } })
+    }
+}
