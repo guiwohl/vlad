@@ -7,6 +7,7 @@ priv const NEVER_STARTED: contract.terminal.Ending = .Exited { code: 127 }
 pub struct State {
     priv held: Vec<Held>
     priv directories: Map<contract.TerminalId, str>
+    priv guests: Map<contract.TerminalId, Stay>
     priv history_lines: u64
     priv older_holder: OlderHolder
     priv saving: core.Saving
@@ -22,6 +23,7 @@ pub fn State.empty(history_lines: u64) -> State {
     State {
         held: [],
         directories: Map.new(),
+        guests: Map.new(),
         history_lines,
         older_holder: .Absent,
         saving: .Settled,
@@ -80,7 +82,10 @@ pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> He
             state.forget(terminal, now_ms)
             unheard()
         }
-        .ForegroundChanged(_) => unheard()
+        .Seen(sighting) => {
+            state.saw(terminal, sighting, now_ms)
+            unheard()
+        }
         .InputDropped => {
             let heard = unheard()
             if state.place_of(terminal) is .Some(at) { drop_input(mut state.held[at], mut heard, now_ms) }
@@ -95,6 +100,7 @@ pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> He
 pub fn State.forget(mut state: State, terminal: contract.TerminalId, now_ms: u64) {
     state.held.retain { held => held.terminal != terminal }
     let _ = state.directories.remove(terminal)
+    let _ = state.guests.remove(terminal)
     if state.meeting == .Awaited { state.closed_meanwhile.push(terminal) }
     state.saving = state.saving.after_change(now_ms)
 }
@@ -136,6 +142,7 @@ pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
         let .Some(look_at_ms) = held.look_at_ms else { continue }
         if look_at_ms > now_ms { continue }
         held.look_at_ms = .None
+        if type_what_waits(mut held) is .Some(typing) { reaction.requests.push(typing) }
         if held.process is .Some(process) && held.condition == .Live {
             reaction.requests.push(.Errand(.FindForeground { terminal: held.terminal, process }))
         }
@@ -164,6 +171,7 @@ priv fn State.saved_text(state: State) -> str {
         SavedTerminal {
             terminal: held.terminal.number,
             directory: state.directories.get_cloned(held.terminal),
+            guest: state.guest_of(held.terminal),
             sizes: [saved_size(since) for since in held.sizes],
         }
         for held in state.held
@@ -201,6 +209,7 @@ priv fn State.heard_output(mut state: State, terminal: contract.TerminalId, offs
         return heard
     }
     write_down(mut state.held[at], mut heard, offset, output, now_ms)
+    if state.held[at].folder_is_seen { return heard }
     let .Some(directory) = state.held[at].screen.directory() else { return heard }
     if state.directories.get_view(terminal) != .Some(directory) {
         state.directories.insert(terminal, directory)

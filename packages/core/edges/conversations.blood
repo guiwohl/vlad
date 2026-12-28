@@ -1,0 +1,83 @@
+namespace core.edges
+
+priv const SESSION_BYTES: u64 = 65_536
+
+priv const RECORD_PREFIX: str = "rollout-"
+
+priv const RECORD_SUFFIX: str = ".jsonl"
+
+priv const IDENTITY_LENGTH: u64 = 36
+
+priv fn conversation_of(agent: agents.Program, process: u64, words: [str]) -> Option<str> needs { std.sys.Fs } {
+    match agent {
+        .Claude => first_known(claude_session(process), named_after(words, ["--resume", "-r", "--session-id"]))
+        .Codex => first_known(codex_record(process), named_after(words, ["resume"]))
+        .OpenCode | .Shell | .Unknown => .None
+    }
+}
+
+priv fn first_known(surest: Option<str>, otherwise: Option<str>) -> Option<str> {
+    if surest.is_some() { surest.clone() } else { otherwise.clone() }
+}
+
+priv fn claude_session(process: u64) -> Option<str> needs { std.sys.Fs } {
+    let path = "${claude_folder(process)?}/sessions/$process.json"
+    let text: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, SESSION_BYTES)
+    let document: Option<std.json.Value> = try std.json.Value.parse(std.text.from_utf8_lossy(text?.view_of()))
+    let started = field_of(readable_text("/proc/$process/stat")?, STARTED_AT)?
+    if text_in(document?, "procStart")? != started { return .None }
+    identity(text_in(document?, "sessionId")?)
+}
+
+priv fn claude_folder(process: u64) -> Option<str> needs { std.sys.Fs } {
+    let surroundings = readable_text("/proc/$process/environ")?.split("\0")
+    if value_among(surroundings, "CLAUDE_CONFIG_DIR") is .Some(folder) { return .Some(folder.clone()) }
+    .Some("${value_among(surroundings, "HOME")?}/.claude")
+}
+
+priv fn value_among(surroundings: [str], name: str) -> Option<str> {
+    for entry in surroundings {
+        if entry.starts_with("$name=") && entry.len() > name.len() + 1 { return .Some(entry[name.len() + 1..].clone()) }
+    }
+    .None
+}
+
+priv fn codex_record(process: u64) -> Option<str> needs { std.sys.Fs } {
+    if record_open_in(process) is .Some(found) { return .Some(found.clone()) }
+    for child in (readable_text("/proc/$process/task/$process/children") ?? "").split(" ") {
+        let number: Option<u64> = try std.num.parse_u64(child)
+        if number is .Some(known) && record_open_in(known) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+priv fn record_open_in(process: u64) -> Option<str> needs { std.sys.Fs } {
+    let open: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/proc/$process/fd")
+    for entry in open? {
+        let target: Option<str> = try std.sys.Fs.read_link("/proc/$process/fd/${entry.name}")
+        if target is .Some(path) && identity_of_record(path) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+priv fn identity_of_record(path: str) -> Option<str> {
+    let parts = path.split("/")
+    let name = parts.get_cloned(parts.len() - 1)?
+    if !name.starts_with(RECORD_PREFIX) || !name.ends_with(RECORD_SUFFIX) { return .None }
+    let until = name.len() - RECORD_SUFFIX.len()
+    if until < IDENTITY_LENGTH { .None } else { identity(name[until - IDENTITY_LENGTH..until].clone()) }
+}
+
+priv fn named_after(words: [str], options: [str]) -> Option<str> {
+    for at in 1..words.len() {
+        if options.any({ option => option == words[at - 1] }) && identity(words[at]) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+priv fn identity(text: str) -> Option<str> { if (try std.Uuid.parse(text)).is_ok() { .Some(text.clone()) } else { .None } }
+
+priv fn text_in(document: std.json.Value, key: str) -> Option<str> {
+    let member: Option<std.json.Value> = try document.get(key)
+    if member? is .Str(value) { .Some(value.clone()) } else { .None }
+}

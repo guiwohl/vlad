@@ -1,0 +1,76 @@
+namespace core.terminals
+
+pub const GUEST_MISSED_FOR_MS: u64 = 3_000
+
+@derive(Eq, Show, std.Json) pub struct Guest {
+    pub program: str
+    pub words: Vec<str>
+    pub conversation: Option<str>
+}
+
+priv struct Stay { guest: Guest, process: Option<u64>, missed_since_ms: Option<u64> }
+
+pub fn State.guest_of(state: State, terminal: contract.TerminalId) -> Option<Guest> {
+    let stay = state.guests.get_cloned(terminal)?
+    .Some(stay.guest.clone())
+}
+
+pub fn State.converses_elsewhere(state: State, terminal: contract.TerminalId, conversation: str) -> bool {
+    for host in state.guests.keys() {
+        let .Some(stay) = state.guests.get_view(host) else { continue }
+        if host != terminal && stay.guest.conversation == .Some(conversation.clone()) { return true }
+    }
+    false
+}
+
+pub fn State.hear_conversation(mut state: State, terminal: contract.TerminalId, agent: str, conversation: str, now_ms: u64) {
+    let known = state.guests.get_cloned(terminal)
+    let guest = if known is .Some(stay) && agents.Program.named(stay.guest.program) == agents.Program.named(agent) {
+        Guest { conversation: .Some(conversation.clone()), ..stay.guest.clone() }
+    } else {
+        Guest { program: agent.clone(), words: [agent.clone()], conversation: .Some(conversation.clone()) }
+    }
+    let process: Option<u64> = if known is .Some(stay) { stay.process } else { .None }
+    state.receive(terminal, Stay { guest, process, missed_since_ms: .None }, now_ms)
+}
+
+pub fn State.saw(mut state: State, terminal: contract.TerminalId, sighting: Sighting, now_ms: u64) {
+    if sighting.directory is .Some(directory) { state.now_in(terminal, directory, now_ms) }
+    if sighting.seat == .OwnProgram { return state.miss_guest(terminal, now_ms) }
+    let known = state.guests.get_cloned(terminal)
+    let remembered: Option<str> = if known is .Some(stay) && is_same_visit(stay, sighting) { stay.guest.conversation.clone() } else { .None }
+    let conversation = if sighting.conversation.is_some() { sighting.conversation.clone() } else { remembered }
+    let guest = Guest { program: sighting.program.clone(), words: sighting.words.clone(), conversation }
+    state.receive(terminal, Stay { guest, process: .Some(sighting.process), missed_since_ms: .None }, now_ms)
+}
+
+priv fn is_same_visit(stay: Stay, sighting: Sighting) -> bool {
+    let is_same_process = stay.process.is_none() || stay.process == .Some(sighting.process)
+    is_same_process && agents.Program.named(stay.guest.program) == agents.Program.named(sighting.program)
+}
+
+priv fn State.receive(mut state: State, terminal: contract.TerminalId, move stay: Stay, now_ms: u64) {
+    if state.guest_of(terminal) != .Some(stay.guest.clone()) { state.saving = state.saving.after_change(now_ms) }
+    state.guests.insert(terminal, stay)
+}
+
+priv fn State.miss_guest(mut state: State, terminal: contract.TerminalId, now_ms: u64) {
+    let .Some(stay) = state.guests.get_cloned(terminal) else { return }
+    let since_ms = stay.missed_since_ms ?? now_ms
+    if now_ms >= since_ms + GUEST_MISSED_FOR_MS {
+        let _ = state.guests.remove(terminal)
+        state.saving = state.saving.after_change(now_ms)
+        return
+    }
+    state.guests.insert(terminal, Stay { missed_since_ms: .Some(since_ms), ..stay })
+    let .Some(at) = state.place_of(terminal) else { return }
+    if state.held[at].look_at_ms.is_none() { state.held[at].look_at_ms = .Some(since_ms + GUEST_MISSED_FOR_MS) }
+}
+
+priv fn State.now_in(mut state: State, terminal: contract.TerminalId, directory: str, now_ms: u64) {
+    let .Some(at) = state.place_of(terminal) else { return }
+    state.held[at].folder_is_seen = true
+    if state.directories.get_view(terminal) == .Some(directory) { return }
+    state.directories.insert(terminal, directory.clone())
+    state.saving = state.saving.after_change(now_ms)
+}

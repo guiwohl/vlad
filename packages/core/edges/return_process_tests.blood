@@ -1,0 +1,63 @@
+namespace core.edges
+
+priv const TALK: str = "0199a1b2-0000-7000-8000-00000000000a"
+
+priv const WRITTEN_WITHIN_NS: u64 = 2_000_000_000
+
+priv const TALKING: str = "read -r line < /proc/$$$$/stat; set -- $${line##*) }; mkdir -p ~/.claude/sessions; echo '{\"sessionId\":\"TALK\",\"procStart\":\"'$${20}'\"}' > ~/.claude/sessions/$$$$.json; echo talking; exec -a claude sleep 1000\n"
+
+priv const RESUMING: str = "#!/bin/sh\necho resumed \"$$@\" in \"$$PWD\"\nexec sleep 1000\n"
+
+priv fn with_stand_in(trial: Trial) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for folder in ["bin", "deep", "config/vlad/trial"] { std.sys.Fs.make_dir_all("${trial.folder}/$folder")? }
+    std.sys.write_text("${trial.folder}/bin/talking", TALKING.replace("TALK", TALK))?
+    std.sys.write_text("${trial.folder}/bin/claude", RESUMING)?
+    let _ = std.sys.Process.run_status(std.sys.Command { args: ["700", "${trial.folder}/bin/claude"], ..std.sys.command("chmod") })?
+    std.sys.write_text(settings_file(trial), "[agents]\nclaude_command = [\"${trial.folder}/bin/claude\"]\n")?
+}
+
+priv fn time_until_written(trial: Trial, sign: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { TrialError, std.sys.IoError, std.Malformed } {
+    let begun = std.sys.Clock.now()
+    while !std.sys.Fs.exists(terminals_file(trial))? || !std.sys.Fs.read_text(terminals_file(trial))?.contains(sign) {
+        if std.sys.Clock.now() > begun + SOON_NS { fail late("$sign to be written") }
+        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
+    }
+    std.sys.Clock.now() - begun
+}
+
+priv fn talk_until_everything_is_killed(trial: Trial) -> contract.TerminalId
+    needs { TrialHost } fails { TrialError, std.sys.IoError, std.Malformed } {
+    let child = serve_in(trial)?
+    defer std.sys.IoChild.abort(move child)
+    defer end_holder(trial)
+    let call = call_core(trial)?
+    defer hang_up(move call)
+    let terminal = open_shell(mut call)?
+    let seen = look_at(mut call, terminal)?
+    type_text(mut call, terminal, "cd ${trial.folder}/deep; bash ../bin/talking\n")?
+    watch_until(mut call, mut seen, "\ntalking")?
+    let written_after_ns = time_until_written(trial, TALK)?
+    if written_after_ns > WRITTEN_WITHIN_NS { fail late("the conversation on disk within two seconds") }
+    terminal
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "an agent typed in a shell is resumed there after everything was killed at once" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        with_stand_in(trial)?
+        defer end_holder(trial)
+        let terminal = talk_until_everything_is_killed(trial)?
+        let again = serve_in(trial)?
+        defer std.sys.IoChild.abort(move again)
+        let caller = call_core(trial)?
+        defer hang_up(move caller)
+        let returned = look_at(mut caller, terminal)?
+        watch_until(mut caller, mut returned, "resumed --resume $TALK in")?
+        assert std.text.join(text_of(returned).split("\n"), "").contains("${trial.folder}/deep")
+    }
+}
