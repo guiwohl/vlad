@@ -1,0 +1,84 @@
+namespace gui.settings_page
+
+priv struct Stage { state: State, snapshot: contract.settings.Snapshot, width: f32, requests: Vec<Request> }
+
+priv const PAGE_HEIGHT: f32 = 1_600.0
+
+fn staged(section: settings.Section, width: f32) -> Stage {
+    let state = State.new()
+    let snapshot = snapshot_with([])
+    let _ = state.receive(.SectionPicked(section), snapshot)
+    Stage { state, snapshot, width, requests: [] }
+}
+
+fn draw_stage(stage: Stage, mut v: ui.View<Event>) {
+    let look = gui.parts.Look { theme: gui.theme.Theme.dark(), motion: .Reduced }
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        settings_page(mut v, "settings", stage.state, .Some(stage.snapshot.clone()), stage.width, look)
+        over(mut v, "over", stage.state, look)
+    }
+}
+
+fn hear(mut stage: Stage, move event: Event, move commands: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    for request in stage.state.receive(event, stage.snapshot) { stage.requests.push(request.clone()) }
+    commands
+}
+
+fn control_of(key: str) -> ui.Id {
+    let section = key.split(".")[0].clone()
+    page_area(ui.key("window").child("settings")).child("scroll").child("content").child("column").child(section).child(key).child("line").child("control")
+}
+
+fn press(mut scene: ui.Scene<Event>, mut stage: Stage, key: ui.KeyIn) {
+    let shell = ui.FakeShell {}
+    scene.input_with(mut stage, .Key { key, mods: ui.Mods {} }, draw_stage, hear)
+    scene.invalidate()
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+}
+
+test "leaving a field applies what was typed in it" {
+    let stage = staged(.Sidebar, 1_000.0)
+    let scene = ui.Scene.open<Event>(4096, 1_000.0, PAGE_HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    let field = control_of("sidebar.width").child("number").child("value")
+    assert scene.rect_of(field).is_some()
+    scene.input_with(mut stage, .Focus { id: field }, draw_stage, hear)
+    let _ = stage.state.receive(.Typed { key: "sidebar.width", text: "300" }, stage.snapshot)
+    scene.input_with(mut stage, .Focus { id: control_of("sidebar.width").child("number").child("more").child("press") }, draw_stage, hear)
+    assert stage.requests == change_to("sidebar.width", .Whole(300))
+}
+
+test "a list of options opens and is picked from with the keyboard alone" {
+    let stage = staged(.Files, 1_000.0)
+    let scene = ui.Scene.open<Event>(4096, 1_000.0, PAGE_HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    let options = control_of("files.sort_order").child("options")
+    assert scene.rect_of(options).is_some()
+    scene.input_with(mut stage, .Focus { id: options }, draw_stage, hear)
+    press(mut scene, mut stage, .Enter)
+    assert stage.state.choosing.is_some()
+    press(mut scene, mut stage, .Down)
+    press(mut scene, mut stage, .Down)
+    press(mut scene, mut stage, .Enter)
+    assert stage.requests == change_to("files.sort_order", .Text { text: "mixed" })
+    assert stage.state.choosing.is_none()
+}
+
+test "the Tab key reaches every control and each one shows that it has the keyboard" {
+    let stage = staged(.Appearance, 1_000.0)
+    let scene = ui.Scene.open<Event>(4096, 1_000.0, PAGE_HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    let visited: Vec<ui.Id> = []
+    loop {
+        scene.input_with(mut stage, .Key { key: .Tab, mods: ui.Mods {} }, draw_stage, hear)
+        scene.invalidate()
+        let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+        if visited.contains(scene.eph.focus) { break }
+        visited.push(scene.eph.focus)
+        assert scene.slab.shown.focus_anchor != ui.NO_NODE
+    }
+    assert visited.len() == 29
+}
