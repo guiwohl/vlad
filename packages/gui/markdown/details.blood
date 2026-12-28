@@ -1,0 +1,100 @@
+namespace gui.markdown
+
+@derive(Copy, Eq, Show)
+pub struct DetailsPlace { pub start: u64, pub standing: markdown.DetailsStanding }
+
+fn details_in(document: markdown.Document, from: u64, to: u64) -> Vec<DetailsPlace> {
+    let places: Vec<DetailsPlace> = []
+    for block in from..to { if document.details(block) is .Some(details) { places.push(DetailsPlace { start: document.range(block).start, standing: details.standing }) } }
+    places
+}
+
+fn Page.follow_details(mut page: Page, change: markdown.BlockChange) {
+    for place in details_in(page.document, change.first, change.first + change.inserted) { if page.details_at(place.start) is .None { page.details.push(place) } }
+}
+
+fn Page.details_at(page: Page, start: u64) -> Option<DetailsPlace> {
+    for place in page.details { if place.start == start { return .Some(place) } }
+    .None
+}
+
+fn Page.details_reach(page: Page, place: DetailsPlace) -> Option<(u64, u64)> {
+    let first = page.document.block_at(place.start)?
+    if page.document.range(first).start != place.start { return .None }
+    let details = page.document.details(first)?
+    .Some((first, details.last))
+}
+
+fn Page.ends_details(page: Page, block: u64) -> bool {
+    if !page.document.is_html(block) { return false }
+    for place in page.details { if page.details_reach(place) is .Some((first, last)) && first < block && last == block { return true } }
+    false
+}
+
+fn Page.arrange_details(mut page: Page) {
+    page.details = [place for place in page.details if page.details_reach(place) is .Some(_)]
+    let size = page.sheet.look.size
+    for place in page.details {
+        let .Some((first, last)) = page.details_reach(place) else { continue }
+        page.arrangement.slots[first].below = if place.standing == .Open { size * gui.tokens.PAGE_DETAILS_GAP } else { size }
+        if last == first { continue }
+        if place.standing == .Closed { for block in first + 1..=last { page.arrangement.slots[block].shown = .Folded } }
+        if place.standing == .Open { page.arrangement.slots[last].shown = .Attached }
+    }
+}
+
+fn Page.toggle_details(mut page: Page, start: u64) {
+    for place in mut page.details { if place.start == start { place.standing = if place.standing == .Open { .Closed } else { .Open } } }
+    page.forget_details(start)
+    page.fold_again()
+}
+
+fn Page.open_details_over(mut page: Page, block: u64) {
+    for i in 0..page.details.len() {
+        let place = page.details[i]
+        if place.standing == .Open { continue }
+        if page.details_reach(place) is .Some((first, last)) && first < block && block <= last {
+            page.details[i].standing = .Open
+            page.forget_details(place.start)
+        }
+    }
+}
+
+priv fn Page.forget_details(mut page: Page, start: u64) { if page.document.block_at(start) is .Some(block) { page.arrangement.forget(block) } }
+
+fn Sheet.lay_details(
+    mut sheet: Sheet, document: markdown.Document, range: markdown.Range, details: markdown.Details, standing: markdown.DetailsStanding, column: Column,
+) -> Drawing needs { Ruler } {
+    let size = sheet.look.size
+    let indent = std.f32.round(size * gui.tokens.LIST_INDENT)
+    let frame = Frame { left: column.left, width: column.width }
+    let voice = Voice.plain(size)
+    let passage = Passage.at(range.start)
+    for words in details.words {
+        let text = words.text(document.source()).to_owned().replace("\n", " ")
+        passage.write(mut sheet.measures, text, voice, words.start, .Letters)
+    }
+    if details.words.is_empty() { passage.write(mut sheet.measures, UNNAMED, voice, range.start, .Whole { end: range.start }) }
+    let baseline = sheet.flow(passage, frame.inset(indent), sheet.prose_setting(), .Prose)
+    sheet.write_details_arrow(standing, Dot { x: column.left + indent - size * gui.tokens.BULLET_BEFORE, y: baseline - size * gui.tokens.BULLET_RISE })
+    sheet.drawing.spots.push(.Details { place: ui.Rect.new(column.left, 0.0, column.width, sheet.top), source: range.start })
+    if standing == .Open && details.body is .Some(body) {
+        sheet.top += size * gui.tokens.PAGE_DETAILS_GAP
+        let _ = sheet.lay_source(document, body, frame)
+    }
+    let drawing = sheet.finished()
+    drawing.origin = range.start
+    drawing
+}
+
+priv const UNNAMED: str = "Details"
+
+priv fn Sheet.write_details_arrow(mut sheet: Sheet, standing: markdown.DetailsStanding, centre: Dot) {
+    let reach = sheet.look.size * gui.tokens.PAGE_DETAILS_ARROW
+    let half = reach / 2.0
+    let (first, second, third) = match standing {
+        .Closed => (Dot { x: centre.x - half, y: centre.y - reach }, Dot { x: centre.x + reach - half / 2.0, y: centre.y }, Dot { x: centre.x - half, y: centre.y + reach })
+        .Open => (Dot { x: centre.x - reach, y: centre.y - half }, Dot { x: centre.x + reach, y: centre.y - half }, Dot { x: centre.x, y: centre.y + reach - half / 2.0 })
+    }
+    sheet.drawing.shapes.push(.Triangle { first, second, third, ink: .Text })
+}

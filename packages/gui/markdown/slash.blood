@@ -15,7 +15,12 @@ pub enum Dish {
     Callout(markdown.CalloutKind)
     Mathematics
     InlineMathematics
-    Diagram
+    Flowchart
+    Sequence
+    Gantt
+    Details
+    Contents
+    Date
 }
 
 @derive(Eq, Show)
@@ -30,10 +35,21 @@ priv const LONGEST_QUERY: u64 = 24
 
 priv const MOST_RECENT: u64 = 3
 
-priv const DISHES: [Dish; 20] = [
+priv const DISHES: [Dish; 25] = [
     .Heading(1), .Heading(2), .Heading(3), .BulletList, .OrderedList, .TaskList, .Quote, .Code, .Table, .Picture, .Link, .Divider,
-    .Callout(.Note), .Callout(.Tip), .Callout(.Important), .Callout(.Warning), .Callout(.Caution), .Mathematics, .InlineMathematics, .Diagram,
+    .Callout(.Note), .Callout(.Tip), .Callout(.Important), .Callout(.Warning), .Callout(.Caution), .Details,
+    .Mathematics, .InlineMathematics, .Flowchart, .Sequence, .Gantt, .Contents, .Date,
 ]
+
+pub fn Dish.group(dish: Dish) -> u8 {
+    match dish {
+        .Heading(_) | .BulletList | .OrderedList | .TaskList | .Quote => 0
+        .Code | .Table | .Picture | .Link | .Divider => 1
+        .Callout(_) | .Details => 2
+        .Mathematics | .InlineMathematics | .Flowchart | .Sequence | .Gantt => 3
+        .Contents | .Date => 4
+    }
+}
 
 pub fn Dish.title(dish: Dish) -> str {
     match dish {
@@ -50,7 +66,12 @@ pub fn Dish.title(dish: Dish) -> str {
         .Callout(kind) => "${callout_title(kind)} callout"
         .Mathematics => "Mathematics"
         .InlineMathematics => "Inline mathematics"
-        .Diagram => "Diagram"
+        .Flowchart => "Flowchart"
+        .Sequence => "Sequence diagram"
+        .Gantt => "Gantt chart"
+        .Details => "Details"
+        .Contents => "Contents"
+        .Date => "Date"
     }
 }
 
@@ -68,13 +89,25 @@ priv fn Dish.other_words(dish: Dish) -> str {
         .Divider => "rule line hr"
         .Callout(_) => "alert callout"
         .Mathematics | .InlineMathematics => "formula equation latex tex"
-        .Diagram => "mermaid flowchart"
+        .Flowchart | .Sequence => "mermaid diagram chart"
+        .Gantt => "mermaid schedule diagram chart"
+        .Details => "toggle fold"
+        .Contents => "toc outline"
+        .Date => "today time"
+    }
+}
+
+priv fn heading_icon(level: u64) -> icons.FormatIcon {
+    match level {
+        1 => .Heading1
+        2 => .Heading2
+        _ => .Heading3
     }
 }
 
 pub fn Dish.icon(dish: Dish) -> icons.Name {
     match dish {
-        .Heading(_) => .Format(.Heading)
+        .Heading(level) => .Format(heading_icon(level))
         .BulletList => .Format(.BulletList)
         .OrderedList => .Format(.NumberedList)
         .TaskList => .Format(.TaskList)
@@ -85,17 +118,26 @@ pub fn Dish.icon(dish: Dish) -> icons.Name {
         .Link => .Format(.Link)
         .Divider => .Format(.Divider)
         .Callout(_) => .Format(.Callout)
-        .Mathematics | .InlineMathematics => .Format(.Mathematics)
-        .Diagram => .Format(.Diagram)
+        .Mathematics => .Format(.Mathematics)
+        .InlineMathematics => .Format(.Formula)
+        .Flowchart | .Sequence | .Gantt => .Format(.Diagram)
+        .Details => .Format(.Details)
+        .Contents => .Format(.Outline)
+        .Date => .Format(.Date)
     }
 }
 
-pub fn dishes_for(query: str, recent: [Dish]) -> Vec<Dish> {
+@derive(Copy, Eq, Show)
+pub enum Calendar { Unknown, Today(std.time.Date) }
+
+priv fn needs_today(dish: Dish) -> bool { dish == .Gantt || dish == .Date }
+
+pub fn dishes_for(query: str, recent: [Dish], calendar: Calendar) -> Vec<Dish> {
     let found: Vec<Dish> = []
     if query.is_empty() { for dish in recent { found.push(dish) } }
     let wanted = std.text.lower(query)
     for dish in DISHES {
-        if found.contains(dish) { continue }
+        if found.contains(dish) || (calendar == .Unknown && needs_today(dish)) { continue }
         if wanted.is_empty() || matches_words(dish, wanted) { found.push(dish) }
     }
     found
@@ -130,7 +172,7 @@ pub fn Page.follow_slash(mut page: Page) {
         return
     }
     let standing: Standing = if page.slash is .Some(slash) && slash.start == start { slash.standing } else { .Open }
-    page.slash = .Some(Slash { start, picks: dishes_for(page.document.source()[start + 1..caret], page.recent), chosen: 0, standing })
+    page.slash = .Some(Slash { start, picks: dishes_for(page.document.source()[start + 1..caret], page.recent, page.calendar), chosen: 0, standing })
 }
 
 pub fn Page.menu(page: Page) -> Option<Slash> {
@@ -176,14 +218,15 @@ priv fn Page.served(page: Page, dish: Dish, written: markdown.Range) -> markdown
         let edit = replacing(written, text)
         return markdown.Edit { selection: markdown.Selection.caret(written.start + 1), ..edit }
     }
-    let .Some(block) = block_holding(page.document, written.start) else { return replacing(written, "") }
-    let around = page.document.blocks()[block].range
+    if dish == .Date && page.calendar is .Today(date) { return replacing(written, std.time.format_date(date)) }
+    let .Some(block) = page.document.block_at(written.start) else { return replacing(written, "") }
+    let around = page.document.range(block)
     let whole = markdown.Range { start: around.start, end: std.num.max(around.end, written.end) }
     let text = whole.text(page.document.source())
     let rest = "${text[..written.start - whole.start]}${text[written.end - whole.start..]}"
     let small = markdown.parse(rest)
     let caret = markdown.Selection.caret(written.start - whole.start)
-    let inserted = dish_edit(small, caret, dish) ?? markdown.Edit { replacements: [], selection: caret }
+    let inserted = dish_edit(small, caret, dish, page.calendar) ?? markdown.Edit { replacements: [], selection: caret }
     after_removal(inserted, whole.start, written)
 }
 
@@ -195,12 +238,12 @@ priv fn inline_dish(dish: Dish) -> Option<str> {
     }
 }
 
-priv fn dish_edit(document: markdown.Document, caret: markdown.Selection, dish: Dish) -> Option<markdown.Edit> {
+priv fn dish_edit(document: markdown.Document, caret: markdown.Selection, dish: Dish, calendar: Calendar) -> Option<markdown.Edit> {
     if dish == .Picture { return .Some(markdown.Edit { selection: markdown.Selection.caret(caret.head + 4), ..replacing(caret.range(), "![]()") }) }
-    markdown.insert_block(document, caret, dish_template(dish)?)
+    markdown.insert_block(document, caret, dish_template(dish, calendar)?)
 }
 
-priv fn dish_template(dish: Dish) -> Option<markdown.BlockTemplate> {
+priv fn dish_template(dish: Dish, calendar: Calendar) -> Option<markdown.BlockTemplate> {
     match dish {
         .Heading(level) => .Some(.Heading { level: markdown.HeadingLevel(level) })
         .BulletList => .Some(.BulletList)
@@ -212,8 +255,12 @@ priv fn dish_template(dish: Dish) -> Option<markdown.BlockTemplate> {
         .Divider => .Some(.Rule)
         .Callout(kind) => .Some(.Callout { kind })
         .Mathematics => .Some(.Mathematics)
-        .Diagram => .Some(.Mermaid)
-        .Picture | .Link | .InlineMathematics => .None
+        .Flowchart => .Some(.Flowchart)
+        .Sequence => .Some(.Sequence)
+        .Gantt => if calendar is .Today(start) { .Some(.Gantt { start }) } else { .None }
+        .Details => .Some(.Details)
+        .Contents => .Some(.Contents)
+        .Picture | .Link | .InlineMathematics | .Date => .None
     }
 }
 
