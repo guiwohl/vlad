@@ -39,3 +39,19 @@ terminal.
 
 An edit is a replacement of a range at a revision. The client shows it at once and reconciles with the
 core's event, so typing never waits for a round trip.
+
+## Order and identity
+
+- The version stays 1.0 until the first release; the recorded contract may be rewritten until then.
+- The core gives each client an identity that is never reused, even after the core restarts. A client
+  that reconnects asks for its old one. If it receives another, it must not resend unanswered commands
+  blindly.
+- What a command changes reaches subscribers before its reply. Later consequences come after it.
+- Subscribing again to the same subject asks for a fresh snapshot. An acknowledgement covers
+  everything up to its revision.
+- All ranges in one edit refer to the text before it, sorted and apart. Insertions at one place keep
+  their order.
+- An index is the place after the moved item was lifted out. Folders and spaces share one numbering.
+- Deleting a folder moves its content to where the folder was, announced as moves before the deletion.
+  Deleting a space ends or keeps its tabs as the command says. Open documents always stay open.
+- Taking the version on disk makes the text that version, saved. Keeping the edited one leaves it unsaved.
