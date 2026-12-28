@@ -1,0 +1,39 @@
+namespace renewal
+
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live }
+
+priv const SOON_NS: u64 = 20_000_000_000
+
+priv fn await_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while !(std.sys.Fs.exists(path) ?? false) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+@tag("processes")
+@timeout(ms: 300_000)
+test "a program replaced on disk goes on as the new one, in the same process and with only what it keeps" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-renewal")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let program = "${folder.path()}/program"
+        let built = std.sys.Process.run_status(std.sys.Command { args: ["build", "renewal.trial.main", "--dev", "-o", program.clone()], ..std.sys.command("blood") })?
+        assert built.status == .Code(0)
+        let copied = std.sys.Process.run_status(std.sys.Command { args: [program.clone(), "$program.new"], ..std.sys.command("cp") })?
+        assert copied.status == .Code(0)
+
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(std.sys.command(program), options)?
+        await_file("$program.ready")
+        let replaced = try std.sys.Fs.rename("$program.new", program)
+        let ended = std.sys.IoChild.close(move child)?
+        replaced?
+
+        let lines = ended.stderr.lines()
+        assert ended.status == .Code(0) && lines.len() == 3
+        assert lines[1] == "${NotRenewed.AlreadyThatProgram}"
+        let before = lines[0].split(" ")
+        let after = lines[2].split(" ")
+        assert after[0] == before[0] && before[1] == "0" && after[1] == "1"
+        assert after[2].contains("/dev/full") && !after[2].contains("/dev/zero")
+    }
+}

@@ -1,0 +1,51 @@
+namespace renewal
+
+priv const OWN_DESCRIPTORS: str = "/proc/self/fd"
+
+priv const STANDARD_DESCRIPTORS: i32 = 3
+
+priv const SET_DESCRIPTOR_FLAGS: i32 = 2
+
+priv const CLOSE_WHEN_EXECUTING: i32 = 1
+
+pub bundle ExecutingHost = { std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.os.Libc }
+
+@derive(Eq, Show) pub enum NotRenewed {
+    AlreadyThatProgram
+    CannotExecute { explanation: str }
+}
+
+pub fn renew_from_disk(arguments: [str]) needs { ExecutingHost, std.sys.Process } fails { NotRenewed } {
+    let found = look_on_disk() catch { error => fail .CannotExecute("$error") }
+    match found {
+        .ThisProgram => fail .AlreadyThatProgram
+        .Nothing => fail .CannotExecute("the program is no longer on disk")
+        .AnotherProgram(path) => execute_in_place(path, arguments, [])?
+    }
+}
+
+pub fn execute_in_place(program: str, arguments: [str], kept: [i32])
+    needs { ExecutingHost } fails { NotRenewed } {
+    let words: Vec<str> = [program.clone()]
+    words.append_move(arguments.to_vec())
+    let environment = std.sys.Env.snapshot()
+    keep_only(kept) catch { error => fail .CannotExecute("$error") }
+    std.sys.exec_replace(program, words, environment) catch {
+        error => fail .CannotExecute(error.message())
+    }
+}
+
+priv fn keep_only(kept: [i32]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(OWN_DESCRIPTORS)? {
+        let number: Option<i32> = try std.num.parse_i32(entry.name)
+        let .Some(descriptor) = number else { continue }
+        if descriptor < STANDARD_DESCRIPTORS { continue }
+        let flags = if kept.any({ held => held == descriptor }) { 0 } else { CLOSE_WHEN_EXECUTING }
+        let _ = std.os.Libc.fcntl(descriptor, SET_DESCRIPTOR_FLAGS, flags) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EBADF { continue }
+                fail std.sys.io_of(code, OWN_DESCRIPTORS)
+            }
+        }
+    }
+}
