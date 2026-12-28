@@ -1,0 +1,336 @@
+namespace gui.app
+
+priv fn trail_place(view: View) -> ui.Id {
+    ui.key("window").child("views").child(if view == .Agents { "agents" } else { "editor" }).child("place").child("top").child("trail place").child("trail")
+}
+
+fn crumb_id(view: View, index: u64) -> ui.Id { trail_place(view).child(gui.agents.crumb_key(index)) }
+
+pub fn rename_field() -> ui.Id { crumb_id(.Agents, TAB_CRUMB).child("name") }
+
+fn trail_list_id() -> ui.Id { ui.key("window").child("trail list").child("layer").child("place").child(gui.agents.trail_list_key()) }
+
+priv const TAB_CRUMB: u64 = 1
+
+fn State.trail_crumbs(state: State) -> Vec<gui.agents.Crumb> {
+    if state.view == .Agents { state.agent_crumbs() } else { state.file_crumbs() }
+}
+
+priv fn State.space_in_use(state: State) -> Option<contract.organisation.Space> {
+    let .Some(organisation) = state.organisation() else { return .None }
+    let .Some(space) = state.desk.current_space(organisation) else { return .None }
+    presenting.spaces.space_of(organisation, space)
+}
+
+priv fn mark_of(space: contract.organisation.Space) -> gui.agents.TrailMark {
+    .Space { name: space.name.clone(), icon: space.icon.clone(), colour: space.colour }
+}
+
+priv fn State.agent_crumbs(state: State) -> Vec<gui.agents.Crumb> {
+    let .Some(space) = state.space_in_use() else { return [] }
+    let crumbs: Vec<gui.agents.Crumb> = [gui.agents.Crumb { label: space.name.clone(), listing: .Some(.Spaces), mark: .Some(mark_of(space)), tone: .Leading }]
+    if state.current_tab() is .Some(tab) {
+        crumbs.push(gui.agents.Crumb { label: tab.name.clone(), goal: .Some(.Tab(tab.tab)), listing: .Some(.Tabs), mark: .Some(.Program(tab.program.clone())) })
+    }
+    crumbs
+}
+
+priv fn State.path_in_use(state: State) -> Option<contract.Path> {
+    if state.editor.comparison is .Some(comparison) { return .Some(comparison.path.clone()) }
+    let .Some(document) = state.document else { return .None }
+    state.document_path(document)
+}
+
+priv fn State.file_crumbs(state: State) -> Vec<gui.agents.Crumb> {
+    let .Some(space) = state.space_in_use() else { return [] }
+    let root = state.project_root()
+    let crumbs: Vec<gui.agents.Crumb> = [gui.agents.Crumb { label: space.name.clone(), listing: .Some(.Folder(root.clone())), mark: .Some(mark_of(space)) }]
+    let .Some(path) = state.path_in_use() else {
+        crumbs[0].tone = .Leading
+        return crumbs
+    }
+    if path.text.starts_with("${root.text}/") {
+        for folder in folders_between(root.text, path.text) {
+            crumbs.push(gui.agents.Crumb { label: gui.code.name_of(folder), listing: .Some(.Folder(contract.Path { text: folder.clone() })) })
+        }
+    } else {
+        crumbs = [gui.agents.Crumb { label: gui.code.name_of(gui.code.parent_of(path.text)) }]
+    }
+    let name = gui.code.name_of(path.text)
+    let goal: Option<gui.agents.Goal> = if state.document is .Some(document) { .Some(.Document(document)) } else { .None }
+    let end: gui.agents.TrailEnd = if state.document is .Some(document) && state.is_unsaved(document) { .Unsaved } else { .Nothing }
+    crumbs.push(gui.agents.Crumb { label: name.clone(), goal, listing: .Some(.Files), mark: .Some(.File(name)), tone: .Leading, end })
+    crumbs
+}
+
+fn folders_between(root: str, path: str) -> Vec<str> {
+    let folders: Vec<str> = []
+    let folder = gui.code.parent_of(path)
+    while folder.len() > root.len() {
+        folders.push(folder.clone())
+        folder = gui.code.parent_of(folder)
+    }
+    folders.reverse()
+    folders
+}
+
+priv fn State.is_unsaved(state: State, document: contract.DocumentId) -> bool {
+    state.connection.mirror().document(document) is .Some(loaded) && !(loaded.standing() is .Saved)
+}
+
+fn State.trail_items(state: State, listing: gui.agents.Listing) -> Vec<gui.agents.TrailItem> {
+    match listing {
+        .Spaces => state.space_items()
+        .Tabs => state.tab_items()
+        .Files => state.file_items()
+        .Folder { path } => state.folder_items(path)
+    }
+}
+
+priv fn standing(is_chosen: bool) -> gui.parts.OptionState { if is_chosen { .Chosen } else { .Offered } }
+
+priv fn State.order_item(state: State, order: gui.agents.TrailOrder, label: str, icon: icons.Name, action: Action) -> gui.agents.TrailItem {
+    let end: gui.agents.TrailEnd = if state.preferences.shortcuts.chord_of(action) is .Some(chord) { .Shortcut(chord) } else { .Nothing }
+    .Row(gui.agents.TrailRow { goal: .Order(order), label: label.clone(), mark: .Symbol(icon), end })
+}
+
+priv fn State.space_items(state: State) -> Vec<gui.agents.TrailItem> {
+    let .Some(organisation) = state.organisation() else { return [] }
+    let current = state.desk.current_space(organisation)
+    let items: Vec<gui.agents.TrailItem> = []
+    for row in presenting.spaces.rows_with_folded(organisation) {
+        let .Space { space, attention } = row.subject else { continue }
+        let end: gui.agents.TrailEnd = if attention.waiting > 0 { .Status(.Waiting) } else if attention.finished > 0 { .Status(.Finished) } else { .Nothing }
+        items.push(.Row(gui.agents.TrailRow { goal: .Space(space.space), label: space.name.clone(), mark: mark_of(space), standing: standing(current == .Some(space.space)), end }))
+    }
+    items.push(.Separator)
+    items.push(.Row(gui.agents.TrailRow { goal: .Order(.NewSpace), label: "New space", mark: .Symbol(.Action(.Add)) }))
+    items
+}
+
+priv fn State.tab_items(state: State) -> Vec<gui.agents.TrailItem> {
+    let current = state.current_tab_id()
+    let items: Vec<gui.agents.TrailItem> = []
+    for tab in state.tabs() {
+        let end: gui.agents.TrailEnd = if tab.status == .Idle { .Nothing } else { .Status(tab.status) }
+        items.push(.Row(gui.agents.TrailRow { goal: .Tab(tab.tab), label: tab.name.clone(), mark: .Program(tab.program.clone()), standing: standing(current == .Some(tab.tab)), end }))
+    }
+    items.push(.Separator)
+    items.push(state.order_item(.NewTerminal, "New terminal", .Action(.Add), .NewTerminal))
+    items.push(state.order_item(.RenameTab, "Rename tab", .Action(.Edit), .RenameTab))
+    items.push(state.order_item(.CloseTab, "Close tab", .Action(.Close), .CloseTerminal))
+    items
+}
+
+priv fn State.file_items(state: State) -> Vec<gui.agents.TrailItem> {
+    let items: Vec<gui.agents.TrailItem> = []
+    for held in state.documents() {
+        let name = gui.code.name_of(held.path.text)
+        let is_shown = state.document == .Some(held.document) && state.editor.comparison is .None
+        let end: gui.agents.TrailEnd = if state.is_unsaved(held.document) { .Unsaved } else { .Nothing }
+        items.push(.Row(gui.agents.TrailRow { goal: .Document(held.document), label: name.clone(), mark: .File(name), standing: standing(is_shown), end }))
+    }
+    items.push(.Separator)
+    if state.shows_prose() { items.push(state.order_item(.TurnOutline, "Contents of the page", .View(.ExpandAll), .TurnOutline)) }
+    items.push(state.order_item(.FindFile, "Find a file", .Action(.Search), .FindFile))
+    items.push(state.order_item(.CloseFile, "Close file", .Action(.Close), .CloseFile))
+    items
+}
+
+priv fn State.folder_items(state: State, folder: contract.Path) -> Vec<gui.agents.TrailItem> {
+    let .Some(entries) = state.entries_inside(folder) else { return [.Words("Reading…")] }
+    if entries.is_empty() { return [.Words("Nothing in this folder")] }
+    let shown = if state.path_in_use() is .Some(path) { path.text } else { "" }
+    let folders: Vec<gui.agents.TrailItem> = []
+    let files: Vec<gui.agents.TrailItem> = []
+    for entry in entries {
+        let path = gui.code.child_path(folder.text, entry.name)
+        if entry.kind == .Folder {
+            let is_on_the_way = shown.starts_with("${path.text}/")
+            folders.push(.Row(gui.agents.TrailRow { goal: .Folder(path), label: entry.name.clone(), mark: .Symbol(.File(.Folder)), standing: standing(is_on_the_way), end: .Inside }))
+        } else {
+            let is_shown = shown == path.text
+            files.push(.Row(gui.agents.TrailRow { goal: .File(path), label: entry.name.clone(), mark: .File(entry.name.clone()), standing: standing(is_shown) }))
+        }
+    }
+    if !folders.is_empty() && !files.is_empty() { folders.push(.Separator) }
+    folders.append_move(files)
+    folders
+}
+
+priv fn State.entries_inside(state: State, folder: contract.Path) -> Option<Vec<contract.tree.Entry>> {
+    let .Some(space) = state.editor.watched_project else { return .None }
+    let .Some(files) = state.connection.mirror().tree(space) else { return .None }
+    state.preferences.editing.listing.inside(files, folder.text)
+}
+
+fn State.turn_trail(mut state: State) {
+    if state.trail.open is .Some(_) { return state.leave_trail() }
+    state.panel = .Closed
+    state.page = .None
+    let crumbs = state.trail_crumbs()
+    if crumbs.is_empty() { return }
+    let last = crumbs.len() - 1
+    if crumbs[last].listing is .Some(listing) { state.open_list(last, listing) }
+}
+
+fn State.leave_trail(mut state: State) {
+    state.trail.close()
+    state.keyboard = .Work
+    if state.view == .Editor { state.focus_text() }
+}
+
+priv fn State.open_list(mut state: State, crumb: u64, listing: gui.agents.Listing) {
+    state.keep_name()
+    if listing is .Folder { path } && state.entries_inside(path) is .None && state.editor.watched_project is .Some(space) {
+        state.ask(.Tree { space, command: .Expand(path.clone()) }, .Request)
+    }
+    let items = state.trail_items(listing)
+    state.trail.open = .Some(gui.agents.OpenList.at(crumb, listing, items))
+    state.keyboard = .Trail
+    state.effects.push(.FocusOn(trail_list_id()))
+    state.follow_highlight(items)
+}
+
+priv fn State.follow_highlight(mut state: State, items: Vec<gui.agents.TrailItem>) {
+    let .Some(open) = state.trail.open else { return }
+    let .Some(index) = open.highlighted() else { return }
+    let measure = state.theme.measure
+    let room = state.window_height() - gui.agents.trail_height(measure) - gui.tokens.SPACE_LARGE - 2.0 * gui.tokens.SPACE_TIGHT
+    if gui.agents.list_height(items, measure) <= room { return }
+    state.effects.push(.ScrollTo { area: trail_list_id().child("scroll"), offset: gui.agents.offset_that_shows(items, index, room, measure) })
+}
+
+priv fn State.window_height(state: State) -> f32 {
+    let measure = state.theme.measure
+    if state.view == .Editor { return state.editor.reading_area.h + gui.agents.trail_height(measure) }
+    if state.screen.area is .Some(area) { area.h + gui.agents.trail_height(measure) } else { 0.0 }
+}
+
+fn State.use_trail(mut state: State, message: gui.agents.TrailMessage) {
+    match message {
+        .Asked { crumb, listing } => if state.trail.is_open_at(crumb) { state.leave_trail() } else { state.open_list(crumb, listing) }
+        .Used { event } => state.walk_list(event)
+        .Entered => state.go_along_trail(.Next)
+        .Backed => state.go_along_trail(.Previous)
+        .CloseAsked { goal } => state.close_goal(goal)
+        .RenameStarted { tab, name } => {
+            state.trail.close()
+            state.keyboard = .Work
+            state.trail.renaming = .Some(gui.agents.Renaming { tab, name: name.clone() })
+            state.effects.push(.FocusOn(rename_field()))
+        }
+        .RenameTyped { name } => state.trail.type_name(name)
+        .RenameKept => state.keep_name()
+        .RenameLeft => state.trail.renaming = .None
+    }
+}
+
+priv fn State.walk_list(mut state: State, event: gui.parts.MenuEvent) {
+    let .Some(open) = std.mem.take(mut state.trail.open) else { return }
+    let items = state.trail_items(open.listing)
+    let walked = open
+    let outcome = walked.on(event, items)
+    let crumb = walked.crumb
+    state.trail.open = .Some(walked)
+    match outcome {
+        .StillOpen => state.follow_highlight(items)
+        .Dismissed => state.leave_trail()
+        .Picked { index } => if index < items.len() && items[index] is .Row { row } { state.reach(row.goal, crumb) }
+    }
+}
+
+priv fn State.reach(mut state: State, goal: gui.agents.Goal, crumb: u64) {
+    if goal is .Folder { path } { return state.open_list(crumb, .Folder(path.clone())) }
+    state.leave_trail()
+    match goal {
+        .Space { space } => state.choose_space(space)
+        .Tab { tab } => state.select_tab(tab)
+        .Document { document } => state.show_document(document)
+        .File { path } => state.open_path(path)
+        .Folder { .. } => ()
+        .Order { order } => state.obey_trail(order)
+    }
+}
+
+priv fn State.obey_trail(mut state: State, order: gui.agents.TrailOrder) {
+    match order {
+        .NewSpace => state.ask_for_space()
+        .NewTerminal => state.act(.NewTerminal)
+        .RenameTab => state.act(.RenameTab)
+        .CloseTab => state.act(.CloseTerminal)
+        .FindFile => state.act(.FindFile)
+        .TurnOutline => state.act(.TurnOutline)
+        .CloseFile => state.act(.CloseFile)
+    }
+}
+
+priv fn State.close_goal(mut state: State, goal: gui.agents.Goal) {
+    match goal {
+        .Tab { tab } => state.close_tab(tab)
+        .Document { document } => state.close_document(document)
+        _ => ()
+    }
+}
+
+priv fn State.go_along_trail(mut state: State, direction: Direction) {
+    let .Some(open) = state.trail.open else { return }
+    let crumb = open.crumb
+    let crumbs = state.trail_crumbs()
+    if crumb >= crumbs.len() { return state.leave_trail() }
+    if direction == .Next && open.highlighted() is .Some(index) {
+        let items = state.trail_items(open.listing)
+        if index < items.len() && items[index] is .Row { row } && row.goal is .Folder { path } { return state.open_list(crumb, .Folder(path.clone())) }
+    }
+    if direction == .Previous && open.listing is .Folder { path } && crumbs[crumb].listing != .Some(open.listing.clone()) {
+        return state.open_list(crumb, .Folder(contract.Path { text: gui.code.parent_of(path.text) }))
+    }
+    let next = if direction == .Next { crumb + 1 } else { crumb.saturating_sub(1) }
+    if next == crumb || next >= crumbs.len() { return }
+    if crumbs[next].listing is .Some(listing) { state.open_list(next, listing) }
+}
+
+priv const ROW_EDGE: f32 = gui.tokens.SPACE_TIGHT
+
+fn show_top_row(state: State, mut v: ui.View<Message>, width: f32, tail_buttons: u64, tail: |mut ui.View<Message>| -> ()) {
+    let look = state.parts_look()
+    let measure = look.theme.measure
+    let crumbs = state.trail_crumbs()
+    let lead = lead_width(state, mut v)
+    v.row("top", ui.Box { h: .Fixed(gui.agents.trail_height(measure)), align: .Center, pad: ui.Insets { left: ROW_EDGE, top: gui.tokens.SPACE_SMALL, right: gui.tokens.SPACE_SMALL } }) { mut v =>
+        if state.trail.open is .Some(_) { v.on_click(Message.TrailUsed(.Used(.Dismiss))) }
+        if lead > 0.0 {
+            v.row("lead", ui.Box { w: .Fixed(lead), justify: .End, style: v.style(ui.Style { clip_children: lead < measure.control() }) }) { mut v =>
+                gui.parts.icon_button(mut v, "show sidebar", "Show sidebar", .View(.Sidebar), .Start, look, Message.Pressed(.ToggleSidebar))
+            }
+        }
+        v.scope("trail place", { move used: gui.agents.TrailMessage => Message.TrailUsed(used) }) { mut v =>
+            gui.agents.show_trail(mut v, state.trail, crumbs, trail_room(width, lead, tail_buttons, measure), look)
+        }
+        v.space()
+        tail(mut v)
+    }
+}
+
+priv fn lead_width(state: State, mut v: ui.View<Message>) -> f32 {
+    gui.motion.travel(mut v, "lead", if state.sidebar_shown == .Hidden { 1.0 } else { 0.0 }, .Move) * state.theme.measure.control()
+}
+
+priv fn trail_room(width: f32, lead: f32, tail_buttons: u64, measure: gui.tokens.Measure) -> f32 {
+    ui.nonneg_f32(width - lead - ROW_EDGE - gui.tokens.SPACE_SMALL - tail_buttons.to_f32() * measure.control() - gui.tokens.SPACE_SMALL)
+}
+
+fn State.tail_buttons(state: State) -> u64 { if state.view == .Editor && state.shows_prose() { 2 } else { 1 } }
+
+fn show_trail_list(state: State, mut v: ui.View<Message>) {
+    let .Some(open) = state.trail.open else { return }
+    let measure = state.theme.measure
+    let side = if state.sidebar_shown == .Visible { state.sidebar_width() } else { 0.0 }
+    let lead = if state.sidebar_shown == .Hidden { measure.control() } else { 0.0 }
+    let room = trail_room(v.vp().w - side, lead, state.tail_buttons(), measure)
+    let start = if state.preferences.sidebar.side == .Left { side } else { 0.0 }
+    let left = start + lead + ROW_EDGE + gui.agents.left_of_crumb(mut v, state.trail_crumbs(), room, open.crumb, measure)
+    v.scope("trail list", { move used: gui.agents.TrailMessage => Message.TrailUsed(used) }) { mut v =>
+        gui.agents.show_trail_list(mut v, open, state.trail_items(open.listing), left, state.parts_look())
+    }
+}
