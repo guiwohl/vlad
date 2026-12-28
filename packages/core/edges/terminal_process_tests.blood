@@ -1,0 +1,112 @@
+namespace core.edges
+
+priv const COUNTING: str = "i=0; while [ $$i -lt 400 ]; do i=$$((i+1)); echo line $$i; sleep 0.005; done; echo all done\n"
+
+priv const SHAPE: contract.terminal.Size = contract.terminal.Size { columns: 80, rows: 24 }
+
+priv struct Seen { screen: core.terminals.Screen, next: u64 }
+
+priv fn open_shell(mut call: Call) -> contract.TerminalId
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let .Done(.SpaceCreated(space)) = ask_core(mut call, create_space("Site"))? else { fail .TooLate("a space") }
+    let place = contract.organisation.TabPlace { space, index: 0 }
+    let answer = ask_core(mut call, .Organisation(.CreateTab { place, program: .Shell }))?
+    let .Done(.TabCreated { terminal, .. }) = answer else { fail .TooLate("a tab") }
+    terminal
+}
+
+priv fn look_at(mut call: Call, terminal: contract.TerminalId) -> Seen
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    say(mut call, .Subscribe(.Terminal(terminal)))?
+    loop {
+        if next_heard(mut call)? is .Snapshot { state: .Terminal { snapshot, .. }, .. } {
+            let screen = core.terminals.Screen.blank(snapshot.size, 1_000)
+            let _ = screen.show(snapshot.replay)
+            return Seen { screen, next: snapshot.next_output.bytes }
+        }
+    }
+}
+
+priv fn watch_until(mut call: Call, mut seen: Seen, sign: str)
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    while !text_of(mut seen).contains(sign) {
+        if next_heard(mut call)? is .Event { event: .Terminal { event: .OutputProduced { offset, bytes }, .. }, .. } {
+            if offset.bytes != seen.next { fail .Severed("output without gaps") }
+            seen.next += bytes.len()
+            let _ = seen.screen.show(bytes)
+        }
+    }
+}
+
+priv fn text_of(mut seen: Seen) -> str { std.text.from_utf8_lossy(seen.screen.replay(1_000)) }
+
+priv fn type_text(mut call: Call, terminal: contract.TerminalId, text: str)
+    needs { std.sys.Net } fails { TrialError, std.sys.IoError } {
+    call.last_request += 1
+    let command: contract.Command = .Terminal { terminal, command: .Input(std.bytes.of_str(text)) }
+    say(mut call, .Command { request: contract.RequestId { number: call.last_request }, command })?
+}
+
+priv fn lines_until(last: u64) -> str {
+    let lines = ""
+    for line in 1..last + 1 { lines.push("line $line\r\n") }
+    lines
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a program keeps printing while its core is killed, and the next core shows it whole and lets it be typed in" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let before = call_core(trial)?
+        defer hang_up(move before)
+        let terminal = open_shell(mut before)?
+        assert ask_core(mut before, .Terminal { terminal, command: .Attach(SHAPE) })? == .Done(.Nothing)
+        let seen = look_at(mut before, terminal)?
+        type_text(mut before, terminal, COUNTING)?
+        watch_until(mut before, mut seen, "line 50\r")?
+        await_file(organisation_file(trial))?
+        let _ = end_with(9, mut child)?
+        let next = serve_in(trial)?
+        defer std.sys.IoChild.abort(move next)
+        let after = call_core(trial)?
+        defer hang_up(move after)
+        let found = look_at(mut after, terminal)?
+        watch_until(mut after, mut found, "\nall done")?
+        assert text_of(mut found).contains(lines_until(400))
+        type_text(mut after, terminal, "echo typed $$((40+2))\n")?
+        watch_until(mut after, mut found, "typed 42")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a holder of another version is left alone and its tabs say so" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let before = call_core(trial)?
+        defer hang_up(move before)
+        let terminal = open_shell(mut before)?
+        assert end_with(15, mut child)? == .Some(.Code { code: 0 })
+        end_holder(trial)
+        let older = std.sys.Unix.listen("${trial.folder}/vlad/trial/holder-0.sock", 4)?
+        defer std.sys.Net.close_quiet(move older)
+        let next = serve_in(trial)?
+        defer end_holder(trial)
+        defer std.sys.IoChild.abort(move next)
+        let after = call_core(trial)?
+        defer hang_up(move after)
+        let found = look_at(mut after, terminal)?
+        assert text_of(mut found).contains("older vlad holder")
+        assert ask_core(mut after, .Terminal { terminal, command: .Input([120]) })? is .Refused(_)
+    }
+}
