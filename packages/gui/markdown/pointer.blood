@@ -1,0 +1,107 @@
+namespace gui.markdown
+
+pub fn Page.press_at(mut page: Page, x: f32, y: f32, clicks: u32, reach: Reach) -> Vec<Request> {
+    if page.arrow_at(x, y) is .Some(heading) {
+        page.toggle_fold(heading)
+        return []
+    }
+    if page.spot_at(x, y) is .Some(spot) && page.press_spot(spot, reach) is .Some(requests) { return requests }
+    let at = page.source_at(x, y)
+    let around = page.reach_around(at, clicks)
+    let revealed = page.wanted_caret()
+    let start = if reach == .Extend { page.selection.anchor } else { around.start }
+    let requests = page.choose(markdown.Selection { anchor: start, head: around.end })
+    page.press = .Some(Press { start, end: if reach == .Extend { start } else { around.end }, clicks, revealed })
+    page.selected_by = .Pointer
+    requests
+}
+
+priv fn Page.press_spot(mut page: Page, spot: Spot, reach: Reach) -> Option<Vec<Request>> {
+    match spot {
+        .Task { source, .. } => {
+            if !page.is_editable() { return .Some([]) }
+            .Some(page.edited(markdown.toggle_task(page.document, markdown.Selection.caret(source)), .Kept))
+        }
+        .Link { address, .. } => {
+            if reach != .Follow && page.is_editable() { return .None }
+            .Some(page.follow_link(address))
+        }
+        .Source { source, .. } => {
+            if !page.is_editable() { return .Some([]) }
+            .Some(page.choose(markdown.Selection.caret(source)))
+        }
+        .Code { .. } => .None
+    }
+}
+
+priv fn Page.follow_link(mut page: Page, address: str) -> Vec<Request> {
+    if address.starts_with("^^") { return page.go_to(page.reference_of(address[2..])) }
+    if address.starts_with("^") { return page.go_to(footnote_start(page.document, address[1..])) }
+    if address.starts_with("#") {
+        for entry in page.document.outline() { if entry.anchor == address[1..] { return page.go_to(.Some(entry.range.start)) } }
+        return []
+    }
+    [.Open { address: address.clone() }]
+}
+
+priv fn footnote_start(document: markdown.Document, label: str) -> Option<u64> {
+    if document.footnote(label) is .Some(block) { .Some(block.range.start) } else { .None }
+}
+
+priv fn Page.reference_of(page: Page, label: str) -> Option<u64> {
+    let text = page.document.source()
+    let written = "[^$label]"
+    loop (from: u64 = 0) {
+        let at = std.text.find_from(text, written, from) ?? text.len()
+        if at >= text.len() { break .None }
+        let end = at + written.len()
+        if end >= text.len() || text.byte(end) != ':' { break .Some(at) }
+        continue(end)
+    }
+}
+
+pub fn Page.go_to(mut page: Page, source: Option<u64>) -> Vec<Request> {
+    let .Some(at) = source else { return [] }
+    page.unfold_over(at)
+    if block_holding(page.document, at) is .Some(block) { page.arrangement.anchor = Anchor { block, offset: 0.0 } }
+    if !page.is_editable() { return [] }
+    let requests = page.choose(markdown.Selection.caret(at))
+    page.attention = .Reveal
+    requests
+}
+
+priv fn Page.reach_around(page: Page, at: u64, clicks: u32) -> markdown.Range {
+    if clicks == 2 { return word_around(page.document.source(), at) }
+    if clicks < 3 { return markdown.Range { start: at, end: at } }
+    let text = page.document.source()
+    let line = markdown.Range { start: line_start(text, at), end: line_end(text, at) }
+    let .Some(block) = block_holding(page.document, at) else { return line }
+    let .Some(drawing) = page.arrangement.drawing(block) else { return line }
+    let first = line.end
+    for row in drawing.rows { for stop in row.stops { if stop.source >= line.start && stop.source < first { first = stop.source } } }
+    markdown.Range { start: first, end: line.end }
+}
+
+pub fn Page.drag_to(mut page: Page, x: f32, y: f32) -> Vec<Request> {
+    let .Some(press) = page.press else { return [] }
+    let around = page.reach_around(page.source_at(x, y), press.clicks)
+    let selection = if around.start < press.start {
+        markdown.Selection { anchor: press.end, head: around.start }
+    } else {
+        markdown.Selection { anchor: press.start, head: around.end }
+    }
+    let requests = page.choose(selection)
+    page.selected_by = .Pointer
+    if y < 0.0 || y > page.size.h { page.attention = .Reveal }
+    requests
+}
+
+pub fn Page.wheel(mut page: Page, across: f32, down: f32) {
+    page.scroll_by(down)
+    let .Some(pointer) = page.pointer else { return }
+    if across == 0.0 || page.arrangement.slots.is_empty() { return }
+    let block = page.arrangement.locate(pointer.y - page.top_room()).block
+    let .Some(drawing) = page.arrangement.drawing(block) else { return }
+    let most = std.num.max(drawing.widest - page.column.left - page.column.width, 0.0)
+    page.across.insert(block, std.num.clamp(page.across_of(block) + across, 0.0, most))
+}

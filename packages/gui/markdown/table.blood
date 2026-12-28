@@ -1,0 +1,98 @@
+namespace gui.markdown
+
+priv struct Grid { priv size: f32, priv pad_across: f32, priv pad_down: f32, priv widths: Vec<f32> }
+
+pub fn Sheet.lay_table(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, alignments: [markdown.Alignment], header: markdown.TableRow,
+    rows: [markdown.TableRow], frame: Frame,
+) -> Option<f32> needs { Ruler } {
+    if sheet.caret_on_delimiter(block) { return .Some(sheet.lay_source(document, block.range, frame)) }
+    let grid = sheet.grid_of(document, alignments.len(), header, rows, frame)
+    let left = frame.left
+    let top = sheet.top
+    let width = total(grid.widths) + gui.tokens.BORDER_WIDTH
+    let head = sheet.drawing.shapes.len()
+    sheet.fill(ui.Rect.new(left, top, width, 0.0), gui.tokens.FRAME_RADIUS, .TableHead)
+    let baseline = sheet.lay_table_row(document, header, alignments, grid, .Strong, frame)
+    let head_height = sheet.top - top
+    sheet.drawing.shapes[head] = .Fill { place: ui.Rect.new(left, top, width, head_height), radius: gui.tokens.FRAME_RADIUS, ink: .TableHead }
+    for row in rows {
+        sheet.fill(ui.Rect.new(left + 1.0, sheet.top, width - 2.0, gui.tokens.BORDER_WIDTH), 0.0, .TableLine)
+        let _ = sheet.lay_table_row(document, row, alignments, grid, .Prose, frame)
+    }
+    sheet.top += gui.tokens.BORDER_WIDTH
+    let place = ui.Rect.new(left, top, width, sheet.top - top)
+    sheet.drawing.shapes.push(.Frame { place, radius: gui.tokens.FRAME_RADIUS, width: gui.tokens.BORDER_WIDTH, ink: .TableFrame })
+    sheet.drawing.widest = std.num.max(sheet.drawing.widest, left + width)
+    .Some(baseline)
+}
+
+priv fn Sheet.caret_on_delimiter(sheet: Sheet, block: markdown.Block) -> bool {
+    for mark in block.marks { if sheet.caret_in(mark) { return true } }
+    false
+}
+
+priv fn Sheet.grid_of(
+    mut sheet: Sheet, document: markdown.Document, columns: u64, header: markdown.TableRow, rows: [markdown.TableRow], frame: Frame,
+) -> Grid needs { Ruler } {
+    let size = std.f32.round(sheet.look.size * gui.tokens.TABLE_SIZE)
+    let pad_across = std.f32.round(size * gui.tokens.TABLE_PAD_ACROSS)
+    let narrowest: Vec<f32> = Vec.filled(columns, 0.0)
+    let widest: Vec<f32> = Vec.filled(columns, 0.0)
+    sheet.room = frame.width
+    sheet.widen(document, header, .Strong, size, pad_across, mut narrowest, mut widest)
+    for row in rows { sheet.widen(document, row, .Prose, size, pad_across, mut narrowest, mut widest) }
+    Grid { size, pad_across, pad_down: std.f32.round(size * gui.tokens.TABLE_PAD_DOWN), widths: column_widths(narrowest, widest, frame.width) }
+}
+
+priv fn Sheet.widen(
+    mut sheet: Sheet, document: markdown.Document, row: markdown.TableRow, face: Face, size: f32, pad: f32, mut narrowest: Vec<f32>, mut widest: Vec<f32>,
+) needs { Ruler } {
+    for i in 0..std.num.min(row.cells.len(), narrowest.len()) {
+        let cell = row.cells[i]
+        let passage = sheet.passage(document, cell.inlines, Voice { face, ..Voice.plain(size) }, cell.range.start)
+        let (word, line) = passage.widths()
+        narrowest[i] = std.num.max(narrowest[i], word + pad * 2.0)
+        widest[i] = std.num.max(widest[i], line + pad * 2.0)
+    }
+}
+
+pub fn column_widths(narrowest: [f32], widest: [f32], width: f32) -> Vec<f32> {
+    if total(widest) <= width { return widest.to_vec() }
+    let capped: Vec<f32> = []
+    for i in 0..widest.len() { capped.push(std.f32.ceil(std.num.min(widest[i], std.num.max(width, narrowest[i])))) }
+    let least = total(narrowest)
+    if total(capped) > width || least >= width { return capped }
+    let share = (width - least) / (total(widest) - least)
+    let widths: Vec<f32> = []
+    for i in 0..widest.len() { widths.push(std.f32.floor(narrowest[i] + (widest[i] - narrowest[i]) * share)) }
+    widths
+}
+
+priv fn total(widths: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for width in widths { sum += width }
+    sum
+}
+
+priv fn Sheet.lay_table_row(
+    mut sheet: Sheet, document: markdown.Document, row: markdown.TableRow, alignments: [markdown.Alignment], grid: Grid, face: Face, frame: Frame,
+) -> f32 needs { Ruler } {
+    let top = sheet.top
+    let line_height = grid.size * gui.tokens.PROSE_LINE
+    let bottom = top + line_height
+    let left = frame.left
+    let first: Option<f32> = .None
+    let voice = Voice { face, ink: frame.ink, ..Voice.plain(grid.size) }
+    for i in 0..grid.widths.len() {
+        sheet.top = top + grid.pad_down
+        let cell_frame = Frame { left: left + grid.pad_across, width: std.num.max(grid.widths[i] - grid.pad_across * 2.0, 1.0), ..frame }
+        let passage = if i < row.cells.len() { sheet.passage(document, row.cells[i].inlines, voice, row.cells[i].range.start) } else { Passage.at(row.range.end) }
+        let baseline = sheet.flow(passage, cell_frame, Setting { size: grid.size, line_height, alignment: alignments[i] }, face)
+        if first is .None { first = .Some(baseline) }
+        bottom = std.num.max(bottom, sheet.top)
+        left += grid.widths[i]
+    }
+    sheet.top = std.num.max(bottom, top + grid.pad_down + line_height) + grid.pad_down
+    first ?? top + line_height
+}

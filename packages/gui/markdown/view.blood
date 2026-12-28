@@ -1,0 +1,125 @@
+namespace gui.markdown
+
+pub fn draw<Host>(page: Page, mut v: ui.View<Host>, send: |move Message| -> Host) {
+    let theme = page.sheet.theme
+    let ground = v.style(ui.Style { bg: .Some(theme.surface.ink()), clip_children: true })
+    v.stack("markdown page", ui.Box { h: .Fill, style: ground }) { mut v =>
+        paint_grounds(page, mut v, theme)
+        v.stack("letters", ui.Box { h: .Fill }) { mut v =>
+            paint_letters(page, mut v, theme)
+            paint_margin(page, mut v, theme)
+        }
+        v.stack("caret", ui.Box { h: .Fill }) { mut v => paint_caret(page, mut v, theme) }
+        show_pictures(page, mut v)
+        show_wide_blocks(page, mut v, theme)
+        if page.document.blocks().is_empty() && page.caret_use == .Untouched { show_invitation(page, mut v, theme) }
+        show_tools(page, mut v, theme, send)
+    }
+    v.on_input { move event => answered(event, send) }
+}
+
+priv fn Page.offset(page: Page, block: u64) -> Offset { Offset { x: 0.0 - page.across_of(block), y: page.screen_top(block) } }
+
+priv fn Page.overflows(page: Page, drawing: Drawing) -> bool { drawing.widest > page.column.left + page.column.width + 1.0 }
+
+priv fn paint_grounds<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    for laid in page.arrangement.laid {
+        if !page.overflows(laid.drawing) { paint_block(mut v, laid.drawing, page.offset(laid.block), page.size.h, theme) }
+    }
+    if page.view == .Split && page.caret_box() is .Some(place) {
+        let mark = ui.Rect.new(page.column.left - gui.tokens.SPACE_MEDIUM, place.y, gui.tokens.CARET_WIDTH, place.h)
+        let _ = v.paint_rect(ui.PaintRect { at: mark, fill: theme.accent.ink(), radius: 1.0 })
+    }
+    for i in 0..page.matches.len() {
+        let boxes = page.boxes_over(page.matches[i])
+        paint_boxes(mut v, boxes, theme.surface.mix(theme.waiting, gui.tokens.PAGE_MATCH).ink())
+        if page.match_shown != .Some(i) { continue }
+        for place in boxes { let _ = v.paint_rect(ui.PaintRect { at: place, fill: ui.Color.clear(), radius: HIGHLIGHT_RADIUS, border_w: gui.tokens.PAGE_MATCH_BORDER, border_color: theme.waiting.ink() }) }
+    }
+    if page.match_shown is .None { paint_boxes(mut v, page.selection_boxes(), theme.selection.ink()) }
+}
+
+priv fn paint_letters<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    for laid in page.arrangement.laid {
+        if !page.overflows(laid.drawing) { paint_words(mut v, laid.drawing, page.offset(laid.block), page.size.h, theme) }
+    }
+}
+
+priv fn paint_caret<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    if page.focus == .Elsewhere || page.caret_use == .Untouched || !page.is_editable() || !page.selection.range().is_empty() { return }
+    let .Some(place) = page.caret_box() else { return }
+    let x = std.f32.round(place.x) - 1.0
+    if page.composition is .Some(composition) {
+        let voice = Voice.plain(page.sheet.look.size)
+        let width = v.measure_text(composition.text, letters(voice))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, place.y, width + gui.tokens.SPACE_HAIR, place.h), fill: theme.surface.ink() })
+        let _ = v.paint_text(composition.text, ui.PaintText { at: ui.Rect.new(x + 1.0, place.y, width + 1.0, place.h), color: theme.text.ink(), font: letters(voice) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 1.0, place.bottom() - 1.0, width, 1.0), fill: theme.accent.ink() })
+        x += v.measure_text(composition.text[..std.num.min(composition.caret, composition.text.len())], letters(voice))
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, place.y + 1.0, gui.tokens.CARET_WIDTH, place.h - 2.0), fill: theme.text.ink(), radius: 1.0 })
+}
+
+priv fn show_pictures<Host>(page: Page, mut v: ui.View<Host>) {
+    let number: u64 = 0
+    for laid in page.arrangement.laid {
+        let offset = page.offset(laid.block)
+        for picture in laid.drawing.pictures {
+            let at = moved(picture.place, offset)
+            number += 1
+            if at.y > page.size.h || at.bottom() < 0.0 { continue }
+            v.col("picture ${laid.block} $number", held_at(at)) { mut v => v.image("picture", ui.Size { w: at.w, h: at.h }, picture.image) }
+        }
+    }
+}
+
+priv fn held_at(at: ui.Rect) -> ui.Box {
+    if at.y >= 0.0 { return placed(Dot { x: at.x, y: at.y }) }
+    ui.Box { w: .Hug, h: .Fixed(at.bottom()), pad: ui.Insets { left: at.x }, justify: .End }
+}
+
+priv fn placed(at: Dot) -> ui.Box { ui.Box { w: .Hug, pad: ui.Insets { left: at.x, top: at.y } } }
+
+priv fn show_wide_blocks<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    for laid in page.arrangement.laid {
+        if !page.overflows(laid.drawing) { continue }
+        let clip = v.style(ui.Style { clip_children: true })
+        let top = page.screen_top(laid.block)
+        if top > page.size.h || top + laid.drawing.height < 0.0 { continue }
+        let hidden = std.num.max(0.0 - top, 0.0)
+        v.col("wide ${laid.block}", placed(Dot { x: page.column.left, y: top + hidden })) { mut v =>
+            v.stack("window", ui.Box { w: .Fixed(page.column.width), h: .Fixed(laid.drawing.height + 1.0 - hidden), style: clip }) { mut v =>
+                let offset = Offset { x: 0.0 - page.column.left - page.across_of(laid.block), y: 0.0 - hidden }
+                paint_block(mut v, laid.drawing, offset, laid.drawing.height + 1.0, theme)
+                v.stack("letters", ui.Box { h: .Fill }) { mut v => paint_words(mut v, laid.drawing, offset, laid.drawing.height + 1.0, theme) }
+            }
+        }
+    }
+}
+
+priv fn show_invitation<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    let words = if page.is_editable() { "Write here, or type / to add a block" } else { "This page is empty" }
+    v.col("invitation", placed(Dot { x: page.column.left, y: page.top_room() })) { mut v =>
+        v.text("words", words, v.style(ui.Style { font: letters(Voice.plain(page.sheet.look.size)), color: .Some(theme.quiet_text.ink()) }))
+    }
+}
+
+priv fn answered<Host>(event: ui.InputEvent, send: |move Message| -> Host) -> ui.Reply<Host> {
+    match event.kind {
+        .Down { button: .Left, clicks } => {
+            let reach: Reach = if event.mods.shift { .Extend } else if event.mods.cmd { .Follow } else { .Place }
+            .Send(send(.Pressed { x: event.x, y: event.y, clicks, reach }))
+        }
+        .Move => .Send(send(.Hovered { x: event.x, y: event.y }))
+        .Up { .. } | .Cancel => .Send(send(.Released))
+        .Leave => .Send(send(.Left))
+        .Wheel { dx, dy, .. } => .Send(send(.Scrolled { across: dx, down: dy }))
+        .Key { key: .Space, .. } if event.mods == ui.Mods {} || event.mods == ui.Mods { shift: true } => .Send(send(.Typed(" ")))
+        .Key { key, .. } => if fixed_command(key, event.mods) is .Some(_) { .Send(send(.Keyed { key, mods: event.mods })) } else { .Pass }
+        .Text { text } => .Send(send(.Typed(text.clone())))
+        .Composing { text, caret } => .Send(send(.Composing { text: text.clone(), caret }))
+        .Focus => .Send(send(.Focused))
+        .Blur => .Send(send(.Blurred))
+        _ => .Pass
+    }
+}
