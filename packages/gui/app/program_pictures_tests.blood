@@ -1,0 +1,88 @@
+namespace gui.app
+
+priv const PICTURE: [u8; 3] = [255, 0, 255]
+
+priv const PICTURE_PROGRAM: str = r#"
+said=$(env | grep -E '^(TERM|COLORTERM|TERM_PROGRAM|CLAUDE_CODE_FORCE_TERMINAL_IMAGES)=' | sort | tr '\n' ' ')
+echo "$said"
+if [ "$CLAUDE_CODE_FORCE_TERMINAL_IMAGES" != 1 ]; then echo no-pictures-here; exit; fi
+stty raw -echo min 0 time 10
+printf '\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[c'
+cat > "$HOME/answers"
+stty sane
+pixels=$(for _ in 1 2 3 4 5 6 7 8; do printf '/wD//wD//wD//wD//wD//wD//wD//wD/'; done)
+printf '\033_Ga=T,U=1,q=2,i=42,f=24,s=8,v=8,c=6,r=3,m=1;%s\033\\' "$(printf %s "$pixels" | cut -c1-128)"
+printf '\033_Gm=0;%s\033\\' "$(printf %s "$pixels" | cut -c129-)"
+cell=$(printf '\364\216\273\256')
+for row in $(printf '\314\205 \314\215 \314\216'); do
+    printf '\033[38;2;0;0;42m%s%s%s%s%s%s%s\033[39m\n' "$cell$row" "$cell" "$cell" "$cell" "$cell" "$cell"
+done
+echo pictures-shown
+"#
+
+@derive(Copy, Eq, Show) priv struct Spot { left: u64, top: u64, right: u64, bottom: u64 }
+
+priv fn spot_of(seen: image.Image, colour: [u8; 3]) -> Option<Spot> {
+    let found: Option<Spot> = .None
+    let width = seen.w.to_u64()
+    for at in 0..seen.pixels.len() / 4 {
+        if seen.pixels[at * 4] != colour[0] || seen.pixels[at * 4 + 1] != colour[1] || seen.pixels[at * 4 + 2] != colour[2] { continue }
+        let x = at % width
+        let y = at / width
+        let spot = found ?? Spot { left: x, top: y, right: x, bottom: y }
+        found = .Some(Spot {
+            left: std.num.min(spot.left, x), top: std.num.min(spot.top, y), right: std.num.max(spot.right, x), bottom: std.num.max(spot.bottom, y),
+        })
+    }
+    found
+}
+
+priv fn Trial.shows_picture(mut trial: Trial, name: str) -> Option<Spot>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, client.ByteStream, Desktop } fails { std.sys.IoError, gui.pictures.RenderError }
+{
+    trial.photograph(name)?
+    spot_of(gui.pictures.photograph(trial.shell.window)?, PICTURE)
+}
+
+priv fn Trial.show_picture(mut trial: Trial) -> Option<Spot>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, client.ByteStream, Desktop }
+    fails { TrialError, std.sys.IoError, gui.pictures.RenderError }
+{
+    trial.clicks(offered("space"))?
+    trial.until { shell => shell.state.keyboard == .Sidebar && shell.field_to_focus is .None }?
+    trial.types("gallery")
+    trial.strikes(ENTER, 0)
+    trial.clicks(offered("terminal"))?
+    trial.until { shell => shell.state.terminal_is_open() }?
+    trial.types("sh picture.sh")
+    trial.strikes(ENTER, 0)
+    trial.until { shell => screen_shows(shell, "pictures-shown") || screen_shows(shell, "no-pictures-here") }?
+    trial.shows_picture("picture-by-a-program")?
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a picture shown the way Claude Code shows it is drawn, and drawn again in the same place for a new window" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let place = std.r#test.TempDir.new_in("/tmp", "vlad_picture")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.path().clone()
+        let program = built_program(folder)?
+        let environment = surroundings(folder)
+        std.sys.Fs.write_atomic("$folder/picture.sh", std.bytes.of_str(PICTURE_PROGRAM))?
+        provide { client.ByteStream.UnixSocket("$folder/vlad/window/core.sock"), Desktop.Silent } {
+            let first = Trial { folder: folder.clone(), program: program.clone(), environment: environment.clone(), shell: window_of(folder), step: 20 }
+            let shown: Option<Option<Spot>> = try first.show_picture()
+            close_shell(mut first.shell)
+            let second = Trial { shell: window_of(folder), step: 30, ..first }
+            let opened: Option<()> = try second.until { shell => screen_shows(shell, "pictures-shown") }
+            let shown_again: Option<Option<Spot>> = try second.shows_picture("picture-in-a-new-window")
+            close_shell(mut second.shell)
+            let _ = run_vlad(program, environment, ["core", "stop", "--stop-working-agents"])
+            end_holder(folder)
+            assert opened is .Some(_)
+            assert shown is .Some(.Some(_))
+            assert shown_again == shown
+        }
+    }
+}

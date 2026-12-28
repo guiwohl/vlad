@@ -22,10 +22,13 @@ Colour never carries a status alone.
 ## What a terminal shows again
 
 The core keeps one screen per terminal, so a client that arrives, or a core that restarts, shows the
-same text, colours, modes and palette as before. Two things are not repeated: pictures drawn in the
-terminal (Kitty graphics, Sixel) and custom tab stops. Pictures would have to be sent again whole, many
-megabytes each; the program draws them again when it repaints. A program started again in an ended tab
-begins on a blank screen.
+same text, colours, modes, palette and pictures as before. Kitty pictures are sent again, the newest first
+within 16 MiB. Not repeated: a picture placed at a cell that has scrolled away, the further frames of an
+animation, Sixel pictures, and custom tab stops. A program started again in an ended tab begins on a blank
+screen.
+
+Programs learn that pictures are drawn from `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`, which Claude Code reads
+because it knows only a few terminals by name. A value set by the person is left as it is.
 
 A picture pasted into a terminal becomes a private file under `$XDG_RUNTIME_DIR/vlad/<instance>/pictures`
 and its path is typed for the program. The latest 16 of each terminal are kept until its tab closes.

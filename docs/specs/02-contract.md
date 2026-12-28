@@ -21,7 +21,7 @@ Subjects: `organisation` (spaces and tabs), `terminal`, `document`, `tree`, `git
 3. A command names the revision it was based on when order matters. The core refuses a stale one or
    rebases it; it never silently overwrites.
 4. Every command is safe to send twice with the same request number.
-5. Frames are length-prefixed and limited to 8 MiB. A malformed frame closes that client only.
+5. Frames are length-prefixed and limited to 24 MiB. A malformed frame closes that client only.
 6. A slow client never slows the core. Its queue is bounded; when it fills, pending events become one
    snapshot.
 7. Nothing assumes the same machine: no shared memory, no file descriptors, no paths the client opens
