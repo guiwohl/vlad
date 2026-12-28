@@ -1,0 +1,248 @@
+namespace gui.markdown
+
+@derive(Copy, Eq)
+priv enum Attention { Settled, Reveal, Centre }
+
+@derive(Copy, Eq)
+priv enum CaretUse { Untouched, Used }
+
+@derive(Copy)
+priv struct Press { priv start: u64, priv end: u64, priv clicks: u32, priv revealed: Option<u64> }
+
+@derive(Eq, Show)
+pub struct Composition { pub text: str, pub caret: u64 }
+
+@derive(Copy, Eq)
+priv struct LineMark { priv source: u64, priv line: u64 }
+
+pub struct Page {
+    priv document: markdown.Document
+    priv arrangement: Arrangement
+    priv sheet: Sheet
+    priv view: View
+    priv size: ui.Size
+    priv column: Column
+    priv selection: markdown.Selection
+    priv leaning: Leaning
+    priv goal: Option<f32>
+    priv press: Option<Press>
+    priv pointer: Option<Dot>
+    priv attention: Attention
+    priv caret_use: CaretUse
+    priv focus: Focus
+    priv folds: Vec<u64>
+    priv across: Map<u64, f32>
+    priv composition: Option<Composition>
+    priv slash: Option<Slash>
+    priv recent: Vec<Dish>
+    priv outline: Option<Vec<markdown.OutlineEntry>>
+    priv matches: Vec<markdown.Range>
+    priv match_shown: Option<u64>
+    priv line_mark: LineMark
+    priv selected_by: SelectedBy
+}
+
+@derive(Copy, Eq)
+priv enum SelectedBy { Pointer, Keys }
+
+pub fn Page.open(move text: str, look: Look, theme: gui.theme.Theme, view: View) -> Page {
+    let document = markdown.parse(move text)
+    let column = look.column(look.widest)
+    let arrangement = Arrangement.of(document, look, column.width)
+    Page {
+        document, arrangement, sheet: Sheet.blank(look, theme), view, size: ui.Size { w: 0.0, h: 0.0 }, column,
+        selection: markdown.Selection.caret(0), leaning: .Forward, goal: .None, press: .None, pointer: .None, attention: .Settled,
+        caret_use: .Untouched, focus: .Elsewhere, folds: [], across: Map.new(), composition: .None, slash: .None, recent: [],
+        outline: .None, matches: [], match_shown: .None, line_mark: LineMark { source: 0, line: 1 }, selected_by: .Keys,
+    }
+}
+
+pub fn Page.view(page: Page) -> View { page.view }
+
+pub fn Page.selection(page: Page) -> markdown.Selection { page.selection }
+
+pub fn Page.source(page: Page) -> view str { page.document.source() }
+
+pub fn Page.show(mut page: Page, view: View) {
+    page.view = view
+    page.arrangement.forget_all()
+}
+
+pub fn Page.dress(mut page: Page, look: Look, theme: gui.theme.Theme) {
+    page.sheet.look = look
+    page.sheet.theme = theme
+    page.arrangement.forget_all()
+}
+
+pub fn Page.picture_arrived(mut page: Page, address: str, picture: Picture) {
+    page.sheet.pictures.insert(address.clone(), picture)
+    page.arrangement.forget_all()
+}
+
+pub fn Page.select(mut page: Page, selection: markdown.Selection) {
+    if page.selection == selection { return }
+    page.selection = selection
+    page.goal = .None
+    page.leaning = .Forward
+}
+
+pub fn Page.follow(mut page: Page, replacements: [markdown.Replacement], selection: markdown.Selection) fails { markdown.InvalidRange } {
+    let definitions = holds_definition(page.document)
+    if page.sheet.caret is .Some(revealed) && block_holding(page.document, revealed) is .Some(block) { page.arrangement.forget(block) }
+    page.sheet.caret = .None
+    for i in 0..replacements.len() {
+        let replacement = replacements[replacements.len() - 1 - i]
+        page.carry(replacement)
+        let change = page.document.replace(replacement.clone())?
+        page.arrangement.follow(page.document, change, page.sheet.look, page.column.width)
+        page.arrangement.forget(change.first + change.inserted)
+    }
+    if definitions || holds_definition(page.document) { page.arrangement.forget_all() }
+    page.selection = selection
+    page.goal = .None
+    page.leaning = .Forward
+    page.matches = []
+    page.match_shown = .None
+    page.fold_again()
+    if page.outline is .Some(_) { page.outline = .Some(page.document.outline()) }
+    page.follow_slash()
+}
+
+priv const DEFINITIONS_LOOKED_AT: u64 = 256
+
+priv fn holds_definition(document: markdown.Document) -> bool {
+    let blocks = document.blocks()
+    let last = blocks.len()
+    for i in last - std.num.min(last, DEFINITIONS_LOOKED_AT)..last { if blocks[i].content is .Definition { .. } { return true } }
+    false
+}
+
+priv fn Page.carry(mut page: Page, replacement: markdown.Replacement) {
+    page.folds = [carried(fold, replacement) for fold in page.folds]
+    let mark = page.line_mark
+    if replacement.range.start >= mark.source { return }
+    if replacement.range.end > mark.source {
+        page.line_mark = LineMark { source: 0, line: 1 }
+        return
+    }
+    let removed = line_breaks(replacement.range.text(page.document.source()))
+    page.line_mark = LineMark { source: carried(mark.source, replacement), line: mark.line + line_breaks(replacement.text) - removed }
+}
+
+pub fn carried(source: u64, replacement: markdown.Replacement) -> u64 {
+    if source <= replacement.range.start { return source }
+    if source >= replacement.range.end { return source + replacement.text.len() - replacement.range.length() }
+    replacement.range.start + std.num.min(source - replacement.range.start, replacement.text.len())
+}
+
+priv fn line_breaks(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '\n' { count += 1 } }
+    count
+}
+
+pub fn Page.is_editable(page: Page) -> bool { page.view != .Reading }
+
+fn Page.wanted_caret(page: Page) -> Option<u64> {
+    if !page.is_editable() || page.caret_use == .Untouched { return .None }
+    if page.press is .Some(press) { return press.revealed }
+    .Some(page.selection.head)
+}
+
+pub fn Page.arrange(mut page: Page, size: ui.Size) -> Vec<Request> needs { Ruler } {
+    page.size = size
+    page.sheet.tallest_diagram = std.num.max(DIAGRAM_SHORTEST_LIMIT, size.h * DIAGRAM_VIEW_SHARE)
+    let column = page.sheet.look.column(size.w)
+    if column != page.column {
+        page.column = column
+        page.arrangement.forget_all()
+    }
+    page.move_reveal()
+    page.settle()
+    if page.attention != .Settled {
+        page.bring_caret_into_view()
+        page.settle()
+        page.attention = .Settled
+    }
+    page.move_line_mark()
+    page.pictures_wanted()
+}
+
+priv const DIAGRAM_VIEW_SHARE: f32 = 0.66
+
+priv fn Page.move_reveal(mut page: Page) {
+    let wanted = page.wanted_caret()
+    page.arrangement.blank = if wanted is .Some(caret) { blank_at(page.document, caret, page.sheet.look) } else { .None }
+    if wanted == page.sheet.caret { return }
+    for caret in [page.sheet.caret, wanted] {
+        let .Some(source) = caret else { continue }
+        if block_holding(page.document, source) is .Some(block) { page.arrangement.forget(block) }
+    }
+    page.sheet.caret = wanted
+}
+
+priv const MOST_ROUNDS: u64 = 6
+
+priv const LAID_AROUND: f32 = 0.5
+
+priv fn Page.settle(mut page: Page) needs { Ruler } {
+    for _ in 0..MOST_ROUNDS {
+        let scroll = page.arrangement.scroll()
+        page.scroll_page(scroll)
+        if page.lay_around(page.arrangement.scroll()) == .Settled { break }
+    }
+    let first = page.arrangement.block_at(page.arrangement.scroll() - page.size.h * 2.0)
+    let last = page.arrangement.block_at(page.arrangement.scroll() + page.size.h * 3.0)
+    page.arrangement.laid.retain { laid => laid.block >= first && laid.block <= last }
+}
+
+@derive(Copy, Eq)
+priv enum Progress { Settled, Moved }
+
+priv fn Page.lay_around(mut page: Page, scroll: f32) -> Progress needs { Ruler } {
+    let count = page.arrangement.slots.len()
+    if count == 0 { return .Settled }
+    let start = page.arrangement.block_at(scroll - page.size.h * LAID_AROUND)
+    let limit = scroll + page.size.h * (1.0 + LAID_AROUND)
+    let progress: Progress = .Settled
+    loop (block: u64 = start, top: f32 = page.arrangement.top_of(start)) {
+        if block >= count || top > limit { break }
+        if page.arrangement.slots[block].shown == .Folded { continue(block + 1, top) }
+        let height = page.arrangement.slots[block].height
+        page.lay(block)
+        if page.arrangement.slots[block].height != height { progress = .Moved }
+        let bottom = top + page.arrangement.slots[block].height
+        continue(block + 1, bottom + (if block + 1 < count { page.arrangement.gap_before(block + 1) } else { 0.0 }))
+    }
+    progress
+}
+
+fn Page.lay(mut page: Page, block: u64) needs { Ruler } {
+    if page.arrangement.drawing(block) is .Some(_) { return }
+    let drawing = page.sheet.lay(page.document, page.document.blocks()[block], page.column)
+    page.arrangement.keep(block, drawing)
+}
+
+priv fn Page.pictures_wanted(mut page: Page) -> Vec<Request> {
+    let requests: Vec<Request> = []
+    for laid in page.arrangement.laid {
+        for address in laid.drawing.wanted {
+            if page.sheet.pictures.contains_str(address) { continue }
+            page.sheet.pictures.insert(address.clone(), .Loading)
+            requests.push(.LoadPicture { address: address.clone() })
+        }
+    }
+    requests
+}
+
+priv fn Page.move_line_mark(mut page: Page) {
+    if page.arrangement.slots.is_empty() || page.sheet.look.line_numbers == .Hidden { return }
+    let target = page.document.blocks()[page.arrangement.anchor.block].range.start
+    let mark = page.line_mark
+    let text = page.document.source()
+    page.line_mark = if target >= mark.source {
+        LineMark { source: target, line: mark.line + line_breaks(text[mark.source..target]) }
+    } else {
+        LineMark { source: target, line: mark.line - line_breaks(text[target..mark.source]) }
+    }
+}

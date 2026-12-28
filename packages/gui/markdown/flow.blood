@@ -1,0 +1,232 @@
+namespace gui.markdown
+
+@derive(Copy, Eq, Show)
+pub enum Wrapping { Words, Letters }
+
+@derive(Copy, Eq, Show)
+pub struct Setting { pub size: f32, pub line_height: f32, pub alignment: markdown.Alignment = .Unset, pub wrapping: Wrapping = .Words }
+
+@derive(Copy, Eq, Show)
+priv struct Span { priv from: u64, priv to: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct RowExtent { priv above: f32, priv below: f32, priv marker: f32 }
+
+priv const ROUNDING: f32 = 0.01
+
+pub fn Sheet.flow(mut sheet: Sheet, passage: Passage, frame: Frame, setting: Setting, face: Face) -> f32 needs { Ruler } {
+    let first: Option<f32> = .None
+    for span in lines_of(passage.atoms, frame.width, setting.wrapping) {
+        let reach = reach_of(passage, span, setting, Ruler.extent(face.number(), setting.size))
+        let baseline = sheet.top + reach.above
+        let left = frame.left + aligned(setting.alignment, frame.width, used_width(passage.atoms, span))
+        sheet.write_row(passage, span, Dot { x: left, y: baseline }, reach, setting.size)
+        if first is .None { first = .Some(sheet.top + reach.marker) }
+        sheet.top += reach.above + reach.below
+    }
+    first ?? sheet.top
+}
+
+pub fn Passage.widths(passage: Passage) -> (f32, f32) {
+    let longest_word: f32 = 0.0
+    let longest_line: f32 = 0.0
+    let word: f32 = 0.0
+    let line: f32 = 0.0
+    for atom in passage.atoms {
+        if atom.kind == .Newline {
+            longest_line = std.num.max(longest_line, line)
+            line = 0.0
+            word = 0.0
+            continue
+        }
+        if atom.before == .Allowed { word = 0.0 }
+        if atom.kind != .Space { word += atom.width }
+        longest_word = std.num.max(longest_word, word)
+        line += atom.width
+    }
+    (longest_word, std.num.max(longest_line, line))
+}
+
+priv fn lines_of(atoms: [Atom], width: f32, wrapping: Wrapping) -> Vec<Span> {
+    let lines: Vec<Span> = []
+    let start: u64 = 0
+    let last_break: u64 = 0
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < atoms.len() {
+        let atom = atoms[i]
+        if atom.kind == .Newline {
+            lines.push(Span { from: start, to: i })
+            i += 1
+            start = i
+            last_break = i
+            x = 0.0
+            continue
+        }
+        if atom.before == .Allowed && i > start { last_break = i }
+        let full = x + atom.width > width + ROUNDING && i > start
+        if full && (atom.kind != .Space || wrapping == .Letters) {
+            let at = if wrapping == .Letters { i } else if last_break > start { last_break } else { forced_break(atoms, start, i) }
+            lines.push(Span { from: start, to: at })
+            i = at
+            start = at
+            last_break = at
+            x = 0.0
+            continue
+        }
+        x += atom.width
+        i += 1
+    }
+    if start < atoms.len() || lines.is_empty() || atoms[atoms.len() - 1].kind == .Newline { lines.push(Span { from: start, to: atoms.len() }) }
+    lines
+}
+
+priv fn forced_break(atoms: [Atom], start: u64, wanted: u64) -> u64 {
+    let at = wanted
+    while at > start + 1 && atoms[at].before == .Never { at -= 1 }
+    if at > start + 1 && atoms[at - 1].kind == .PadBefore { at - 1 } else { at }
+}
+
+priv fn used_width(atoms: [Atom], span: Span) -> f32 {
+    let used: f32 = 0.0
+    let trailing: f32 = 0.0
+    for i in span.from..span.to {
+        used += atoms[i].width
+        trailing = if atoms[i].kind == .Space { trailing + atoms[i].width } else { 0.0 }
+    }
+    used - trailing
+}
+
+priv fn aligned(alignment: markdown.Alignment, width: f32, used: f32) -> f32 {
+    match alignment {
+        .Unset | .Left => 0.0
+        .Center => std.num.max((width - used) / 2.0, 0.0)
+        .Right => std.num.max(width - used, 0.0)
+    }
+}
+
+priv const FORMULA_CLEARANCE: f32 = 0.15
+
+priv fn reach_of(passage: Passage, span: Span, setting: Setting, extent: LineExtent) -> RowExtent {
+    let half = std.num.max((setting.line_height - extent.ascent - extent.descent) / 2.0, 0.0)
+    let text_above = extent.ascent + half
+    let above = text_above
+    let below = extent.descent + half
+    let written = false
+    for i in span.from..span.to {
+        match passage.atoms[i].kind {
+            .Letter => written = true
+            .Figure(at) => match passage.figures[at] {
+                .Picture { height, .. } => above = std.num.max(above, height)
+                .Formula(formula) => {
+                    written = true
+                    above = std.num.max(above, formula.height + setting.size * FORMULA_CLEARANCE)
+                    below = std.num.max(below, formula.depth + setting.size * FORMULA_CLEARANCE)
+                }
+            }
+            _ => {}
+        }
+    }
+    RowExtent { above, below, marker: if !written && above > text_above { extent.capital } else { above } }
+}
+
+priv fn Sheet.write_row(mut sheet: Sheet, passage: Passage, span: Span, pen: Dot, reach: RowExtent, size: f32) needs { Ruler } {
+    let stops: Vec<Stop> = []
+    let x = pen.x
+    let at = span.from
+    let height = reach.above + reach.below
+    if span.from == span.to { stops.push(Stop { source: empty_line_source(passage, span.from), x }) }
+    while at < span.to {
+        let run_start = at
+        let voice = passage.voices[passage.atoms[at].voice]
+        let left = x
+        while at < span.to && passage.atoms[at].voice == passage.atoms[run_start].voice {
+            let atom = passage.atoms[at]
+            add_stop(mut stops, atom.start, x)
+            if atom.kind is .Figure(number) { sheet.write_figure(passage.figures[number], Dot { x, y: pen.y }, voice, atom.start) }
+            x += atom.width
+            add_stop(mut stops, atom.end, x)
+            at += 1
+        }
+        sheet.write_run(passage, Span { from: run_start, to: at }, voice, Dot { x: left, y: pen.y }, height)
+    }
+    sheet.drawing.widest = std.num.max(sheet.drawing.widest, x)
+    sheet.drawing.rows.push(Row { top: sheet.top, height, baseline: pen.y, size, stops })
+}
+
+priv fn empty_line_source(passage: Passage, at: u64) -> u64 {
+    if at > 0 { return passage.atoms[at - 1].end }
+    if at < passage.atoms.len() { return passage.atoms[at].start }
+    passage.anchor
+}
+
+priv fn add_stop(mut stops: Vec<Stop>, source: u64, x: f32) {
+    let stop = Stop { source, x }
+    if !stops.is_empty() && (stops[stops.len() - 1] == stop || stops[stops.len() - 1].source > source) { return }
+    stops.push(stop)
+}
+
+priv fn Sheet.write_run(mut sheet: Sheet, passage: Passage, span: Span, voice: Voice, corner: Dot, height: f32) needs { Ruler } {
+    let width = used_width(passage.atoms, span)
+    let baseline = corner.y - voice.rise
+    let place = ui.Rect.new(corner.x, baseline, width, 0.0)
+    sheet.write_ground(place, voice)
+    let x = corner.x
+    let from = span.from
+    while from < span.to {
+        let to = from
+        let advance: f32 = 0.0
+        while to < span.to && (passage.atoms[to].kind == .Letter || passage.atoms[to].kind == .Space) {
+            advance += passage.atoms[to].width
+            to += 1
+        }
+        if to == from {
+            x += passage.atoms[from].width
+            from += 1
+            continue
+        }
+        let begin = if from == 0 { 0 } else { passage.atoms[from - 1].letters_end }
+        let text = passage.text[begin..passage.atoms[to - 1].letters_end]
+        if !text.trim_view().is_empty() { sheet.drawing.runs.push(Run { text: text.clone(), x, baseline, width: advance, voice }) }
+        x += advance
+        from = to
+    }
+    if voice.struck && width > 0.0 {
+        sheet.fill(ui.Rect.new(corner.x, baseline - voice.size * STRIKE_RISE, width, std.num.max(voice.size / 16.0, 1.0)), 0.0, voice.ink)
+    }
+    if voice.link is .Some(address) {
+        let place = ui.Rect.new(corner.x, sheet.top, std.num.max(width, 1.0), height)
+        sheet.drawing.spots.push(.Link { place, address: passage.addresses[address].clone() })
+    }
+}
+
+priv const STRIKE_RISE: f32 = 0.3
+
+priv const HIGHLIGHT_RADIUS: f32 = 2.0
+
+priv fn Sheet.write_ground(mut sheet: Sheet, baseline: ui.Rect, voice: Voice) needs { Ruler } {
+    if voice.ground == .Bare || baseline.w <= 0.0 { return }
+    let extent = Ruler.extent(voice.face.number(), voice.size)
+    let (share, radius, ink): (f32, f32, Ink) = match voice.ground {
+        .Highlight => (gui.tokens.HIGHLIGHT_REACH, HIGHLIGHT_RADIUS, .Highlight)
+        .Code | .Bare => (gui.tokens.INLINE_CODE_REACH, gui.tokens.RADIUS_SMALL, .InlineCode)
+    }
+    let reach = voice.size * share
+    let height = extent.ascent + extent.descent + reach * 2.0
+    sheet.fill(ui.Rect.new(baseline.x, baseline.y - extent.ascent - reach, baseline.w, height), radius, ink)
+}
+
+priv fn Sheet.write_figure(mut sheet: Sheet, figure: Figure, pen: Dot, voice: Voice, source: u64) {
+    match figure {
+        .Picture { image, width, height } => {
+            let place = ui.Rect.new(pen.x, pen.y - height, width, height)
+            sheet.drawing.pictures.push(PlacedPicture { place, image })
+            sheet.drawing.spots.push(.Source { place, source })
+        }
+        .Formula(formula) => {
+            sheet.write_formula(formula, pen, voice.ink)
+            let place = ui.Rect.new(pen.x, pen.y - formula.height, formula.width, formula.height + formula.depth)
+            sheet.drawing.spots.push(.Source { place, source })
+        }
+    }
+}

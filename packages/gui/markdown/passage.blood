@@ -1,0 +1,148 @@
+namespace gui.markdown
+
+@derive(Copy, Eq, Show)
+pub enum AtomKind { Letter, Space, Newline, PadBefore, PadAfter, Figure(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum Break { Allowed, Joined, Never }
+
+@derive(Copy, Eq, Show)
+pub struct Atom {
+    pub kind: AtomKind
+    pub width: f32
+    pub voice: u64
+    pub start: u64
+    pub end: u64
+    pub letters_end: u64
+    pub before: Break
+}
+
+pub enum Figure {
+    Picture { image: ui.ImageId, width: f32, height: f32 }
+    Formula(math.tex.MathBox)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mapping { Letters, Whole { end: u64 } }
+
+pub struct Passage {
+    pub text: str
+    pub atoms: Vec<Atom>
+    pub voices: Vec<Voice>
+    pub figures: Vec<Figure>
+    pub addresses: Vec<str>
+    pub anchor: u64
+}
+
+pub fn Passage.at(anchor: u64) -> Passage {
+    Passage { text: "", atoms: [], voices: [], figures: [], addresses: [], anchor }
+}
+
+pub fn Passage.write(mut passage: Passage, mut measures: Measures, text: str, voice: Voice, start: u64, mapping: Mapping) needs { Ruler } {
+    if text.is_empty() { return }
+    let number = passage.voice_number(voice)
+    loop (at: u64 = 0) {
+        if at >= text.len() { break }
+        let end = word_end(text, at)
+        passage.write_word(mut measures, text, at, end, number, start, mapping)
+        continue(end)
+    }
+}
+
+pub fn Passage.new_line(mut passage: Passage, voice: Voice, start: u64, end: u64) {
+    passage.push(.Newline, 0.0, voice, start, end)
+}
+
+pub fn Passage.pad(mut passage: Passage, kind: AtomKind, width: f32, voice: Voice, source: u64) {
+    passage.push(kind, width, voice, source, source)
+}
+
+pub fn Passage.place(mut passage: Passage, move figure: Figure, voice: Voice, start: u64, end: u64) {
+    let width = match figure {
+        .Picture { width, .. } => width
+        .Formula(formula) => formula.width
+    }
+    passage.figures.push(figure)
+    passage.push(.Figure(passage.figures.len() - 1), width, voice, start, end)
+}
+
+priv fn Passage.push(mut passage: Passage, kind: AtomKind, width: f32, voice: Voice, start: u64, end: u64) {
+    let before: Break = if kind == .PadAfter { .Never } else { passage.break_before(NO_LETTER) }
+    let number = passage.voice_number(voice)
+    passage.atoms.push(Atom { kind, width, voice: number, start, end, letters_end: passage.text.len(), before })
+}
+
+priv fn Passage.voice_number(mut passage: Passage, voice: Voice) -> u64 {
+    let count = passage.voices.len()
+    if count > 0 && passage.voices[count - 1] == voice { return count - 1 }
+    passage.voices.push(voice)
+    count
+}
+
+priv fn Passage.write_word(
+    mut passage: Passage, mut measures: Measures, text: str, from: u64, to: u64, voice: u64, start: u64, mapping: Mapping,
+) needs { Ruler } {
+    let ends = measures.letter_ends(text[from..to], passage.voices[voice])
+    let before: f32 = 0.0
+    loop (at: u64 = from, i: u64 = 0) {
+        if at >= to { break }
+        let end = letter_end(text, at)
+        let (first, last) = match mapping {
+            .Letters => (start + at, start + end)
+            .Whole { end: whole_end } => (start, if end >= text.len() { whole_end } else { start })
+        }
+        let scalar = scalar_at(text, at)
+        let kind: AtomKind = if is_space(scalar) { .Space } else { .Letter }
+        let allowed = passage.break_before(scalar)
+        passage.text.push(text[at..end])
+        passage.atoms.push(Atom {
+            kind, width: ends[i] - before, voice, start: first, end: last, letters_end: passage.text.len(), before: allowed,
+        })
+        before = ends[i]
+        continue(end, i + 1)
+    }
+}
+
+priv fn Passage.break_before(passage: Passage, next: u32) -> Break {
+    if must_follow(next) { return .Never }
+    if passage.atoms.is_empty() { return .Joined }
+    let last = passage.atoms[passage.atoms.len() - 1]
+    match last.kind {
+        .PadBefore => .Joined
+        .Space | .Newline => .Allowed
+        .PadAfter | .Figure(_) => if is_ideograph(next) { .Allowed } else { .Joined }
+        .Letter => {
+            let previous = scalar_at(passage.text, letter_start(passage.text, passage.text.len()))
+            let ideographs = is_ideograph(previous) || is_ideograph(next)
+            if ideographs && !must_lead(previous) { .Allowed } else { .Joined }
+        }
+    }
+}
+
+priv const NO_LETTER: u32 = 0
+
+priv const LONGEST_WORD: u64 = 48
+
+priv fn word_end(text: str, at: u64) -> u64 {
+    loop (end: u64 = at, spaced: bool = false) {
+        if end >= text.len() || end - at >= LONGEST_WORD { break end }
+        let space = is_space(scalar_at(text, end))
+        if spaced && !space { break end }
+        continue(letter_end(text, end), space)
+    }
+}
+
+priv fn is_space(scalar: u32) -> bool { scalar == ' ' || scalar == '\t' }
+
+priv fn is_ideograph(scalar: u32) -> bool {
+    (scalar >= 0x2E80 && scalar <= 0x9FFF) || (scalar >= 0xAC00 && scalar <= 0xD7AF) || (scalar >= 0xF900 && scalar <= 0xFAFF)
+        || (scalar >= 0xFE30 && scalar <= 0xFE4F) || (scalar >= 0xFF00 && scalar <= 0xFFEF) || (scalar >= 0x20000 && scalar <= 0x2FA1F)
+}
+
+priv const NEVER_FIRST: str = "，。．、；：？！）〕］｝」』】》〉〗〙〟…‥—”’»›,.;:?!)]}%·・"
+
+priv const NEVER_LAST: str = "（〔［｛「『【《〈〖〘〝“‘«‹([{"
+
+priv fn must_follow(scalar: u32) -> bool { scalar != NO_LETTER && NEVER_FIRST.contains(std.text.from_scalar(scalar)) }
+
+priv fn must_lead(scalar: u32) -> bool { NEVER_LAST.contains(std.text.from_scalar(scalar)) }

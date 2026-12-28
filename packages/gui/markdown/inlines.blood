@@ -1,0 +1,183 @@
+namespace gui.markdown
+
+pub fn Sheet.passage(mut sheet: Sheet, document: markdown.Document, inlines: [markdown.Inline], voice: Voice, anchor: u64) -> Passage needs { Ruler } {
+    let passage = Passage.at(anchor)
+    sheet.add_inlines(mut passage, document, inlines, voice)
+    passage
+}
+
+pub fn Sheet.add_source(mut sheet: Sheet, mut passage: Passage, document: markdown.Document, range: markdown.Range, voice: Voice) needs { Ruler } {
+    passage.write(mut sheet.measures, range.text(document.source()), voice, range.start, .Letters)
+}
+
+pub fn Sheet.add_inlines(mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inlines: [markdown.Inline], voice: Voice) needs { Ruler } {
+    for inline in inlines { sheet.add_inline(mut passage, document, inline, voice) }
+}
+
+priv fn Sheet.add_inline(mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inline: markdown.Inline, voice: Voice) needs { Ruler } {
+    let touched = sheet.touches(inline)
+    match inline.content {
+        .Text => sheet.add_source(mut passage, document, inline.range, voice)
+        .SoftBreak | .HardBreak => passage.new_line(voice, inline.range.start, inline.range.end)
+        .Entity { text } | .Emoji { text } => {
+            if touched { return sheet.add_source(mut passage, document, inline.range, voice) }
+            passage.write(mut sheet.measures, text, voice, inline.range.start, .Whole { end: inline.range.end })
+        }
+        .Code { pieces } => sheet.add_code(mut passage, document, inline, pieces, voice)
+        .Mathematics { display, pieces } => {
+            if touched { return sheet.add_code(mut passage, document, inline, pieces, voice) }
+            sheet.add_formula(mut passage, document, inline, display, pieces, voice)
+        }
+        .Html { .. } => sheet.add_html(mut passage, document, inline, voice)
+        .Escape => sheet.add_between_marks(mut passage, document, inline, voice)
+        .Emphasis { inlines } => sheet.add_marked(mut passage, document, inline, inlines, voice, Voice { face: voice.face.slanted(), ..voice })
+        .Strong { inlines } => sheet.add_marked(mut passage, document, inline, inlines, voice, Voice { face: voice.face.strengthened(), ..voice })
+        .Strike { inlines } => sheet.add_marked(mut passage, document, inline, inlines, voice, Voice { struck: true, ..voice })
+        .Highlight { inlines } => sheet.add_marked(mut passage, document, inline, inlines, voice, Voice { ground: .Highlight, ..voice })
+        .Link { target, inlines } => {
+            let linked = match document.resolve(target) {
+                .Some(destination) => passage.linked(voice, destination.destination)
+                .None => voice
+            }
+            sheet.add_marked(mut passage, document, inline, inlines, voice, linked)
+        }
+        .Autolink { .. } => {
+            let address = markdown.autolink_address(document.source(), inline) ?? inline.range.text(document.source()).clone()
+            let linked = passage.linked(voice, address)
+            sheet.add_between_marks(mut passage, document, inline, linked)
+        }
+        .FootnoteReference { label } => {
+            if touched { return sheet.add_source(mut passage, document, inline.range, voice) }
+            let name = label.text(document.source())
+            let small = Voice { size: voice.size * gui.tokens.REFERENCE_SIZE, rise: voice.size * gui.tokens.REFERENCE_RISE, ..passage.linked(voice, "^$name") }
+            passage.write(mut sheet.measures, "[$name]", small, inline.range.start, .Whole { end: inline.range.end })
+        }
+        .Image { target, inlines } => sheet.add_image(mut passage, document, inline, target, inlines, voice)
+    }
+}
+
+pub fn Sheet.touches(sheet: Sheet, inline: markdown.Inline) -> bool {
+    if !sheet.caret_in(inline.range) { return false }
+    match inline.content {
+        .Emphasis { inlines } | .Strong { inlines } | .Strike { inlines } | .Highlight { inlines } | .Link { inlines, .. } | .Image { inlines, .. } => {
+            !sheet.touches_any(inlines)
+        }
+        _ => true
+    }
+}
+
+priv fn Sheet.touches_any(sheet: Sheet, inlines: [markdown.Inline]) -> bool {
+    for inline in inlines { if !inline.marks.is_empty() && sheet.touches(inline) { return true } }
+    false
+}
+
+priv fn quiet(voice: Voice) -> Voice { Voice { ink: .Quiet, ground: .Bare, struck: false, link: .None, ..voice } }
+
+priv fn Passage.linked(mut passage: Passage, voice: Voice, address: str) -> Voice {
+    passage.addresses.push(address.clone())
+    Voice { ink: .Link, link: .Some(passage.addresses.len() - 1), ..voice }
+}
+
+priv fn Sheet.add_marks(mut sheet: Sheet, mut passage: Passage, document: markdown.Document, marks: [markdown.Range], voice: Voice) needs { Ruler } {
+    for mark in marks { sheet.add_source(mut passage, document, mark, quiet(voice)) }
+}
+
+priv fn Sheet.add_marked(
+    mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inline: markdown.Inline, inlines: [markdown.Inline], outside: Voice, inside: Voice,
+) needs { Ruler } {
+    let marks = if sheet.touches(inline) { inline.marks.view_of() } else { [] }
+    let opening = std.num.min(marks.len(), 1)
+    sheet.add_marks(mut passage, document, marks[..opening], outside)
+    sheet.add_inlines(mut passage, document, inlines, inside)
+    sheet.add_marks(mut passage, document, marks[opening..], outside)
+}
+
+priv fn Sheet.add_between_marks(mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inline: markdown.Inline, voice: Voice) needs { Ruler } {
+    let shown = sheet.touches(inline)
+    let start = inline.range.start
+    for mark in inline.marks {
+        if start < mark.start { sheet.add_source(mut passage, document, markdown.Range { start, end: mark.start }, voice) }
+        if shown { sheet.add_source(mut passage, document, mark, quiet(voice)) }
+        start = mark.end
+    }
+    if start < inline.range.end { sheet.add_source(mut passage, document, markdown.Range { start, end: inline.range.end }, voice) }
+}
+
+priv fn Sheet.add_code(
+    mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inline: markdown.Inline, pieces: [markdown.Range], voice: Voice,
+) needs { Ruler } {
+    if pieces.is_empty() { return }
+    let code = Voice { face: .Mono, size: voice.size * gui.tokens.CODE_SIZE, ground: .Code, ..voice }
+    let marks = if sheet.touches(inline) { inline.marks.view_of() } else { [] }
+    let first = pieces[0].start
+    let last = pieces[pieces.len() - 1].end
+    let pad = code.size * gui.tokens.INLINE_CODE_PAD
+    for mark in marks { if mark.start < first { sheet.add_source(mut passage, document, mark, quiet(voice)) } }
+    passage.pad(.PadBefore, pad, code, first)
+    for piece in pieces { sheet.add_source(mut passage, document, piece, code) }
+    passage.pad(.PadAfter, pad, code, last)
+    for mark in marks { if mark.start >= last { sheet.add_source(mut passage, document, mark, quiet(voice)) } }
+}
+
+priv fn Sheet.add_html(mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inline: markdown.Inline, voice: Voice) needs { Ruler } {
+    let tag = std.text.lower(inline.range.text(document.source()))
+    if !sheet.touches(inline) && (tag == "<br>" || tag == "<br/>" || tag == "<br />") { return passage.new_line(voice, inline.range.start, inline.range.end) }
+    sheet.add_source(mut passage, document, inline.range, quiet(voice))
+}
+
+priv fn written_text(document: markdown.Document, pieces: [markdown.Range]) -> str {
+    let text = ""
+    for piece in pieces {
+        if !text.is_empty() { text.push(" ") }
+        text.push(piece.text(document.source()))
+    }
+    text
+}
+
+priv fn Sheet.add_formula(
+    mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inline: markdown.Inline, display: markdown.MathematicsDisplay,
+    pieces: [markdown.Range], voice: Voice,
+) needs { Ruler } {
+    let source = written_text(document, pieces)
+    let options = match display {
+        .Inline => math.tex.LayoutOptions.inline(voice.size)
+        .Block => math.tex.LayoutOptions.display(voice.size)
+    }
+    try {
+        let formula = math.tex.typeset(source, options)?
+        passage.place(.Formula(formula), voice, inline.range.start, inline.range.end)
+    } catch {
+        math.tex.Error.Parse { .. } | math.tex.Error.Layout { .. } => sheet.add_code(mut passage, document, inline, pieces, voice)
+    }
+}
+
+priv fn Sheet.add_image(
+    mut sheet: Sheet, mut passage: Passage, document: markdown.Document, inline: markdown.Inline, target: markdown.LinkTarget,
+    inlines: [markdown.Inline], voice: Voice,
+) needs { Ruler } {
+    let alternative = markdown.plain_text(document.source(), inlines)
+    let touched = sheet.touches(inline)
+    if touched {
+        sheet.add_source(mut passage, document, inline.range, quiet(voice))
+        passage.new_line(voice, inline.range.end, inline.range.end)
+    }
+    let start = if touched { inline.range.end } else { inline.range.start }
+    let .Some(destination) = document.resolve(target) else {
+        return passage.write(mut sheet.measures, missing_words(alternative), quiet(voice), start, .Whole { end: inline.range.end })
+    }
+    match sheet.pictures.get_cloned(destination.destination) {
+        .Some(.Ready { image, width, height }) => {
+            let share = std.num.min(sheet.room / width, 1.0)
+            passage.place(.Picture { image, width: width * share, height: height * share }, voice, start, inline.range.end)
+        }
+        .Some(.Missing) => passage.write(mut sheet.measures, missing_words(alternative), quiet(voice), start, .Whole { end: inline.range.end })
+        .Some(.Loading) | .None => {
+            sheet.drawing.wanted.push(destination.destination.clone())
+            passage.write(mut sheet.measures, if alternative.is_empty() { LOADING_PICTURE } else { alternative }, quiet(voice), start, .Whole { end: inline.range.end })
+        }
+    }
+}
+
+priv const LOADING_PICTURE: str = "Loading picture"
+
+priv fn missing_words(alternative: str) -> str { if alternative.is_empty() { "Picture not found" } else { "Picture not found: $alternative" } }

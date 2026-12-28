@@ -1,0 +1,191 @@
+namespace gui.markdown
+
+pub fn Page.update(mut page: Page, message: Message) -> Vec<Request> {
+    match message {
+        .Pressed { x, y, clicks, reach } => page.press_at(x, y, clicks, reach)
+        .Dragged { x, y } => page.drag_to(x, y)
+        .Released => {
+            page.press = .None
+            []
+        }
+        .Hovered { x, y } => {
+            page.pointer = .Some(Dot { x, y })
+            page.drag_to(x, y)
+        }
+        .Left => {
+            page.pointer = .None
+            []
+        }
+        .Scrolled { across, down } => {
+            page.wheel(across, down)
+            []
+        }
+        .Keyed { key, mods } => {
+            let .Some(command) = fixed_command(key, mods) else { return [] }
+            page.keyed(key, command)
+        }
+        .Typed(text) => page.typed(text)
+        .Composing { text, caret } => {
+            page.composition = if text.is_empty() || !page.is_editable() { .None } else { .Some(Composition { text: text.clone(), caret }) }
+            []
+        }
+        .Focused => {
+            page.focus = .Page
+            []
+        }
+        .Blurred => {
+            page.focus = .Elsewhere
+            page.press = .None
+            page.composition = .None
+            []
+        }
+        .Chosen(command) => page.command(command)
+        .SlashPicked(chosen) => page.pick(chosen)
+        .SlashHovered(chosen) => {
+            page.point_menu(chosen)
+            []
+        }
+        .HeadingChosen(source) => page.go_to(.Some(source))
+        .CodeCopied(text) => [.Copy(text.clone())]
+        .Folded(heading) => {
+            page.toggle_fold(heading)
+            []
+        }
+        .Pasted(text) => page.pasted(text)
+        .PicturePasted => if page.is_editable() { [.SavePicture] } else { [] }
+        .PictureSaved { address } => page.place_picture(address)
+    }
+}
+
+pub fn fixed_command(key: ui.KeyIn, mods: ui.Mods) -> Option<Command> {
+    if mods.opt || mods.ctrl { return .None }
+    match key {
+        .Backspace => .Some(.Erase(if mods.cmd && mods.shift { .TableRow } else if mods.cmd { .WordBefore } else { .LetterBefore }))
+        .Delete => .Some(.Erase(if mods.cmd { .WordAfter } else { .LetterAfter }))
+        .Enter => .Some(if mods.cmd { .ToggleTask } else if mods.shift { .BreakRow } else { .BreakLine })
+        .Tab => if mods.cmd { .None } else { .Some(if mods.shift { .Outdent } else { .Indent }) }
+        .Escape => .Some(.Dismiss)
+        _ => {
+            let target = fixed_target(key, mods.cmd)?
+            .Some(if mods.shift { .Extend(target) } else { .Move(target) })
+        }
+    }
+}
+
+priv fn fixed_target(key: ui.KeyIn, far: bool) -> Option<Target> {
+    match key {
+        .Left => .Some(if far { .WordBefore } else { .LetterBefore })
+        .Right => .Some(if far { .WordAfter } else { .LetterAfter })
+        .Home => .Some(if far { .TextStart } else { .RowStart })
+        .End => .Some(if far { .TextEnd } else { .RowEnd })
+        .Up => .Some(.RowAbove)
+        .Down => .Some(.RowBelow)
+        .PageUp => .Some(.PageAbove)
+        .PageDown => .Some(.PageBelow)
+        _ => .None
+    }
+}
+
+priv fn Page.keyed(mut page: Page, key: ui.KeyIn, command: Command) -> Vec<Request> {
+    if page.menu() is .Some(slash) {
+        match key {
+            .Up | .Down => {
+                page.step_menu(if key == .Down { .Down } else { .Up })
+                return []
+            }
+            .Enter | .Tab => return page.pick(slash.chosen)
+            .Escape => {
+                page.dismiss_menu()
+                return []
+            }
+            _ => {}
+        }
+    }
+    page.command(command)
+}
+
+pub fn Page.command(mut page: Page, command: Command) -> Vec<Request> {
+    if !page.is_editable() && changes_text(command) { return [] }
+    match command {
+        .Move(target) => page.travel(target)
+        .Extend(target) => page.move_caret(target, .Extend)
+        .SelectAll => page.choose(markdown.Selection { anchor: 0, head: page.document.source().len() })
+        .Erase(erasure) => page.erase(erasure)
+        .BreakLine => page.break_line()
+        .BreakRow => page.break_row()
+        .Indent => page.nest(.Next, .Deeper)
+        .Outdent => page.nest(.Previous, .Shallower)
+        .Format(format) => page.edited(markdown.toggle_format(page.document, page.selection, format), .Moved)
+        .ToggleTask => page.press_task_key()
+        .ToggleHeading(level) => page.edited(markdown.toggle_heading(page.document, page.selection, level), .Moved)
+        .ChangeTable(change) => page.edited(markdown.change_table(page.document, page.selection, change), .Moved)
+        .Insert(template) => page.edited(markdown.insert_block(page.document, page.selection, template), .Moved)
+        .InsertPicture => [.SavePicture]
+        .ToggleOutline => {
+            page.outline = if page.outline is .Some(_) { .None } else { .Some(page.document.outline()) }
+            []
+        }
+        .ChangeView => [.Show(next_view(page.view))]
+        .Show(view) => [.Show(view)]
+        .Cut => {
+            let range = page.selection.range()
+            if range.is_empty() { return [] }
+            let requests: Vec<Request> = [.Copy(range.text(page.document.source()).to_owned())]
+            requests.append_move(page.edited(.Some(replacing(range, "")), .Moved))
+            requests
+        }
+        .Copy => {
+            let range = page.selection.range()
+            if range.is_empty() { [] } else { [.Copy(range.text(page.document.source()).to_owned())] }
+        }
+        .Paste => [.Paste]
+        .Undo => [.Undo]
+        .Redo => [.Redo]
+        .Dismiss => {
+            page.dismiss_menu()
+            page.clear_matches()
+            []
+        }
+        .FindNext => page.step_match(.Down)
+        .FindPrevious => page.step_match(.Up)
+    }
+}
+
+priv fn Page.travel(mut page: Page, target: Target) -> Vec<Request> {
+    if !page.is_editable() {
+        page.read_on(target)
+        return []
+    }
+    if target == .RowBelow && page.leave_below() is .Some(requests) { return requests }
+    page.move_caret(target, .Place)
+}
+
+priv fn Page.read_on(mut page: Page, target: Target) {
+    let line = page.sheet.look.size * page.sheet.look.line
+    let scroll = page.arrangement.scroll()
+    match target {
+        .RowAbove => page.scroll_page(scroll - line)
+        .RowBelow => page.scroll_page(scroll + line)
+        .PageAbove => page.scroll_page(scroll - page.view_height() + line)
+        .PageBelow => page.scroll_page(scroll + page.view_height() - line)
+        .TextStart | .RowStart => page.scroll_page(0.0)
+        .TextEnd | .RowEnd => page.scroll_page(page.arrangement.height())
+        .LetterBefore | .LetterAfter | .WordBefore | .WordAfter => {}
+    }
+}
+
+priv fn next_view(view: View) -> View {
+    match view {
+        .Live => .Split
+        .Split => .Source
+        .Source => .Live
+        .Reading => .Live
+    }
+}
+
+priv fn changes_text(command: Command) -> bool {
+    match command {
+        .Move(_) | .Extend(_) | .SelectAll | .ToggleOutline | .ChangeView | .Show(_) | .Copy | .Dismiss | .FindNext | .FindPrevious => false
+        _ => true
+    }
+}

@@ -1,0 +1,159 @@
+namespace gui.markdown
+
+test "a click on the box of a task ticks it and leaves the caret where it was" {
+    provide { EvenRuler } {
+        let page = opened("text\n\n- [ ] milk")
+        put_caret(mut page, "xt")
+        let milk = point_of(page, "milk")
+        send(mut page, .Pressed { x: milk.x - 14.0, y: milk.y, clicks: 1, reach: .Place })?
+        assert page.source() == "text\n\n- [x] milk"
+        assert page.selection().head == 2
+    }
+}
+
+test "a link opens with Ctrl and only places the caret without it" {
+    provide { EvenRuler } {
+        let page = opened("see [here](https://a.b)")
+        let at = point_of(page, "ere]")
+        let plain = send(mut page, .Pressed { x: at.x, y: at.y, clicks: 1, reach: .Place })?
+        assert plain == [.Select(markdown.Selection.caret(place(page, "ere]")))]
+        let open = opened("see [here](https://a.b)")
+        assert open.update(.Pressed { x: at.x, y: at.y, clicks: 1, reach: .Follow }) == [.Open { address: "https://a.b" }]
+    }
+}
+
+test "a link opens with a plain click while reading" {
+    provide { EvenRuler } {
+        let page = opened_as("see [here](https://a.b)", .Reading)
+        let at = point_of(page, "ere]")
+        assert page.update(.Pressed { x: at.x, y: at.y, clicks: 1, reach: .Place }) == [.Open { address: "https://a.b" }]
+    }
+}
+
+test "a slash offers blocks and what follows it narrows them" {
+    provide { EvenRuler } {
+        let page = opened("")
+        send(mut page, .Typed("/"))?
+        assert page.menu() is .Some(all) && all.picks.len() > MENU_ROWS
+        send(mut page, .Typed("tab"))?
+        assert page.menu() is .Some(few) && few.picks == [.Table]
+    }
+}
+
+test "choosing a block replaces what was typed after the slash" {
+    provide { EvenRuler } {
+        let page = opened("above\n\n")
+        let _ = page.choose(markdown.Selection.caret(7))
+        send(mut page, .Typed("/h2"))?
+        send(mut page, .Keyed { key: .Enter, mods: ui.Mods {} })?
+        assert written(page) == "above\n\n## |"
+        assert page.menu() is .None
+    }
+}
+
+test "a slash inside a word, an address or code offers nothing" {
+    provide { EvenRuler } {
+        assert slash_start("and/or", 4) is .None
+        let page = opened("```\n\n```")
+        let _ = page.choose(markdown.Selection.caret(4))
+        send(mut page, .Typed("/"))?
+        assert page.menu() is .None
+    }
+}
+
+test "Escape closes the menu until another slash is typed" {
+    provide { EvenRuler } {
+        let page = opened("")
+        send(mut page, .Typed("/"))?
+        send(mut page, .Keyed { key: .Escape, mods: ui.Mods {} })?
+        assert page.menu() is .None
+        send(mut page, .Typed("t"))?
+        assert page.menu() is .None
+        assert page.source() == "/t"
+    }
+}
+
+test "the formatting bar follows a selection made with the pointer and not one made with keys" {
+    provide { EvenRuler } {
+        let page = opened("some words")
+        order(mut page, .Extend(.WordAfter))?
+        assert page.bar() is .None
+        let at = point_of(page, "words")
+        send(mut page, .Pressed { x: at.x + 4.0, y: at.y, clicks: 2, reach: .Place })?
+        send(mut page, .Released)?
+        assert page.bar() is .Some(_)
+    }
+}
+
+test "the bar opens above what it belongs to, below when there is no room, and never leaves the page" {
+    let room = ui.Size { w: 400.0, h: 300.0 }
+    let size = ui.Size { w: 200.0, h: 36.0 }
+    assert bar_corner(ui.Rect.new(150.0, 100.0, 40.0, 20.0), size, room) == Dot { x: 70.0, y: 58.0 }
+    assert bar_corner(ui.Rect.new(150.0, 10.0, 40.0, 20.0), size, room).y == 36.0
+    assert bar_corner(ui.Rect.new(380.0, 100.0, 10.0, 20.0), size, room).x == 192.0
+}
+
+test "folding a heading hides its section up to the next heading of the same level" {
+    provide { EvenRuler } {
+        let page = opened("# A\n\none\n\n## B\n\ntwo\n\n# C\n\nthree")
+        send(mut page, .Folded(0))?
+        assert seen(page) == "A/C/three"
+        send(mut page, .Folded(0))?
+        assert seen(page) == "A/one/B/two/C/three"
+    }
+}
+
+test "going to a heading opens the section that hides it" {
+    provide { EvenRuler } {
+        let page = opened("# A\n\n## B\n\ntwo")
+        send(mut page, .Folded(0))?
+        send(mut page, .HeadingChosen(place(page, "## B")))?
+        assert !page.is_folded(0)
+        assert page.selection().head == place(page, "## B")
+    }
+}
+
+test "the outline lists the headings and follows the text" {
+    provide { EvenRuler } {
+        let page = opened("# A\n\ntext")
+        order(mut page, .ToggleOutline)?
+        assert page.outline is .Some(first) && first.len() == 1
+        put_caret(mut page, "text")
+        send(mut page, .Typed("## B\n\n"))?
+        assert page.outline is .Some(second) && second.len() == 2 && page.current_heading(second) == .Some(1)
+    }
+}
+
+test "the next match is selected and the last one leads to the first" {
+    provide { EvenRuler } {
+        let page = opened("one two one")
+        page.mark_matches([markdown.Range { start: 0, end: 3 }, markdown.Range { start: 8, end: 11 }], .Some(0))
+        order(mut page, .FindNext)?
+        assert written(page) == "one two [one]"
+        order(mut page, .FindNext)?
+        assert written(page) == "[one] two one"
+    }
+}
+
+test "a picture is asked for once, and what arrives takes its place" {
+    provide { EvenRuler } {
+        let page = Page.open("![view](a.png)", SAMPLE_LOOK, gui.theme.Theme.light(), .Live)
+        assert page.arrange(ROOM) == [.LoadPicture { address: "a.png" }]
+        assert page.arrange(ROOM).is_empty()
+        page.picture_arrived("a.png", .Missing)
+        let _ = page.arrange(ROOM)
+        assert seen(page) == "Picture not found: view"
+    }
+}
+
+test "the page and its source show the same place" {
+    provide { EvenRuler } {
+        let text = ""
+        for i in 0..80 { text.push("line $i\n\n") }
+        let page = opened(text)
+        let wanted = place(page, "line 40")
+        page.show_source(wanted)
+        let _ = page.arrange(ROOM)
+        assert page.first_source() == wanted
+    }
+}
