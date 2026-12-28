@@ -1,0 +1,131 @@
+namespace gui.dashboard
+
+priv const BARS_HEIGHT: f32 = 140.0
+
+priv const WIDEST_BAR: f32 = 26.0
+
+priv const BAR_SHARE: f32 = 0.72
+
+priv const WAVE_PARTS: u64 = 5
+
+@derive(Copy)
+priv struct Turn { share: f32, slots: f32, top: f32 }
+
+fn bars_part(mut v: ui.View<Event>, state: State, stories: Stories, width: f32, telling: gui.motion.Telling, look: gui.parts.Look) {
+    let story = stories.spans[state.span.position()].clone()
+    let before = stories.spans[state.span_before.position()].clone()
+    section(mut v, "bars", story.bars_finding(), look) { mut v =>
+        let turned = gui.motion.travel(mut v, "turned", state.turns.to_f32(), .Tell)
+        let share = if state.turns == 0 { 1.0 } else { ui.clamp01(turned - (state.turns - 1).to_f32()) }
+        let turn = Turn {
+            share,
+            slots: gui.motion.between(before.bars.len().to_f32(), story.bars.len().to_f32(), share),
+            top: std.num.max<f32>(gui.motion.between(highest(before), highest(story), share), 1.0),
+        }
+        let wave = [telling.at(i).tell(mut v, "wave $i", 1.0) for i in 0..WAVE_PARTS]
+        let fades = [standing_out(mut v, state, hue) for hue in 0..presenting.spending.HUES]
+        v.col("plot", ui.Box { w: .Fixed(width), style: v.style(ui.Style { radius: gui.tokens.RADIUS_SMALL, focus_for: v.scope_id().child("plot") }) }) { mut v =>
+            bar_words(mut v, state, story, look)
+            v.stack("drawing", ui.Box { w: .Fixed(width), h: .Fixed(BARS_HEIGHT) }) { mut v =>
+                v.decorative()
+                pointed_band(mut v, state, story, width, look)
+                v.stack("bars", ui.Box { w: .Fixed(width), h: .Fixed(BARS_HEIGHT), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, BARS_HEIGHT - 1.0, width, 1.0), fill: look.theme.border.ink() })
+                    for from_today in 0..std.num.max(before.bars.len(), story.bars.len()) {
+                        let rising = wave[std.num.min(from_today * WAVE_PARTS / std.num.max(story.bars.len(), 1), WAVE_PARTS - 1)]
+                        paint_bar(mut v, before, story, from_today, turn, rising, fades, width, look)
+                    }
+                }
+            }
+            bar_names(mut v, story, width, look)
+        }
+        v.describe(0, story.bars_finding())
+        let count = story.bars.len()
+        v.on_input { move event => bar_pointed(event, count) }
+    }
+}
+
+priv fn highest(story: presenting.spending.SpanStory) -> f32 {
+    let .Some(at) = story.highest_bar() else { return 1.0 }
+    story.bars[at].total.to_f32()
+}
+
+priv fn part_of(story: presenting.spending.SpanStory, from_today: u64, hue: u64) -> f32 {
+    if from_today >= story.bars.len() { return 0.0 }
+    story.bars[story.bars.len() - 1 - from_today].parts[hue].to_f32()
+}
+
+priv fn paint_bar(mut v: ui.View<Event>, before: presenting.spending.SpanStory, story: presenting.spending.SpanStory, from_today: u64, turn: Turn, rising: f32, fades: Vec<f32>, width: f32, look: gui.parts.Look) {
+    let slot = width / turn.slots
+    let thickness = std.num.min(slot * BAR_SHARE, WIDEST_BAR)
+    let left = width - slot * (from_today + 1).to_f32() + (slot - thickness) / 2.0
+    if left + thickness <= 0.0 { return }
+    let bottom = BARS_HEIGHT - 1.0
+    let is_first = true
+    for hue in 0..presenting.spending.HUES {
+        let part = gui.motion.between(part_of(before, from_today, hue), part_of(story, from_today, hue), turn.share)
+        let height = part / turn.top * (BARS_HEIGHT - 1.0) * rising
+        if height <= 0.0 { continue }
+        let gap = if is_first || height < 3.0 { 0.0 } else { 1.0 }
+        is_first = false
+        let mark = std.num.max<f32>(height - gap, 0.5)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, bottom - gap - mark, thickness, mark), fill: bar_colour(hue, look.theme).ink().with_alpha(fades[hue]), radius: std.num.min<f32>(1.5, mark / 2.0) })
+        bottom -= height
+    }
+}
+
+priv fn pointed_band(mut v: ui.View<Event>, state: State, story: presenting.spending.SpanStory, width: f32, look: gui.parts.Look) {
+    let slot = width / story.bars.len().to_f32()
+    let left = gui.motion.travel(mut v, "band left", (state.pointed_bar ?? story.bars.len() - 1).to_f32() * slot, .Touch)
+    let opacity = gui.motion.travel(mut v, "band shows", if state.pointed_bar.is_some() { 1.0 } else { 0.0 }, .Touch)
+    v.stack("band", ui.Box { w: .Fixed(width), h: .Fixed(BARS_HEIGHT), style: v.style(ui.Style { opacity }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 0.0, slot, BARS_HEIGHT), fill: look.theme.track_ink(), radius: gui.tokens.RADIUS_SMALL })
+    }
+}
+
+priv fn bar_words(mut v: ui.View<Event>, state: State, story: presenting.spending.SpanStory, look: gui.parts.Look) {
+    let measure = look.theme.measure
+    v.row("told", ui.Box { h: .Fixed(measure.line(.Body) + gui.tokens.SPACE_SMALL), gap: gui.tokens.SPACE_SMALL }) { mut v =>
+        let shown: Option<u64> = if state.pointed_bar.is_some() { state.pointed_bar } else { story.highest_bar() }
+        let .Some(at) = shown else { return }
+        if at >= story.bars.len() { return }
+        let bar = story.bars[at].clone()
+        gui.parts.words(mut v, "name", bar.name, .Label, look.theme.text, measure)
+        gui.parts.figure(mut v, "tokens", "${presenting.usage.short_count(bar.total)} tokens", .Body, look.theme.quiet_text, gui.motion.Telling.over(), look)
+        if bar.total > 0 { gui.parts.figure(mut v, "cost", bar.cost.words(), .Body, look.theme.quiet_text, gui.motion.Telling.over(), look) }
+    }
+}
+
+priv const NAME_ROOM: f32 = 14.0
+
+priv fn bar_names(mut v: ui.View<Event>, story: presenting.spending.SpanStory, width: f32, look: gui.parts.Look) {
+    let caption = look.theme.measure.font(.Caption)
+    let slot = width / story.bars.len().to_f32()
+    let widest: f32 = 0.0
+    for bar in story.bars { widest = std.num.max(widest, v.measure_text(bar.short_name, caption)) }
+    let every = std.num.max<u64>(((widest + NAME_ROOM) / slot).ceil().to_u64(), 1)
+    v.stack("names", ui.Box { w: .Fixed(width), h: .Fixed(caption.line_height + gui.tokens.SPACE_TIGHT) }) { mut v =>
+        v.decorative()
+        for i in 0..story.bars.len() {
+            if (story.bars.len() - 1 - i) % every != 0 { continue }
+            let name = story.bars[i].short_name.clone()
+            let room = v.measure_text(name, caption)
+            let left = std.num.clamp<f32>((i.to_f32() + 0.5) * slot - room / 2.0, 0.0, width - room)
+            let ink = if i + 1 == story.bars.len() { look.theme.text } else { look.theme.quiet_text }
+            let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(left, gui.tokens.SPACE_TIGHT, room + 1.0, caption.line_height), color: ink.ink(), font: caption })
+        }
+    }
+}
+
+priv fn bar_pointed(event: ui.InputEvent, count: u64) -> ui.Reply<Event> {
+    match event.kind {
+        .Move | .Down { .. } => {
+            if event.rect.w <= 0.0 || event.x < 0.0 { return .Pass }
+            .Send(.BarPointed((event.x / event.rect.w * count.to_f32()).to_u64()))
+        }
+        .Leave | .Blur => .Send(.BarLeft),
+        .Key { key: .Left, .. } => .Send(.BarStepped(.Earlier)),
+        .Key { key: .Right, .. } => .Send(.BarStepped(.Later)),
+        _ => .Pass,
+    }
+}

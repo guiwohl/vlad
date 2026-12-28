@@ -1,0 +1,200 @@
+namespace presenting.spending
+
+@derive(Eq, Show)
+pub struct SpanStory {
+    pub span: Span,
+    pub total: u64,
+    pub tokens: contract.usage.TokenCounts,
+    pub cost: Cost,
+    pub change: Option<i64>,
+    pub projects: Vec<ProjectLine>,
+    pub bars: Vec<Bar>,
+    pub sessions: Vec<SessionLine>,
+    pub models: Vec<ModelGroup>,
+    pub by_subagents: f32,
+}
+
+@derive(Eq, Show)
+pub struct ProjectLine {
+    pub project: Option<u32>,
+    pub name: ProjectName,
+    pub hue: u64,
+    pub total: u64,
+    pub cost: Cost,
+    pub share: f32,
+    pub trace: Vec<f32>,
+}
+
+@derive(Eq, Show)
+pub struct Bar { pub name: str, pub short_name: str, pub parts: Vec<u64>, pub total: u64, pub cost: Cost }
+
+@derive(Eq, Show)
+pub struct SessionLine {
+    pub title: str,
+    pub provider: contract.usage.Provider,
+    pub project: str,
+    pub hue: u64,
+    pub day: str,
+    pub total: u64,
+    pub cost: Cost,
+    pub by_subagents: f32,
+}
+
+@derive(Eq, Show)
+pub struct ModelGroup { pub provider: contract.usage.Provider, pub total: u64, pub cost: Cost, pub models: Vec<ModelLine> }
+
+@derive(Eq, Show)
+pub struct ModelLine { pub name: str, pub total: u64, pub cost: Cost, pub share: f32 }
+
+priv const MOST_SESSIONS: u64 = 6
+
+pub fn span_story(detail: contract.usage.Detail, span: Span, hues: Hues, naming: Naming, now: contract.Timestamp) -> SpanStory {
+    let book = Book.of(detail)
+    let now_hour = local_hour(now, detail.offset_minutes)
+    let slots = slots_of(span, book.first_hour ?? now_hour, now_hour)
+    let held = [entry for entry in book.entries if slots.slot_of(entry.hour).is_some()]
+    let tokens = nothing()
+    let cost = FREE
+    let by_subagents: u64 = 0
+    for entry in held {
+        tokens = added(tokens, entry.tokens)
+        cost = cost.plus(entry.cost)
+        if entry.worker == .Subagent { by_subagents += entry.total }
+    }
+    let total = presenting.usage.all_tokens(tokens)
+    SpanStory {
+        span, total, tokens, cost,
+        change: change_in(book, span, now_hour),
+        projects: project_lines(held, detail, slots, hues, naming, total),
+        bars: bars_of(held, slots, hues.by_project(detail), now_hour),
+        sessions: biggest_sessions(held, detail, hues, naming),
+        models: model_groups(held, detail, total),
+        by_subagents: share_of(by_subagents.to_f64(), total.to_f64()),
+    }
+}
+
+priv fn change_in(book: Book, span: Span, now_hour: u64) -> Option<i64> {
+    let midnight = now_hour / HOURS_IN_DAY * HOURS_IN_DAY
+    let (end, length) = match span {
+        .Day => (now_hour, HOURS_IN_DAY),
+        .Week => (midnight, 6 * HOURS_IN_DAY),
+        .Month => (midnight, 29 * HOURS_IN_DAY),
+        .Everything => return .None,
+    }
+    let .Some(first) = book.first_hour else { return .None }
+    if first + 2 * length > end { return .None }
+    let latest: u64 = 0
+    let before: u64 = 0
+    for entry in book.entries {
+        if entry.hour >= end || entry.hour + 2 * length < end { continue }
+        if entry.hour + length >= end { latest += entry.total } else { before += entry.total }
+    }
+    if before == 0 { return .None }
+    .Some(((latest.to_f64() - before.to_f64()) * 100.0 / before.to_f64()).round().to_i64())
+}
+
+priv fn bars_of(entries: Vec<Entry>, slots: Slots, hues: Vec<u64>, now_hour: u64) -> Vec<Bar> {
+    let bars = [Bar { name: slots.name(slot, now_hour), short_name: slots.short_name(slot), parts: Vec.filled(HUES, 0u64), total: 0, cost: FREE } for slot in 0..slots.count]
+    for entry in entries {
+        let .Some(slot) = slots.slot_of(entry.hour) else { continue }
+        bars[slot].parts[hue_in(hues, entry.project)] += entry.total
+        bars[slot].total += entry.total
+        bars[slot].cost = bars[slot].cost.plus(entry.cost)
+    }
+    bars
+}
+
+priv fn project_lines(entries: Vec<Entry>, detail: contract.usage.Detail, slots: Slots, hues: Hues, naming: Naming, total: u64) -> Vec<ProjectLine> {
+    let names = project_names(detail.projects, naming)
+    let places = detail.projects.len() + 1
+    let totals = Vec.filled(places, 0u64)
+    let costs = Vec.filled(places, FREE)
+    let traces = [Vec.filled(slots.count, 0u64) for _ in 0..places]
+    for entry in entries {
+        let place = place_of(entry.project, detail.projects.len())
+        totals[place] += entry.total
+        costs[place] = costs[place].plus(entry.cost)
+        if slots.slot_of(entry.hour) is .Some(slot) { traces[place][slot] += entry.total }
+    }
+    let lines: Vec<ProjectLine> = []
+    for place in 0..places {
+        if totals[place] == 0 { continue }
+        let is_known = place < detail.projects.len()
+        lines.push(ProjectLine {
+            project: if is_known { .Some(place.to_u32()) } else { .None },
+            name: if is_known { names[place].clone() } else { ProjectName { name: NO_PROJECT, parent: "" } },
+            hue: if is_known { hues.hue_of(detail.projects[place]) } else { OTHER_HUE },
+            total: totals[place],
+            cost: costs[place],
+            share: share_of(totals[place].to_f64(), total.to_f64()),
+            trace: trace_of(traces[place]),
+        })
+    }
+    lines.sort_by { a, b => b.total.cmp(a.total) }
+    lines
+}
+
+priv fn place_of(project: Option<u32>, projects: u64) -> u64 { if project is .Some(at) { std.num.min(at.to_u64(), projects) } else { projects } }
+
+priv fn trace_of(totals: Vec<u64>) -> Vec<f32> {
+    let highest: u64 = 1
+    for total in totals { highest = std.num.max(highest, total) }
+    [share_of(total.to_f64(), highest.to_f64()) for total in totals]
+}
+
+priv fn biggest_sessions(entries: Vec<Entry>, detail: contract.usage.Detail, hues: Hues, naming: Naming) -> Vec<SessionLine> {
+    let totals = Vec.filled(detail.sessions.len(), 0u64)
+    let helped = Vec.filled(detail.sessions.len(), 0u64)
+    let costs = Vec.filled(detail.sessions.len(), FREE)
+    for entry in entries {
+        let .Some(session) = entry.session else { continue }
+        let at = session.to_u64()
+        if at >= totals.len() { continue }
+        totals[at] += entry.total
+        if entry.worker == .Subagent { helped[at] += entry.total }
+        costs[at] = costs[at].plus(entry.cost)
+    }
+    let ranked = [at for at in 0..totals.len() if totals[at] > 0]
+    ranked.sort_by { a, b => totals[b].cmp(totals[a]) }
+    let names = project_names(detail.projects, naming)
+    let lines: Vec<SessionLine> = []
+    for at in ranked[0..std.num.min(MOST_SESSIONS, ranked.len())] {
+        let session = detail.sessions[at].clone()
+        let project = place_of(session.project, names.len())
+        lines.push(SessionLine {
+            title: session_name(session.title, at, naming),
+            provider: session.provider,
+            project: if project < names.len() { names[project].name.clone() } else { NO_PROJECT },
+            hue: if project < names.len() { hues.hue_of(detail.projects[project]) } else { OTHER_HUE },
+            day: date_text(local_day(session.last_at, detail.offset_minutes)),
+            total: totals[at],
+            cost: costs[at],
+            by_subagents: share_of(helped[at].to_f64(), totals[at].to_f64()),
+        })
+    }
+    lines
+}
+
+priv fn model_groups(entries: Vec<Entry>, detail: contract.usage.Detail, total: u64) -> Vec<ModelGroup> {
+    let groups: Vec<ModelGroup> = []
+    for provider in [contract.usage.Provider.Claude, .Codex] {
+        let group = ModelGroup { provider, total: 0, cost: FREE, models: [] }
+        for model in 0..detail.models.len() {
+            let line = ModelLine { name: model_name(detail.models[model]), total: 0, cost: FREE, share: 0.0 }
+            for entry in entries {
+                if entry.provider != provider || entry.model != model { continue }
+                line.total += entry.total
+                line.cost = line.cost.plus(entry.cost)
+            }
+            if line.total == 0 { continue }
+            line.share = share_of(line.total.to_f64(), total.to_f64())
+            group.total += line.total
+            group.cost = group.cost.plus(line.cost)
+            group.models.push(line)
+        }
+        if group.models.is_empty() { continue }
+        group.models.sort_by { a, b => b.total.cmp(a.total) }
+        groups.push(group)
+    }
+    groups
+}

@@ -1,0 +1,55 @@
+namespace presenting.spending
+
+@derive(Eq, Show)
+pub struct BurningLine {
+    pub provider: contract.usage.Provider,
+    pub name: str,
+    pub hue: u64,
+    pub total: u64,
+    pub percent_an_hour: Option<f32>,
+    pub is_quiet: bool,
+}
+
+@derive(Eq, Show)
+pub struct BurningStory { pub lines: Vec<BurningLine>, pub total: u64 }
+
+priv const QUIET_AFTER: u64 = 900_000
+
+priv const LASTS_FOR: u64 = 3_600_000
+
+pub fn burning_story(detail: contract.usage.Detail, weeks: Vec<WeekStory>, hues: Hues, naming: Naming, now: contract.Timestamp) -> BurningStory {
+    let names = project_names(detail.projects, naming)
+    let lines: Vec<BurningLine> = []
+    let costs: Vec<u64> = []
+    let total: u64 = 0
+    for burnt in detail.last_hour {
+        let age = now.unix_milliseconds.saturating_sub(burnt.last_at.unix_milliseconds)
+        if age > LASTS_FOR { continue }
+        let place = if burnt.project is .Some(at) { at.to_u64() } else { names.len() }
+        let name = if place < names.len() { names[place].name.clone() } else { NO_PROJECT }
+        let tokens = presenting.usage.all_tokens(burnt.tokens)
+        let cost = cost_of(detail.models.get_cloned(burnt.model.to_u64()) ?? "", burnt.tokens, burnt.hour_long_writes).nanodollars
+        total += tokens
+        if lines.find_index({ line => line.provider == burnt.provider && line.name == name }) is .Some(at) {
+            lines[at].total += tokens
+            lines[at].is_quiet = lines[at].is_quiet && age > QUIET_AFTER
+            costs[at] += cost
+            continue
+        }
+        let hue = if place < names.len() { hues.hue_of(detail.projects[place]) } else { OTHER_HUE }
+        lines.push(BurningLine { provider: burnt.provider, name, hue, total: tokens, percent_an_hour: .None, is_quiet: age > QUIET_AFTER })
+        costs.push(cost)
+    }
+    for i in 0..lines.len() {
+        let .Some(week) = weeks.find({ week => week.provider == lines[i].provider }) else { continue }
+        if week.percent_worth is .Some(worth) && worth > 0 && costs[i] > 0 { lines[i].percent_an_hour = .Some((costs[i].to_f64() / worth.to_f64()).to_f32()) }
+    }
+    lines.sort_by { a, b => b.total.cmp(a.total) }
+    BurningStory { lines, total }
+}
+
+pub fn hourly_text(percent: f32) -> str {
+    if percent < 0.1 { return "<0.1% an hour" }
+    let tenths = (percent * 10.0).round().to_u64()
+    "${tenths / 10}.${tenths % 10}% an hour"
+}

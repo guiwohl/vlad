@@ -1,0 +1,103 @@
+namespace presenting.spending
+
+pub const YEAR_WEEKS: u64 = 53
+
+pub const STRENGTHS: u64 = 5
+
+@derive(Eq, Show)
+pub struct YearStory {
+    pub first_day: u64,
+    pub today: u64,
+    pub totals: Vec<u64>,
+    pub strengths: Vec<u64>,
+    pub busiest: Option<u64>,
+    pub active_days: u64,
+    pub known_days: u64,
+    pub longest_streak: u64,
+    pub months: Vec<MonthMark>,
+    pub past_weeks: Vec<PastWeek>,
+}
+
+@derive(Eq, Show)
+pub struct MonthMark { pub week: u64, pub name: str }
+
+@derive(Eq, Show)
+pub struct PastWeek { pub provider: contract.usage.Provider, pub peak: f32, pub ended: str }
+
+pub fn year_story(detail: contract.usage.Detail, now: contract.Timestamp) -> YearStory {
+    let today = local_day(now, detail.offset_minutes)
+    let first_day = today - weekday(today) - (YEAR_WEEKS - 1) * 7
+    let totals = Vec.filled(today - first_day + 1, 0u64)
+    for spending in detail.spending {
+        let day = spending.hour.hours_since_unix_epoch.to_u64() / HOURS_IN_DAY
+        if day >= first_day && day <= today { totals[day - first_day] += presenting.usage.all_tokens(spending.tokens) }
+    }
+    let first_active = totals.find_index({ total => total > 0 })
+    YearStory {
+        first_day, today,
+        strengths: strengths_of(totals),
+        busiest: busiest_of(totals),
+        active_days: [total for total in totals if total > 0].len(),
+        known_days: if first_active is .Some(first) { totals.len() - first } else { 0 },
+        longest_streak: longest_streak(totals),
+        months: months_from(first_day, today),
+        past_weeks: past_weeks(detail, now),
+        totals,
+    }
+}
+
+priv fn strengths_of(totals: Vec<u64>) -> Vec<u64> {
+    let ranked = [total for total in totals if total > 0]
+    ranked.sort()
+    [strength_of(total, ranked) for total in totals]
+}
+
+priv fn strength_of(total: u64, ranked: Vec<u64>) -> u64 {
+    if total == 0 { return 0 }
+    if ranked.len() < 2 { return STRENGTHS }
+    let below = ranked.find_index({ other => other >= total }) ?? 0
+    1 + std.num.min(below * STRENGTHS / (ranked.len() - 1), STRENGTHS - 1)
+}
+
+priv fn busiest_of(totals: Vec<u64>) -> Option<u64> {
+    let busiest: Option<u64> = .None
+    for i in 0..totals.len() { if totals[i] > 0 && (busiest is .None || totals[i] > totals[busiest ?? 0]) { busiest = .Some(i) } }
+    busiest
+}
+
+priv fn longest_streak(totals: Vec<u64>) -> u64 {
+    let longest: u64 = 0
+    let current: u64 = 0
+    for total in totals {
+        current = if total > 0 { current + 1 } else { 0 }
+        longest = std.num.max(longest, current)
+    }
+    longest
+}
+
+priv const FEWEST_WEEKS_FOR_A_NAME: u64 = 3
+
+priv fn months_from(first_day: u64, today: u64) -> Vec<MonthMark> {
+    let marks: Vec<MonthMark> = []
+    for week in 0..YEAR_WEEKS {
+        let monday = first_day + week * 7
+        if monday > today { break }
+        let name = date_text(monday).split(" ").get_cloned(1) ?? ""
+        if marks.is_empty() { marks.push(MonthMark { week, name }); continue }
+        if marks[marks.len() - 1].name != name { marks.push(MonthMark { week, name }) }
+    }
+    if marks.len() > 1 && marks[1].week < FEWEST_WEEKS_FOR_A_NAME { let _ = marks.remove(0) catch { std.NotFound {} => return marks } }
+    marks
+}
+
+priv fn past_weeks(detail: contract.usage.Detail, now: contract.Timestamp) -> Vec<PastWeek> {
+    let ended = [course.clone() for course in detail.courses if course.window == .Week && course.resets_at.unix_milliseconds <= now.unix_milliseconds && !course.points.is_empty()]
+    ended.sort_by { a, b => a.resets_at.unix_milliseconds.cmp(b.resets_at.unix_milliseconds) }
+    [PastWeek { provider: course.provider, peak: peak_of(course), ended: date_text(local_day(course.resets_at, detail.offset_minutes)) } for course in ended]
+}
+
+priv fn peak_of(course: contract.usage.LimitCourse) -> f32 {
+    let peak: u64 = 0
+    for point in course.points { peak = std.num.max(peak, point.used.basis_points.to_u64()) }
+    peak.to_f32() / 10_000.0
+}

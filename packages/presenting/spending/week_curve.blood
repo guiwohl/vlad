@@ -1,0 +1,127 @@
+namespace presenting.spending
+
+@derive(Eq, Show)
+pub struct CurvePoint { pub across: f32, pub levels: Vec<f32> }
+
+@derive(Copy, Eq, Show)
+pub struct Part { pub hue: u64, pub share: f32 }
+
+@derive(Copy, Eq, Show)
+struct Seen { across: f32, used: f32 }
+
+priv const CURVE_STEPS: u64 = 56
+
+priv const BINS_IN_STEP: u64 = 3
+
+priv const EXPLAINED_BEYOND_USUAL: f64 = 1.6
+
+priv const SMALLEST_FALL: f32 = 0.03
+
+fn course_in(detail: contract.usage.Detail, provider: contract.usage.Provider, reset: contract.Timestamp, measured_at: contract.Timestamp, used: f32) -> Vec<Seen> {
+    let start = reset.unix_milliseconds.saturating_sub(WEEK_LENGTH)
+    let course: Vec<Seen> = [Seen { across: 0.0, used: 0.0 }]
+    for held in detail.courses {
+        if held.provider != provider || held.window != .Week || !is_same_reset(held.resets_at, reset) { continue }
+        for point in held.points {
+            if point.at.unix_milliseconds < start || point.at.unix_milliseconds >= measured_at.unix_milliseconds { continue }
+            course.push(Seen { across: share_of((point.at.unix_milliseconds - start).to_f64(), WEEK_LENGTH.to_f64()), used: point.used.basis_points.to_u64().to_f32() / 10_000.0 })
+        }
+    }
+    course.push(Seen { across: share_of(measured_at.unix_milliseconds.saturating_sub(start).to_f64(), WEEK_LENGTH.to_f64()), used })
+    course
+}
+
+priv const SAME_RESET_WITHIN: u64 = 10_800_000
+
+fn is_same_reset(one: contract.Timestamp, other: contract.Timestamp) -> bool {
+    let earlier = std.num.min(one.unix_milliseconds, other.unix_milliseconds)
+    std.num.max(one.unix_milliseconds, other.unix_milliseconds) - earlier <= SAME_RESET_WITHIN
+}
+
+fn spent_in(book: Book, week: Week, provider: contract.usage.Provider, hues: Vec<u64>) -> Vec<Vec<f64>> {
+    let costs = [Vec.filled(HUES, 0.0f64) for _ in 0..HOURS_IN_WEEK]
+    let tokens = [Vec.filled(HUES, 0.0f64) for _ in 0..HOURS_IN_WEEK]
+    let is_priced = false
+    for entry in book.entries {
+        if entry.provider != provider || !week.holds(entry.hour) { continue }
+        let bin = std.num.min<u64>((week.across(week.moment_of_hour(entry.hour)) * HOURS_IN_WEEK.to_f32()).to_u64(), HOURS_IN_WEEK - 1)
+        let hue = hue_in(hues, entry.project)
+        costs[bin][hue] += entry.cost.nanodollars.to_f64()
+        tokens[bin][hue] += entry.total.to_f64()
+        if entry.cost.nanodollars > 0 { is_priced = true }
+    }
+    if is_priced { costs } else { tokens }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Climb { from: u64, to: u64, rise: f64, weight: f64 }
+
+fn curve_of(week: Week, course: Vec<Seen>, spent: Vec<Vec<f64>>) -> Vec<CurvePoint> {
+    let gains = [Vec.filled(HUES, 0.0f64) for _ in 0..HOURS_IN_WEEK]
+    let kept = Vec.filled(HOURS_IN_WEEK, 1.0f64)
+    let climbs = climbs_of(course, spent)
+    let usual = usual_rise(climbs)
+    let waking = waking_bins(week)
+    for climb in climbs { share_out(mut gains, climb, spent, usual, waking) }
+    for i in 1..course.len() {
+        if course[i - 1].used - course[i].used >= SMALLEST_FALL { kept[bin_of(course[i].across)] = (course[i].used / course[i - 1].used).to_f64() }
+    }
+    let last_bin = bin_of(std.num.max<f32>(week.across(week.now), course[course.len() - 1].across))
+    drawn_curve(gains, kept, last_bin, week.across(week.now))
+}
+
+priv fn drawn_curve(gains: Vec<Vec<f64>>, kept: Vec<f64>, last_bin: u64, now: f32) -> Vec<CurvePoint> {
+    let levels = Vec.filled(HUES, 0.0f64)
+    let curve: Vec<CurvePoint> = [CurvePoint { across: 0.0, levels: Vec.filled(HUES, 0.0f32) }]
+    for bin in 0..last_bin + 1 {
+        for hue in 0..HUES { levels[hue] = levels[hue] * kept[bin] + gains[bin][hue] }
+        if (bin + 1) % BINS_IN_STEP != 0 || bin == last_bin { continue }
+        curve.push(CurvePoint { across: (bin + 1).to_f32() / HOURS_IN_WEEK.to_f32(), levels: [level.to_f32() for level in levels] })
+    }
+    curve.push(CurvePoint { across: now, levels: [level.to_f32() for level in levels] })
+    curve
+}
+
+priv fn bin_of(across: f32) -> u64 { std.num.min<u64>((across * HOURS_IN_WEEK.to_f32()).to_u64(), HOURS_IN_WEEK - 1) }
+
+priv fn climbs_of(course: Vec<Seen>, spent: Vec<Vec<f64>>) -> Vec<Climb> {
+    let climbs: Vec<Climb> = []
+    let after: Option<u64> = .None
+    for i in 1..course.len() {
+        let rise = (course[i].used - course[i - 1].used).to_f64()
+        if rise <= 0.0 { continue }
+        let to = bin_of(course[i].across)
+        let from = std.num.min(std.num.max(bin_of(course[i - 1].across), after ?? 0), to)
+        let weight: f64 = 0.0
+        for bin in from..to + 1 { for hue in 0..HUES { weight += spent[bin][hue] } }
+        climbs.push(Climb { from, to, rise, weight })
+        after = .Some(to)
+    }
+    climbs
+}
+
+priv fn usual_rise(climbs: Vec<Climb>) -> f64 {
+    let rates = [climb.rise / climb.weight for climb in climbs if climb.weight > 0.0]
+    if rates.is_empty() { return 0.0 }
+    rates.sort_by { a, b => a.cmp(b) }
+    rates[rates.len() / 2]
+}
+
+priv fn share_out(mut gains: Vec<Vec<f64>>, climb: Climb, spent: Vec<Vec<f64>>, usual: f64, waking: Vec<bool>) {
+    let explained = std.num.min<f64>(climb.rise, climb.weight * usual * EXPLAINED_BEYOND_USUAL)
+    if climb.weight > 0.0 {
+        for bin in climb.from..climb.to + 1 { for hue in 0..HUES { gains[bin][hue] += explained * spent[bin][hue] / climb.weight } }
+    }
+    let awake = [bin for bin in climb.from..climb.to + 1 if waking[bin]]
+    let bins = if awake.is_empty() { [bin for bin in climb.from..climb.to + 1] } else { awake }
+    for bin in bins { gains[bin][ELSEWHERE_HUE] += (climb.rise - explained) / bins.len().to_f64() }
+}
+
+priv fn waking_bins(week: Week) -> Vec<bool> {
+    [!week.rest.is_resting(week.at_share((bin.to_f32() + 0.5) / HOURS_IN_WEEK.to_f32())) for bin in 0..HOURS_IN_WEEK]
+}
+
+fn parts_at(curve: Vec<CurvePoint>) -> Vec<Part> {
+    let last = curve[curve.len() - 1].levels.clone()
+    [Part { hue, share: last[hue] } for hue in 0..HUES if last[hue] > 0.0]
+}

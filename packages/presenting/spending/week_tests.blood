@@ -1,0 +1,95 @@
+namespace presenting.spending
+
+priv const RESET: contract.Timestamp = contract.Timestamp { unix_milliseconds: (20_453 * 24 + 9) * 3_600_000 }
+
+priv fn at(day: u64, hour: u64) -> contract.Timestamp { contract.Timestamp { unix_milliseconds: (day * 24 + hour) * 3_600_000 } }
+
+priv fn percent(share: u16) -> contract.Fraction { contract.Fraction { basis_points: contract.BasisPoints(share * 100) } }
+
+priv fn usage_at(share: u16) -> contract.usage.Snapshot {
+    let week = contract.usage.WindowUsage { window: .Week, used: percent(share), resets_at: .Some(RESET) }
+    contract.usage.Snapshot { providers: [contract.usage.ProviderUsage { provider: .Claude, reading: .Known { windows: [week], measured_at: EVENING } }], history: [], offset_minutes: 0 }
+}
+
+priv fn choices() -> presenting.figures.Choices {
+    let levels = presenting.figures.Levels { high: 75, critical: 90 }
+    presenting.figures.Choices {
+        meters: [], meter_levels: levels, temperature_warning: 85, providers: [.Claude], usage_levels: levels, usage_refreshed_every: 300_000,
+        resting: presenting.figures.RestingHours { from: 0, until: 8 },
+    }
+}
+
+priv fn story(share: u16, detail: contract.usage.Detail) -> WeekStory fails { std.NotFound } {
+    let stories = week_stories(detail, usage_at(share), choices(), Hues.none().settled(detail), EVENING)
+    if stories.is_empty() { fail std.NotFound {} }
+    stories[0].clone()
+}
+
+priv fn seen(points: Vec<(contract.Timestamp, u16)>) -> contract.usage.LimitCourse {
+    contract.usage.LimitCourse { provider: .Claude, window: .Week, resets_at: RESET, points: [contract.usage.LimitPoint { at, used: percent(share) } for (at, share) in points] }
+}
+
+priv fn near(one: f32, other: f32) -> bool { (one - other).abs() < 0.002 }
+
+test "the verdict tells where the week is heading and what a day may still cost" {
+    let calm = story(15, empty_detail())?
+    assert calm.headline == "Claude is heading for 22%"
+    assert calm.advice == "About 3.2% a day. Up to 36% a day would still last."
+    assert calm.standing == "52 under pace" && calm.reset == "Wednesday 09:00"
+}
+
+test "a week spent too fast says when it ends and what would have lasted" {
+    let hurried = story(80, empty_detail())?
+    assert hurried.headline == "Claude runs out tomorrow 23:00"
+    assert hurried.advice.contains("too fast")
+    let .Some(projection) = hurried.projection else { fail std.NotFound {} }
+    assert projection.to.up == 1.0 && projection.to.across < 1.0
+}
+
+test "the parts of a week are shared by what each project cost and add up to what is used" {
+    let parts = story(20, detail_with([spent(TODAY - 1, 9, 0, 3_000), spent(TODAY, 9, 1, 1_000)]))?.parts
+    assert parts.len() == 2 && near(parts[0].share + parts[1].share, 0.2) && near(parts[1].share, 0.15)
+}
+
+test "the curve passes through every reading" {
+    let detail = detail_with([spent(TODAY - 2, 10, 0, 1_000), spent(TODAY, 10, 0, 1_000)])
+    detail.courses = [seen([(at(TODAY - 2, 12), 10), (at(TODAY, 6), 10)])]
+    let curve = story(20, detail)?.curve
+    let .Some(middle) = curve.find({ point => point.across > 0.4 }) else { fail std.NotFound {} }
+    assert near(middle.levels[0], 0.1) && near(curve[curve.len() - 1].levels[0], 0.2)
+}
+
+test "what the limit grew without any use here is told as used elsewhere" {
+    let detail = detail_with([spent(TODAY - 2, 10, 0, 1_000)])
+    detail.courses = [seen([(at(TODAY - 2, 12), 10), (at(TODAY - 1, 12), 10)])]
+    let parts = story(30, detail)?.parts
+    assert parts.len() == 2 && parts[1].hue == ELSEWHERE_HUE && near(parts[1].share, 0.2)
+}
+
+test "what was used elsewhere is told in the hours the owner is awake" {
+    let detail = empty_detail()
+    detail.courses = [seen([(at(TODAY - 1, 20), 0)])]
+    let story = story(20, detail)?
+    let night = story.rests[3]
+    let asleep = [point.levels[ELSEWHERE_HUE] for point in story.curve if point.across > night.from - 0.004 && point.across < night.to]
+    assert asleep.len() == 3 && asleep[0] > 0.0 && near(asleep[0], asleep[2])
+}
+
+test "a used up week says when it comes back" {
+    let gone = story(100, empty_detail())?
+    assert gone.headline == "Claude is used up" && gone.advice.starts_with("It comes back Wednesday 09:00, in ")
+}
+
+test "a reset in the middle of the week shrinks every part alike" {
+    let detail = detail_with([spent(TODAY - 3, 10, 0, 1_000), spent(TODAY - 3, 11, 1, 1_000)])
+    detail.courses = [seen([(at(TODAY - 3, 13), 40), (at(TODAY - 2, 12), 4)])]
+    let parts = story(4, detail)?.parts
+    assert near(parts[0].share, 0.02) && near(parts[1].share, 0.02)
+}
+
+test "the even pace does not rise while the owner sleeps" {
+    let calm = story(15, empty_detail())?
+    assert calm.rests.len() == 7
+    assert near(calm.even[1].up, calm.even[2].up) && calm.even[3].up > calm.even[2].up
+    assert calm.days.len() == 7 && calm.days[0].label == "Thu"
+}
