@@ -11,7 +11,7 @@ pub struct Document {
     priv byte_order_mark: ByteOrderMark
     priv revision: Revision
     priv changes: Vec<Vec<Shift>>
-    priv selections: Map<ClientId, Selection>
+    priv selections: Map<ClientId, Vec<Selection>>
     priv history: History
     priv state: TextState
     priv newest_state: TextState
@@ -75,17 +75,32 @@ pub fn Document.redo(mut document: Document, client: ClientId) -> Option<Edit> {
 pub fn Document.select(
     mut document: Document, client: ClientId, revision: Revision, anchor: u64, head: u64,
 ) fails { Stale, InvalidPosition } {
-    let selection = Selection { anchor: Position { offset: anchor }, head: Position { offset: head } }
-    for index in first_change_after(document, revision)?..document.changes.len() {
-        selection = moved_selection(selection, document.changes[index], .SomeoneElse)
+    document.select_each(client, revision, [SelectionEnds { anchor, head }])?
+}
+
+pub fn Document.select_each(
+    mut document: Document, client: ClientId, revision: Revision, chosen: [SelectionEnds],
+) fails { Stale, InvalidPosition } {
+    let first_unseen = first_change_after(document, revision)?
+    let selections: Vec<Selection> = []
+    for ends in chosen {
+        let selection = Selection { anchor: Position { offset: ends.anchor }, head: Position { offset: ends.head } }
+        for index in first_unseen..document.changes.len() {
+            selection = moved_selection(selection, document.changes[index], .SomeoneElse)
+        }
+        let _ = document.text.position(selection.anchor.byte())?
+        let _ = document.text.position(selection.head.byte())?
+        selections.push(selection)
     }
-    let _ = document.text.position(selection.anchor.byte())?
-    let _ = document.text.position(selection.head.byte())?
-    document.selections.insert(client, selection)
+    document.selections.insert(client, selections)
 }
 
 pub fn Document.selection(document: Document, client: ClientId) -> Option<Selection> {
-    document.selections.get_cloned(client)
+    document.selections(client).get_cloned(0)
+}
+
+pub fn Document.selections(document: Document, client: ClientId) -> Vec<Selection> {
+    document.selections.get_cloned(client) ?? []
 }
 
 pub fn Document.leave(mut document: Document, client: ClientId) {
@@ -134,11 +149,11 @@ priv fn inverse_of(text: Text, replacements: [Replacement], shifts: [Shift]) -> 
     inverse
 }
 
-priv fn move_selections(mut selections: Map<ClientId, Selection>, author: Option<ClientId>, shifts: [Shift]) {
+priv fn move_selections(mut selections: Map<ClientId, Vec<Selection>>, author: Option<ClientId>, shifts: [Shift]) {
     for client in selections.keys() {
-        let .Some(selection) = selections.get_cloned(client) else { continue }
+        let .Some(held) = selections.get_cloned(client) else { continue }
         let mover = if author == .Some(client) { Mover.Author } else { Mover.SomeoneElse }
-        selections.insert(client, moved_selection(selection, shifts, mover))
+        selections.insert(client, [moved_selection(selection, shifts, mover) for selection in held])
     }
 }
 
@@ -158,7 +173,7 @@ priv fn replay(mut document: Document, client: ClientId, move step: UndoStep) ->
     let target = step.selection
     let target_state = step.state
     let applied = commit(mut document, .Some(client), move step.replacements)
-    if target is .Some(restored) { document.selections.insert(client, restored) }
+    if target is .Some(restored) { document.selections.insert(client, [restored]) }
     document.state = target_state
     document.history.streak = .Broken
     split_group(mut document.history)

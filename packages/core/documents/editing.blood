@@ -1,0 +1,102 @@
+namespace core.documents
+
+pub const UNDO_STEP_ENDS_AFTER_MS: u64 = 1_000
+
+pub const RECOVERY_KEPT_AFTER_MS: u64 = 600
+
+priv const REMEMBERED_EDITS: u64 = 1_001
+
+priv fn edit_text(
+    mut text: EditedText, base: contract.Revision, replacements: [contract.document.Replacement],
+    asker: core.Asker, preferences: Preferences, now_ms: u64,
+) -> core.Reaction fails { contract.Refusal } {
+    let edit = wanted_edit(text_revision(text, base)?, replacements)?
+    let added: u64 = 0
+    for replacement in replacements { added += replacement.text.len() }
+    if text.document.text().len() + added > LARGEST_TEXT_BYTES + added_room(replacements) {
+        fail core.refusal(.Invalid, "The text would be larger than $LARGEST_TEXT_BYTES bytes.")
+    }
+    let applied = text.document.apply(author(asker.client), edit) catch {
+        documents.Stale { .. } => fail outdated()
+        documents.InvalidPosition.BeyondEnd { .. } | documents.InvalidPosition.InsideCharacter { .. } | documents.InvalidPosition.Reversed { .. } => fail outside()
+    }
+    let reaction = core.Reaction.none()
+    if !applied.is_empty() {
+        announce_edit(mut text, mut reaction, .Client { client: asker.client, request: asker.request }, applied)
+        after_edit(mut text, mut reaction, preferences, now_ms)
+    }
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+priv fn added_room(replacements: [contract.document.Replacement]) -> u64 {
+    let removed: u64 = 0
+    for replacement in replacements { removed = std.u64.saturating_add(removed, replacement.range.byte_count) }
+    std.num.min(removed, LARGEST_TEXT_BYTES)
+}
+
+priv fn move_selections(
+    mut text: EditedText, base: contract.Revision, selections: [contract.document.Selection], asker: core.Asker,
+) -> core.Reaction fails { contract.Refusal } {
+    let revision = text_revision(text, base)?
+    let chosen = [documents.SelectionEnds { anchor: selection.anchor_byte, head: selection.head_byte } for selection in selections]
+    text.document.select_each(author(asker.client), revision, chosen) catch {
+        documents.Stale { .. } => fail outdated()
+        documents.InvalidPosition.BeyondEnd { .. } | documents.InvalidPosition.InsideCharacter { .. } | documents.InvalidPosition.Reversed { .. } => fail outside()
+    }
+    let reaction = core.Reaction.none()
+    announce_selections(mut text, mut reaction, asker.client)
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+priv fn replayed(
+    mut text: EditedText, replay: Option<documents.Edit>, asker: core.Asker, preferences: Preferences, now_ms: u64,
+) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    if replay is .Some(edit) {
+        announce_edit(mut text, mut reaction, .Client { client: asker.client, request: asker.request }, edit)
+        announce_selections(mut text, mut reaction, asker.client)
+        after_edit(mut text, mut reaction, preferences, now_ms)
+    }
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+priv fn announce_edit(mut text: EditedText, mut reaction: core.Reaction, cause: contract.document.Cause, edit: documents.Edit) {
+    tell(mut text.seat, mut reaction, .Edited { cause, replacements: shown_replacements(edit) })
+    remember_edit(mut text)
+}
+
+priv fn remember_edit(mut text: EditedText) {
+    text.edited_at.push(text.seat.announced)
+    if text.edited_at.len() > REMEMBERED_EDITS { text.edited_at.drop_front(1) }
+}
+
+priv fn announce_selections(mut text: EditedText, mut reaction: core.Reaction, client: contract.ClientId) {
+    let selections = selections_of(text, client)
+    tell(mut text.seat, mut reaction, .SelectionsMoved(contract.document.ClientSelections { client, selections }))
+}
+
+priv fn after_edit(mut text: EditedText, mut reaction: core.Reaction, preferences: Preferences, now_ms: u64) {
+    text.pause_ends_ms = .Some(now_ms + UNDO_STEP_ENDS_AFTER_MS)
+    if !text.document.has_unsaved_changes() {
+        tell(mut text.seat, mut reaction, .Saved)
+        settle(mut text, mut reaction)
+        return
+    }
+    keep_recovery_soon(mut text, now_ms)
+    if preferences.save_policy is .AfterPause(milliseconds) && text.document.conflict() is .None {
+        text.save_due_ms = .Some(now_ms + milliseconds)
+    }
+}
+
+priv fn keep_recovery_soon(mut text: EditedText, now_ms: u64) {
+    text.recovery = if text.recovery == .Settled { .Due(now_ms + RECOVERY_KEPT_AFTER_MS) } else { text.recovery.after_change(now_ms) }
+}
+
+priv fn settle(mut text: EditedText, mut reaction: core.Reaction) {
+    text.recovery = .Settled
+    text.save_due_ms = .None
+    reaction.requests.push(.Errand(.Documents(.ForgetRecovery { place: text.seat.place.clone() })))
+}

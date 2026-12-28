@@ -1,0 +1,113 @@
+namespace core.projects
+
+priv const MOST_SHOWN_CHANGES: u64 = 20_000
+
+priv fn read_git(root: str) -> Happening needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let started = std.sys.Clock.now()
+    try {
+        let sight: Sight = match project.Repository.around(project.Directory.open(root)?)? {
+            .None => .NoRepository
+            .Some(repository) => {
+                let changes = [shown_change(root, change) for change in repository.changes()?]
+                changes.truncate(MOST_SHOWN_CHANGES)
+                .Seen { head: shown_head(repository.head()?), changes }
+            }
+        }
+        .GitRead { root: root.clone(), sight, took_ms: (std.sys.Clock.now() - started) / 1_000_000 }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .GitRead { root: root.clone(), sight: .NoRepository, took_ms: 0 }
+        std.sys.IoError { kind, path } => .GitUnreadable { root: root.clone(), explanation: "$path: $kind" }
+        project.GitUnreadable { reason } => .GitUnreadable { root: root.clone(), explanation: reason }
+    }
+}
+
+priv fn change_git(asker: core.Asker, root: str, wish: GitWish) -> Happening needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let repository = repository_at(root)?
+        let commit: Option<Commit> = .None
+        match wish {
+            .Stage(paths) => repository.stage(parsed(paths)?)?
+            .Unstage(paths) => repository.unstage(parsed(paths)?)?
+            .Commit(message) => {
+                let name = repository.commit(message)?
+                commit = .Some(Commit { name: contract.git.CommitName { hash: name.hash }, message: message.clone() })
+            }
+        }
+        .GitChanged { asker, root: root.clone(), commit }
+    } catch {
+        contract.Refusal { kind, explanation } => .Answered { asker, outcome: .Refused(core.refusal(kind, explanation)) }
+        project.PathRefused { path, reason } => .Answered { asker, outcome: .Refused(core.refused_path(path, reason)) }
+        project.GitRefused { words } => .Answered { asker, outcome: .Refused(core.refusal(.Failed, words)) }
+        project.GitUnreadable { reason } => .Answered { asker, outcome: .Refused(core.refusal(.Failed, reason)) }
+        std.sys.IoError { kind, path } => .Answered { asker, outcome: .Refused(core.refused_by_system(std.sys.io(kind, path))) }
+    }
+}
+
+priv fn find_difference(root: str, path: str, area: contract.git.Area) -> contract.Outcome needs { std.sys.Fs } {
+    try {
+        let repository = repository_at(root)?
+        let shown_area: project.ChangeArea = if area == .Staged { .Staged } else { .Unstaged }
+        match repository.difference(project.Directory.open(root)?, project.RelativePath.parse(path)?, shown_area)? {
+            .Text { hunks } => .Done(.Difference(.Text([shown_hunk(hunk) for hunk in hunks])))
+            .Binary => .Done(.Difference(.Binary))
+            .TooLarge { byte_count } => .Refused(core.refusal(.Invalid, "$path has $byte_count bytes, too many to compare."))
+        }
+    } catch {
+        contract.Refusal { kind, explanation } => .Refused(core.refusal(kind, explanation))
+        project.PathRefused { path: refused, reason } => .Refused(core.refused_path(refused, reason))
+        project.GitUnreadable { reason } => .Refused(core.refusal(.Failed, reason))
+        std.sys.IoError { kind, path: place } => .Refused(core.refused_by_system(std.sys.io(kind, place)))
+    }
+}
+
+priv fn repository_at(root: str) -> project.Repository
+    needs { std.sys.Fs } fails { contract.Refusal, project.GitUnreadable, std.sys.IoError } {
+    let .Some(repository) = project.Repository.around(project.Directory.open(root)?)? else {
+        fail core.refusal(.Missing, "$root is not in a git repository.")
+    }
+    repository
+}
+
+priv fn parsed(paths: [str]) -> Vec<project.RelativePath> fails { project.PathRefused } {
+    let places: Vec<project.RelativePath> = []
+    for path in paths { places.push(project.RelativePath.parse(path)?) }
+    places
+}
+
+priv fn shown_head(head: project.Head) -> contract.git.Head {
+    match head {
+        .Branch { name } => .Branch(name.clone())
+        .Detached { commit } => .Detached(contract.git.CommitName { hash: commit.hash.clone() })
+    }
+}
+
+priv fn shown_change(root: str, change: project.GitChange) -> contract.git.Change {
+    contract.git.Change {
+        path: shown_path(root, change.path.text()),
+        area: if change.area == .Staged { .Staged } else { .Unstaged },
+        kind: match change.kind {
+            .Added => .Added
+            .Modified => .Modified
+            .Deleted => .Deleted
+            .Renamed { from } => .Renamed(shown_path(root, from.text()))
+            .Untracked => .Untracked
+            .Conflicted => .Conflicted
+        },
+    }
+}
+
+priv fn shown_hunk(hunk: project.Hunk) -> contract.git.Hunk {
+    contract.git.Hunk {
+        old_first_line: hunk.old_first_line,
+        new_first_line: hunk.new_first_line,
+        lines: [contract.git.Line { kind: shown_line_kind(line.kind), text: line.text.clone() } for line in hunk.lines],
+    }
+}
+
+priv fn shown_line_kind(kind: project.LineKind) -> contract.git.LineKind {
+    match kind {
+        .Context => .Context
+        .Added => .Added
+        .Removed => .Removed
+    }
+}

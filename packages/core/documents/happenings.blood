@@ -1,0 +1,140 @@
+namespace core.documents
+
+pub fn State.happened(mut state: State, happening: Happening, preferences: Preferences, now_ms: u64) -> core.Reaction {
+    let reaction = match happening {
+        .FileRead { opening, place, finding } => file_read(mut state, opening, place, finding, preferences)
+        .FileLookedAt { document, finding } => match text_at(state, document) {
+            .Some(at) => looked_at(mut state.texts[at], finding, now_ms)
+            .None => core.Reaction.none()
+        }
+        .Written { document, version } => match text_at(state, document) {
+            .Some(at) => {
+                let done = written(mut state.texts[at], version, preferences)
+                close_when_unused(mut state, document, mut done)
+                done
+            }
+            .None => core.Reaction.none()
+        }
+        .WritingRefused { document, refusal } => match text_at(state, document) {
+            .Some(at) => writing_refused(mut state.texts[at], refusal)
+            .None => core.Reaction.none()
+        }
+        .RecoveryKept(document) => {
+            if text_at(state, document) is .Some(at) { recovery_kept(mut state.texts[at], now_ms) }
+            core.Reaction.none()
+        }
+        .KeepingRecoveryFailed { document, .. } => {
+            if text_at(state, document) is .Some(at) && state.texts[at].recovery != .Settled {
+                state.texts[at].recovery = core.Saving.after_failure(now_ms)
+            }
+            core.Reaction.none()
+        }
+        .RecoveryForgotten | .ForgettingRecoveryFailed(_) => core.Reaction.none()
+        .Answered { asker, outcome } => core.Reaction { replies: [core.Reply { asker, outcome: outcome.clone() }], ..core.Reaction.none() }
+    }
+    reaction
+}
+
+pub fn State.touched(state: State, path: str) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for text in state.texts {
+        if relative_place(text.seat.place) == path { reaction.requests.push(look_at(text)) }
+    }
+    reaction
+}
+
+pub fn State.following(state: State) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for text in state.texts { reaction.requests.push(look_at(text)) }
+    reaction
+}
+
+priv fn look_at(text: EditedText) -> core.Request {
+    .Errand(.Documents(.Look { document: text.seat.id, place: text.seat.place.clone() }))
+}
+
+priv fn looked_at(mut text: EditedText, finding: Finding, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    match finding {
+        .Contents(.Text { text: theirs, encoding, version, .. }) => {
+            if version == text.on_disk { return reaction }
+            text.on_disk = version.clone()
+            text.encoding = encoding
+            adopt(mut text, mut reaction, file_text(theirs, encoding), now_ms)
+        }
+        .Nothing => { text.on_disk = .Missing }
+        .Contents(_) | .Folder | .Unreadable(_) => {}
+    }
+    reaction
+}
+
+priv fn adopt(mut text: EditedText, mut reaction: core.Reaction, move theirs: documents.FileText, now_ms: u64) {
+    let was_unsaved = text.document.has_unsaved_changes()
+    let disk_text = theirs.content.clone()
+    match text.document.record_disk_change(move theirs) {
+        .TextUnchanged => if was_unsaved && !text.document.has_unsaved_changes() {
+            tell(mut text.seat, mut reaction, .Saved)
+            settle(mut text, mut reaction)
+        }
+        .Reloaded(edit) => if !edit.is_empty() { announce_edit(mut text, mut reaction, .Disk, edit) }
+        .Conflicted => {
+            text.save_due_ms = .None
+            tell(mut text.seat, mut reaction, .ConflictFound(disk_text))
+            keep_recovery_soon(mut text, now_ms)
+        }
+    }
+}
+
+priv fn resolve(
+    mut text: EditedText, resolution: contract.document.Resolution, asker: core.Asker, preferences: Preferences, now_ms: u64,
+) -> core.Reaction fails { contract.Refusal } {
+    let reaction = core.Reaction.none()
+    match resolution {
+        .KeepEdited => {
+            text.document.keep_ours() catch { documents.NoConflict {} => fail no_conflict() }
+            tell(mut text.seat, mut reaction, .ConflictResolved(resolution))
+            after_edit(mut text, mut reaction, preferences, now_ms)
+        }
+        .TakeDisk => {
+            let edit = text.document.take_theirs() catch { documents.NoConflict {} => fail no_conflict() }
+            tell(mut text.seat, mut reaction, .ConflictResolved(resolution))
+            if !edit.is_empty() { remember_edit(mut text) }
+            settle(mut text, mut reaction)
+        }
+    }
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+priv fn no_conflict() -> contract.Refusal { core.refusal(.Invalid, "There are no two versions to choose from.") }
+
+priv fn recovery_kept(mut text: EditedText, now_ms: u64) {
+    if text.recovery == .Writing { text.recovery = .Settled }
+    if text.recovery == .WritingOutdated { text.recovery = .Due(now_ms + RECOVERY_KEPT_AFTER_MS) }
+}
+
+pub fn State.relocated(mut state: State, old_place: str, new_place: str, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for text in mut state.texts {
+        let .Some(place) = place_after(text.seat.place, old_place, new_place) else { continue }
+        reaction.requests.push(.Errand(.Documents(.ForgetRecovery { place: text.seat.place.clone() })))
+        text.seat.place = place
+        if text.recovery != .Settled { text.recovery = .Due(now_ms) }
+        reaction.renewed.push(.Document(text.seat.id))
+    }
+    for file in mut state.files {
+        let .Some(place) = place_after(file.seat.place, old_place, new_place) else { continue }
+        file.seat.place = place
+        reaction.renewed.push(.Document(file.seat.id))
+    }
+    if reaction.renewed.is_empty() { return reaction }
+    reaction.renewed.push(.Organisation)
+    follow_places(mut state, mut reaction)
+    reaction
+}
+
+priv fn place_after(place: str, old_place: str, new_place: str) -> Option<str> {
+    if place == old_place { return .Some(new_place.clone()) }
+    if !place.starts_with("$old_place/") { return .None }
+    .Some("$new_place${place[old_place.len()..]}")
+}

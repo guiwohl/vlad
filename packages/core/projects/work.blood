@@ -1,0 +1,51 @@
+namespace core.projects
+
+priv const MOST_KEPT_INDEXES: u64 = 4
+
+priv const INDEX_TRUSTED_FOR_NS: u64 = 2_000_000_000
+
+pub const MOST_FOUND_FILES: u32 = 500
+
+priv struct KeptIndex { root: str, index: project.FileIndex, refreshed_ns: u64 }
+
+pub struct Indexes { priv kept: Vec<KeptIndex> }
+
+pub fn Indexes.none() -> Indexes { Indexes { kept: [] } }
+
+pub fn Errand.run(errand: Errand, mut indexes: Indexes) -> Happening needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match errand {
+        .List { root, folders } => list(root, folders)
+        .ChangeTree { asker, root, wish } => change_tree(asker, root, wish)
+        .ReadGit(root) => read_git(root)
+        .ChangeGit { asker, root, wish } => change_git(asker, root, wish)
+        .FindDifference { asker, root, path, area } => .Answered { asker, outcome: find_difference(root, path, area) }
+        .FindFiles { asker, root, query, limit } => .Answered { asker, outcome: find_files(mut indexes, root, query, limit) }
+    }
+}
+
+priv fn find_files(mut indexes: Indexes, root: str, query: str, limit: u32) -> contract.Outcome
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try {
+        let at = fresh_index(mut indexes, root)?
+        let found = indexes.kept[at].index.find(query, std.num.min(limit, MOST_FOUND_FILES))
+        .Done(.FilesFound([shown_path(root, path.text()) for path in found]))
+    } catch { std.sys.IoError { kind, path } => .Refused(core.refused_by_system(std.sys.io(kind, path))) }
+}
+
+priv fn fresh_index(mut indexes: Indexes, root: str) -> u64
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let kept = match indexes.kept.find_index({ kept => kept.root == root }) {
+        .Some(at) => {
+            if std.sys.Clock.now() - indexes.kept[at].refreshed_ns < INDEX_TRUSTED_FOR_NS { return at }
+            indexes.kept.try_remove(at) ?? new_index(root)
+        }
+        .None => new_index(root)
+    }
+    kept.index.refresh(project.Directory.open(root)?)?
+    kept.refreshed_ns = std.sys.Clock.now()
+    if indexes.kept.len() == MOST_KEPT_INDEXES { indexes.kept.drop_front(1) }
+    indexes.kept.push(move kept)
+    indexes.kept.len() - 1
+}
+
+priv fn new_index(root: str) -> KeptIndex { KeptIndex { root: root.clone(), index: project.FileIndex.new(), refreshed_ns: 0 } }

@@ -1,5 +1,7 @@
 namespace core.edges
 
+priv const BETWEEN_LOOKS_NS: u64 = 100_000_000
+
 priv fn open_lanes() -> Vec<std.sync.Channel<core.Errand>> {
     let lanes = Vec.new_linear<std.sync.Channel<core.Errand>>()
     for _ in 0..core.LANES { lanes.push_linear(std.sync.Channel.unbounded<core.Errand>()) }
@@ -9,10 +11,34 @@ priv fn open_lanes() -> Vec<std.sync.Channel<core.Errand>> {
 priv fn work(
     lanes: Vec<std.sync.Channel<core.Errand>>, lane: u64, results: std.sync.Channel<core.Happening>,
     waker: std.sys.Waker, locations: Locations,
-) needs { std.sys.Fs, std.sys.Stdio } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let workshop = open_workshop()
     loop {
-        let errand = lanes[lane].recv() catch { std.sync.ChannelClosed {} => return }
-        let _ = results.send(errand.run(locations))
-        waker.wake()
+        match next_errand(lanes[lane], workshop) {
+            .Closed => break
+            .Work(errand) => {
+                let _ = results.send(errand.run(mut workshop, locations))
+                waker.wake()
+            }
+            .Quiet => for noticed in workshop.lookout.notices() {
+                let _ = results.send(.Observing(noticed.clone()))
+                waker.wake()
+            }
+        }
+    }
+    close_workshop(move workshop, locations)
+}
+
+priv enum Next { Work { errand: core.Errand }, Quiet, Closed }
+
+priv fn next_errand(lane: std.sync.Channel<core.Errand>, workshop: Workshop) -> Next {
+    if workshop.lookout.is_idle() {
+        let errand = lane.recv() catch { std.sync.ChannelClosed {} => return .Closed }
+        return .Work(errand)
+    }
+    let waited = lane.recv_timeout(BETWEEN_LOOKS_NS)
+    match move waited {
+        .Ok(errand) => .Work(errand)
+        .Err(reason) => if reason is .Timeout { .Quiet } else { .Closed }
     }
 }
