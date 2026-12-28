@@ -1,0 +1,131 @@
+namespace tui.usage
+
+@derive(Eq, Show)
+struct Bar { first_day: u64, last_day: u64, tokens: Vec<u64>, total: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct Plot { top: u64, axis: u64, column: u64 }
+
+priv const CHART_ROWS: u64 = 8
+
+priv const WIDEST_COLUMN: u64 = 6
+
+priv const DAY_NAME_ROOM: u64 = 8
+
+fn bars(summary: Summary, room: u64) -> Vec<Bar> {
+    let count = summary.days.len()
+    let days_each = (count + std.num.max<u64>(room, 1) - 1) / std.num.max<u64>(room, 1)
+    let first = (days_each - count % days_each) % days_each
+    let result: Vec<Bar> = []
+    for index in 0..count {
+        let day = summary.days[index].clone()
+        if index == 0 || (index + first) % days_each == 0 {
+            result.push(Bar { first_day: index, last_day: index, tokens: day.tokens, total: day.total })
+            continue
+        }
+        let last = result.len() - 1
+        for position in 0..day.tokens.len() { result[last].tokens[position] += day.tokens[position] }
+        result[last].total += day.total
+        result[last].last_day = index
+    }
+    result
+}
+
+fn chart_lines(summary: Summary, pointed: Option<u64>, width: u64) -> Vec<tui.page.Line> {
+    let highest: u64 = 0
+    let axis_room = AXIS_ROOM
+    let shown = bars(summary, width.saturating_sub(axis_room))
+    for bar in shown { highest = std.num.max(highest, bar.total) }
+    let grid = grid_values(highest)
+    let plot = Plot {
+        top: grid[grid.len() - 1], axis: axis_room, column: std.num.clamp<u64>(width.saturating_sub(axis_room) / shown.len(), 1, WIDEST_COLUMN),
+    }
+    let lines: Vec<tui.page.Line> = [plot.row_line(shown, grid, CHART_ROWS - 1 - row) for row in 0..CHART_ROWS]
+    lines.push(plot.base_line(shown, pointed))
+    lines.push(plot.day_names(summary, shown))
+    if shown[shown.len() - 1].first_day < shown[shown.len() - 1].last_day {
+        lines.push(quiet("${std.text.repeat(" ", axis_room)}Each column is ${shown[shown.len() - 1].last_day - shown[shown.len() - 1].first_day + 1} days."))
+    }
+    lines
+}
+
+priv const AXIS_ROOM: u64 = 7
+
+priv fn Plot.row_line(plot: Plot, shown: [Bar], grid: [u64], row: u64) -> tui.page.Line {
+    let label = ""
+    for value in grid { if (value * CHART_ROWS + plot.top - 1) / plot.top == row + 1 { label = short_count(value) } }
+    let line = tui.page.Line { spans: [] }
+    line.add("${at_end(label, plot.axis - 1)} ", tui.drawing.Ink.Quiet.style())
+    for bar in shown {
+        let series = series_at(bar, (2 * row + 1) * plot.top, 2 * CHART_ROWS)
+        let (mark, ink): (str, tui.drawing.Ink) = if series is .Some(position) {
+            (series_mark(position, bar.tokens.len()), series_ink(position, bar.tokens.len()))
+        } else if row == 0 && bar.total > 0 {
+            ("▁", .Plain)
+        } else {
+            (" ", .Plain)
+        }
+        let thick = if plot.column == 1 { 1u64 } else { plot.column - 1 }
+        line.add(std.text.repeat(mark, thick), ink.style())
+        line.add(std.text.repeat(" ", plot.column - thick), tui.drawing.Ink.Plain.style())
+    }
+    line
+}
+
+priv fn series_at(bar: Bar, tokens: u64, parts: u64) -> Option<u64> {
+    let reached: u64 = 0
+    for position in 0..bar.tokens.len() {
+        reached += bar.tokens[position]
+        if reached * parts > tokens { return .Some(position) }
+    }
+    .None
+}
+
+priv fn Plot.base_line(plot: Plot, shown: [Bar], pointed: Option<u64>) -> tui.page.Line {
+    let line = tui.page.Line { spans: [] }
+    line.add(std.text.repeat(" ", plot.axis), tui.drawing.Ink.Plain.style())
+    for bar in shown {
+        if pointed is .Some(day) && day >= bar.first_day && day <= bar.last_day {
+            line.add("▲", tui.drawing.Ink.Strong.style())
+            line.add(std.text.repeat("─", plot.column - 1), tui.drawing.Ink.Quiet.style())
+        } else {
+            line.add(std.text.repeat("─", plot.column), tui.drawing.Ink.Quiet.style())
+        }
+    }
+    line
+}
+
+priv fn Plot.day_names(plot: Plot, summary: Summary, shown: [Bar]) -> tui.page.Line {
+    let every = (DAY_NAME_ROOM + plot.column - 1) / plot.column
+    let words = ""
+    for index in 0..shown.len() {
+        let end = plot.axis + (index + 1) * plot.column
+        if (shown.len() - 1 - index) % every != 0 { continue }
+        let name = day_text(summary.days[shown[index].last_day].day)
+        let start = end - std.num.min(end, tui.drawing.width_of(name))
+        if start < plot.axis { continue }
+        words.push(std.text.repeat(" ", start - tui.drawing.width_of(words)))
+        words.push(name)
+    }
+    quiet(words)
+}
+
+priv const MARKS: [str; 4] = ["█", "▓", "▒", "░"]
+
+fn series_mark(position: u64, count: u64) -> str { if position + 1 == count { "·" } else { MARKS[position].clone() } }
+
+fn series_ink(position: u64, count: u64) -> tui.drawing.Ink {
+    if position + 1 == count { return .Plain }
+    match position {
+        0 => .Accent,
+        1 => .Working,
+        2 => .Waiting,
+        _ => .Finished,
+    }
+}
+
+fn at_end(text: str, width: u64) -> str { "${std.text.repeat(" ", width.saturating_sub(tui.drawing.width_of(text)))}$text" }
+
+fn quiet(text: str) -> tui.page.Line { inked(text, .Quiet) }
+
+fn inked(text: str, ink: tui.drawing.Ink) -> tui.page.Line { tui.page.Line { spans: [tui.page.span(text, ink.style())] } }
