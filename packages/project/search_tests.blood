@@ -1,0 +1,102 @@
+namespace project
+
+priv bundle SearchInMemory = { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed }
+
+priv fn refreshed_index() -> FileIndex
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let index = FileIndex.new()
+    index.refresh(Directory.open("/project")?)?
+    index
+}
+
+priv fn found_by(mut index: FileIndex, query: str) -> Vec<str> { [path.text.clone() for path in index.find(query, 10)] }
+
+test "a file is found by letters of its path in order" {
+    provide { SearchInMemory } {
+        write_project_file("docs/architecture.md", "")?
+        write_project_file("src/main.blood", "")?
+        let index = refreshed_index()?
+        assert found_by(mut index, "archi") == ["docs/architecture.md"]
+        assert found_by(mut index, "dcarc") == ["docs/architecture.md"]
+        assert found_by(mut index, "zzz") == []
+    }
+}
+
+test "the closest match comes first" {
+    provide { SearchInMemory } {
+        write_project_file("tools/render_each_attached_diagram_module.txt", "")?
+        write_project_file("readme.txt", "")?
+        let index = refreshed_index()?
+        assert found_by(mut index, "readme")[0] == "readme.txt"
+    }
+}
+
+test "no more files are returned than asked for" {
+    provide { SearchInMemory } {
+        for name in ["a1", "a2", "a3"] { write_project_file(name, "")? }
+        let index = refreshed_index()?
+        assert index.find("a", 2).len() == 2
+        assert index.find("a", 0).len() == 0
+    }
+}
+
+test "ignored files and the insides of git are not found, hidden files are" {
+    provide { SearchInMemory } {
+        start_repository()?
+        write_project_file(".gitignore", "build/\n*.log\n")?
+        write_project_file("build/main", "")?
+        write_project_file("main.log", "")?
+        write_project_file(".github/main.yml", "")?
+        let index = refreshed_index()?
+        assert found_by(mut index, "main") == [".github/main.yml"]
+        assert found_by(mut index, "HEAD") == []
+    }
+}
+
+test "the insides of repositories below a plain directory are not found" {
+    provide { SearchInMemory } {
+        write_project_file("tool/.git/HEAD", "")?
+        write_project_file("tool/header.md", "")?
+        let index = refreshed_index()?
+        assert found_by(mut index, "head") == ["tool/header.md"]
+    }
+}
+
+test "rules of one folder do not reach its neighbours" {
+    provide { SearchInMemory } {
+        start_repository()?
+        write_project_file("a/.gitignore", "note.md\n")?
+        write_project_file("a/note.md", "")?
+        write_project_file("b/note.md", "")?
+        let index = refreshed_index()?
+        assert found_by(mut index, "note") == ["b/note.md"]
+    }
+}
+
+test "a refreshed index follows files that came and went" {
+    provide { SearchInMemory } {
+        write_project_file("docs/old.md", "")?
+        let index = refreshed_index()?
+        std.sys.Fs.remove("/project/docs/old.md")?
+        write_project_file("docs/new.md", "")?
+        index.refresh(Directory.open("/project")?)?
+        assert found_by(mut index, "md") == ["docs/new.md"]
+    }
+}
+
+test "a changed ignore file is followed by the next refresh" {
+    provide { SearchInMemory } {
+        start_repository()?
+        write_project_file("docs/a.log", "")?
+        let index = refreshed_index()?
+        write_project_file(".gitignore", "*.log\n")?
+        index.refresh(Directory.open("/project")?)?
+        assert found_by(mut index, "log") == []
+    }
+}
+
+test "a folder changed moments ago is not trusted to be settled" {
+    let facts = std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 10_000_000_000 }, inode: 1 }
+    assert stamp_of(facts, std.time.Timestamp { ns: 10_000_000_001 }).certainty is .MayStillChangeUnseen
+    assert stamp_of(facts, std.time.Timestamp { ns: 20_000_000_000 }).certainty is .Settled
+}

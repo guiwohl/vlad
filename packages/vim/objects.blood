@@ -1,0 +1,169 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Shape { Charwise, Linewise, Blockwise }
+
+@derive(Copy) priv struct Range { priv start: u64, priv end: u64, priv shape: Shape }
+
+@derive(Copy, Eq) priv enum Surround { Inner, Around }
+
+@derive(Copy, Eq) priv enum ObjectKind {
+    Word(WordSize)
+    Sentence
+    Paragraph
+    Quoted(u32)
+    Bracketed { opening: u32, closing: u32 }
+    Tag
+}
+
+@derive(Copy) priv struct TextObject { priv surround: Surround, priv kind: ObjectKind }
+
+priv fn object_range(buffer: Buffer, at: u64, object: TextObject, count: u64) -> Option<Range> {
+    match object.kind {
+        .Word(size) => word_object(buffer, at, size, object.surround, count),
+        .Sentence => sentence_object(buffer, at, object.surround),
+        .Paragraph => paragraph_object(buffer, at, object.surround, count),
+        .Quoted(quote) => quoted_object(buffer, at, quote, object.surround),
+        .Bracketed { opening, closing } => bracketed_object(buffer, at, opening, closing, object.surround, count),
+        .Tag => tag_object(buffer, at, object.surround, count),
+    }
+}
+
+priv fn run_start(buffer: Buffer, from: u64, size: WordSize) -> u64 {
+    let at = from
+    let floor = buffer.line_start(from)
+    let class = class_at(buffer, at, size)
+    while at > floor && class_at(buffer, buffer.previous(at), size) == class { at = buffer.previous(at) }
+    at
+}
+
+priv fn run_end(buffer: Buffer, from: u64, size: WordSize) -> u64 {
+    let at = from
+    let ceiling = buffer.line_end(from)
+    let class = class_at(buffer, at, size)
+    while at < ceiling && class_at(buffer, at, size) == class { at = buffer.next(at) }
+    at
+}
+
+priv fn word_object(
+    buffer: Buffer, at: u64, size: WordSize, surround: Surround, count: u64,
+) -> Option<Range> {
+    let ceiling = buffer.line_end(at)
+    let start = run_start(buffer, at, size)
+    let end = run_end(buffer, at, size)
+    let began_blank = class_at(buffer, at, size) == .Blank
+    if surround == .Around && count > 1 { return words_around(buffer, at, size, count) }
+    for _ in 1..count {
+        if end >= ceiling { break }
+        end = run_end(buffer, end, size)
+    }
+    if surround == .Inner { return .Some(Range { start, end, shape: .Charwise }) }
+    if began_blank {
+        if end < ceiling { end = run_end(buffer, end, size) }
+        return .Some(Range { start, end, shape: .Charwise })
+    }
+    if end < ceiling && class_at(buffer, end, size) == .Blank {
+        end = run_end(buffer, end, size)
+    } else if start > buffer.line_start(at) && class_at(buffer, buffer.previous(start), size) == .Blank {
+        let blank = run_start(buffer, buffer.previous(start), size)
+        if blank > buffer.line_start(at) { start = blank }
+    }
+    .Some(Range { start, end, shape: .Charwise })
+}
+
+priv fn words_around(buffer: Buffer, at: u64, size: WordSize, count: u64) -> Option<Range> {
+    let start = run_start(buffer, at, size)
+    let end = start
+    for _ in 0..count {
+        end = skip_blanks(buffer, end, buffer.end())
+        if end >= buffer.end() { break }
+        end = run_end(buffer, end, size)
+    }
+    if end < buffer.line_end(end) && class_at(buffer, end, size) == .Blank {
+        end = run_end(buffer, end, size)
+    } else {
+        let blank = start
+        while blank > buffer.line_start(start) && class_at(buffer, buffer.previous(blank), size) == .Blank {
+            blank = buffer.previous(blank)
+        }
+        if blank > buffer.line_start(start) { start = blank }
+    }
+    .Some(Range { start, end, shape: .Charwise })
+}
+
+priv fn ends_sentence(buffer: Buffer, at: u64) -> Option<u64> {
+    let scalar = buffer.scalar(at)
+    if scalar != '.' && scalar != '!' && scalar != '?' { return .None }
+    let end = buffer.next(at)
+    while end < buffer.end() && is_closer(buffer.scalar(end)) { end = buffer.next(end) }
+    if end < buffer.end() && class_at(buffer, end, .Small) != .Blank { return .None }
+    .Some(end)
+}
+
+priv fn is_closer(scalar: u32) -> bool {
+    scalar == ')' || scalar == ']' || scalar == '"' || scalar == '\''
+}
+
+priv fn skip_blanks(buffer: Buffer, from: u64, limit: u64) -> u64 {
+    let at = from
+    while at < limit && class_at(buffer, at, .Small) == .Blank { at = buffer.next(at) }
+    at
+}
+
+priv fn paragraph_bounds(buffer: Buffer, at: u64) -> (u64, u64) {
+    let first = buffer.line_start(at)
+    let empty = buffer.is_blank_line(first)
+    while first > 0 && buffer.is_blank_line(buffer.line_start(first - 1)) == empty {
+        first = buffer.line_start(first - 1)
+    }
+    let last = buffer.line_start(at)
+    while buffer.next_line(last) is .Some(next) {
+        if buffer.is_blank_line(next) != empty { break }
+        last = next
+    }
+    (first, buffer.line_end(last))
+}
+
+priv fn sentence_object(buffer: Buffer, at: u64, surround: Surround) -> Option<Range> {
+    let (first, last) = paragraph_bounds(buffer, at)
+    let start = skip_blanks(buffer, first, last)
+    let end = start
+    while end < last {
+        if ends_sentence(buffer, end) is .Some(stop) {
+            let following = skip_blanks(buffer, stop, last)
+            if at < following || following >= last {
+                end = stop
+                break
+            }
+            start = following
+            end = following
+            continue
+        }
+        end = buffer.next(end)
+    }
+    if surround == .Around {
+        let widened = skip_blanks(buffer, end, last)
+        if widened > end {
+            end = widened
+        } else {
+            while start > first && class_at(buffer, buffer.previous(start), .Small) == .Blank {
+                start = buffer.previous(start)
+            }
+        }
+    }
+    .Some(Range { start, end, shape: .Charwise })
+}
+
+priv fn paragraph_object(buffer: Buffer, at: u64, surround: Surround, count: u64) -> Option<Range> {
+    let (start, end) = paragraph_bounds(buffer, at)
+    let runs = if surround == .Around { count * 2 } else { count }
+    for _ in 1..runs {
+        let .Some(next) = buffer.next_line(end) else { break }
+        let (_, further) = paragraph_bounds(buffer, next)
+        end = further
+    }
+    if surround == .Around && buffer.next_line(end).is_none() && start > 0 && !buffer.is_blank_line(end) {
+        let (earlier, _) = paragraph_bounds(buffer, buffer.line_start(start - 1))
+        if buffer.is_blank_line(earlier) { start = earlier }
+    }
+    .Some(Range { start, end, shape: .Linewise })
+}

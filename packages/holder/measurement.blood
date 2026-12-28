@@ -1,0 +1,57 @@
+namespace holder.measurement
+
+priv const PATIENCE_NS: u64 = 60_000_000_000
+priv const MEASURED: holder.TerminalId = holder.TerminalId { number: 1 }
+
+@derive(Copy) priv struct Delivery { received: u64, lost: u64, elapsed_ns: u64 }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let arguments = std.os.args()
+    if arguments.len() != 1 {
+        std.sys.Stdio.eprintln("usage: measurement FILE")
+        return 2
+    }
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Clock.Live } {
+        let residence = holder.Residence.from_environment() catch { error => return complain("$error") }
+        let delivery = deliver_file(residence, arguments[0]) catch { error => return complain("$error") }
+        let megabytes_per_second = delivery.received * 1000 / std.num.max(delivery.elapsed_ns, 1)
+        std.sys.Stdio.eprintln("received ${delivery.received} bytes, lost ${delivery.lost}, ${megabytes_per_second} MB/s")
+        0
+    }
+}
+
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("measurement: $reason")
+    1
+}
+
+priv fn deliver_file(residence: holder.Residence, path: str) -> Delivery
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { holder.ConnectionError } {
+    let core = holder.Connection.open(residence, PATIENCE_NS)?
+    defer core.close()
+    let began = std.sys.Clock.now()
+    core.send(.Open { terminal: MEASURED, command: reading_of(path) })?
+    core.send(.Attach { terminal: MEASURED, offset: 0 })?
+    let delivery = Delivery { received: 0, lost: 0, elapsed_ns: 0 }
+    while core.receive(PATIENCE_NS)? is .Some(event) {
+        match event {
+            .Output { bytes, .. } => delivery.received += bytes.len(),
+            .OutputLost { from, until, .. } => delivery.lost += until - from,
+            .Ended { .. } | .Refused { .. } => break,
+            .Terminals(_) | .Opened { .. } | .Attached { .. } | .Closed(_) => {},
+        }
+    }
+    delivery.elapsed_ns = std.sys.Clock.now() - began
+    core.send(.Close(MEASURED))?
+    delivery
+}
+
+priv fn reading_of(path: str) -> holder.Command {
+    holder.Command {
+        program: "/usr/bin/cat",
+        arguments: [path.clone()],
+        directory: "/",
+        environment: [],
+        size: holder.Size { rows: 24, columns: 80 },
+    }
+}

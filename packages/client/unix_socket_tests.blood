@@ -1,0 +1,33 @@
+namespace client
+
+test "over a real socket the client greets, hears the core and notices its end" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_client")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        provide { ByteStream.UnixSocket(path) } {
+            let connection = Connection.new()
+            let _ = connection.step(NOON) { => already_started() }
+            assert connection.status() == Status.Waiting { retry_at: after_ms(100), explanation: "The core is starting." }
+            let listener = std.sys.Unix.listen(path, 1)?
+            defer std.sys.Net.close_quiet(move listener)
+            let _ = connection.step(after_ms(100)) { => already_started() }
+            assert ByteStream.descriptor().is_some()
+            {
+                let core = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move core)
+                let received = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv(core, mut received)?
+                assert received.view_of().to_vec() == contract.frame(contract.ClientMessage.Greeting { version: contract.CURRENT, returning: .None }.encode())?
+                let _ = connection.step(after_ms(100)) { => already_started() }
+                assert connection.status() is .Greeting(_)
+                std.sys.Net.send(core, contract.frame(contract.CoreMessage.Greeting { version: contract.CURRENT, client: US }.encode())?)?
+                let _ = connection.step(after_ms(100)) { => already_started() }
+                assert connection.status() == Status.Connected
+            }
+            let _ = connection.step(after_ms(100)) { => already_started() }
+            assert connection.status() is .Waiting { .. }
+            assert ByteStream.descriptor() is .None
+        }
+    }
+}

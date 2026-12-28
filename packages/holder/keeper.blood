@@ -1,0 +1,304 @@
+namespace holder
+
+priv const MAX_GREETERS: u64 = 8
+priv const READS_PER_TURN: u64 = 64
+priv const TALKS_PER_TURN: u64 = 16
+
+@derive(Copy) priv enum Source { Listener, Core, Greeter, Output, Exit }
+
+priv linear struct Greeter { socket: std.os.Fd, incoming: FrameQueue }
+
+priv linear struct Keeper {
+    limits: Limits
+    roster: Roster
+    programs: Vec<Program>
+    seat: CoreSeat
+    seat_watched: Option<std.sys.Interest>
+    greeters: Vec<Greeter>
+    listener: std.os.Fd
+    poller: std.sys.Poller
+    alone_since: Option<u64>
+    scratch: std.bytes.Bytes
+}
+
+priv fn keep(move listener: std.os.Fd, limits: Limits) needs { HolderHost } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open() catch {
+        error => {
+            std.os.close_quiet(move listener)
+            fail error
+        },
+    }
+    let keeper = Keeper {
+        limits,
+        roster: Roster.keeping(limits.retained_bytes),
+        programs: Vec.new_linear(),
+        seat: empty_seat(),
+        seat_watched: .None,
+        greeters: Vec.new_linear(),
+        listener: move listener,
+        poller,
+        alone_since: .Some(std.sys.Clock.now()),
+        scratch: std.bytes.Bytes.new(),
+    }
+    let attended = try attend(mut keeper)
+    dismiss(move keeper)
+    attended?
+}
+
+priv fn attend(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
+    let listener = keeper.listener.borrow().raw_fd()
+    std.sys.Poll.register(mut keeper.poller, listener, token_of(.Listener, listener), readable())?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        enforce_farewells(mut keeper, now)
+        converse(mut keeper, now)?
+        note_company(mut keeper, now)
+        let departure = keeper.limits.departure(keeper.roster.occupancy(), keeper.alone_since)
+        if departure is .Some(at) && now >= at { return }
+        renew_watches(mut keeper, now)?
+        let _ = std.sys.Poll.wait(mut keeper.poller, mut events, patience_left(keeper, departure, now))?
+        for event in events { react(mut keeper, event)? }
+    }
+}
+
+priv fn note_company(mut keeper: Keeper, now: u64) {
+    if keeper.seat.socket.is_some() || keeper.roster.occupancy() == .Running {
+        keeper.alone_since = .None
+    } else if keeper.alone_since.is_none() {
+        keeper.alone_since = .Some(now)
+    }
+}
+
+priv fn patience_left(keeper: Keeper, departure: Option<u64>, now: u64) -> Option<u64> {
+    let nearest = departure
+    if keeper.seat.waiting_since is .Some(since) && keeper.limits.pace(.Some(since), now) == .Working {
+        nearest = earlier(nearest, since + keeper.limits.stall_patience_ns)
+    }
+    for program in keeper.programs.view_linear() {
+        if program.farewell is .Asked(kill_at) { nearest = earlier(nearest, kill_at) }
+    }
+    nearest.map { move at => at.saturating_sub(now) }
+}
+
+priv fn earlier(known: Option<u64>, candidate: u64) -> Option<u64> {
+    .Some(std.num.min(known ?? candidate, candidate))
+}
+
+priv fn react(mut keeper: Keeper, event: std.sys.PollEvent) needs { HolderHost } fails { std.sys.IoError } {
+    let descriptor = (event.token.raw & 0xFFFF_FFFF).to_i32()
+    match source_of(event.token) {
+        .Listener => welcome(mut keeper)?,
+        .Greeter => hear_greeter(mut keeper, descriptor)?,
+        .Core => if brings_words(event) && hear_core(mut keeper.seat) == .Gone { lose_core(mut keeper)? },
+        .Output => gather_output(mut keeper, descriptor),
+        .Exit => finish_program(mut keeper, descriptor)?,
+    }
+}
+
+priv fn brings_words(event: std.sys.PollEvent) -> bool { event.readable || event.hangup || event.error }
+
+priv fn token_of(source: Source, descriptor: i32) -> std.sys.Token {
+    let kind: u64 = match source {
+        .Listener => 0,
+        .Core => 1,
+        .Greeter => 2,
+        .Output => 3,
+        .Exit => 4,
+    }
+    std.sys.Token { raw: (kind << 32) | descriptor.to_u64() }
+}
+
+priv fn source_of(token: std.sys.Token) -> Source {
+    match token.raw >> 32 {
+        0 => .Listener,
+        1 => .Core,
+        2 => .Greeter,
+        3 => .Output,
+        _ => .Exit,
+    }
+}
+
+priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+priv fn welcome(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
+    if keeper.greeters.len_linear() == MAX_GREETERS { dismiss_greeter(mut keeper, 0)? }
+    let socket = std.os.unix_accept(keeper.listener) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EAGAIN { log_failure("accept a core", "${std.sys.io_of(code, "")}") }
+            return
+        },
+    }
+    if !is_same_user(socket) || (try std.os.set_nonblocking(socket)).is_err() {
+        std.os.close_quiet(move socket)
+        return
+    }
+    let descriptor = socket.borrow().raw_fd()
+    keeper.greeters.push_linear(Greeter { socket: move socket, incoming: FrameQueue.new() })
+    std.sys.Poll.register(mut keeper.poller, descriptor, token_of(.Greeter, descriptor), readable())?
+}
+
+priv fn is_same_user(socket: std.os.Fd) -> bool needs { std.os.Libc } {
+    let peer = std.os.unix_peer(socket) catch { std.os.Errno { .. } => return false }
+    std.os.current_euid() == .Some(peer.uid())
+}
+
+priv fn hear_greeter(mut keeper: Keeper, descriptor: i32) needs { HolderHost } fails { std.sys.IoError } {
+    for at in 0..keeper.greeters.len_linear() {
+        if keeper.greeters[at].socket.borrow().raw_fd() != descriptor { continue }
+        match read_greeting(mut keeper.greeters[at]) {
+            .Unfinished => {},
+            .Speaks(PROTOCOL_VERSION) => promote_greeter(mut keeper, at)?,
+            .Speaks(_) => {
+                let reply = SendQueue.new()
+                reply.push_greeting()
+                let _ = send_waiting(keeper.greeters[at].socket, mut reply)
+                dismiss_greeter(mut keeper, at)?
+            },
+            .Stranger => dismiss_greeter(mut keeper, at)?,
+        }
+        return
+    }
+}
+
+@derive(Copy) priv enum Greeting {
+    Unfinished
+    Speaks { version: u32 }
+    Stranger
+}
+
+priv fn read_greeting(mut greeter: Greeter) -> Greeting needs { std.sys.Net } {
+    match receive_from(greeter.socket, mut greeter.incoming, GREETING_BYTES - greeter.incoming.waiting()) {
+        .Gone => return .Stranger,
+        .Heard | .Silent => {},
+    }
+    let .Some(greeting) = greeter.incoming.take_exactly(GREETING_BYTES) else { return .Unfinished }
+    match decode_greeting(greeting) {
+        .Some(version) => .Speaks(version),
+        .None => .Stranger,
+    }
+}
+
+priv fn take_greeter(mut keeper: Keeper, at: u64) -> std.os.Fd needs { HolderHost } fails { std.sys.IoError } {
+    std.sys.Poll.deregister(mut keeper.poller, keeper.greeters[at].socket.borrow().raw_fd())?
+    let greeter = keeper.greeters.remove(at) catch { std.NotFound {} => fail std.sys.io(.NotFound, "greeter") }
+    let Greeter { socket, .. } = move greeter
+    socket
+}
+
+priv fn dismiss_greeter(mut keeper: Keeper, at: u64) needs { HolderHost } fails { std.sys.IoError } {
+    std.os.close_quiet(move take_greeter(mut keeper, at)?)
+}
+
+priv fn promote_greeter(mut keeper: Keeper, at: u64) needs { HolderHost } fails { std.sys.IoError } {
+    let socket = take_greeter(mut keeper, at)?
+    lose_core(mut keeper) catch {
+        error => {
+            std.os.close_quiet(move socket)
+            fail error
+        },
+    }
+    seat_core(mut keeper.seat, move socket)
+}
+
+priv fn lose_core(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
+    if keeper.seat.socket is .Some(socket) {
+        std.sys.Poll.deregister(mut keeper.poller, socket.borrow().raw_fd())?
+    }
+    keeper.seat_watched = .None
+    vacate_seat(mut keeper.seat)
+    keeper.roster.detach_all()
+}
+
+priv fn converse(mut keeper: Keeper, now: u64) needs { HolderHost } fails { std.sys.IoError } {
+    for _ in 0..TALKS_PER_TURN {
+        if !obey_waiting(mut keeper, now) {
+            lose_core(mut keeper)?
+            return
+        }
+        fill_seat(mut keeper.seat, mut keeper.roster, now)
+        if keeper.seat.outgoing.is_empty() { return }
+        match tell_core(mut keeper.seat, now) {
+            .Heard => if !keeper.seat.outgoing.is_empty() { return },
+            .Silent => return,
+            .Gone => {
+                lose_core(mut keeper)?
+                return
+            },
+        }
+    }
+    fill_seat(mut keeper.seat, mut keeper.roster, now)
+}
+
+priv fn obey_waiting(mut keeper: Keeper, now: u64) -> bool needs { HolderHost } {
+    while seat_has_room(keeper.seat) {
+        try {
+            let .Some(frame) = keeper.seat.incoming.next_frame()? else { return true }
+            obey(mut keeper, decode_request(frame)?, now)
+        } catch {
+            Malformed {} => return false,
+        }
+    }
+    true
+}
+
+priv fn renew_watches(mut keeper: Keeper, now: u64) needs { HolderHost } fails { std.sys.IoError } {
+    let pace = keeper.limits.pace(keeper.seat.waiting_since, now)
+    for at in 0..keeper.programs.len_linear() {
+        let wanted = output_interest(keeper.programs[at], keeper.roster, pace)
+        let descriptor = output_descriptor(keeper.programs[at].pty)
+        renew_watch(mut keeper.poller, token_of(.Output, descriptor), descriptor, mut keeper.programs[at].watched, wanted)?
+    }
+    if keeper.seat.socket is .Some(socket) {
+        let descriptor = socket.borrow().raw_fd()
+        let wanted = interest_in(seat_has_room(keeper.seat), !keeper.seat.outgoing.is_empty())
+        renew_watch(mut keeper.poller, token_of(.Core, descriptor), descriptor, mut keeper.seat_watched, wanted)?
+    }
+}
+
+priv fn output_interest(program: Program, roster: Roster, pace: CorePace) -> Option<std.sys.Interest> {
+    if program.pty.is_eof() { return .None }
+    interest_in(roster.accepts_output(program.terminal, pace), !program.input.is_empty())
+}
+
+priv fn interest_in(reading: bool, writing: bool) -> Option<std.sys.Interest> {
+    match (reading, writing) {
+        (true, true) => .Some(readable().with(.Writable)),
+        (true, false) => .Some(readable()),
+        (false, true) => .Some(std.sys.Interest.of(.Writable)),
+        (false, false) => .None,
+    }
+}
+
+priv fn renew_watch(
+    mut poller: std.sys.Poller,
+    token: std.sys.Token,
+    descriptor: i32,
+    mut watched: Option<std.sys.Interest>,
+    wanted: Option<std.sys.Interest>,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if watched == wanted { return }
+    match wanted {
+        .None => std.sys.Poll.deregister(mut poller, descriptor)?,
+        .Some(interest) => if watched.is_some() {
+            std.sys.Poll.modify(mut poller, descriptor, token, interest)?
+        } else {
+            std.sys.Poll.register(mut poller, descriptor, token, interest)?
+        },
+    }
+    watched = wanted
+}
+
+priv fn dismiss(move keeper: Keeper) needs { HolderHost } {
+    let Keeper { programs, seat, greeters, listener, poller, .. } = move keeper
+    for program in move programs { bury(move program) }
+    vacate_seat(mut seat)
+    let CoreSeat { socket, .. } = move seat
+    close_socket(move socket)
+    for greeter in move greeters {
+        let Greeter { socket: open, .. } = move greeter
+        std.os.close_quiet(move open)
+    }
+    std.os.close_quiet(move listener)
+    std.sys.Poll.close(mut poller) catch { error => log_failure("close the poller", "$error") }
+}

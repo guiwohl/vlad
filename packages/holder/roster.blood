@@ -1,0 +1,123 @@
+namespace holder
+
+@derive(Copy, Eq, Show) pub enum CorePace { Working, Stalled }
+
+@derive(Copy, Eq, Show) pub enum Occupancy { Vacant, OnlyEnded, Running }
+
+@derive(Copy, Eq) priv enum Delivery {
+    Detached
+    Following { next: u64 }
+    Concluded
+}
+
+priv struct HeldTerminal {
+    id: TerminalId
+    ring: OutputRing
+    state: ProgramState
+    delivery: Delivery
+}
+
+pub struct Roster {
+    priv held: Vec<HeldTerminal>
+    priv retained_bytes: u64
+    priv turn: u64
+}
+
+pub fn Roster.keeping(retained_bytes: u64) -> Roster requires retained_bytes > 0 {
+    Roster { held: [], retained_bytes, turn: 0 }
+}
+
+pub fn Roster.len(roster: Roster) -> u64 { roster.held.len() }
+
+pub fn Roster.contains(roster: Roster, terminal: TerminalId) -> bool { roster.position(terminal).is_some() }
+
+pub fn Roster.admit(mut roster: Roster, terminal: TerminalId, process: u32) {
+    roster.held.push(HeldTerminal {
+        id: terminal,
+        ring: OutputRing.with_capacity(roster.retained_bytes),
+        state: .Running(process),
+        delivery: .Detached,
+    })
+}
+
+pub fn Roster.record(mut roster: Roster, terminal: TerminalId, output: [u8]) {
+    if roster.position(terminal) is .Some(at) { roster.held[at].ring.record(output) }
+}
+
+pub fn Roster.conclude(mut roster: Roster, terminal: TerminalId, status: EndStatus) {
+    if roster.position(terminal) is .Some(at) { roster.held[at].state = .Ended(status) }
+}
+
+pub fn Roster.discard(mut roster: Roster, terminal: TerminalId) {
+    roster.held.retain { held => held.id != terminal }
+}
+
+pub fn Roster.attach(mut roster: Roster, terminal: TerminalId, offset: u64) fails { Refusal } {
+    let .Some(at) = roster.position(terminal) else { fail .UnknownTerminal }
+    if offset > roster.held[at].ring.written() { fail .OffsetNotWritten }
+    roster.held[at].delivery = .Following(offset)
+}
+
+pub fn Roster.detach_all(mut roster: Roster) {
+    for held in mut roster.held { held.delivery = .Detached }
+}
+
+pub fn Roster.accepts_output(roster: Roster, terminal: TerminalId, pace: CorePace) -> bool {
+    let .Some(at) = roster.position(terminal) else { return false }
+    let held = roster.held[at]
+    match held.delivery {
+        .Following(next) => pace == .Stalled || held.ring.written() - next < held.ring.capacity() / 2,
+        .Detached | .Concluded => true,
+    }
+}
+
+pub fn Roster.summaries(roster: Roster) -> Vec<TerminalSummary> {
+    [
+        TerminalSummary { terminal: held.id, state: held.state, oldest: held.ring.oldest(), written: held.ring.written() }
+        for held in roster.held
+    ]
+}
+
+pub fn Roster.occupancy(roster: Roster) -> Occupancy {
+    if roster.held.is_empty() { return .Vacant }
+    for held in roster.held {
+        if held.state is .Running(_) { return .Running }
+    }
+    .OnlyEnded
+}
+
+pub fn Roster.deliver(mut roster: Roster, mut out: std.bytes.Bytes, limit: u64) {
+    let count = roster.held.len()
+    loop (idle: u64 = 0) {
+        if idle == count || out.len() >= limit { break }
+        let before = out.len()
+        roster.turn = (roster.turn + 1) % count
+        deliver_piece(mut roster.held[roster.turn], mut out)
+        if out.len() == before { continue(idle + 1) }
+        continue(0)
+    }
+}
+
+priv fn deliver_piece(mut held: HeldTerminal, mut out: std.bytes.Bytes) {
+    let .Following(next) = held.delivery else { return }
+    let oldest = held.ring.oldest()
+    if next < oldest {
+        push_event(mut out, .OutputLost { terminal: held.id, from: next, until: oldest })
+        held.delivery = .Following(oldest)
+        return
+    }
+    let piece = held.ring.view_from(next, OUTPUT_CHUNK_BYTES)
+    if !piece.is_empty() {
+        push_output(mut out, held.id, next, piece)
+        held.delivery = .Following(next + piece.len())
+        return
+    }
+    if held.state is .Ended(status) {
+        push_event(mut out, .Ended { terminal: held.id, status })
+        held.delivery = .Concluded
+    }
+}
+
+priv fn Roster.position(roster: Roster, terminal: TerminalId) -> Option<u64> {
+    roster.held.find_index { held => held.id == terminal }
+}

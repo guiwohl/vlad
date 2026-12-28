@@ -1,0 +1,170 @@
+namespace client
+
+priv struct Breach { explanation: str }
+
+priv const GREETING_PATIENCE: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+priv const FIRST_RETRY_NS: u64 = 100_000_000
+priv const LONGEST_RETRY_NS: u64 = 5_000_000_000
+priv const LONGEST_RETRY_DOUBLINGS: u64 = 6
+
+priv fn greet(mut connection: Connection, now: std.time.Instant) {
+    change_status(mut connection, .Greeting(later(now, GREETING_PATIENCE.ns.to_u64())))
+    enqueue_message(mut connection, .Greeting { version: contract.CURRENT, returning: connection.us })
+}
+
+priv fn wait_to_retry(mut connection: Connection, now: std.time.Instant, move explanation: str) {
+    let retry_at = later(now, retry_delay_ns(connection.failures))
+    connection.failures += 1
+    connection.frames = contract.FrameReader.new()
+    connection.outgoing = std.VecDeque.new()
+    connection.written = 0
+    connection.unacknowledged = []
+    connection.mirror.distrust()
+    change_status(mut connection, .Waiting { retry_at, explanation })
+}
+
+priv fn hear(mut connection: Connection, bytes: [u8]) fails { Breach } {
+    connection.frames.receive(bytes)
+    while next_message(mut connection)? is .Some(message) {
+        hear_message(mut connection, message)?
+        if connection.status is .Refused(_) { return }
+    }
+    acknowledge(mut connection)
+}
+
+priv fn change_status(mut connection: Connection, move status: Status) {
+    connection.status = status
+    connection.changes.push(.StatusChanged)
+}
+
+priv fn later(now: std.time.Instant, nanoseconds: u64) -> std.time.Instant {
+    std.time.Instant { ns: now.ns + nanoseconds }
+}
+
+priv fn retry_delay_ns(failures: u64) -> u64 {
+    let doublings = std.num.min(failures, LONGEST_RETRY_DOUBLINGS)
+    std.num.min(FIRST_RETRY_NS << doublings, LONGEST_RETRY_NS)
+}
+
+priv fn next_message(mut connection: Connection) -> Option<contract.CoreMessage> fails { Breach } {
+    try {
+        let .Some(payload) = connection.frames.next_payload()? else { return .None }
+        .Some(contract.CoreMessage.decode(payload)?)
+    } catch {
+        contract.FrameTooLarge { payload_bytes } => {
+            fail Breach { explanation: "The core sent a message of $payload_bytes bytes, which is over the limit." }
+        }
+        std.Malformed { .. } => fail Breach { explanation: "The core sent a message this program cannot read." }
+    }
+}
+
+priv fn hear_message(mut connection: Connection, message: contract.CoreMessage) fails { Breach } {
+    match message {
+        .Greeting { version, client } => hear_greeting(mut connection, version, client)?
+        .Reply { request, outcome } => {
+            require_greeted(connection)?
+            hear_reply(mut connection, request, outcome)
+        }
+        .Event { revision, event } => {
+            require_greeted(connection)?
+            let reception = connection.mirror.absorb(revision, event)
+            hear_news(mut connection, event.subject(), move reception)
+        }
+        .Snapshot { revision, state } => {
+            require_greeted(connection)?
+            let reception = connection.mirror.load(revision, state)
+            hear_news(mut connection, state.subject(), move reception)
+        }
+    }
+}
+
+priv fn require_greeted(connection: Connection) fails { Breach } {
+    if connection.status != .Connected { fail Breach { explanation: "The core did not greet before speaking." } }
+}
+
+priv fn hear_greeting(
+    mut connection: Connection, version: contract.Version, client: contract.ClientId,
+) fails { Breach } {
+    if connection.status == .Connected { fail Breach { explanation: "The core greeted twice." } }
+    if !contract.CURRENT.speaks_with(version) {
+        change_status(mut connection, .Refused(version_refusal(contract.CURRENT, version)))
+        return
+    }
+    if connection.us != .Some(client) { take_new_identity(mut connection, client) }
+    connection.failures = 0
+    change_status(mut connection, .Connected)
+    for subject in connection.mirror.subjects() { enqueue_message(mut connection, .Subscribe(subject)) }
+    let resent = [unanswered.request for unanswered in connection.requests.unanswered()]
+    for request in resent { enqueue_request(mut connection, request) }
+}
+
+priv fn version_refusal(ours: contract.Version, theirs: contract.Version) -> str {
+    let versions = "This program speaks version ${ours.major}.${ours.minor} and the running core speaks version ${theirs.major}.${theirs.minor}."
+    if theirs.major > ours.major {
+        "$versions Update this program, then open it again."
+    } else {
+        "$versions The core is older: stop it when your agents can wait, then open this program again."
+    }
+}
+
+priv fn take_new_identity(mut connection: Connection, client: contract.ClientId) {
+    connection.us = .Some(client)
+    connection.mirror.recognise(client)
+    for forsaken in connection.requests.forsake() { forsake_command(mut connection, forsaken) }
+}
+
+priv fn forsake_command(mut connection: Connection, forsaken: Unanswered) {
+    let .Document(document) = forsaken.sender else {
+        connection.changes.push(.CommandEnded { request: forsaken.request, fate: .Unknown })
+        return
+    }
+    let ended = connection.mirror.change_document(document) { mut held =>
+        if forsaken.delivery == .HandedOver {
+            held.lose_track(forsaken.request)
+        } else {
+            held.recall(forsaken.request)
+            []
+        }
+    } ?? []
+    connection.changes.append_move(ended)
+}
+
+priv fn hear_reply(mut connection: Connection, request: contract.RequestId, outcome: contract.Outcome) {
+    let .Some(sender) = connection.requests.settle(request) else { return }
+    let .Document(document) = sender else {
+        connection.changes.push(.CommandEnded { request, fate: .Answered(outcome.clone()) })
+        return
+    }
+    let subject = contract.Subject.Document(document)
+    let freshness = connection.mirror.freshness(subject)
+    let revision = connection.mirror.current_revision(subject) ?? contract.Revision { number: 0 }
+    let ended = connection.mirror.change_document(document) { mut held =>
+        held.settle(request, outcome, revision, freshness)
+    } ?? []
+    connection.changes.append_move(ended)
+    dispatch(mut connection, document)
+    leave_when_settled(mut connection, document)
+}
+
+priv fn hear_news(mut connection: Connection, subject: contract.Subject, move reception: Reception) {
+    match move reception {
+        .Applied(changes) => {
+            connection.changes.append_move(changes)
+            if !connection.unacknowledged.contains(subject) { connection.unacknowledged.push(subject) }
+            if subject is .Document(document) {
+                dispatch(mut connection, document)
+                leave_when_settled(mut connection, document)
+            }
+        }
+        .NeedsSnapshot => enqueue_message(mut connection, .Subscribe(subject))
+        .Ignored => {}
+    }
+}
+
+priv fn acknowledge(mut connection: Connection) {
+    for subject in std.mem.take(mut connection.unacknowledged) {
+        if connection.mirror.current_revision(subject) is .Some(revision) {
+            enqueue_message(mut connection, .Acknowledge { subject, revision })
+        }
+    }
+}

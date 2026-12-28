@@ -1,0 +1,122 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Stop { Onto, Before }
+
+@derive(Eq) priv struct Find { priv target: str, priv direction: Direction, priv stop: Stop }
+
+@derive(Copy, Eq) priv enum Again { Fresh, Repeated }
+
+priv fn find_on_line(buffer: Buffer, from: u64, find: Find, count: u64, again: Again) -> Option<u64> {
+    let start = buffer.line_start(from)
+    let end = buffer.line_end(from)
+    let at = from
+    let remaining = count
+    let skip = again == .Repeated && find.stop == .Before && count == 1
+    while remaining > 0 {
+        match find.direction {
+            .Forward => {
+                at = buffer.next(at)
+                if at >= end { return .None }
+            }
+            .Backward => {
+                if at <= start { return .None }
+                at = buffer.previous(at)
+            }
+        }
+        if buffer.slice(at, buffer.next(at)) != find.target { continue }
+        if skip && lands_on(buffer, at, find) == from {
+            continue
+        }
+        remaining -= 1
+    }
+    .Some(lands_on(buffer, at, find))
+}
+
+priv fn lands_on(buffer: Buffer, at: u64, find: Find) -> u64 {
+    match (find.stop, find.direction) {
+        (.Onto, _) => at,
+        (.Before, .Forward) => buffer.previous(at),
+        (.Before, .Backward) => buffer.next(at),
+    }
+}
+
+priv fn bracket_pair(scalar: u32) -> Option<(u32, u32, Direction)> {
+    match scalar {
+        '(' => .Some(('(', ')', Direction.Forward)),
+        ')' => .Some(('(', ')', Direction.Backward)),
+        '[' => .Some(('[', ']', Direction.Forward)),
+        ']' => .Some(('[', ']', Direction.Backward)),
+        '{' => .Some(('{', '}', Direction.Forward)),
+        '}' => .Some(('{', '}', Direction.Backward)),
+        _ => .None,
+    }
+}
+
+priv fn matching_bracket(buffer: Buffer, from: u64) -> Option<u64> {
+    let at = from
+    let end = buffer.line_end(from)
+    while at < end && bracket_pair(buffer.scalar(at)).is_none() { at = buffer.next(at) }
+    let .Some((opening, closing, direction)) = bracket_pair(buffer.scalar(at)) else { return .None }
+    match direction {
+        .Forward => closing_after(buffer, buffer.next(at), opening, closing),
+        .Backward => opening_before(buffer, at, opening, closing),
+    }
+}
+
+priv fn closing_after(buffer: Buffer, from: u64, opening: u32, closing: u32) -> Option<u64> {
+    let depth: u64 = 0
+    let at = from
+    while at < buffer.end() {
+        let scalar = buffer.scalar(at)
+        if scalar == closing {
+            if depth == 0 { return .Some(at) }
+            depth -= 1
+        }
+        if scalar == opening { depth += 1 }
+        at = buffer.next(at)
+    }
+    .None
+}
+
+priv fn opening_before(buffer: Buffer, from: u64, opening: u32, closing: u32) -> Option<u64> {
+    let depth: u64 = 0
+    let at = from
+    while at > 0 {
+        at = buffer.previous(at)
+        let scalar = buffer.scalar(at)
+        if scalar == opening {
+            if depth == 0 { return .Some(at) }
+            depth -= 1
+        }
+        if scalar == closing { depth += 1 }
+    }
+    .None
+}
+
+priv fn paragraph_after(buffer: Buffer, from: u64) -> u64 {
+    let at = buffer.line_start(from)
+    let inside = !buffer.is_empty_line(at)
+    while buffer.next_line(at) is .Some(next) {
+        at = next
+        if !buffer.is_empty_line(at) {
+            inside = true
+        } else if inside {
+            return at
+        }
+    }
+    buffer.end()
+}
+
+priv fn paragraph_before(buffer: Buffer, from: u64) -> u64 {
+    let at = buffer.line_start(from)
+    let inside = !buffer.is_empty_line(at)
+    while at > 0 {
+        at = buffer.line_start(at - 1)
+        if !buffer.is_empty_line(at) {
+            inside = true
+        } else if inside {
+            return at
+        }
+    }
+    0
+}

@@ -1,0 +1,218 @@
+namespace client
+
+priv const NOON: std.time.Instant = std.time.Instant { ns: 1_000_000_000_000 }
+
+priv fn after_ms(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: NOON.ns + milliseconds * 1_000_000 } }
+
+priv fn already_started() -> CoreStart { .Started }
+
+priv fn core_message(message: contract.CoreMessage) needs { MemoryCore } fails { contract.FrameTooLarge } {
+    MemoryCore.deliver(contract.frame(message.encode())?)
+}
+
+priv fn core_greets(client: contract.ClientId) needs { MemoryCore } fails { contract.FrameTooLarge } {
+    core_message(.Greeting { version: contract.CURRENT, client })?
+}
+
+priv fn heard_by_core() -> Vec<contract.ClientMessage> needs { MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let frames = contract.FrameReader.new()
+    frames.receive(MemoryCore.take_received())
+    let messages: Vec<contract.ClientMessage> = []
+    while frames.next_payload()? is .Some(payload) { messages.push(contract.ClientMessage.decode(payload)?) }
+    messages
+}
+
+priv fn connected() -> Connection needs { ByteStream, MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    MemoryCore.listen()
+    let connection = Connection.new()
+    let _ = connection.step(NOON) { => already_started() }
+    core_greets(US)?
+    let _ = connection.step(NOON) { => already_started() }
+    let _ = heard_by_core()?
+    connection
+}
+
+test "the client greets first and says nothing else until it is greeted" {
+    provide { ByteStream.Memory } {
+        MemoryCore.listen()
+        let connection = Connection.new()
+        connection.follow(.Meters)
+        let _ = connection.request(creating_space("a"))?
+        let _ = connection.step(NOON) { => already_started() }
+        assert heard_by_core()? == [.Greeting { version: contract.CURRENT, returning: .None }]
+        core_greets(US)?
+        let _ = connection.step(NOON) { => already_started() }
+        assert heard_by_core()? == [.Subscribe(.Meters), .Command { request: FIRST_REQUEST, command: creating_space("a") }]
+        assert connection.status() == Status.Connected
+    }
+}
+
+test "a core of another major version is refused in words and left alone" {
+    provide { ByteStream.Memory } {
+        MemoryCore.listen()
+        let connection = Connection.new()
+        let _ = connection.step(NOON) { => already_started() }
+        core_message(.Greeting { version: contract.Version { major: 2, minor: 0 }, client: US })?
+        let _ = connection.step(NOON) { => already_started() }
+        let .Refused(explanation) = connection.status() else { assert false }
+        assert explanation == "This program speaks version 1.0 and the running core speaks version 2.0. Update this program, then open it again."
+        let _ = connection.step(after_ms(60_000)) { => already_started() }
+        assert MemoryCore.openings() == 1
+    }
+}
+
+test "a missing core is started and reached at the next attempt" {
+    provide { ByteStream.Memory } {
+        let connection = Connection.new()
+        let starts: u64 = 0
+        let _ = connection.step(NOON) { =>
+            starts += 1
+            CoreStart.Started
+        }
+        assert starts == 1
+        assert connection.wake_at() == .Some(after_ms(100))
+        MemoryCore.listen()
+        let _ = connection.step(after_ms(99)) { => already_started() }
+        assert MemoryCore.openings() == 0
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        assert MemoryCore.openings() == 1
+    }
+}
+
+test "a core that cannot be started is explained" {
+    provide { ByteStream.Memory } {
+        let connection = Connection.new()
+        let _ = connection.step(NOON) { => CoreStart.Failed("vlad is not installed") }
+        assert connection.status() == Status.Waiting { retry_at: after_ms(100), explanation: "vlad is not installed" }
+    }
+}
+
+test "attempts grow apart up to five seconds" {
+    assert [retry_delay_ns(failures) / 1_000_000 for failures in 0..8] == [100, 200, 400, 800, 1600, 3200, 5000, 5000]
+}
+
+test "a client that returns asks for its identity and resends what was not answered" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        connection.follow(.Meters)
+        let request = connection.request(creating_space("a"))?
+        let _ = connection.step(NOON) { => already_started() }
+        MemoryCore.cut()
+        let _ = connection.step(NOON) { => already_started() }
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        assert heard_by_core()? == [.Greeting { version: contract.CURRENT, returning: .Some(US) }]
+        core_greets(US)?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        assert heard_by_core()? == [.Subscribe(.Meters), .Command { request, command: creating_space("a") }]
+    }
+}
+
+test "with a new identity a command that may have run is reported and not resent" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        let handed_over = connection.request(creating_space("a"))?
+        let _ = connection.step(NOON) { => already_started() }
+        MemoryCore.cut()
+        let _ = connection.step(NOON) { => already_started() }
+        let kept = connection.request(creating_space("b"))?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        let _ = heard_by_core()?
+        core_greets(COLLEAGUE)?
+        let changes = connection.step(after_ms(100)) { => already_started() }
+        assert changes == [.CommandEnded { request: handed_over, fate: .Unknown }, .StatusChanged]
+        assert heard_by_core()? == [.Command { request: kept, command: creating_space("b") }]
+    }
+}
+
+test "a message the client cannot read closes the connection and is explained" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        MemoryCore.deliver(b"\x00\x00\x00\x01\xff")
+        let _ = connection.step(NOON) { => already_started() }
+        assert connection.status() == Status.Waiting { retry_at: after_ms(100), explanation: "The core sent a message this program cannot read." }
+    }
+}
+
+test "a core that accepts and never greets is given up after ten seconds" {
+    provide { ByteStream.Memory } {
+        MemoryCore.listen()
+        let connection = Connection.new()
+        let _ = connection.step(NOON) { => already_started() }
+        assert connection.wake_at() == .Some(after_ms(10_000))
+        let _ = connection.step(after_ms(10_000)) { => already_started() }
+        assert connection.status() is .Waiting { .. }
+    }
+}
+
+test "a full stream keeps the rest for later without losing a byte" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        let request = connection.request(creating_space("a"))?
+        MemoryCore.limit_room(7)
+        let _ = connection.step(NOON) { => already_started() }
+        assert connection.has_unsent_bytes()
+        let received = MemoryCore.take_received()
+        assert received.len() == 7
+        MemoryCore.limit_room(1_000)
+        let _ = connection.step(NOON) { => already_started() }
+        received.append_copy(MemoryCore.take_received())
+        assert received == contract.frame(contract.ClientMessage.Command { request, command: creating_space("a") }.encode())?
+        assert !connection.has_unsent_bytes()
+    }
+}
+
+test "applied news is acknowledged once up to the last revision" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        connection.follow(.Terminal(SHELL))
+        let _ = connection.step(NOON) { => already_started() }
+        let _ = heard_by_core()?
+        core_message(.Snapshot { revision: at_revision(5), state: terminal_state(1) })?
+        core_message(.Event { revision: at_revision(6), event: output(1, [66]) })?
+        let _ = connection.step(NOON) { => already_started() }
+        assert heard_by_core()? == [.Acknowledge { subject: .Terminal(SHELL), revision: at_revision(6) }]
+    }
+}
+
+test "a missing event makes the client subscribe again" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        connection.follow(.Terminal(SHELL))
+        core_message(.Snapshot { revision: at_revision(5), state: terminal_state(1) })?
+        core_message(.Event { revision: at_revision(9), event: output(1, [66]) })?
+        let _ = connection.step(NOON) { => already_started() }
+        assert heard_by_core()?.contains(.Subscribe(.Terminal(SHELL)))
+        assert connection.mirror().freshness(.Terminal(SHELL)) == .Behind
+    }
+}
+
+test "a document left while its text is on the way is unfollowed only after the answer" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        connection.follow(.Document(NOTES))
+        core_message(.Snapshot { revision: at_revision(0), state: .Document { document: NOTES, snapshot: notes_holding("ab") } })?
+        let _ = connection.step(NOON) { => already_started() }
+        connection.edit(NOTES, [typed(0, "x")])?
+        connection.unfollow(.Document(NOTES))
+        let _ = connection.step(NOON) { => already_started() }
+        assert !heard_by_core()?.contains(.Unsubscribe(.Document(NOTES)))
+        core_message(.Event { revision: at_revision(1), event: .Document { document: NOTES, event: edited_by(US, FIRST_REQUEST, typed(0, "x")) } })?
+        core_message(.Reply { request: FIRST_REQUEST, outcome: .Done(.Nothing) })?
+        let _ = connection.step(NOON) { => already_started() }
+        assert heard_by_core()?.contains(.Unsubscribe(.Document(NOTES)))
+        assert connection.mirror().document(NOTES) is .None
+    }
+}
+
+test "an edit too large for a message is taken back and explained" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        connection.follow(.Document(NOTES))
+        core_message(.Snapshot { revision: at_revision(0), state: .Document { document: NOTES, snapshot: notes_holding("ab") } })?
+        let _ = connection.step(NOON) { => already_started() }
+        connection.edit(NOTES, [typed(0, "x".repeat(contract.MAX_PAYLOAD_BYTES))])?
+        let changes = connection.step(NOON) { => already_started() }
+        assert changes.any({ change => change is .DocumentActed { fate: .Answered(.Refused(_)), .. } })
+        assert shown_text(connection) == "ab"
+    }
+}

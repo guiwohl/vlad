@@ -13,7 +13,7 @@ A rule that matters is enforced by a machine. The rest is advice.
 | A setting without title, explanation, default and limits | the type of a catalogue entry |
 | A contract change without a version change | `guard`, against the recorded contract |
 | Compiler and lint warnings | `blood check`, `blood lint` |
-| Visual change nobody approved | rendered pictures compared in CI |
+| Visual change nobody approved | rendered pictures compared by `just pictures` before a merge |
 | Unlocked or unpinned dependency | `--frozen`, pinned toolchain, actions pinned by hash |
 
 ## Tests
@@ -35,5 +35,6 @@ just check            everything the pull request will be judged on
 
 ## Continuous integration
 
-Guard, check and lint; tests; real-process tests; pictures, on a software graphics driver. A release is
+Guard, check and lint; tests; real-process tests. Pictures depend on fonts and on the graphics card, so
+they run on the development machine; a software graphics driver in CI comes with the first release. A release is
 built only from a green main.

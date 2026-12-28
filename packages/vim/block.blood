@@ -1,0 +1,150 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum ShortLines { Skipped, Padded }
+
+priv struct BlockColumn {
+    priv rows: Vec<u64>
+    priv column: u64
+    priv left: u64
+    priv edge: Edge
+}
+
+@derive(Copy, Eq) priv enum Edge { Column(ShortLines), LineEnds }
+
+priv fn block_rows(buffer: Buffer, memory: Memory, anchor: u64, head: u64) -> Vec<Range> {
+    let first = buffer.line_number(std.num.min(anchor, head))
+    let last = buffer.line_number(std.num.max(anchor, head))
+    let left = std.num.min(buffer.column(anchor), buffer.column(head))
+    let right = std.num.max(buffer.column(anchor), buffer.column(head))
+    let to_end = memory.column == .Some(LAST_COLUMN)
+    let rows: Vec<Range> = []
+    let line = buffer.line_offset(first)
+    for _ in first..=last {
+        let start = buffer.at_column(line, left)
+        let end = if to_end { buffer.line_end(line) } else { buffer.at_column(line, right + 1) }
+        rows.push(Range { start, end, shape: .Blockwise })
+        let .Some(next) = buffer.next_line(line) else { break }
+        line = next
+    }
+    rows
+}
+
+priv fn block_register(buffer: Buffer, rows: Vec<Range>) -> Register {
+    let widest: u64 = 0
+    for row in rows { widest = std.num.max(widest, std.text.grapheme_count(buffer.slice(row.start, row.end))) }
+    let lines: Vec<str> = []
+    for row in rows {
+        let content = buffer.slice(row.start, row.end)
+        let padding = std.text.repeat(" ", widest - std.text.grapheme_count(content))
+        lines.push("${content}${padding}")
+    }
+    Register { content: std.text.join(lines, "\n"), shape: .Blockwise }
+}
+
+priv fn rewrite_rows(mut vim: Vim, mut work: Work, rows: Vec<Range>, rewritten: |str| -> str) {
+    let replacements: Vec<documents.Replacement> = []
+    for row in rows {
+        let text = rewritten(work.buffer.slice(row.start, row.end))
+        if text == work.buffer.slice(row.start, row.end) { continue }
+        replacements.push(documents.Replacement { start: row.start, end: row.end, text })
+    }
+    change_all(mut vim, mut work, move replacements)
+}
+
+priv fn operate_block(
+    mut vim: Vim, mut work: Work, visual: VisualState, operator: Operator, chosen: Option<u32>, times: u64,
+) {
+    let rows = block_rows(work.buffer, vim.memory, visual.anchor, vim.head)
+    let lines = selected_range(work.buffer, VisualState { shape: .Linewise, anchor: visual.anchor }, vim.head)
+    let column = std.num.min(work.buffer.column(visual.anchor), work.buffer.column(vim.head))
+    leave_visual(mut vim)
+    if rows.is_empty() { return }
+    let corner = rows[0].start
+    vim.head = corner
+    match operator {
+        .Yank => store(mut vim, mut work, chosen, block_register(work.buffer, rows), .Yanked),
+        .Delete => {
+            store(mut vim, mut work, chosen, block_register(work.buffer, rows), .Deleted)
+            rewrite_rows(mut vim, mut work, rows, |_| "")
+            vim.head = work.buffer.on_character(corner)
+        }
+        .Change => {
+            store(mut vim, mut work, chosen, block_register(work.buffer, rows), .Deleted)
+            let numbers = row_numbers(work.buffer, rows)
+            rewrite_rows(mut vim, mut work, rows, |_| "")
+            start_block(mut vim, corner, BlockColumn { rows: numbers, column, left: column, edge: .Column(.Skipped) })
+        }
+        .Lowercase => rewrite_rows(mut vim, mut work, rows, |content| std.text.lower(content)),
+        .Uppercase => rewrite_rows(mut vim, mut work, rows, |content| std.text.upper(content)),
+        .ToggleCase => rewrite_rows(mut vim, mut work, rows, |content| toggled_case(content)),
+        .Indent => shift_lines(mut vim, mut work, lines, .Right, times),
+        .Outdent => shift_lines(mut vim, mut work, lines, .Left, times),
+        .Reindent => reindent_lines(mut vim, mut work, lines),
+        .Format => format_lines(mut vim, mut work, lines),
+    }
+    vim.memory.column = .None
+}
+
+priv fn row_numbers(buffer: Buffer, rows: Vec<Range>) -> Vec<u64> {
+    let numbers: Vec<u64> = []
+    for index in 1..rows.len() { numbers.push(buffer.line_number(rows[index].start)) }
+    numbers
+}
+
+priv fn start_block(mut vim: Vim, at: u64, move block: BlockColumn) {
+    vim.head = at
+    let insertion = fresh_insertion(.Here, 1, at)
+    insertion.block = .Some(block)
+    vim.state = .Insert(insertion)
+}
+
+priv fn begin_block_insert(mut vim: Vim, mut work: Work, side: Side) fails { Rejection } {
+    let .Visual(visual) = vim.state else { return }
+    if visual.shape != .Blockwise { fail Rejection.NothingThere }
+    let left = std.num.min(work.buffer.column(visual.anchor), work.buffer.column(vim.head))
+    let right = std.num.max(work.buffer.column(visual.anchor), work.buffer.column(vim.head))
+    let top = work.buffer.line_number(std.num.min(visual.anchor, vim.head))
+    let bottom = work.buffer.line_number(std.num.max(visual.anchor, vim.head))
+    let edge = match side {
+        .Before => Edge.Column(.Skipped),
+        .After => if vim.memory.column == .Some(LAST_COLUMN) { Edge.LineEnds } else { Edge.Column(.Padded) },
+    }
+    let column = if side == .Before { left } else { right + 1 }
+    leave_visual(mut vim)
+    let numbers: Vec<u64> = []
+    for line in top + 1..=bottom { numbers.push(line) }
+    let start = work.buffer.line_offset(top)
+    let at = place_in_row(mut vim, mut work, start, column, edge) ?? work.buffer.line_end(start)
+    start_block(mut vim, at, BlockColumn { rows: numbers, column, left, edge })
+}
+
+priv fn place_in_row(mut vim: Vim, mut work: Work, start: u64, column: u64, edge: Edge) -> Option<u64> {
+    let end = work.buffer.line_end(start)
+    let width = work.buffer.column(end)
+    match edge {
+        .LineEnds => .Some(end),
+        .Column(short) => {
+            if column <= width { return .Some(work.buffer.at_column(start, column)) }
+            if short == .Skipped { return .None }
+            let padding = std.text.repeat(" ", column - width)
+            change(mut vim, mut work, end, end, padding)
+            .Some(end + padding.len())
+        }
+    }
+}
+
+priv fn replicate_block(mut vim: Vim, mut work: Work, block: BlockColumn, began: u64) {
+    let same_line = work.buffer.line_number(vim.head) == work.buffer.line_number(began)
+    if same_line && vim.head > began {
+        let inserted = work.buffer.slice(began, vim.head)
+        for line in block.rows {
+            let start = work.buffer.line_offset(line)
+            if place_in_row(mut vim, mut work, start, block.column, block.edge) is .Some(at) {
+                change(mut vim, mut work, at, at, inserted)
+            }
+        }
+    }
+    let corner = work.buffer.at_column(work.buffer.line_start(began), block.left)
+    vim.head = work.buffer.on_character(corner)
+    vim.memory.column = .None
+}

@@ -1,0 +1,74 @@
+namespace client
+
+priv const RECEIVED_AT_ONCE: u64 = 65_536
+
+pub layer ByteStream.UnixSocket(path: str): ByteStream needs { std.sys.Unix, std.sys.Net } {
+    let line: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex<Option<std.os.Fd>>(.None)
+    defer release_line(move line)
+    fn open() fails { Unreachable } {
+        let opened = connected_socket(path)?
+        line.with_mutex { mut held => hang_up(std.mem.replace(mut held, .Some(move opened))) }
+    }
+    fn descriptor() -> Option<i32> {
+        line.with_mutex { mut held => match held { .Some(socket) => .Some(socket.borrow().raw_fd()), .None => .None } }
+    }
+    fn receive(mut into: std.bytes.Bytes) -> Arrival fails { Broken } {
+        line.with_mutex { mut held => match held { .Some(socket) => receive_from(socket, mut into)?, .None => .Ended } }
+    }
+    fn send(bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } {
+        line.with_mutex { mut held => match held { .Some(socket) => send_to(socket, bytes, from)?, .None => fail not_open() } }
+    }
+    fn close() { line.with_mutex { mut held => hang_up(std.mem.replace(mut held, .None)) } }
+}
+
+priv fn connected_socket(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { Unreachable } {
+    let socket = std.sys.Unix.connect(path) catch { std.sys.IoError { kind, .. } => fail unreachable_because(kind, path) }
+    std.sys.Net.set_nonblocking(socket, true) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move socket)
+            fail unreachable_because(kind, path)
+        }
+    }
+    socket
+}
+
+priv fn unreachable_because(kind: std.sys.IoKind, path: str) -> Unreachable {
+    if kind == .NotFound || kind == .Other(std.os.ECONNREFUSED) { return .NobodyListens }
+    .Failed("The core at $path cannot be reached: ${kind.message()}.")
+}
+
+priv fn receive_from(socket: std.os.Fd, mut into: std.bytes.Bytes) -> Arrival needs { std.sys.Net } fails { Broken } {
+    let received = std.sys.Net.recv_upto(socket, mut into, RECEIVED_AT_ONCE) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return .Nothing }
+            fail broken_because(kind)
+        }
+    }
+    if received == 0 { .Ended } else { .Bytes }
+}
+
+priv fn send_to(socket: std.os.Fd, bytes: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } fails { Broken } {
+    std.sys.Net.send_from(socket, bytes, from) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return 0 }
+            fail broken_because(kind)
+        }
+    }
+}
+
+priv fn broken_because(kind: std.sys.IoKind) -> Broken {
+    Broken { explanation: "The connection to the core broke: ${kind.message()}." }
+}
+
+priv fn not_open() -> Broken { Broken { explanation: "The connection to the core is not open." } }
+
+priv fn hang_up(move held: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move held {
+        .Some(socket) => std.sys.Net.close_quiet(move socket)
+        .None => {}
+    }
+}
+
+priv fn release_line(move line: Shared<Mutex<Option<std.os.Fd>>>) needs { std.sys.Net } {
+    Shared.release_mutex_with(move line) { move held => hang_up(move held) }
+}

@@ -1,0 +1,55 @@
+namespace usage
+
+@derive(Eq, Show) pub struct CodexLimits {
+    pub latest: Option<LimitReading>
+    pub damaged_lines: u64
+}
+
+priv const ACCOUNT_LIMIT: str = "codex"
+
+priv enum LimitLine {
+    Limits(LimitReading)
+    Unrelated
+    Damaged
+}
+
+pub fn codex_limits(session_lines: [u8]) -> CodexLimits {
+    let limits = CodexLimits { latest: .None, damaged_lines: 0 }
+    let at: u64 = 0
+    while at < session_lines.len() {
+        let start = at
+        let end = std.bytes.next_line(session_lines, mut at)
+        if start == end { continue }
+        match limit_line(session_lines[start..end]) {
+            .Limits(reading) => limits.latest = .Some(reading.clone()),
+            .Unrelated => {},
+            .Damaged => limits.damaged_lines += 1,
+        }
+    }
+    limits
+}
+
+priv fn limit_line(text: [u8]) -> LimitLine {
+    let .Some(line) = whole_object(text) else { return .Damaged }
+    try { account_limits(line)? } catch { std.json.Bad { .. } => .Damaged }
+}
+
+priv fn account_limits(line: std.json.Cursor) -> LimitLine fails { std.json.Bad } {
+    let .Some(payload) = event_of_type(line, "event_msg", "token_count")? else { return .Unrelated }
+    let .Some(limits) = payload.opt_field("rate_limits")? else { return .Unrelated }
+    if limits.opt_str("limit_id")? is .Some(limit) && limit != ACCOUNT_LIMIT { return .Unrelated }
+    let windows: Vec<WindowUsage> = []
+    if codex_window(limits, "primary")? is .Some(primary) { windows.push(primary) }
+    if codex_window(limits, "secondary")? is .Some(secondary) { windows.push(secondary) }
+    if windows.is_empty() { return .Unrelated }
+    let .Some(measured_at) = moment_of(line.opt_str("timestamp")? ?? "") else { return .Damaged }
+    .Limits(LimitReading { windows, measured_at })
+}
+
+priv fn codex_window(limits: std.json.Cursor, key: str) -> Option<WindowUsage> fails { std.json.Bad } {
+    let .Some(limit) = limits.opt_field(key)? else { return .None }
+    let .Some(percent) = limit.opt_f64("used_percent")? else { return .None }
+    let .Some(minutes) = limit.opt_u64("window_minutes")? else { return .None }
+    let resets_at = limit.opt_u64("resets_at")?.map { move unix_seconds => Moment { unix_seconds } }
+    .Some(WindowUsage { window: window_of_minutes(minutes), used: share_of_percent(percent), resets_at })
+}

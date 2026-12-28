@@ -1,0 +1,87 @@
+namespace client
+
+@derive(Eq, Show) priv enum Act {
+    Edit { replacements: Vec<contract.document.Replacement> }
+    Ask { action: contract.document.Action }
+}
+
+@derive(Copy, Eq, Show) priv enum Landing {
+    Unanswered
+    Landed
+    Unknown
+}
+
+@derive(Eq, Show) priv struct Departure {
+    act: Act
+    request: contract.RequestId
+    base: contract.Revision
+    landing: Landing
+}
+
+@derive(Eq, Show) priv struct Outbox { departed: Option<Departure>, waiting: Vec<Act> }
+
+priv fn empty_outbox() -> Outbox { Outbox { departed: .None, waiting: [] } }
+
+priv fn is_edit(act: Act) -> bool { act is .Edit(_) }
+
+priv fn is_idle(outbox: Outbox) -> bool { outbox.departed.is_none() && outbox.waiting.is_empty() }
+
+priv fn has_departed_edit(outbox: Outbox) -> bool {
+    if outbox.departed is .Some(departure) { is_edit(departure.act) } else { false }
+}
+
+priv fn has_edits(outbox: Outbox) -> bool {
+    has_departed_edit(outbox) || outbox.waiting.any({ act => is_edit(act) })
+}
+
+priv fn departed_as(outbox: Outbox, request: contract.RequestId) -> bool {
+    if outbox.departed is .Some(departure) { departure.request == request } else { false }
+}
+
+priv fn take_departed(mut outbox: Outbox) -> Option<Departure> { std.mem.replace(mut outbox.departed, .None) }
+
+priv fn put_back(mut outbox: Outbox, move act: Act) {
+    let waiting: Vec<Act> = [move act]
+    waiting.append_move(std.mem.take(mut outbox.waiting))
+    outbox.waiting = waiting
+}
+
+priv fn rebase_outbox(
+    mut outbox: Outbox, move foreign: Vec<contract.document.Replacement>,
+) -> Vec<contract.document.Replacement> {
+    if take_departed(mut outbox) is .Some(departure) {
+        let act = rebased_act(departure.act, mut foreign)
+        outbox.departed = .Some(Departure { act, ..departure })
+    }
+    rebase_waiting(mut outbox, move foreign)
+}
+
+priv fn withdraw_departed(mut outbox: Outbox, confirmed: str) -> Vec<contract.document.Replacement> {
+    match take_departed(mut outbox) {
+        .Some(departure) => match departure.act {
+            .Edit(replacements) => rebase_waiting(mut outbox, inverse(confirmed, replacements))
+            .Ask(_) => []
+        }
+        .None => []
+    }
+}
+
+priv fn rebase_waiting(
+    mut outbox: Outbox, move foreign: Vec<contract.document.Replacement>,
+) -> Vec<contract.document.Replacement> {
+    let rebased_acts: Vec<Act> = []
+    for act in outbox.waiting { rebased_acts.push(rebased_act(act, mut foreign)) }
+    outbox.waiting = rebased_acts
+    foreign
+}
+
+priv fn rebased_act(act: Act, mut foreign: Vec<contract.document.Replacement>) -> Act {
+    match act {
+        .Edit(replacements) => {
+            let moved = rebased(replacements, foreign, .Later)
+            foreign = rebased(foreign, replacements, .Earlier)
+            .Edit(moved)
+        }
+        .Ask(_) => act.clone()
+    }
+}

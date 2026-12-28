@@ -1,0 +1,74 @@
+namespace guard
+
+const TABLE_PATH: str = "architecture.toml"
+
+pub fn boundary_findings(repository: Repository) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    let .Some(table) = repository.text_at(TABLE_PATH) else {
+        findings.push(boundary(TABLE_PATH, 1, "add architecture.toml with a [package.<name>] entry for every package"))
+        return findings
+    }
+    try {
+        let rules = parse_architecture(table)?
+        nested_manifests(repository, mut findings)
+        let folders = package_folders(repository)
+        for folder in folders { check_package(repository, rules, folders, folder, mut findings) }
+    } catch {
+        UnreadableArchitecture { line, reason } => findings.push(boundary(TABLE_PATH, line, "fix the table: $reason"))
+    }
+    findings
+}
+
+fn boundary(path: str, line: u64, message: str) -> Finding {
+    Finding { path: path.clone(), line, rule: .PackageBoundary, message: message.clone() }
+}
+
+fn package_folders(repository: Repository) -> Vec<str> {
+    let folders: Vec<str> = []
+    for file in repository.files {
+        let .Some(folder) = package_folder(file.path) else { continue }
+        if !folders.contains(folder) { folders.push(folder.clone()) }
+    }
+    folders
+}
+
+fn nested_manifests(repository: Repository, mut findings: Vec<Finding>) {
+    for file in repository.files {
+        if package_folder(file.path).is_none() || !file.path.ends_with("/package.blood") { continue }
+        if file.path.split("/").len() == 3 { continue }
+        findings.push(boundary(file.path, 1, "delete the nested manifest; a package is one folder directly under packages/"))
+    }
+}
+
+fn check_package(repository: Repository, rules: Vec<PackageRule>, folders: Vec<str>, folder: str, mut findings: Vec<Finding>) {
+    let path = "packages/$folder/package.blood"
+    let .Some(source) = repository.text_at(path) else {
+        findings.push(boundary(path, 1, "add the manifest of the package"))
+        return
+    }
+    let manifest = read_manifest(source)
+    if manifest.name != .Some(folder.clone()) {
+        findings.push(boundary(path, 1, "name the package after its folder: $folder"))
+    }
+    let .Some(index) = rule_index(rules, folder) else {
+        findings.push(boundary(path, 1, "add [package.$folder] to architecture.toml"))
+        return
+    }
+    if rules[index].purity == .Domain && manifest.capabilities != .Sealed {
+        findings.push(boundary(path, 1, "declare caps: [] because $folder is a domain package"))
+    }
+    for dependency in manifest.dependencies {
+        if dependency.origin == .External { continue }
+        let target = dependency.folder.clone() ?? dependency.name.clone()
+        if target == folder || rules[index].may_depend_on.contains(target) { continue }
+        if rule_index(rules, target).is_none() && !folders.contains(target) { continue }
+        findings.push(boundary(path, dependency.line, "remove the dependency on $target, or allow it in architecture.toml after changing the design"))
+    }
+}
+
+fn rule_index(rules: Vec<PackageRule>, name: str) -> Option<u64> {
+    for index in 0..rules.len() {
+        if rules[index].name == name { return .Some(index) }
+    }
+    .None
+}

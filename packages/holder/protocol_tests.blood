@@ -1,0 +1,141 @@
+namespace holder
+
+priv fn sample_command() -> Command {
+    Command {
+        program: "/bin/sh",
+        arguments: ["-c", "echo olá"],
+        directory: "/tmp",
+        environment: [EnvironmentVariable { name: "TERM", value: "xterm-256color" }, EnvironmentVariable { name: "EMPTY", value: "" }],
+        size: Size { rows: 24, columns: 80, pixel_width: 640, pixel_height: 480 },
+    }
+}
+
+priv fn sample_requests() -> Vec<Request> {
+    let terminal = TerminalId { number: 18446744073709551615 }
+    [
+        .List,
+        .Open { terminal, command: sample_command() },
+        .Input { terminal, bytes: [0, 27, 255] },
+        .Resize { terminal, size: Size { rows: 1, columns: 65535 } },
+        .Signal { terminal, signal: .Hangup },
+        .Signal { terminal, signal: .Interrupt },
+        .Signal { terminal, signal: .Quit },
+        .Signal { terminal, signal: .Terminate },
+        .Signal { terminal, signal: .Kill },
+        .Close { terminal },
+        .Attach { terminal, offset: 9007199254740993 },
+    ]
+}
+
+priv fn sample_events() -> Vec<Event> {
+    let terminal = TerminalId { number: 7 }
+    [
+        .Terminals([
+            TerminalSummary { terminal, state: .Running { process: 4242 }, oldest: 5, written: 90 },
+            TerminalSummary { terminal: TerminalId { number: 8 }, state: .Ended(.Exited(3)), oldest: 0, written: 0 },
+            TerminalSummary { terminal: TerminalId { number: 9 }, state: .Ended(.Killed(9)), oldest: 0, written: 1 },
+            TerminalSummary { terminal: TerminalId { number: 10 }, state: .Ended(.Unknown), oldest: 0, written: 1 },
+        ]),
+        .Terminals([]),
+        .Opened { terminal, process: 77 },
+        .Refused { terminal, refusal: .UnknownTerminal },
+        .Refused { terminal, refusal: .AlreadyOpen },
+        .Refused { terminal, refusal: .TooManyTerminals },
+        .Refused { terminal, refusal: .ProgramEnded },
+        .Refused { terminal, refusal: .InputFull },
+        .Refused { terminal, refusal: .OffsetNotWritten },
+        .Refused { terminal, refusal: .SystemFailure("No such file or directory") },
+        .Attached { terminal, offset: 12 },
+        .OutputLost { terminal, from: 12, until: 40 },
+        .Output { terminal, offset: 40, bytes: [104, 105, 0] },
+        .Ended { terminal, status: .Exited(0) },
+        .Closed { terminal },
+    ]
+}
+
+priv fn framed(request: Request) -> std.bytes.Bytes fails { FrameTooLarge } {
+    let out = std.bytes.Bytes.new()
+    push_request(mut out, request)?
+    out
+}
+
+priv fn payload_of(frame: std.bytes.Bytes) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(frame.view_range(4, frame.len()))
+    payload
+}
+
+test "every request arrives as it was sent" {
+    for request in sample_requests() {
+        let payload = payload_of(framed(request)?)
+        assert decode_request(payload.view_of())? == request
+    }
+}
+
+test "every event arrives as it was sent" {
+    for event in sample_events() {
+        let frame = std.bytes.Bytes.new()
+        push_event(mut frame, event)
+        let payload = payload_of(frame)
+        assert decode_event(payload.view_of())? == event
+    }
+}
+
+test "a request cut short or followed by anything else is malformed" {
+    for request in sample_requests() {
+        let payload = payload_of(framed(request)?)
+        for length in 0..payload.len() {
+            assert (try decode_request(payload.view_range(0, length))).is_err()
+        }
+        payload.push_byte(0)
+        assert (try decode_request(payload.view_of())).is_err()
+    }
+}
+
+test "an event cut short or followed by anything else is malformed" {
+    for event in sample_events() {
+        let frame = std.bytes.Bytes.new()
+        push_event(mut frame, event)
+        let payload = payload_of(frame)
+        for length in 0..payload.len() {
+            assert (try decode_event(payload.view_range(0, length))).is_err()
+        }
+        payload.push_byte(0)
+        assert (try decode_event(payload.view_of())).is_err()
+    }
+}
+
+test "any bytes are survived" (seed: u64) {
+    let state = seed + 1
+    for _ in 0..2000 {
+        let noise = std.bytes.Bytes.new()
+        state = (state * 48271) % 2147483647
+        noise.push_byte((state % 20).to_u8())
+        for _ in 0..(state % 60) {
+            state = (state * 48271) % 2147483647
+            noise.push_byte((state % 4).to_u8())
+        }
+        let _ = try decode_request(noise.view_of())
+        let _ = try decode_event(noise.view_of())
+    }
+    assert state > 0
+}
+
+test "a request larger than a frame is refused and leaves nothing behind" {
+    let out = std.bytes.Bytes.new()
+    let bytes: Vec<u8> = Vec.filled(MAX_FRAME_BYTES, 65)
+    let sent = try push_request(mut out, .Input { terminal: TerminalId { number: 1 }, bytes })
+    assert sent.is_err()
+    assert out.is_empty()
+}
+
+test "a greeting names its version" {
+    let out = std.bytes.Bytes.new()
+    push_greeting(mut out, 7)
+    assert out.len() == GREETING_BYTES
+    assert decode_greeting(out.view_of()) is .Some(7)
+}
+
+test "a stranger's first bytes are not a greeting" {
+    assert decode_greeting("GET / HT") is .None
+}

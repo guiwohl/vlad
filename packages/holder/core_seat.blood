@@ -1,0 +1,82 @@
+namespace holder
+
+priv const RECEIVE_BYTES: u64 = 65_536
+priv const OUTGOING_BYTES: u64 = 262_144
+
+@derive(Copy, Eq) priv enum Hearing { Heard, Silent, Gone }
+
+priv linear struct CoreSeat {
+    socket: Option<std.os.Fd>
+    incoming: FrameQueue
+    outgoing: SendQueue
+    waiting_since: Option<u64>
+}
+
+priv fn empty_seat() -> CoreSeat {
+    CoreSeat { socket: .None, incoming: FrameQueue.new(), outgoing: SendQueue.new(), waiting_since: .None }
+}
+
+priv fn seat_core(mut seat: CoreSeat, move socket: std.os.Fd) needs { std.sys.Net } {
+    vacate_seat(mut seat)
+    let before = std.mem.replace(mut seat.socket, .Some(move socket))
+    close_socket(move before)
+    seat.outgoing.push_greeting()
+}
+
+priv fn vacate_seat(mut seat: CoreSeat) needs { std.sys.Net } {
+    let before = std.mem.replace(mut seat.socket, .None)
+    close_socket(move before)
+    seat.incoming = FrameQueue.new()
+    seat.outgoing = SendQueue.new()
+    seat.waiting_since = .None
+}
+
+priv fn close_socket(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move socket {
+        .Some(open) => std.sys.Net.close_quiet(move open),
+        .None => {},
+    }
+}
+
+priv fn hear_core(mut seat: CoreSeat) -> Hearing needs { std.sys.Net } {
+    let .Some(socket) = seat.socket else { return .Gone }
+    receive_from(socket, mut seat.incoming, RECEIVE_BYTES)
+}
+
+priv fn receive_from(socket: std.os.Fd, mut incoming: FrameQueue, at_most: u64) -> Hearing needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(socket, mut bytes, at_most) catch {
+        std.sys.IoError { kind, .. } => return if kind is .WouldBlock { .Silent } else { .Gone },
+    }
+    if count == 0 { return .Gone }
+    incoming.receive(bytes.view_of())
+    .Heard
+}
+
+priv fn tell_core(mut seat: CoreSeat, now: u64) -> Hearing needs { std.sys.Net } {
+    let .Some(socket) = seat.socket else { return .Gone }
+    let said = send_waiting(socket, mut seat.outgoing)
+    if seat.outgoing.is_empty() {
+        seat.waiting_since = .None
+    } else if said == .Heard || seat.waiting_since.is_none() {
+        seat.waiting_since = .Some(now)
+    }
+    said
+}
+
+priv fn send_waiting(socket: std.os.Fd, mut outgoing: SendQueue) -> Hearing needs { std.sys.Net } {
+    if outgoing.is_empty() { return .Silent }
+    let sent = std.sys.Net.send_from(socket, outgoing.bytes, outgoing.sent) catch {
+        std.sys.IoError { kind, .. } => return if kind is .WouldBlock { .Silent } else { .Gone },
+    }
+    outgoing.mark_sent(sent)
+    .Heard
+}
+
+priv fn fill_seat(mut seat: CoreSeat, mut roster: Roster, now: u64) {
+    if seat.socket.is_none() || !seat.outgoing.is_empty() { return }
+    seat.outgoing.fill_from(mut roster, OUTGOING_BYTES)
+    if !seat.outgoing.is_empty() { seat.waiting_since = .Some(now) }
+}
+
+priv fn seat_has_room(seat: CoreSeat) -> bool { seat.outgoing.waiting() < OUTGOING_BYTES }

@@ -1,0 +1,38 @@
+namespace usage
+
+fn codex_entry(text: [u8]) -> HistoryEntry fails { std.json.Bad } {
+    let .Some(line) = whole_object(text) else { return .Damaged }
+    if line.opt_str("type")? is .Some(record) && record == "turn_context" { return chosen_model(line)? }
+    let .Some(payload) = event_of_type(line, "event_msg", "token_count")? else { return .Unrelated }
+    let .Some(info) = payload.opt_field("info")? else { return .Unrelated }
+    let .Some(total) = info.opt_field("total_token_usage")? else { return .Unrelated }
+    let .Some(last) = info.opt_field("last_token_usage")? else { return .Unrelated }
+    let .Some(sent_at) = moment_of(line.opt_str("timestamp")? ?? "") else { return .Damaged }
+    let identity = usage_fingerprint(codex_tokens(total)?, codex_tokens(last)?)
+    .Message(CountedMessage { identity, model: .None, sent_at, tokens: codex_tokens(last)? })
+}
+
+priv fn chosen_model(line: std.json.Cursor) -> HistoryEntry fails { std.json.Bad } {
+    let .Some(payload) = line.opt_field("payload")? else { return .Unrelated }
+    let .Some(model) = payload.opt_str("model")? else { return .Unrelated }
+    .ModelChosen(model)
+}
+
+priv fn usage_fingerprint(total: TokenCounts, last: TokenCounts) -> u64 {
+    let figures: Vec<u8> = []
+    bind.Pack.pack(total, mut figures.items)
+    bind.Pack.pack(last, mut figures.items)
+    std.hash.xxh64(figures, 0)
+}
+
+priv fn codex_tokens(usage: std.json.Cursor) -> TokenCounts fails { std.json.Bad } {
+    let cache_read = usage.opt_u64("cached_input_tokens")? ?? 0
+    let cache_write = usage.opt_u64("cache_write_input_tokens")? ?? 0
+    let prompt = usage.opt_u64("input_tokens")? ?? 0
+    TokenCounts {
+        input: std.u64.saturating_sub(std.u64.saturating_sub(prompt, cache_read), cache_write),
+        output: usage.opt_u64("output_tokens")? ?? 0,
+        cache_read,
+        cache_write,
+    }
+}
