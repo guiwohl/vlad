@@ -1,0 +1,175 @@
+namespace gui.markdown
+
+@derive(Copy, Eq)
+pub enum SelectionAfter { Moved, Kept }
+
+pub fn Page.edited(mut page: Page, move edit: Option<markdown.Edit>, after: SelectionAfter) -> Vec<Request> {
+    let .Some(wanted) = edit else { return [] }
+    if after == .Moved {
+        page.caret_use = .Used
+        page.attention = .Reveal
+        return [.Edit(wanted)]
+    }
+    let kept = page.selection
+    for i in 0..wanted.replacements.len() {
+        let replacement = wanted.replacements[wanted.replacements.len() - 1 - i]
+        kept = markdown.Selection { anchor: carried(kept.anchor, replacement), head: carried(kept.head, replacement) }
+    }
+    [.Edit(markdown.Edit { replacements: wanted.replacements.clone(), selection: kept })]
+}
+
+pub fn replacing(range: markdown.Range, text: str) -> markdown.Edit {
+    markdown.Edit {
+        replacements: [markdown.Replacement { range, text: text.clone() }],
+        selection: markdown.Selection.caret(range.start + text.len()),
+    }
+}
+
+pub fn Page.typed(mut page: Page, text: str) -> Vec<Request> {
+    if !page.is_editable() || text.is_empty() { return [] }
+    page.composition = .None
+    let range = page.selection.range()
+    if range.is_empty() && page.completed(range.start, text) is .Some(edit) { return page.edited(.Some(edit), .Moved) }
+    page.edited(.Some(replacing(range, text)), .Moved)
+}
+
+priv fn Page.completed(page: Page, at: u64, typed: str) -> Option<markdown.Edit> {
+    let source = page.document.source()
+    let line = source[line_start(source, at)..at]
+    let rest = source[at..line_end(source, at)]
+    if typed == "`" && line.trim_view() == "``" && rest.is_empty() && !page.is_verbatim(at) {
+        let indentation = line[..line.len() - 2]
+        let edit = replacing(markdown.Range { start: at, end: at }, "`\n$indentation```")
+        return .Some(markdown.Edit { selection: markdown.Selection.caret(at + 1), ..edit })
+    }
+    if typed == " " && line.trim_view() == "[]" && !page.is_verbatim(at) {
+        return .Some(replacing(markdown.Range { start: at - 2, end: at }, "- [ ] "))
+    }
+    if typed == " " && line.trim_view() == "- []" && !page.is_verbatim(at) {
+        return .Some(replacing(markdown.Range { start: at - 1, end: at }, " ] "))
+    }
+    .None
+}
+
+pub fn Page.is_verbatim(page: Page, source: u64) -> bool {
+    let .Some(block) = block_holding(page.document, source) else { return false }
+    page.document.blocks()[block].range.end >= source && page.document.blocks()[block].content is .Code { .. } | .Mermaid { .. } | .Mathematics { .. } | .Html { .. } | .FrontMatter { .. }
+}
+
+pub fn Page.break_line(mut page: Page) -> Vec<Request> {
+    let below = markdown.move_in_table(page.document, page.selection, .Below)
+    if below is .Some(_) { return page.edited(below, .Moved) }
+    let broken = markdown.break_line(page.document, page.selection, .Paragraph)
+    page.edited(.Some(broken ?? replacing(page.selection.range(), "\n")), .Moved)
+}
+
+pub fn Page.break_row(mut page: Page) -> Vec<Request> {
+    let broken = markdown.break_line(page.document, page.selection, .Line)
+    page.edited(.Some(broken ?? replacing(page.selection.range(), "\n")), .Moved)
+}
+
+pub fn Page.press_task_key(mut page: Page) -> Vec<Request> {
+    let below = markdown.change_table(page.document, page.selection, .RowBelow)
+    if below is .Some(_) { return page.edited(below, .Moved) }
+    let toggled = markdown.toggle_task(page.document, page.selection)
+    if toggled is .Some(_) { return page.edited(toggled, .Moved) }
+    let head = page.selection.head
+    let .Some(block) = block_holding(page.document, head) else { return [] }
+    if !page.is_verbatim(head) { return [] }
+    page.leave_after(page.document.blocks()[block].range.end)
+}
+
+priv fn Page.leave_after(mut page: Page, end: u64) -> Vec<Request> { page.edited(.Some(replacing(markdown.Range { start: end, end }, "\n\n")), .Moved) }
+
+pub fn Page.leave_below(mut page: Page) -> Option<Vec<Request>> {
+    let blocks = page.document.blocks()
+    let last = blocks.len()
+    if last == 0 || page.document.source().len() > blocks[last - 1].range.end { return .None }
+    let end = blocks[last - 1].range.end
+    if blocks[last - 1].content is .Paragraph { .. } | .Heading { .. } | .List { .. } { return .None }
+    if page.selection.head < end && page.target_of(.RowBelow) != page.document.source().len() { return .None }
+    .Some(page.leave_after(end))
+}
+
+pub fn Page.nest(mut page: Page, step: markdown.TableStep, nesting: markdown.Nesting) -> Vec<Request> {
+    let moved = markdown.move_in_table(page.document, page.selection, step)
+    if moved is .Some(_) { return page.edited(moved, .Moved) }
+    let nested = markdown.change_nesting(page.document, page.selection, nesting)
+    if nested is .Some(_) { return page.edited(nested, .Moved) }
+    if nesting == .Deeper && page.is_verbatim(page.selection.head) { return page.typed("    ") }
+    []
+}
+
+pub fn Page.erase(mut page: Page, erasure: Erasure) -> Vec<Request> {
+    if erasure == .TableRow { return page.edited(markdown.change_table(page.document, page.selection, .RemoveRow), .Moved) }
+    let range = page.selection.range()
+    if !range.is_empty() { return page.edited(.Some(replacing(range, "")), .Moved) }
+    if erasure == .LetterBefore {
+        let mark = markdown.erase_mark(page.document, page.selection)
+        if mark is .Some(_) { return page.edited(mark, .Moved) }
+    }
+    let head = page.selection.head
+    let source = page.document.source()
+    let to = match erasure {
+        .LetterBefore => letter_start(source, head)
+        .LetterAfter => if head < source.len() { letter_end(source, head) } else { head }
+        .WordBefore => word_before(source, head)
+        .WordAfter => word_after(source, head)
+        .TableRow => head
+    }
+    if to == head { return [] }
+    page.edited(.Some(replacing(markdown.Range { start: std.num.min(head, to), end: std.num.max(head, to) }, "")), .Moved)
+}
+
+pub fn Page.pasted(mut page: Page, text: str) -> Vec<Request> {
+    if !page.is_editable() || text.is_empty() { return [] }
+    let range = page.selection.range()
+    if page.is_verbatim(range.start) { return page.edited(.Some(replacing(range, text)), .Moved) }
+    let linked = markdown.paste_link(page.document, page.selection, text.trim_view())
+    if linked is .Some(_) { return page.edited(linked, .Moved) }
+    if range.is_empty() && is_picture_address(text.trim_view()) { return page.edited(.Some(replacing(range, "![](${text.trim_view()})")), .Moved) }
+    let written = if table_from_columns(text) is .Some(table) { set_apart(page.document.source(), range, table) } else { text.clone() }
+    page.edited(.Some(replacing(range, written)), .Moved)
+}
+
+pub fn Page.place_picture(mut page: Page, address: str) -> Vec<Request> {
+    let destination = if address.contains(" ") || address.contains("(") { "<$address>" } else { address.clone() }
+    page.edited(.Some(replacing(page.selection.range(), "![]($destination)")), .Moved)
+}
+
+priv const PICTURE_ENDINGS: [str; 7] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif"]
+
+priv fn is_picture_address(text: str) -> bool {
+    if text.contains(" ") || text.contains("\n") || !(text.starts_with("https://") || text.starts_with("http://")) { return false }
+    let lower = std.text.lower(text)
+    for ending in PICTURE_ENDINGS { if lower.ends_with(ending) { return true } }
+    false
+}
+
+pub fn table_from_columns(text: str) -> Option<str> {
+    let rows = text.trim_end().split("\n")
+    if rows.len() < 2 { return .None }
+    let columns = rows[0].split("\t").len()
+    if columns < 2 { return .None }
+    let table = ""
+    for i in 0..rows.len() {
+        let cells = rows[i].trim_bytes({ byte => byte == '\r' }).split("\t")
+        if cells.len() != columns { return .None }
+        if i > 0 { table.push("\n") }
+        table.push("|")
+        for cell in cells { table.push(" ${cell.replace("|", "\\|")} |") }
+        if i == 0 {
+            table.push("\n|")
+            for _ in 0..columns { table.push(" --- |") }
+        }
+    }
+    .Some(table)
+}
+
+priv fn set_apart(source: str, range: markdown.Range, table: str) -> str {
+    let before = source[line_start(source, range.start)..range.start]
+    let after = source[range.end..line_end(source, range.end)]
+    let above = if before.trim_view().is_empty() { "" } else { "\n\n" }
+    let below = if after.trim_view().is_empty() { "" } else { "\n\n" }
+    "$above$table$below"
+}

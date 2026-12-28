@@ -1,0 +1,167 @@
+namespace gui.sidebar
+
+fn sample_contents() -> Contents fails { ChoiceError } {
+    Contents {
+        choices: default_choices()?,
+        organisation: .Some(sample_organisation()),
+        meters: .None,
+        usage: .None,
+        selected_space: .None,
+        selected_tab: .None,
+        home: contract.Path { text: "/home/ada" },
+        now: contract.Timestamp { unix_milliseconds: 0 },
+    }
+}
+
+fn at_row(row: f32, x: f32) -> TreePoint { TreePoint { x, y: row * gui.tokens.ROW_HEIGHT, width: 260.0 } }
+
+fn press(row: f32, x: f32) -> Event { .Tree(.Pressed(at_row(row, x))) }
+
+fn release(row: f32, x: f32) -> Event { .Tree(.Released { at: at_row(row, x), window: ui.canvas.Pt.new(x, 0.0) }) }
+
+fn walk_to(mut state: State, contents: Contents, row: u64) {
+    let _ = state.receive(.Tree(.Walked(.First)), contents)
+    for _ in 0..row { let _ = state.receive(.Tree(.Walked(.Down)), contents) }
+}
+
+fn perform(mut state: State, contents: Contents, act: Act) -> Vec<Request> { state.receive(.Tree(.Performed(act)), contents) }
+
+test "a click on a space or a tab goes to it" {
+    let contents = sample_contents()?
+    let state = State.new()
+    let _ = state.receive(press(1.5, 100.0), contents)
+    assert state.receive(release(1.5, 100.0), contents) == [Request.SelectSpace(contract.SpaceId { number: 10 })]
+    let _ = state.receive(press(3.5, 100.0), contents)
+    assert state.receive(release(3.5, 100.0), contents) == [Request.SelectTab(contract.TabId { number: 21 })]
+}
+
+test "a click on the fold mark folds without going anywhere" {
+    let contents = sample_contents()?
+    let state = State.new()
+    let _ = state.receive(press(1.5, 26.0), contents)
+    assert state.receive(release(1.5, 26.0), contents) == [Request.Organise(.SetFold { item: .Space(contract.SpaceId { number: 10 }), fold: .Collapsed })]
+}
+
+test "a press that barely moves is a click, not a drag" {
+    let contents = sample_contents()?
+    let state = State.new()
+    let _ = state.receive(press(1.5, 100.0), contents)
+    let _ = state.receive(.Tree(.PointerMoved(at_row(1.55, 101.0))), contents)
+    assert state.receive(release(1.55, 101.0), contents) == [Request.SelectSpace(contract.SpaceId { number: 10 })]
+}
+
+test "a drag moves what was pressed to where it is released" {
+    let contents = sample_contents()?
+    let state = State.new()
+    let _ = state.receive(press(7.5, 100.0), contents)
+    let _ = state.receive(.Tree(.PointerMoved(at_row(4.5, 100.0))), contents)
+    assert state.receive(release(4.5, 100.0), contents) == [Request.Organise(.Move { item: .Space(contract.SpaceId { number: 12 }), place: item_place(.Some(2), 1) })]
+}
+
+test "an abandoned drag moves nothing" {
+    let contents = sample_contents()?
+    let state = State.new()
+    let _ = state.receive(press(7.5, 100.0), contents)
+    let _ = state.receive(.Tree(.PointerMoved(at_row(4.5, 100.0))), contents)
+    let _ = state.receive(.Tree(.Abandoned), contents)
+    assert state.receive(release(4.5, 100.0), contents).is_empty()
+}
+
+test "Left folds what is open and then climbs to what holds it" {
+    let contents = sample_contents()?
+    let state = State.new()
+    walk_to(mut state, contents, 3)
+    assert perform(mut state, contents, .Fold).is_empty()
+    assert perform(mut state, contents, .Fold) == [Request.Organise(.SetFold { item: .Space(contract.SpaceId { number: 10 }), fold: .Collapsed })]
+}
+
+test "a new name is trimmed, and an empty or equal name changes nothing" {
+    let contents = sample_contents()?
+    let renamed: [(str, u64); 3] = [("  castle ", 2), ("   ", 1), ("notes", 1)]
+    for (name, count) in renamed {
+        let state = State.new()
+        walk_to(mut state, contents, 7)
+        assert perform(mut state, contents, .Rename) == [Request.Focus(.RenameField)]
+        let _ = state.receive(.Typed { field: .Name, text: name.clone() }, contents)
+        let requests = state.receive(.Submitted, contents)
+        assert requests.len() == count
+        if count == 2 { assert requests[1] == .Organise(.Rename { item: .Space(contract.SpaceId { number: 12 }), name: "castle" }) }
+    }
+}
+
+test "a space is deleted only after the question is answered" {
+    let contents = sample_contents()?
+    let state = State.new()
+    walk_to(mut state, contents, 7)
+    assert perform(mut state, contents, .Delete).is_empty()
+    let requests = state.receive(.Answered(.Confirmed), contents)
+    assert requests[1] == .Organise(.Delete { item: .Space(contract.SpaceId { number: 12 }), running_tabs: .End })
+}
+
+test "an answer to keep deletes nothing" {
+    let contents = sample_contents()?
+    let state = State.new()
+    walk_to(mut state, contents, 7)
+    let _ = perform(mut state, contents, .Delete)
+    assert state.receive(.Answered(.Dismissed), contents) == [Request.Focus(.Tree)]
+}
+
+test "an idle tab closes at once and a working one asks first" {
+    let contents = sample_contents()?
+    let state = State.new()
+    walk_to(mut state, contents, 8)
+    assert perform(mut state, contents, .Delete) == [Request.Organise(.CloseTab { tab: contract.TabId { number: 23 }, ongoing_work: .KeepAndRefuse })]
+    walk_to(mut state, contents, 2)
+    assert perform(mut state, contents, .Delete).is_empty()
+}
+
+test "a new space needs a name and a whole directory" {
+    let contents = sample_contents()?
+    let state = State.new()
+    let _ = state.receive(.Began(.NewSpace), contents)
+    assert state.receive(.Submitted, contents) == [Request.Focus(.DialogField)]
+    let _ = state.receive(.Typed { field: .Name, text: "castle" }, contents)
+    let _ = state.receive(.Typed { field: .Directory, text: "castle" }, contents)
+    assert state.receive(.Submitted, contents) == [Request.Focus(.DialogField)]
+    let _ = state.receive(.Typed { field: .Directory, text: "~/castle" }, contents)
+    let requests = state.receive(.Submitted, contents)
+    assert requests[1] == .Organise(.CreateSpace { name: "castle", directory: contract.Path { text: "/home/ada/castle" }, place: item_place(.None, 2) })
+}
+
+test "the width follows the drag and is asked for once, within its limits" {
+    let contents = sample_contents()?
+    let state = State.new()
+    let _ = state.receive(.WidthDragged(313.0), contents)
+    assert state.width(contents.choices) == 310.0
+    let _ = state.receive(.WidthDragged(40.0), contents)
+    assert state.receive(.WidthSettled, contents) == [Request.SetWidth(160)]
+    assert state.receive(.WidthSettled, contents).is_empty()
+}
+
+test "walking past what is visible scrolls just enough to show it" {
+    let contents = sample_contents()?
+    let state = State.new()
+    state.tree_place = gui.parts.ScrollPlace { offset: 0.0, content: 252.0, viewport: 84.0 }
+    let _ = state.receive(.Tree(.Walked(.First)), contents)
+    assert state.receive(.Tree(.Walked(.Last)), contents) == [Request.ScrollTree(168.0)]
+}
+
+test "every entry of a menu does something or is shown as unavailable" {
+    for node in [folder(1), space(12), tab(20)] {
+        let offered = menu_for(sample_organisation(), node)
+        assert offered.items.len() == offered.acts.len()
+        for i in 0..offered.items.len() {
+            assert offered.acts[i].is_some() == (offered.items[i] is .Choice { .. })
+        }
+    }
+}
+
+test "the keyboard starts at the selected space, and at the first row when nothing is selected" {
+    let contents = sample_contents()?
+    contents.selected_space = .Some(contract.SpaceId { number: 12 })
+    let state = State.new()
+    assert perform(mut state, contents, .Open) == [Request.SelectSpace(contract.SpaceId { number: 12 })]
+    contents.selected_space = .None
+    let _ = state.receive(.Tree(.Walked(.Down)), contents)
+    assert perform(mut state, contents, .Open) == [Request.SelectSpace(contract.SpaceId { number: 10 })]
+}

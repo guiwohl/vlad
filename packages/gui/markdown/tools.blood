@@ -1,0 +1,154 @@
+namespace gui.markdown
+
+priv fn show_tools<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    show_copy(page, mut v, theme, send)
+    if page.outline is .Some(entries) { show_outline(page, entries, mut v, theme, send) }
+    if page.menu() is .Some(slash) { return show_menu(page, slash, mut v, theme, send) }
+    if page.bar() is .Some(bar) { show_bar(page, bar, mut v, theme, send) }
+}
+
+priv fn panel(theme: gui.theme.Theme) -> ui.Style {
+    ui.Style {
+        bg: .Some(theme.raised.ink()), border: .Some(theme.border.ink()), border_w: gui.tokens.BORDER_WIDTH, radius: gui.tokens.RADIUS_MEDIUM,
+        pad: ui.Insets.all(gui.tokens.SPACE_TIGHT - gui.tokens.BORDER_WIDTH), shadow_blur: gui.tokens.SPACE_LARGE, shadow_dy: gui.tokens.SPACE_TIGHT, shadow_alpha: gui.tokens.PAGE_PANEL_SHADOW,
+    }
+}
+
+priv fn pressable(theme: gui.theme.Theme, ground: ui.Color) -> ui.Style {
+    ui.Style {
+        radius: gui.tokens.RADIUS_SMALL, bg: .Some(ground), hover_bg: .Some(theme.raised.mix(theme.text, gui.tokens.PAGE_HOVER).ink()),
+        pressed_bg: .Some(theme.raised.mix(theme.text, gui.tokens.PAGE_PRESS).ink()),
+    }
+}
+
+priv fn tool_width(tool: Tool) -> f32 { if tool.icon is .Some(_) { gui.tokens.PAGE_TOOL } else { tool.label.len().to_f32() * gui.tokens.PAGE_TOOL_LETTER + gui.tokens.SPACE_LARGE } }
+
+priv fn bar_width(tools: [Tool]) -> f32 {
+    let width = gui.tokens.SPACE_SMALL
+    for i in 0..tools.len() {
+        width += tool_width(tools[i])
+        if i > 0 { width += if tools[i].group == tools[i - 1].group { gui.tokens.SPACE_TIGHT } else { gui.tokens.SPACE_TIGHT * 2.0 + gui.tokens.BORDER_WIDTH } }
+    }
+    width
+}
+
+pub fn bar_corner(around: ui.Rect, size: ui.Size, room: ui.Size) -> Dot {
+    let wanted = if around.w > 0.0 { around.x + (around.w - size.w) / 2.0 } else { around.x }
+    let x = std.num.max(std.num.min(wanted, room.w - size.w - gui.tokens.PAGE_PANEL_EDGE), gui.tokens.PAGE_PANEL_EDGE)
+    let above = around.y - gui.tokens.PAGE_BAR_GAP - size.h
+    let below = around.bottom() + gui.tokens.PAGE_BAR_GAP
+    let y = if above >= gui.tokens.PAGE_PANEL_EDGE { above } else if below + size.h <= room.h - gui.tokens.PAGE_PANEL_EDGE { below } else { gui.tokens.PAGE_PANEL_EDGE }
+    Dot { x, y }
+}
+
+priv fn show_bar<Host>(page: Page, bar: Bar, mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let size = ui.Size { w: bar_width(bar.tools), h: gui.tokens.PAGE_BAR_HEIGHT }
+    let style = v.style(panel(theme))
+    v.col("tools", placed(bar_corner(bar.around, size, page.size))) { mut v =>
+        v.row("bar", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), gap: gui.tokens.SPACE_TIGHT, align: .Center, style }) { mut v =>
+            for i in 0..bar.tools.len() {
+                if i > 0 && bar.tools[i].group != bar.tools[i - 1].group { v.rect("line $i", ui.Box { w: .Fixed(gui.tokens.BORDER_WIDTH), h: .Fixed(gui.tokens.SPACE_LARGE), style: v.style(ui.Style { bg: .Some(theme.border.ink()) }) }) }
+                show_tool(mut v, bar.tools[i], theme, send)
+            }
+        }
+    }
+}
+
+priv fn show_tool<Host>(mut v: ui.View<Host>, tool: Tool, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let on = tool.state == .On
+    let ground = if on { theme.raised.mix(theme.accent, gui.tokens.PAGE_ACTIVE).ink() } else { ui.Color.clear() }
+    let ink = if on { theme.accent } else { theme.text }
+    let style = v.style(pressable(theme, ground))
+    v.row(tool.label, ui.Box { w: .Fixed(tool_width(tool)), h: .Fixed(gui.tokens.PAGE_TOOL), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(send(.Chosen(tool.command.clone())))
+        v.describe_click_label(tool.label)
+        if tool.icon is .Some(icon) { icons.show(mut v, "icon", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: ink.ink() }) } else { gui.parts.words(mut v, "label", tool.label, .Body, ink) }
+    }
+}
+
+priv fn show_menu<Host>(page: Page, slash: Slash, mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let .Some(caret) = page.box_of(slash.start, .Forward) else { return }
+    let rows = std.num.min(slash.picks.len(), MENU_ROWS)
+    let first = if slash.chosen >= rows { slash.chosen + 1 - rows } else { 0 }
+    let size = ui.Size { w: gui.tokens.PAGE_MENU_WIDTH, h: rows.to_f32() * gui.tokens.ROW_HEIGHT + gui.tokens.SPACE_SMALL }
+    let below = caret.bottom() + gui.tokens.PAGE_BAR_GAP
+    let y = if below + size.h <= page.size.h - gui.tokens.PAGE_PANEL_EDGE { below } else { std.num.max(caret.y - gui.tokens.PAGE_BAR_GAP - size.h, gui.tokens.PAGE_PANEL_EDGE) }
+    let x = std.num.max(std.num.min(caret.x, page.size.w - size.w - gui.tokens.PAGE_PANEL_EDGE), gui.tokens.PAGE_PANEL_EDGE)
+    let style = v.style(panel(theme))
+    v.col("blocks", placed(Dot { x, y })) { mut v =>
+        v.col("menu", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style }) { mut v =>
+            for i in first..first + rows { show_dish(mut v, slash.picks[i], i, slash.chosen == i, theme, send) }
+        }
+    }
+}
+
+priv fn show_dish<Host>(mut v: ui.View<Host>, dish: Dish, at: u64, chosen: bool, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let ground = if chosen { theme.raised.mix(theme.text, gui.tokens.PAGE_HOVER).ink() } else { ui.Color.clear() }
+    let style = v.style(ui.Style { pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0), ..pressable(theme, ground) })
+    v.row_ix(at, ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), align: .Center, gap: gui.tokens.SPACE_SMALL, style }) { mut v =>
+        v.on_click(send(.SlashPicked(at)))
+        v.describe_click_label(dish.title())
+        icons.show(mut v, "icon", dish.icon(), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+        gui.parts.words(mut v, "title", dish.title(), .Body, theme.text)
+    }
+}
+
+priv fn show_copy<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let .Some(pointer) = page.pointer else { return }
+    for laid in page.arrangement.laid {
+        let top = page.screen_top(laid.block)
+        for spot in laid.drawing.spots {
+            let .Code { place, text } = spot else { continue }
+            if !contains(place, pointer.x, pointer.y - top) { continue }
+            let style = v.style(pressable(theme, theme.surface.mix(theme.text, gui.tokens.PAGE_HOVER).ink()))
+            v.col("copy", placed(Dot { x: place.right() - gui.tokens.PAGE_TOOL - gui.tokens.PAGE_BAR_GAP, y: top + place.y + gui.tokens.PAGE_BAR_GAP })) { mut v =>
+                v.row("button", ui.Box { w: .Fixed(gui.tokens.PAGE_TOOL), h: .Fixed(gui.tokens.PAGE_TOOL), align: .Center, justify: .Center, style }) { mut v =>
+                    v.on_click(send(.CodeCopied(text.clone())))
+                    v.describe_click_label("Copy code")
+                    icons.show(mut v, "icon", .Action(.Copy), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+                }
+            }
+            return
+        }
+    }
+}
+
+priv const DEEPEST_INDENT: u64 = 3
+
+priv fn show_outline<Host>(page: Page, entries: [markdown.OutlineEntry], mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let style = v.style(panel(theme))
+    let most = std.num.max(((page.size.h - gui.tokens.PAGE_PANEL_EDGE * 4.0) / gui.tokens.ROW_HEIGHT).to_u64(), 1)
+    let shown = page.outline_window(entries, most)
+    let left = std.num.max(page.size.w - gui.tokens.PAGE_OUTLINE_WIDTH - gui.tokens.SPACE_LARGE, gui.tokens.PAGE_PANEL_EDGE)
+    v.col("outline", placed(Dot { x: left, y: gui.tokens.SPACE_LARGE })) { mut v =>
+        v.col("entries", ui.Box { w: .Fixed(gui.tokens.PAGE_OUTLINE_WIDTH), style }) { mut v =>
+            if entries.is_empty() { gui.parts.words(mut v, "empty", "Headings appear here", .Body, theme.quiet_text) }
+            for i in shown.from..shown.to { show_heading(mut v, entries[i], i, page.current_heading(entries) == .Some(i), theme, send) }
+        }
+    }
+}
+
+priv fn Page.outline_window(page: Page, entries: [markdown.OutlineEntry], most: u64) -> Span {
+    if entries.len() <= most { return Span { from: 0, to: entries.len() } }
+    let current = page.current_heading(entries) ?? 0
+    let from = std.num.min(if current > most / 2 { current - most / 2 } else { 0 }, entries.len() - most)
+    Span { from, to: from + most }
+}
+
+pub fn Page.current_heading(page: Page, entries: [markdown.OutlineEntry]) -> Option<u64> {
+    let place = if page.caret_use == .Used && page.is_editable() { page.selection.head } else { page.first_source() }
+    let current: Option<u64> = .None
+    for i in 0..entries.len() { if entries[i].range.start <= place { current = .Some(i) } }
+    current
+}
+
+priv fn show_heading<Host>(mut v: ui.View<Host>, entry: markdown.OutlineEntry, at: u64, current: bool, theme: gui.theme.Theme, send: |move Message| -> Host) {
+    let level: u64 = entry.level
+    let indent = std.num.min(level - 1, DEEPEST_INDENT).to_f32() * gui.tokens.PAGE_OUTLINE_INDENT
+    let style = v.style(ui.Style { pad: ui.Insets { left: gui.tokens.SPACE_SMALL + indent, right: gui.tokens.SPACE_SMALL }, ..pressable(theme, ui.Color.clear()) })
+    v.row_ix(at, ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), align: .Center, style }) { mut v =>
+        v.on_click(send(.HeadingChosen(entry.range.start)))
+        v.describe_click_label(entry.title)
+        gui.parts.words(mut v, "title", entry.title, if current { .Label } else { .Body }, if current { theme.text } else { theme.quiet_text })
+    }
+}

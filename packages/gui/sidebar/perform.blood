@@ -1,0 +1,155 @@
+namespace gui.sidebar
+
+fn State.perform(mut state: State, act: Act, node: Node, organisation: contract.organisation.Snapshot, contents: Contents) -> Vec<Request> {
+    let rows = rows_of(organisation)
+    let .Some(at) = position_of(rows, node) else { return [] }
+    match act {
+        .NewTerminal => new_tab(organisation, node, .Shell),
+        .NewClaudeTab => new_tab(organisation, node, .Agent(.Claude)),
+        .NewCodexTab => new_tab(organisation, node, .Agent(.Codex)),
+        .NewSpace => state.draft(.Space { name: "", directory: contents.home.text.clone(), place: new_place(organisation, .Some(node)) }),
+        .NewFolder => state.draft(.Folder { name: "", place: new_place(organisation, .Some(node)) }),
+        .Open => opening(rows[at]),
+        .Fold => state.fold_or_climb(rows, at),
+        .Unfold => state.unfold_or_enter(rows, at),
+        .Rename => {
+            state.surface = .Renaming { node, name: rows[at].name() }
+            [.Focus(.RenameField)]
+        }
+        .Dress => {
+            let .Some(item) = node.item() else { return [] }
+            state.surface = .Dressing(item)
+            []
+        }
+        .ChangeDirectory => {
+            let .Space { space, .. } = rows[at].subject else { return [] }
+            state.draft(.Directory { space: space.space, directory: space.directory.text.clone() })
+        }
+        .Shift { step } => match stepped(organisation, node, step) {
+            .Some(command) => [.Organise(command.clone())],
+            .None => [],
+        },
+        .Delete => state.delete(rows[at]),
+    }
+}
+
+fn State.perform_unplaced(mut state: State, act: Act, contents: Contents) -> Vec<Request> {
+    let .Some(organisation) = contents.organisation else { return [] }
+    let place = new_place(organisation, .None)
+    match act {
+        .NewSpace => state.draft(.Space { name: "", directory: contents.home.text.clone(), place }),
+        .NewFolder => state.draft(.Folder { name: "", place }),
+        _ => [],
+    }
+}
+
+priv fn State.draft(mut state: State, move draft: Draft) -> Vec<Request> {
+    state.surface = .Drafting { draft, refused: .None }
+    [.Focus(.DialogField)]
+}
+
+priv fn new_place(organisation: contract.organisation.Snapshot, beside: Option<Node>) -> contract.organisation.ItemPlace {
+    let parent: Option<contract.FolderId> = match beside {
+        .Some(.Folder { folder }) => .Some(folder),
+        _ => .None,
+    }
+    contract.organisation.ItemPlace { parent, index: items_in(organisation, parent).len().to_u32() }
+}
+
+priv fn new_tab(organisation: contract.organisation.Snapshot, node: Node, move program: contract.organisation.Program) -> Vec<Request> {
+    let .Space(space) = node else { return [] }
+    let index = tabs_in(organisation, space).len().to_u32()
+    [.Organise(.CreateTab { place: contract.organisation.TabPlace { space, index }, program })]
+}
+
+priv fn State.fold_or_climb(mut state: State, rows: Vec<Row>, at: u64) -> Vec<Request> {
+    let folded = folding(rows[at], .Fold)
+    if !folded.is_empty() { return folded }
+    let above = at
+    while above > 0 {
+        above -= 1
+        if rows[above].depth < rows[at].depth {
+            return state.place_cursor(rows, above)
+        }
+    }
+    []
+}
+
+priv fn State.unfold_or_enter(mut state: State, rows: Vec<Row>, at: u64) -> Vec<Request> {
+    let unfolded = folding(rows[at], .Unfold)
+    if !unfolded.is_empty() { return unfolded }
+    if at + 1 >= rows.len() || rows[at + 1].depth <= rows[at].depth { return [] }
+    state.place_cursor(rows, at + 1)
+}
+
+priv fn State.delete(mut state: State, row: Row) -> Vec<Request> {
+    if row.subject is .Tab(tab) {
+        if !is_busy(tab) { return [.Organise(.CloseTab { tab: tab.tab, ongoing_work: .KeepAndRefuse })] }
+    }
+    state.surface = .Confirming(row.node())
+    []
+}
+
+fn State.answer(mut state: State, verdict: gui.parts.Verdict, contents: Contents) -> Vec<Request> {
+    let .Confirming(node) = state.surface else { return [] }
+    let requests = state.close()
+    let .Some(organisation) = contents.organisation else { return requests }
+    if verdict == .Dismissed { return requests }
+    requests.push(.Organise(match node {
+        .Tab(tab) => .CloseTab { tab, ongoing_work: .End },
+        .Folder(folder) => .Delete { item: .Folder(folder), running_tabs: .KeepAndRefuse },
+        .Space(space) => .Delete { item: .Space(space), running_tabs: if tabs_in(organisation, space).is_empty() { .KeepAndRefuse } else { .End } },
+    }))
+    requests
+}
+
+fn State.type_in(mut state: State, field: Field, text: str) {
+    match state.surface {
+        .Renaming { node, .. } => { state.surface = .Renaming { node, name: text.clone() } }
+        .Drafting { draft, .. } => {
+            let changed = draft.clone()
+            changed.typed(field, text)
+            state.surface = .Drafting { draft: changed, refused: .None }
+        }
+        _ => {}
+    }
+}
+
+fn State.submit(mut state: State, contents: Contents) -> Vec<Request> {
+    match state.surface {
+        .Renaming { node, name } => state.finish_renaming(node, name.trim().clone(), contents),
+        .Drafting { draft, .. } => {
+            let finished = draft.clone()
+            if finished.problem() is .Some(problem) {
+                state.surface = .Drafting { draft: finished, refused: .Some(problem) }
+                return [.Focus(.DialogField)]
+            }
+            let requests = state.close()
+            requests.push(.Organise(finished.command(contents.home)))
+            requests
+        }
+        _ => [],
+    }
+}
+
+priv fn State.finish_renaming(mut state: State, node: Node, name: str, contents: Contents) -> Vec<Request> {
+    let requests = state.close()
+    let .Some(organisation) = contents.organisation else { return requests }
+    let rows = rows_of(organisation)
+    let .Some(at) = position_of(rows, node) else { return requests }
+    if name.is_empty() || rows[at].name() == name { return requests }
+    requests.push(.Organise(match node {
+        .Tab(tab) => .RenameTab { tab, name: name.clone() },
+        .Folder(folder) => .Rename { item: .Folder(folder), name: name.clone() },
+        .Space(space) => .Rename { item: .Space(space), name: name.clone() },
+    }))
+    requests
+}
+
+fn State.dress(state: State, icon: Option<icons.SpaceIcon>, colour: Option<contract.organisation.Colour>) -> Vec<Request> {
+    let .Dressing(item) = state.surface else { return [] }
+    let requests: Vec<Request> = []
+    if icon is .Some(picked) { requests.push(.Organise(.SetIcon { item, icon: contract.organisation.Icon { name: picked.slug() } })) }
+    if colour is .Some(picked) { requests.push(.Organise(.SetColour { item, colour: picked })) }
+    requests
+}

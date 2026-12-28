@@ -1,0 +1,113 @@
+namespace cli
+
+@derive(Eq, Show) pub struct SettingView {
+    pub key: str
+    pub value: str
+    pub chosen: Source
+    pub title: str
+    pub explanation: str
+    pub accepted: str
+}
+
+@derive(Copy, Eq, Show) pub enum Source {
+    Default
+    File
+}
+
+pub fn value_text(value: contract.settings.Value) -> str {
+    match value {
+        .Switch(on) => "$on"
+        .Whole(number) => "$number"
+        .Decimal(thousandths) => {
+            let number = thousandths.to_f64() / 1000.0
+            "$number"
+        }
+        .Text(text) => text.clone()
+        .List(items) => std.text.join(items, ", ")
+    }
+}
+
+pub fn views_from_core(snapshot: contract.settings.Snapshot) -> Vec<SettingView> {
+    let known = settings.catalogue()
+    let views: Vec<SettingView> = []
+    for held in snapshot.settings {
+        for setting in known {
+            if setting.key() != held.key.name { continue }
+            let chosen: Source = if held.source == .Default { .Default } else { .File }
+            views.push(view_of(setting, held.value, chosen))
+        }
+    }
+    views
+}
+
+pub fn views_from_file(text: str) -> Vec<SettingView> {
+    let resolved = settings.Settings.resolve(text)
+    let views: Vec<SettingView> = []
+    for setting in settings.catalogue() {
+        let default = setting.kind.default_value()
+        let value = resolved.value(setting.key()) ?? default.clone()
+        let chosen: Source = if value == default { .Default } else { .File }
+        views.push(view_of(setting, core.settings.shown_value(value), chosen))
+    }
+    views
+}
+
+priv fn view_of(setting: settings.Setting, value: contract.settings.Value, chosen: Source) -> SettingView {
+    SettingView {
+        key: setting.key(),
+        value: value_text(value),
+        chosen,
+        title: setting.title.clone(),
+        explanation: setting.explanation.clone(),
+        accepted: setting.kind.accepted(),
+    }
+}
+
+pub fn known_setting(key: str) -> settings.Setting fails { Failure } {
+    let .Some(found) = settings.find(key) else { fail wrong_usage(unknown_key(key)) }
+    found.clone()
+}
+
+priv fn unknown_key(key: str) -> str {
+    let keys = [setting.key() for setting in settings.catalogue()]
+    let close = close_keys(key, keys)
+    if close.is_empty() { return "There is no setting $key. See them all with: vlad config list" }
+    "There is no setting $key. Did you mean ${std.text.join(close, " or ")}?"
+}
+
+pub fn views_of_section(views: [SettingView], section: Option<str>) -> Vec<SettingView> fails { Failure } {
+    let .Some(wanted) = section else { return views.to_vec() }
+    let sections = [found.identifier() for found in settings.Section.all()]
+    if !sections.contains(wanted) {
+        fail wrong_usage("There is no section $wanted. The sections are ${std.text.join(sections, ", ")}.")
+    }
+    [view.clone() for view in views if view.key.starts_with("$wanted.")]
+}
+
+pub fn list_answer(views: [SettingView]) -> Answer {
+    let blocks = [described(view) for view in views]
+    Answer { for_people: std.text.join(blocks, "\n"), for_programs: list([setting_document(view) for view in views]) }
+}
+
+pub fn single_answer(view: SettingView) -> Answer {
+    Answer { for_people: "${described(view)}\n  Accepts ${view.accepted}.", for_programs: setting_document(view) }
+}
+
+priv fn described(view: SettingView) -> str {
+    let origin = match view.chosen {
+        .Default => "default"
+        .File => "changed"
+    }
+    "${view.key} = ${view.value}  (${origin})\n  ${view.title}. ${view.explanation}"
+}
+
+priv fn setting_document(view: SettingView) -> std.json.Value {
+    object([
+        ("key", json_text(view.key)),
+        ("value", json_text(view.value)),
+        ("changed", .Bool { value: view.chosen == .File }),
+        ("title", json_text(view.title)),
+        ("explanation", json_text(view.explanation)),
+        ("accepted", json_text(view.accepted)),
+    ])
+}

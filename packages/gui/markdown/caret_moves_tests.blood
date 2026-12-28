@@ -1,0 +1,179 @@
+namespace gui.markdown
+
+test "the marks appear around the element that holds the caret and only there" {
+    provide { EvenRuler } {
+        let page = opened("a **b** and **c**")
+        assert seen(page) == "a b and c"
+        put_caret(mut page, "b**")
+        assert seen(page) == "a **b** and c"
+    }
+}
+
+test "the marks hide again when the caret leaves the block, even after an edit elsewhere" {
+    provide { EvenRuler } {
+        let page = opened("a **b**\n\nend")
+        put_caret(mut page, "b**")
+        page.follow([markdown.Replacement { range: markdown.Range { start: 9, end: 9 }, text: "x" }], markdown.Selection.caret(10))?
+        let _ = page.arrange(ROOM)
+        assert seen(page) == "a b/xend"
+    }
+}
+
+test "reading never shows a mark" {
+    provide { EvenRuler } {
+        let page = opened_as("a **b**", .Reading)
+        send(mut page, .Pressed { x: 60.0, y: 34.0, clicks: 1, reach: .Place })?
+        assert seen(page) == "a b"
+    }
+}
+
+test "marks wait for the button to be released, so the words do not move under the pointer" {
+    provide { EvenRuler } {
+        let page = opened("a **bold** word")
+        let at = point_of(page, "ld**")
+        send(mut page, .Pressed { x: at.x, y: at.y, clicks: 1, reach: .Place })?
+        assert seen(page) == "a bold word"
+        send(mut page, .Released)?
+        assert seen(page) == "a **bold** word"
+    }
+}
+
+test "Right steps over marks that are hidden" {
+    provide { EvenRuler } {
+        let page = opened("a **b** c\n\n**d**")
+        let _ = page.choose(markdown.Selection.caret(9))
+        let _ = page.arrange(ROOM)
+        order(mut page, .Move(.LetterAfter))?
+        assert page.selection().head == place(page, "d**")
+    }
+}
+
+test "Down moves by the lines on screen, not by the lines of the text" {
+    provide { EvenRuler } {
+        let page = opened("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll")
+        put_caret(mut page, "aa bbbb")
+        let before = page.caret_box() ?? ui.Rect.zero()
+        order(mut page, .Move(.RowBelow))?
+        let after = page.caret_box() ?? ui.Rect.zero()
+        assert after.y - before.y == 24.0
+        assert after.x == before.x
+    }
+}
+
+test "Down in a table stays in its column" {
+    provide { EvenRuler } {
+        let page = opened("| aa | bb | cc |\n| - | - | - |\n| dd | ee | ff |")
+        put_caret(mut page, "bb")
+        order(mut page, .Move(.RowBelow))?
+        assert page.selection().head == place(page, "ee")
+    }
+}
+
+test "the last line can rise to the middle of the page while writing and stays at the bottom while reading" {
+    provide { EvenRuler } {
+        let text = ""
+        for i in 0..80 { text.push("line $i\n\n") }
+        let writing = opened(text)
+        let reading = opened_as(text, .Reading)
+        send(mut writing, .Scrolled { across: 0.0, down: 90000.0 })?
+        send(mut reading, .Scrolled { across: 0.0, down: 90000.0 })?
+        assert std.f32.abs(reading.screen_top(79) - writing.screen_top(79) - ROOM.h * 0.4) < 0.5
+    }
+}
+
+test "Down keeps its column over a short line" {
+    provide { EvenRuler } {
+        let page = opened("long enough\n\nab\n\nlong enough")
+        let _ = page.choose(markdown.Selection.caret(8))
+        order(mut page, .Move(.RowBelow))?
+        order(mut page, .Move(.RowBelow))?
+        assert page.selection().head == 17 + 8
+    }
+}
+
+test "Shift with an arrow extends the selection across blocks" {
+    provide { EvenRuler } {
+        let page = opened("# One\n\nTwo")
+        put_caret(mut page, "ne")
+        order(mut page, .Extend(.RowBelow))?
+        assert page.selection().anchor == 3
+        assert page.selection().head > 7
+        assert page.selection_boxes().len() == 2
+    }
+}
+
+test "a drag selects from the first press to the pointer" {
+    provide { EvenRuler } {
+        let page = opened("# One\n\nTwo words")
+        let from = point_of(page, "ne")
+        let to = point_of(page, "words")
+        send(mut page, .Pressed { x: from.x, y: from.y, clicks: 1, reach: .Place })?
+        send(mut page, .Hovered { x: to.x, y: to.y })?
+        send(mut page, .Released)?
+        assert written(page) == "# O[ne\n\nTwo ]words"
+    }
+}
+
+test "a double press selects the word and a triple press the line" {
+    provide { EvenRuler } {
+        let page = opened("## Two words")
+        let at = point_of(page, "ords")
+        send(mut page, .Pressed { x: at.x, y: at.y, clicks: 2, reach: .Place })?
+        send(mut page, .Released)?
+        assert written(page) == "## Two [words]"
+        let again = point_of(page, "ords")
+        send(mut page, .Pressed { x: again.x, y: again.y, clicks: 3, reach: .Place })?
+        assert page.selection().range().end == 12
+        assert page.selection().range().start <= 3
+    }
+}
+
+test "only what is near the window is laid out" {
+    provide { EvenRuler } {
+        let text = ""
+        for i in 0..2000 { text.push("line $i\n\n") }
+        let page = opened(text)
+        order(mut page, .Move(.TextEnd))?
+        send(mut page, .Scrolled { across: 0.0, down: -9000.0 })?
+        assert page.arrangement.laid.len() < 100
+    }
+}
+
+test "a wide table slides sideways to keep the caret in view" {
+    provide { EvenRuler } {
+        let page = opened("| aaaaaaaaaaaaaaaaaaaaaaaa | bbbbbbbbbbbbbbbbbbbbbbbb | cccccccccccccccccccccccc |\n| - | - | - |\n| d | e | f |")
+        let _ = page.choose(markdown.Selection.caret(place(page, "f |")))
+        page.attention = .Reveal
+        let _ = page.arrange(ROOM)
+        assert page.caret_box() is .Some(far) && far.x < ROOM.w
+        order(mut page, .Move(.TextStart))?
+        assert page.across_of(0) == 0.0
+    }
+}
+
+test "the caret stays in view while it moves" {
+    provide { EvenRuler } {
+        let text = ""
+        for i in 0..80 { text.push("line $i\n\n") }
+        let page = opened(text)
+        order(mut page, .Move(.TextEnd))?
+        assert page.caret_box() is .Some(end) && end.y > 0.0 && end.bottom() < ROOM.h
+        order(mut page, .Move(.TextStart))?
+        assert page.screen_top(0) == page.top_room()
+    }
+}
+
+test "text above the window can change without moving what is on screen" {
+    provide { EvenRuler } {
+        let text = ""
+        for i in 0..80 { text.push("line $i\n\n") }
+        let page = opened(text)
+        send(mut page, .Scrolled { across: 0.0, down: 1500.0 })?
+        let block = page.arrangement.anchor.block
+        let before = page.screen_top(block)
+        page.follow([markdown.Replacement { range: markdown.Range { start: 0, end: 0 }, text: "new\n\nnew\n\n" }], markdown.Selection.caret(0))?
+        let _ = page.arrange(ROOM)
+        assert page.arrangement.anchor.block == block + 2
+        assert std.f32.abs(page.screen_top(block + 2) - before) < 0.5
+    }
+}
