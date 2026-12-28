@@ -98,3 +98,105 @@ test "a flick glides over the terminal, the code and the Markdown page, stops wh
         }
     }
 }
+
+priv fn Room.scrolled(room: Room, area: ui.Id) -> f32 { room.shell.scene.scroll_of(area) }
+
+priv fn Room.glides_over(mut room: Room, area: ui.Id) -> bool needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop } {
+    let .Some(place) = room.shell.scene.rect_of(area) else { return false }
+    room.points_at(place)
+    room.flicks(-2.0)
+    let by_hand = room.scrolled(area)
+    let _ = room.rest(1_800)
+    by_hand > 0.0 && room.scrolled(area) > by_hand + 5.0 && !room.shell.scrolling.momentum.is_moving()
+}
+
+@tag("processes")
+test "a flick glides over the lists, the settings and the files of a project" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_scroll")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let socket = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(socket) } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let tabs = [tab(number, (number - 1).to_u32(), .Shell, .Idle) for number in 1u64..60]
+            let documents = [contract.organisation.OpenDocument { document: contract.DocumentId { number }, path: path("/work/vlad/file$number.txt") } for number in 200u64..230]
+            let organisation = contract.organisation.Snapshot { documents, ..organisation_with(tabs) }
+            room.says(core, .Snapshot { revision: contract.Revision { number: 2 }, state: .Organisation(organisation) })?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(700)
+            assert room.glides_over(room.shell.state.scroll_area(.Spaces).child("scroll"))
+            assert room.glides_over(file_list())
+
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(contract.settings.Snapshot { settings: [], problems: [] }) })?
+            room.hits(core, CONTROL, ',')?
+            let _ = room.rest(700)
+            assert room.glides_over(room.shell.state.scroll_area(.Settings).child("scroll"))
+            room.hits(core, CONTROL, ',')?
+            let _ = room.rest(700)
+
+            room.shell.tell(.Pressed(.SwitchView))
+            let _ = room.rest(900)
+            let entries = [contract.tree.Entry { name: "file$number.txt", kind: .File, visibility: .Shown, git_attention: .Considered } for number in 0u64..100]
+            let files = contract.tree.Snapshot { root: path("/work/vlad"), expanded: [contract.tree.ExpandedFolder { folder: path("/work/vlad"), entries }] }
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Tree { space: WORK, snapshot: files } })?
+            let _ = room.rest(300)
+            room.points_at(ui.Rect.new(60.0, 300.0, 2.0, 2.0))
+            room.flicks(-10.0)
+            let by_hand = room.shell.state.editor.tree.scroll_offset()
+            let _ = room.rest(3_000)
+            assert by_hand > 0.0 && room.shell.state.editor.tree.scroll_offset() > by_hand + 50.0
+            close_shell(mut room.shell)
+        }
+    }
+}
+
+@tag("processes")
+test "a program that takes the mouse is told whole notches of the glide, one a frame, until it lets go" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_scroll")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let socket = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(socket) } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let taking = contract.terminal.Event.OutputProduced { offset: contract.terminal.OutputOffset { bytes: 19 }, bytes: std.bytes.of_str("\x1b[?1000h\x1b[?1006h") }
+            room.says(core, .Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: taking } })?
+            let _ = room.rest(300)
+            room.points_at(room.shell.scene.rect_of(terminal_id()) ?? ui.Rect.zero())
+            room.turn(core)?
+            room.told.clear()
+            room.flicks(40.0)
+            let _ = room.rest(200)
+            room.turn(core)?
+            let reports: u64 = 0
+            for message in room.told {
+                if message is .Command { command: .Terminal { command: .Input(bytes), .. }, .. } {
+                    reports += 1
+                    assert std.text.from_utf8_lossy(bytes.view_of()).split("M").len() <= 2
+                }
+            }
+            assert reports >= 3
+            assert room.shell.scrolling.momentum.is_gliding()
+            let leaving = contract.terminal.Event.OutputProduced { offset: contract.terminal.OutputOffset { bytes: 35 }, bytes: std.bytes.of_str("\x1b[?1000l") }
+            room.says(core, .Event { revision: contract.Revision { number: 3 }, event: .Terminal { terminal: terminal_of(1), event: leaving } })?
+            let _ = room.rest(50)
+            assert !room.shell.scrolling.momentum.is_moving()
+            close_shell(mut room.shell)
+        }
+    }
+}
