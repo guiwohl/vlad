@@ -1,0 +1,96 @@
+namespace gui.pictures.window_sheet
+
+priv const PACE_FRAME: u64 = 8_000_000
+
+priv const PACE_PANEL: gui.parts.PanelSize = gui.parts.PanelSize { widest: 800.0, tallest: 2_000.0, clear_of_edges: 64.0 }
+
+priv struct PacedWindow { state: gui.app.State, panel: gui.parts.PanelState }
+
+priv fn draw_paced(paced: PacedWindow, mut v: ui.View<gui.app.Message>) {
+    let look = gui.parts.Look { theme: paced.state.theme, motion: .Full }
+    v.stack("paced", ui.Box { h: .Fill }) { mut v =>
+        gui.app.draw(paced.state, mut v)
+        gui.parts.floating_panel(mut v, "panel", paced.panel, PACE_PANEL, look, .TimePassed) { mut v, move telling =>
+            v.col("page", ui.Box { pad: ui.Insets.all(gui.tokens.SPACE_LARGE) }) { mut v =>
+                for i in 0..24 {
+                    v.row_ix(i, ui.Box { align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+                        gui.parts.figure(mut v, "number", "${100 + i}", .Caption, look.theme.quiet_text, telling.at(i), look)
+                        gui.parts.words(mut v, "line", "let growth = Growth.between(state.origin(), rest, v.vp())", .Code, look.theme.text, look.theme.measure)
+                        gui.parts.level_bar(mut v, "bar", 0.7, .High, 80.0, telling.at(i), look)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Cost { frames: u64 = 0, drawing: u64 = 0, showing: u64 = 0, slowest: u64 = 0, processor: u64 = 0 }
+
+priv fn Cost.add(mut cost: Cost, drawing: u64, showing: u64) {
+    cost.frames += 1
+    cost.drawing += drawing
+    cost.showing += showing
+    cost.slowest = std.num.max<u64>(cost.slowest, drawing + showing)
+}
+
+priv fn Cost.processor_mean(cost: Cost) -> u64 { cost.processor / std.num.max<u64>(cost.frames, 1) }
+
+priv fn processor_time() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/thread-self/schedstat")?)
+    std.num.parse_u64(text.split(" ")[0])?
+}
+
+priv fn Cost.words(cost: Cost) -> str {
+    let frames = std.num.max<u64>(cost.frames, 1)
+    "frames ${cost.frames}, microseconds each: processor ${cost.processor / frames / 1000}, drawing ${cost.drawing / frames / 1000}, showing ${cost.showing / frames / 1000}, slowest ${cost.slowest / 1000}"
+}
+
+priv struct Pace { window: ui.Window, scene: ui.Scene<gui.app.Message>, paced: PacedWindow, clock: u64 }
+
+priv fn Pace.run(mut pace: Pace, frames: u64) -> Cost needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cost = Cost {}
+    let used = processor_time()?
+    for _ in 0..frames {
+        let began = std.sys.Clock.now()
+        pace.clock += PACE_FRAME
+        pace.scene.input_with(mut pace.paced, .Tick { now_ns: pace.clock }, draw_paced, { mut _, move _, move commands => commands })
+        pace.scene.invalidate()
+        let kind = pace.scene.step_host_with(pace.paced, mut pace.window, draw_paced)
+        let drawn = std.sys.Clock.now()
+        let _ = pace.window.present_offscreen(mut pace.scene, kind, false)
+        cost.add(drawn - began, std.sys.Clock.now() - drawn)
+    }
+    cost.processor = processor_time()? - used
+    cost
+}
+
+priv const MOVING_FRAMES: u64 = 32
+
+@tag("pace")
+test "a frame of the whole window costs the processor less than 4 milliseconds while a panel moves over it" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, ui.WindowHost } {
+        let window = ui.Window.open(1_440.0, 900.0, "pace", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        assert window.is_open()
+        gui.pictures.load_picture_fonts(mut window)?
+        let state = staged(.Running, gui.theme.Theme.dark(), window).state
+        let scene = ui.Scene.new<gui.app.Message>(1_440.0, 900.0)
+        let pace = Pace { window, scene, paced: PacedWindow { state, panel: .closed() }, clock: 5_000_000_000 }
+        pace.scene.rebase_clock(pace.clock)
+        let _ = pace.run(30)?
+        let alone = pace.run(60)?
+        pace.paced.panel = .opened_from(ui.Rect.new(8.0, 700.0, 200.0, 24.0))
+        let first = pace.run(MOVING_FRAMES)?
+        pace.paced.panel = pace.paced.panel.returned()
+        let _ = pace.run(MOVING_FRAMES)?
+        pace.paced.panel = .opened_from(ui.Rect.new(8.0, 700.0, 200.0, 24.0))
+        let again = pace.run(MOVING_FRAMES)?
+        let standing = pace.run(60)?
+        pace.window.close()
+        std.sys.Stdio.eprintln("alone: ${alone.words()}")
+        std.sys.Stdio.eprintln("first opening: ${first.words()}")
+        std.sys.Stdio.eprintln("second opening: ${again.words()}")
+        std.sys.Stdio.eprintln("standing: ${standing.words()}")
+        assert again.processor_mean() < 4_000_000
+    }
+}

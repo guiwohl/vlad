@@ -30,13 +30,15 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 |---|---|---|
 | Touch | hover, press, focus | 90 ms, ease out |
 | Move | selection sliding between rows, switches, disclosure | spring, 180 ms, no overshoot |
-| Arrive | panels, menus | spring, 260 ms, overshoot under 2 % |
+| Arrive | panels, menus | spring, 200 ms, overshoot under 1 %, at rest by 260 ms |
 | Leave | the same things going away | 160 ms, always quicker than arriving |
-| Tell | bars, charts and figures reaching their value | 420 ms, staggered by 18 ms, once per opening |
+| Tell | bars, charts and figures reaching their value | spring, 200 ms, staggered by 18 ms over the first five, once per opening |
 
 - Panels grow out of what opened them (a row, a card, a button) and return into it. The finished panel, with its
-  content, is scaled evenly from the height of that row while its centre travels to the middle; opacity and the
-  dimming of the rest, up to 40 % black, follow the same progress. Content is laid out once, at full size.
+  content, is scaled evenly from the height of that row while its centre travels to the middle; the
+  dimming of the rest, up to 40 % black, follows the same progress. The panel is opaque from 35 % of the way, so
+  nothing reads through it. Content is laid out once, at full size.
+- Everything in a panel is at rest at most 450 ms after the key, stagger included.
 - The first moving frame is on screen within one frame of the key.
 - Movements start from the present position and speed, so a second key press reverses them without a jump.
 - Selection is one shape that travels, not two rows that blink.
@@ -62,6 +64,13 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 | Settings | 960 by 680 at most | the button of the sidebar |
 
 Escape, the same shortcut and a click outside all return a panel to where it came from.
+
+## Questions
+
+Every question about deleting, closing or ending something appears with the answer that goes ahead already focused,
+visibly. Enter goes ahead, Escape cancels, Tab and the arrows reach the other answers. The key that brought the
+question up does not answer it: a held key counts only after its release. The answer keeps the look of a destructive
+action. With three answers, for unsaved text, the focused one saves. How it is kept: [the window](../window.md#questions).
 
 ## Proof
 

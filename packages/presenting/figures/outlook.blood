@@ -1,0 +1,86 @@
+namespace presenting.figures
+
+@derive(Copy, Eq, Show)
+pub enum Outlook {
+    Untold,
+    Fresh,
+    Lasts { percent: u64 },
+    RunsOut { left_milliseconds: u64, early_milliseconds: u64 },
+    Exhausted { back_in_milliseconds: Option<u64> },
+    Reset,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Course { length: u64, elapsed: u64, reset: contract.Timestamp }
+
+priv const FEWEST_PARTS_TO_FORETELL: u64 = 10
+
+priv const WHOLE: u64 = 10_000
+
+fn course_of(limit: contract.usage.WindowUsage, seen_at: contract.Timestamp, rest: Rest) -> Option<Course> {
+    let .Some(reset) = limit.resets_at else { return .None }
+    let start = contract.Timestamp { unix_milliseconds: reset.unix_milliseconds.saturating_sub(window_length(limit.window)) }
+    let counted = rest_within(limit.window, rest)
+    let length = std.num.max<u64>(counted.active_between(start, reset), 1)
+    .Some(Course { length, elapsed: std.num.min(counted.active_between(start, seen_at), length), reset })
+}
+
+priv fn rest_within(window: contract.usage.Window, rest: Rest) -> Rest {
+    match window {
+        .Week | .WeekOfModel { .. } => rest,
+        .Session | .Spanning { .. } => Rest.never(rest.offset_minutes),
+    }
+}
+
+fn even_pace(limit: contract.usage.WindowUsage, now: contract.Timestamp, rest: Rest) -> Option<f32> {
+    let .Some(course) = course_of(limit, now, rest) else { return .None }
+    if course.reset.unix_milliseconds <= now.unix_milliseconds { return .None }
+    .Some(course.elapsed.to_f32() / course.length.to_f32())
+}
+
+fn heading(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp, rest: Rest) -> Option<f32> {
+    match outlook(limit, measured_at, now, rest) {
+        .Lasts { .. } | .RunsOut { .. } => {}
+        _ => return .None,
+    }
+    let .Some(course) = course_of(limit, measured_at, rest) else { return .None }
+    .Some(heading_points(limit, course).to_f32() / WHOLE.to_f32())
+}
+
+priv fn heading_points(limit: contract.usage.WindowUsage, course: Course) -> u64 {
+    limit.used.basis_points.to_u64() * course.length / foretelling_time(course)
+}
+
+priv fn foretelling_time(course: Course) -> u64 { std.num.max(std.num.max(course.elapsed, course.length / FEWEST_PARTS_TO_FORETELL), 1) }
+
+fn outlook(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp, rest: Rest) -> Outlook {
+    let used = limit.used.basis_points.to_u64()
+    let .Some(course) = course_of(limit, measured_at, rest) else { return if used >= WHOLE { .Exhausted { back_in_milliseconds: .None } } else { .Untold } }
+    if course.reset.unix_milliseconds <= now.unix_milliseconds { return .Reset }
+    if used >= WHOLE { return .Exhausted { back_in_milliseconds: .Some(course.reset.unix_milliseconds - now.unix_milliseconds) } }
+    let points = heading_points(limit, course)
+    if points > WHOLE {
+        let work_left = foretelling_time(course) * (WHOLE - used) / used
+        let spent_at = rest_within(limit.window, rest).after_active(measured_at, work_left).unix_milliseconds
+        return .RunsOut {
+            left_milliseconds: spent_at.saturating_sub(now.unix_milliseconds),
+            early_milliseconds: course.reset.unix_milliseconds.saturating_sub(spent_at),
+        }
+    }
+    if course.elapsed < course.length / FEWEST_PARTS_TO_FORETELL { return .Fresh }
+    .Lasts { percent: points * 100 / WHOLE }
+}
+
+pub fn Outlook.words(outlook: Outlook) -> str {
+    match outlook {
+        .Untold => "",
+        .Fresh => "Just begun, too early to tell",
+        .Lasts { percent } => "Heading for $percent% by the reset",
+        .RunsOut { left_milliseconds, early_milliseconds } => "Runs out in ${time_text(left_milliseconds)}, ${time_text(early_milliseconds)} early",
+        .Exhausted { back_in_milliseconds } => match back_in_milliseconds {
+            .Some(left) => "Used up, back in ${time_text(left)}",
+            .None => "Used up",
+        },
+        .Reset => "Has reset",
+    }
+}
