@@ -1,0 +1,74 @@
+namespace usage
+
+@derive(Copy) struct Counted {
+    total_index: u64
+    sent_at: Moment
+    tokens: TokenCounts
+}
+
+const FEWEST_MESSAGES_WORTH_FORGETTING: u64 = 4096
+
+priv const REPEATABLE_FOR_SECONDS: u64 = 3_024_000
+
+priv const UNNAMED_MODEL: str = "unknown"
+
+pub fn History.remembered_messages(history: History) -> u64 {
+    history.messages.len()
+}
+
+fn History.count(mut history: History, mut feed: Feed, provider: Provider, message: CountedMessage) {
+    if message.tokens == no_tokens() { return }
+    history.newest = std.num.max(history.newest, message.sent_at)
+    let known = history.messages.remove(message.identity)
+    if known.is_none() && history.was_counted_before_the_restart(feed, message.sent_at) { return }
+    let counted = known ?? history.first_sight(feed, provider, message)
+    let largest = counted.tokens.largest_of(message.tokens)
+    history.add_to_total(counted.total_index, largest.beyond(counted.tokens))
+    history.messages.insert(message.identity, Counted { total_index: counted.total_index, sent_at: counted.sent_at, tokens: largest })
+    feed.latest = .Some(message.identity)
+    feed.counted_up_to = std.num.max(feed.counted_up_to, message.sent_at)
+}
+
+priv fn History.first_sight(mut history: History, feed: Feed, provider: Provider, message: CountedMessage) -> Counted {
+    let model = message.model ?? feed.model ?? UNNAMED_MODEL
+    let day = history.day_of(message.sent_at)
+    Counted { total_index: history.total_index(day, provider, model), sent_at: message.sent_at, tokens: no_tokens() }
+}
+
+priv fn History.was_counted_before_the_restart(history: History, feed: Feed, sent_at: Moment) -> bool {
+    sent_at <= feed.replayed_up_to && history.is_past_repeating(sent_at)
+}
+
+priv fn History.is_past_repeating(history: History, sent_at: Moment) -> bool {
+    sent_at.unix_seconds + REPEATABLE_FOR_SECONDS < history.newest.unix_seconds
+}
+
+fn History.is_worth_remembering(history: History, identity: u64, sent_at: Moment, latest_of_sources: Set<u64>) -> bool {
+    !history.is_past_repeating(sent_at) || latest_of_sources.contains(identity)
+}
+
+fn History.latest_of_each_source(history: History) -> Set<u64> {
+    let latest_of_sources: Set<u64> = []
+    for feed in history.feeds.values_view() {
+        if feed.latest is .Some(latest) { let _ = latest_of_sources.insert(latest) }
+    }
+    latest_of_sources
+}
+
+fn History.forget_when_grown(mut history: History) {
+    if history.messages.len() <= history.forget_above { return }
+    history.forget_what_cannot_repeat()
+}
+
+fn History.forget_what_cannot_repeat(mut history: History) {
+    let forgotten: Vec<u64> = []
+    let latest_of_sources = history.latest_of_each_source()
+    for identity in history.messages.keys_view() {
+        let .Some(counted) = history.messages.lookup(identity) else { continue }
+        if !history.is_worth_remembering(identity, counted.sent_at, latest_of_sources) { forgotten.push(identity) }
+    }
+    for identity in forgotten {
+        let _ = history.messages.remove(identity)
+    }
+    history.forget_above = std.num.max(history.messages.len() * 2, FEWEST_MESSAGES_WORTH_FORGETTING)
+}

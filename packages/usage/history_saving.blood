@@ -1,0 +1,111 @@
+namespace usage
+
+@derive(Copy, Eq, Show) pub enum UnusableSavedHistory {
+    NotSavedHistory
+    OtherVersion(u8)
+    OtherTimeZone(i32)
+    Damaged
+}
+
+@derive(bind.Pack) priv struct SavedHistory {
+    offset_minutes: i32
+    newest: Moment
+    damaged: u64
+    totals: Vec<Total>
+    messages: Vec<SavedMessage>
+    sources: Vec<SavedSource>
+}
+
+@derive(Copy, bind.Pack) priv struct SavedMessage {
+    identity: u64
+    total_index: u64
+    sent_at: Moment
+    tokens: TokenCounts
+}
+
+@derive(bind.Pack) priv struct SavedSource {
+    name: str
+    feed: Feed
+}
+
+priv const MARK: str = "vladhist"
+
+priv const FORMAT_VERSION: u8 = 1
+
+priv const VERSION_AT: u64 = 8
+
+priv const CHECKSUM_AT: u64 = 9
+
+priv const BODY_AT: u64 = 17
+
+pub fn History.save(history: History) -> Vec<u8> {
+    let body: Vec<u8> = []
+    bind.Pack.pack(history.to_saved(), mut body.items)
+    let saved = std.bytes.of_str(MARK)
+    saved.push(FORMAT_VERSION)
+    saved.push_u64_le(std.hash.xxh64(body, 0))
+    saved.append_move(move body)
+    saved
+}
+
+pub fn History.restore(saved: [u8], offset: UtcOffset) -> History fails { UnusableSavedHistory } {
+    refuse_altered(saved)?
+    let body = saved[BODY_AT..saved.len()]
+    let unpacked = unpacked_history(body) catch { std.Malformed { .. } | bind.TooLarge { .. } => fail .Damaged }
+    if unpacked.offset_minutes != offset.minutes { fail .OtherTimeZone(unpacked.offset_minutes) }
+    restored(move unpacked, offset)?
+}
+
+priv fn refuse_altered(saved: [u8]) fails { UnusableSavedHistory } {
+    if saved.len() < BODY_AT || !saved.starts_with(MARK) { fail .NotSavedHistory }
+    if saved[VERSION_AT] != FORMAT_VERSION { fail .OtherVersion(saved[VERSION_AT]) }
+    let reader = std.bytes.Reader.new(saved[CHECKSUM_AT..BODY_AT])
+    let .Some(checksum) = reader.u64_le() else { fail .Damaged }
+    if std.hash.xxh64(saved[BODY_AT..saved.len()], 0) != checksum { fail .Damaged }
+}
+
+priv fn unpacked_history(body: [u8]) -> SavedHistory fails { std.Malformed, bind.TooLarge } {
+    let reader = bind.reader_with_limit(body, body.len())?
+    let history = bind.Pack.unpack<SavedHistory>(body, mut reader)?
+    bind.finished(body, reader)?
+    history
+}
+
+priv fn History.to_saved(history: History) -> SavedHistory {
+    let totals: Vec<Total> = []
+    for total in history.totals {
+        totals.push(Total { tally: total.tally.clone(), tokens: total.tokens })
+    }
+    let messages: Vec<SavedMessage> = []
+    let latest_of_sources = history.latest_of_each_source()
+    for identity in history.messages.keys_view() {
+        let .Some(counted) = history.messages.lookup(identity) else { continue }
+        if !history.is_worth_remembering(identity, counted.sent_at, latest_of_sources) { continue }
+        messages.push(SavedMessage { identity, total_index: counted.total_index, sent_at: counted.sent_at, tokens: counted.tokens })
+    }
+    let sources: Vec<SavedSource> = []
+    for name in history.feeds.keys_view() {
+        let .Some(feed) = history.feeds.get_cloned(name) else { continue }
+        sources.push(SavedSource { name: name.clone(), feed })
+    }
+    SavedHistory { offset_minutes: history.offset.minutes, newest: history.newest, damaged: history.damaged, totals, messages, sources }
+}
+
+priv fn restored(move saved: SavedHistory, offset: UtcOffset) -> History fails { UnusableSavedHistory } {
+    let history = History.starting(offset)
+    history.newest = saved.newest
+    history.damaged = saved.damaged
+    for total in saved.totals {
+        history.total_of.insert(total.tally.clone(), history.totals.len())
+        history.totals.push(Total { tally: total.tally.clone(), tokens: total.tokens })
+    }
+    for message in saved.messages {
+        if message.total_index >= history.totals.len() { fail .Damaged }
+        history.messages.insert(message.identity, Counted { total_index: message.total_index, sent_at: message.sent_at, tokens: message.tokens })
+    }
+    for source in saved.sources {
+        history.feeds.insert(source.name.clone(), source.feed.clone())
+    }
+    history.forget_above = std.num.max(history.messages.len() * 2, FEWEST_MESSAGES_WORTH_FORGETTING)
+    history
+}

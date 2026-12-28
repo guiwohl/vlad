@@ -1,0 +1,131 @@
+namespace usage
+
+fn varied_claude_lines() -> str {
+    let lines = claude_line("1970-01-01T10:00:00Z", "a", "opus-é", 3)
+    lines.push("{broken}\n{\"usage\":\n")
+    lines.push(claude_line("1970-01-02T10:00:00Z", "a", "opus-é", 9))
+    lines.push(claude_line("1970-01-02T10:00:00Z", "b", "haiku", 2))
+    lines.push(claude_line("1970-01-02T10:00:00Z", "a", "opus-é", 4))
+    lines
+}
+
+fn varied_codex_lines() -> str {
+    let lines = codex_model_line("astra")
+    lines.push(codex_count_line("1970-01-01T10:00:00Z", 100))
+    lines.push(codex_count_line("1970-01-01T10:00:00Z", 100))
+    lines.push(codex_count_line("1970-01-01T11:00:00Z", 200))
+    lines
+}
+
+test "a restored history that reads the rest equals one that read everything" {
+    let first = std.bytes.of_str(varied_claude_lines())
+    let second = std.bytes.of_str(varied_codex_lines())
+    let whole = in_utc()
+    whole.absorb(.Claude, "one", first)
+    whole.absorb(.Codex, "two", second)
+    for cut in 0..=first.len() {
+        let other = cut % (second.len() + 1)
+        let before = in_utc()
+        before.absorb(.Claude, "one", first.view_of()[0..cut])
+        before.absorb(.Codex, "two", second.view_of()[0..other])
+        let restored = History.restore(before.save(), UtcOffset { minutes: 0 })?
+        restored.absorb(.Claude, "one", first.view_of()[cut..first.len()])
+        restored.absorb(.Codex, "two", second.view_of()[other..second.len()])
+        assert restored.daily() == whole.daily()
+        assert restored.damaged_lines() == whole.damaged_lines()
+    }
+}
+
+fn saved_sample() -> Vec<u8> {
+    let history = in_utc()
+    history.absorb(.Claude, "one", varied_claude_lines())
+    history.save()
+}
+
+fn refusal_of(saved: [u8], offset: i32) -> Option<UnusableSavedHistory> {
+    try {
+        let _ = History.restore(saved, UtcOffset { minutes: offset })?
+        .None
+    } catch {
+        refusal => .Some(refusal)
+    }
+}
+
+test "data that is not a saved history is refused" {
+    assert refusal_of("", 0) == .Some(.NotSavedHistory)
+    assert refusal_of("something else entirely", 0) == .Some(.NotSavedHistory)
+}
+
+test "a history saved in another format version is refused" {
+    let saved = saved_sample()
+    saved[8] = 9
+    assert refusal_of(saved, 0) == .Some(.OtherVersion(9))
+}
+
+test "a history saved for another time zone is refused" {
+    assert refusal_of(saved_sample(), 60) == .Some(.OtherTimeZone(0))
+}
+
+test "a history with any altered byte is refused" {
+    let saved = saved_sample()
+    for at in 9..saved.len() {
+        let altered = saved.clone()
+        altered[at] = if altered[at] == 0 { 1 } else { 0 }
+        assert refusal_of(altered, 0).is_some()
+    }
+}
+
+test "a history cut short is refused" {
+    let saved = saved_sample()
+    for length in 9..saved.len() {
+        assert refusal_of(saved.view_of()[0..length], 0).is_some()
+    }
+}
+
+test "messages too old to be repeated are left out of what is saved" {
+    let history = in_utc()
+    let lines = claude_line("1970-01-01T10:00:00Z", "a", "opus", 1)
+    lines.push(claude_line("1970-01-01T10:00:00Z", "b", "opus", 1))
+    history.absorb(.Claude, "one", lines)
+    history.absorb(.Claude, "one", claude_line("1970-03-01T10:00:00Z", "c", "opus", 1))
+    let restored = History.restore(history.save(), UtcOffset { minutes: 0 })?
+    assert restored.remembered_messages() == 1
+    assert restored.daily() == history.daily()
+}
+
+test "memory of old messages is released while reading" {
+    let history = in_utc()
+    let lines = ""
+    for index in 0..5000 { lines.push(claude_line("1970-01-01T10:00:00Z", "old$index", "opus", 1)) }
+    history.absorb(.Claude, "one", lines)
+    history.absorb(.Claude, "one", claude_line("1970-03-01T10:00:00Z", "new", "opus", 1))
+    for index in 0..5000 { history.absorb(.Claude, "two", claude_line("1970-03-02T10:00:00Z", "fresh$index", "opus", 1)) }
+    assert history.remembered_messages() == 5001
+}
+
+fn restored_after_saving(history: History) -> History fails { UnusableSavedHistory } {
+    History.restore(history.save(), UtcOffset { minutes: 0 })?
+}
+
+fn remembered_after_days_pass(later: str) -> u64 fails { UnusableSavedHistory } {
+    let history = in_utc()
+    let lines = claude_line("1970-01-01T10:00:00Z", "a", "opus", 1)
+    lines.push(claude_line("1970-01-01T10:00:00Z", "b", "opus", 1))
+    history.absorb(.Claude, "one", lines)
+    history.absorb(.Claude, "two", claude_line(later, "c", "opus", 1))
+    restored_after_saving(restored_after_saving(history)?)?.remembered_messages()
+}
+
+test "a message is remembered for thirty five days" {
+    assert remembered_after_days_pass("1970-02-05T10:00:00Z")? == 3
+    assert remembered_after_days_pass("1970-02-05T10:00:01Z")? == 2
+}
+
+test "the last message of a file stays recognised however old it gets" {
+    let history = in_utc()
+    history.absorb(.Claude, "one", claude_line("1970-01-01T10:00:00Z", "a", "opus", 1))
+    history.absorb(.Claude, "two", claude_line("1970-03-01T10:00:00Z", "c", "opus", 1))
+    let restored = restored_after_saving(history)?
+    restored.absorb(.Claude, "one", claude_line("1970-01-01T10:00:00Z", "a", "opus", 5))
+    assert restored.daily()[0].tokens == TokenCounts { input: 10, output: 5, cache_read: 30, cache_write: 40 }
+}

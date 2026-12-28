@@ -120,6 +120,57 @@ test "a line cut short after its figures is not counted" {
     assert history.daily().is_empty()
 }
 
+test "a line with something after its object is not counted" {
+    let history = in_utc()
+    let line = claude_line("1970-01-01T10:00:00Z", "a", "opus", 1)
+    let lines = "${line[0..line.len() - 1]}}\n"
+    history.absorb(.Claude, "one", lines)
+    assert history.damaged_lines() == 1
+    assert history.daily().is_empty()
+}
+
+test "lines that carry no figures are not decoded" {
+    let history = in_utc()
+    history.absorb(.Claude, "one", "{\"type\":\"user\",\"message\":not decoded}\n")
+    history.absorb(.Codex, "two", "{\"type\":\"response_item\",\"payload\":not decoded}\n")
+    assert history.damaged_lines() == 0
+}
+
+fn padded_history() -> str {
+    let padding = "x"
+    for _ in 0..14 { padding.push(padding.clone()) }
+    let lines = ""
+    for index in 0..150 {
+        lines.push("{\"type\":\"user\",\"content\":\"$padding\"}\n")
+        lines.push(claude_line("1970-01-01T10:00:00Z", "m$index", "opus", 1))
+    }
+    lines
+}
+
+test "reading in slices of one mebibyte equals reading at once" {
+    let bytes = std.bytes.of_str(padded_history())
+    assert bytes.len() > 2_097_152
+    let sliced = in_utc()
+    let from: u64 = 0
+    while from < bytes.len() {
+        let to = std.num.min(from + 1_048_576, bytes.len())
+        sliced.absorb(.Claude, "one", bytes.view_of()[from..to])
+        from = to
+    }
+    assert sliced.daily() == [row(0, .Claude, "opus", 1500, 150, 4500, 6000)]
+    assert sliced.damaged_lines() == 0
+}
+
+test "a line longer than any transcript line is given up and counted" {
+    let history = in_utc()
+    let chunk = Vec.filled<u8>(12_582_912, 'x')
+    for _ in 0..3 { history.absorb(.Claude, "one", chunk) }
+    history.absorb(.Claude, "one", "tail\n")
+    history.absorb(.Claude, "one", claude_line("1970-01-01T10:00:00Z", "a", "opus", 1))
+    assert history.damaged_lines() == 1
+    assert history.daily().len() == 1
+}
+
 test "reading appended bytes equals reading everything, however they are split" {
     let claude = claude_line("1970-01-01T10:00:00Z", "a", "opus-é", 3)
     claude.push("broken\n")
