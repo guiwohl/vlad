@@ -1,0 +1,80 @@
+namespace cli
+
+priv const WINDOW_IS_UP: str = "The window is up.\n"
+
+priv const UP_WITHIN_NS: u64 = 30_000_000_000
+
+priv enum Handover { Up, Ended { said: str }, Silent }
+
+pub fn window_opened_apart(path: Option<str>, format: Format) -> u8 needs { Reach, std.sys.Stdio } {
+    try {
+        let wanted: Option<contract.Path> = if path is .Some(named) { .Some(wanted_path(named)?) } else { .None }
+        see_window_up(core.edges.own_program() catch { error => fail not_started(error) }, window_words(wanted, format))?
+    } catch {
+        failure => complain(failure, format)
+    }
+}
+
+fn tell_launcher() needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(WINDOW_IS_UP)
+}
+
+priv fn window_words(path: Option<contract.Path>, format: Format) -> Vec<str> {
+    let words: Vec<str> = ["window"]
+    if format == .ForPrograms { words.push("--json") }
+    if path is .Some(wanted) {
+        words.push("--")
+        words.push(wanted.text.clone())
+    }
+    words
+}
+
+fn see_window_up(program: str, words: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true }
+    let window = std.sys.spawn_io(std.sys.Command { args: words.clone(), ..std.sys.command(program) }, options) catch { error => fail not_started(error) }
+    match await_window(mut window) {
+        .Up => {
+            leave_running(move window)
+            0
+        }
+        .Ended(said) => relay_ending(move window, said)
+        .Silent => {
+            std.sys.IoChild.abort(move window)
+            fail not_done("The window did not open within 30 seconds.")
+        }
+    }
+}
+
+priv fn not_started(error: std.sys.IoError) -> Failure { not_done("The window could not be started: $error.") }
+
+priv fn await_window(mut window: std.sys.IoChild) -> Handover needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + UP_WITHIN_NS
+    let heard = std.bytes.Bytes.new()
+    loop {
+        let received = try window.read_stdout_within(mut heard, deadline.saturating_sub(std.sys.Clock.now()))
+        let said = std.text.from_utf8_lossy(heard.view_of())
+        if said.contains(WINDOW_IS_UP) { break .Up }
+        match received {
+            .Ok(0) => break .Ended(said)
+            .Ok(_) => ()
+            .Err(_) => break .Silent
+        }
+    }
+}
+
+priv fn leave_running(move window: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move window) {
+        .Ok(_) => ()
+        .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn relay_ending(move window: std.sys.IoChild, said: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let complaint = std.bytes.Bytes.new()
+    while (try window.read_stderr_some(mut complaint)) is .Ok(count) && count > 0 {}
+    let ended = try std.sys.IoChild.close_exit(move window)
+    let _ = try std.sys.Stdio.write_out(said)
+    let complained = std.text.from_utf8_lossy(complaint.view_of())
+    if !complained.is_empty() { std.sys.Stdio.eprintln(complained.trim_end()) }
+    if ended is .Ok(.Code(code)) { code } else { FailureKind.NotDone.exit_code() }
+}

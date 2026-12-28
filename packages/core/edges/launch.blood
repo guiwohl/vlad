@@ -10,16 +10,36 @@ priv const LOOKED_FOR_EVERY_NS: u64 = 2_000_000
     NotReady { journal: str }
 }
 
-pub fn launch(arguments: [str])
+@derive(Copy, Eq, Show) pub enum LaunchProgress { Starting, Listening }
+
+pub struct Launch { priv begun_at_ns: Option<u64> }
+
+pub fn Launch.not_begun() -> Launch { Launch { begun_at_ns: .None } }
+
+pub fn Launch.advance(mut launch: Launch, arguments: [str]) -> LaunchProgress
     needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { LaunchError } {
     let locations = Locations.from_environment() catch { error => fail .Location(error) }
-    if someone_listens(locations.socket()) { return }
-    start(arguments) catch { error => fail .NotStarted(error) }
-    let deadline = std.sys.Clock.now() + READY_WITHIN_NS
-    while !someone_listens(locations.socket()) {
-        if std.sys.Clock.now() >= deadline { fail .NotReady(locations.journal()) }
-        std.sys.Clock.sleep(std.time.nanos(LOOKED_FOR_EVERY_NS))
+    if someone_listens(locations.socket()) {
+        launch.begun_at_ns = .None
+        return .Listening
     }
+    let now = std.sys.Clock.now()
+    let .Some(begun) = launch.begun_at_ns else {
+        start(arguments) catch { error => fail .NotStarted(error) }
+        launch.begun_at_ns = .Some(now)
+        return .Starting
+    }
+    if now >= begun + READY_WITHIN_NS {
+        launch.begun_at_ns = .None
+        fail .NotReady(locations.journal())
+    }
+    .Starting
+}
+
+pub fn launch(arguments: [str])
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { LaunchError } {
+    let launch = Launch.not_begun()
+    while launch.advance(arguments)? == .Starting { std.sys.Clock.sleep(std.time.nanos(LOOKED_FOR_EVERY_NS)) }
 }
 
 pub fn LaunchError.message(error: LaunchError) -> str {
