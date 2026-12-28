@@ -1,0 +1,88 @@
+namespace client
+
+priv const SHELL: contract.TerminalId = contract.TerminalId { number: 4 }
+
+priv fn at_revision(number: u64) -> contract.Revision { contract.Revision { number } }
+
+priv fn terminal_state(next_output: u64) -> contract.State {
+    let size = contract.terminal.Size { columns: contract.terminal.CellCount(80), rows: contract.terminal.CellCount(24) }
+    .Terminal {
+        terminal: SHELL,
+        snapshot: contract.terminal.Snapshot {
+            size, title: .None, life: .Running, replay: [65], next_output: contract.terminal.OutputOffset { bytes: next_output },
+        },
+    }
+}
+
+priv fn output(offset: u64, bytes: Vec<u8>) -> contract.Event {
+    .Terminal { terminal: SHELL, event: .OutputProduced { offset: contract.terminal.OutputOffset { bytes: offset }, bytes: bytes.clone() } }
+}
+
+priv fn mirror_of_shell() -> Mirror {
+    let mirror = Mirror.new()
+    mirror.follow(.Terminal(SHELL))
+    let _ = mirror.load(at_revision(5), terminal_state(1))
+    mirror
+}
+
+test "loading a terminal hands over its replay" {
+    let mirror = Mirror.new()
+    mirror.follow(.Terminal(SHELL))
+    assert mirror.load(at_revision(5), terminal_state(1)) == .Applied([.TerminalReplayed { terminal: SHELL, replay: [65] }])
+}
+
+test "the next event is applied and passed on" {
+    let mirror = mirror_of_shell()
+    assert mirror.absorb(at_revision(6), output(1, [66])) == .Applied([.Happened(output(1, [66]))])
+    assert mirror.current_revision(.Terminal(SHELL)) == .Some(at_revision(6))
+}
+
+test "a repeated event is ignored" {
+    let mirror = mirror_of_shell()
+    assert mirror.absorb(at_revision(5), output(1, [66])) == .Ignored
+}
+
+test "a missing event asks for a snapshot once" {
+    let mirror = mirror_of_shell()
+    assert mirror.absorb(at_revision(7), output(1, [66])) == .NeedsSnapshot
+    assert mirror.absorb(at_revision(8), output(1, [66])) == .Ignored
+}
+
+test "the last known state stays visible until the snapshot arrives" {
+    let mirror = mirror_of_shell()
+    let _ = mirror.absorb(at_revision(7), output(1, [66]))
+    assert mirror.terminal(SHELL).is_some()
+    assert mirror.freshness(.Terminal(SHELL)) == .Behind
+}
+
+test "output that does not continue what was received asks for a snapshot" {
+    let mirror = mirror_of_shell()
+    assert mirror.absorb(at_revision(6), output(9, [66])) == .NeedsSnapshot
+}
+
+test "a snapshot older than the state is ignored" {
+    let mirror = mirror_of_shell()
+    assert mirror.load(at_revision(4), terminal_state(0)) == .Ignored
+}
+
+test "after a reconnection a snapshot with a lower revision is accepted" {
+    let mirror = mirror_of_shell()
+    mirror.distrust()
+    let _ = mirror.load(at_revision(1), terminal_state(0))
+    assert mirror.current_revision(.Terminal(SHELL)) == .Some(at_revision(1))
+}
+
+test "news about something no longer followed is ignored" {
+    let mirror = mirror_of_shell()
+    mirror.forget(.Terminal(SHELL))
+    assert mirror.absorb(at_revision(6), output(1, [66])) == .Ignored
+    assert mirror.load(at_revision(6), terminal_state(1)) == .Ignored
+}
+
+test "an edit that does not fit the text asks for a snapshot" {
+    let mirror = Mirror.new()
+    mirror.follow(.Document(NOTES))
+    let _ = mirror.load(at_revision(0), .Document { document: NOTES, snapshot: notes_holding("ab") })
+    let event = edited_by(COLLEAGUE, FIRST_REQUEST, typed(9, "x"))
+    assert mirror.absorb(at_revision(1), .Document { document: NOTES, event }) == .NeedsSnapshot
+}

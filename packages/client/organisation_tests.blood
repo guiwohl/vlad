@@ -1,0 +1,98 @@
+namespace client
+
+priv fn at_place(parent: Option<contract.FolderId>, index: u32) -> contract.organisation.ItemPlace {
+    contract.organisation.ItemPlace { parent, index }
+}
+
+priv fn named_space(number: u64, parent: Option<contract.FolderId>, index: u32) -> contract.organisation.Space {
+    contract.organisation.Space { place: at_place(parent, index), ..model_space(number, "space $number") }
+}
+
+priv fn work_folder(index: u32) -> contract.organisation.Folder {
+    contract.organisation.Folder {
+        folder: WORK, place: at_place(.None, index), name: "work",
+        icon: contract.organisation.Icon { name: "folder" }, colour: .Blue, fold: .Expanded,
+    }
+}
+
+priv const WORK: contract.FolderId = contract.FolderId { number: 50 }
+
+priv fn space_item(number: u64) -> contract.organisation.Item { .Space(contract.SpaceId { number }) }
+
+priv fn three_spaces() -> contract.organisation.Snapshot {
+    contract.organisation.Snapshot {
+        folders: [], spaces: [named_space(1, .None, 0), named_space(2, .None, 1), named_space(3, .None, 2)], tabs: [], documents: [],
+    }
+}
+
+priv fn order_of(snapshot: contract.organisation.Snapshot) -> Vec<u64> {
+    let spaces = snapshot.spaces.clone()
+    spaces.sort_by { a, b => a.place.index.cmp(b.place.index) }
+    [space.space.number for space in spaces]
+}
+
+priv fn work_tab(number: u64, space: u64, index: u32) -> contract.organisation.Tab {
+    contract.organisation.Tab {
+        tab: contract.TabId { number }, terminal: contract.TerminalId { number },
+        place: contract.organisation.TabPlace { space: contract.SpaceId { number: space }, index },
+        name: "shell", program: .Shell, status: .Idle,
+    }
+}
+
+test "moving a space down shifts the ones it passes" {
+    let snapshot = three_spaces()
+    assert absorb_organisation(mut snapshot, .Moved { item: space_item(1), place: at_place(.None, 2) }) == .Fits
+    assert order_of(snapshot) == [2, 3, 1]
+}
+
+test "moving a space up shifts the ones it passes" {
+    let snapshot = three_spaces()
+    let _ = absorb_organisation(mut snapshot, .Moved { item: space_item(3), place: at_place(.None, 0) })
+    assert order_of(snapshot) == [3, 1, 2]
+}
+
+test "a new space pushes the ones after it" {
+    let snapshot = three_spaces()
+    let _ = absorb_organisation(mut snapshot, .SpaceCreated(named_space(4, .None, 1)))
+    assert order_of(snapshot) == [1, 4, 2, 3]
+}
+
+test "deleting a space closes its gap and drops its tabs" {
+    let snapshot = three_spaces()
+    snapshot.tabs = [work_tab(1, 2, 0), work_tab(2, 3, 0)]
+    let _ = absorb_organisation(mut snapshot, .Deleted(space_item(2)))
+    assert order_of(snapshot) == [1, 3]
+    assert snapshot.spaces.all({ space => space.place.index < 2 })
+    assert snapshot.tabs == [work_tab(2, 3, 0)]
+}
+
+test "deleting a folder keeps the spaces that were moved out of it" {
+    let snapshot = contract.organisation.Snapshot {
+        folders: [work_folder(0)], spaces: [named_space(1, .Some(WORK), 0), named_space(2, .None, 1)], tabs: [], documents: [],
+    }
+    let _ = absorb_organisation(mut snapshot, .Moved { item: space_item(1), place: at_place(.None, 0) })
+    assert absorb_organisation(mut snapshot, .Deleted(.Folder(WORK))) == .Fits
+    assert snapshot.folders == []
+    assert order_of(snapshot) == [1, 2]
+    assert snapshot.spaces.all({ space => space.place.index < 2 })
+}
+
+test "deleting a folder that still holds something contradicts the state" {
+    let snapshot = contract.organisation.Snapshot {
+        folders: [work_folder(0)], spaces: [named_space(1, .Some(WORK), 0)], tabs: [], documents: [],
+    }
+    assert absorb_organisation(mut snapshot, .Deleted(.Folder(WORK))) == .Contradicts
+}
+
+test "moving a tab to another space closes the gap it leaves" {
+    let snapshot = three_spaces()
+    snapshot.tabs = [work_tab(1, 1, 0), work_tab(2, 1, 1), work_tab(3, 2, 0)]
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 2 }, index: 0 }
+    let _ = absorb_organisation(mut snapshot, .TabMoved { tab: contract.TabId { number: 1 }, place })
+    assert snapshot.tabs == [work_tab(1, 2, 0), work_tab(2, 1, 0), work_tab(3, 2, 1)]
+}
+
+test "news about an unknown space contradicts the state" {
+    let snapshot = three_spaces()
+    assert absorb_organisation(mut snapshot, .Renamed { item: space_item(9), name: "x" }) == .Contradicts
+}

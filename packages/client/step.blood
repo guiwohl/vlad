@@ -1,0 +1,92 @@
+namespace client
+
+priv const RECEPTIONS_PER_STEP: u64 = 32
+
+@derive(Eq, Show) pub enum CoreStart {
+    Started
+    Failed { explanation: str }
+}
+
+pub fn Connection.step(
+    mut connection: Connection, now: std.time.Instant, start_core: () -> CoreStart,
+) -> Vec<Change> needs { ByteStream } {
+    if is_time_to_open(connection.status, now) { open_stream(mut connection, now, start_core) }
+    if is_open(connection.status) { exchange(mut connection, now) }
+    std.mem.take(mut connection.changes)
+}
+
+priv fn is_time_to_open(status: Status, now: std.time.Instant) -> bool {
+    match status {
+        .NotStarted => true
+        .Waiting { retry_at, .. } => now >= retry_at
+        .Greeting(_) | .Connected | .Refused(_) => false
+    }
+}
+
+priv fn is_open(status: Status) -> bool { status is .Greeting(_) | .Connected }
+
+priv fn open_stream(
+    mut connection: Connection, now: std.time.Instant, start_core: () -> CoreStart,
+) needs { ByteStream } {
+    match (try ByteStream.open()) {
+        .Ok(_) => greet(mut connection, now)
+        .Err(.NobodyListens) => wait_to_retry(mut connection, now, explanation_of(start_core()))
+        .Err(.Failed(explanation)) => wait_to_retry(mut connection, now, explanation.clone())
+    }
+}
+
+priv fn explanation_of(start: CoreStart) -> str {
+    match start {
+        .Started => "The core is starting."
+        .Failed(explanation) => explanation.clone()
+    }
+}
+
+priv fn exchange(mut connection: Connection, now: std.time.Instant) needs { ByteStream } {
+    try {
+        receive_waiting(mut connection)?
+        refuse_silence(connection, now)?
+        if is_open(connection.status) { send_waiting(mut connection)? } else { ByteStream.close() }
+    } catch {
+        Broken { explanation } => hang_up_and_retry(mut connection, now, explanation)
+        Breach { explanation } => hang_up_and_retry(mut connection, now, explanation)
+    }
+}
+
+priv fn hang_up_and_retry(mut connection: Connection, now: std.time.Instant, explanation: str) needs { ByteStream } {
+    ByteStream.close()
+    wait_to_retry(mut connection, now, explanation.clone())
+}
+
+priv fn refuse_silence(connection: Connection, now: std.time.Instant) fails { Breach } {
+    if connection.status is .Greeting(deadline) && now >= deadline {
+        fail Breach { explanation: "The core accepted the connection but did not answer." }
+    }
+}
+
+priv fn receive_waiting(mut connection: Connection) needs { ByteStream } fails { Broken, Breach } {
+    let received = std.bytes.Bytes.new()
+    for _ in 0..RECEPTIONS_PER_STEP {
+        received.clear()
+        match ByteStream.receive(mut received)? {
+            .Bytes => hear(mut connection, received)?
+            .Nothing => return
+            .Ended => fail Broken { explanation: "The core closed the connection." }
+        }
+        if !is_open(connection.status) { return }
+    }
+}
+
+priv fn send_waiting(mut connection: Connection) needs { ByteStream } fails { Broken } {
+    while connection.outgoing.pop_front() is .Some(next) {
+        let sent = ByteStream.send(next.bytes, connection.written)?
+        connection.written += sent
+        if connection.written < next.bytes.len() {
+            connection.outgoing.push_front(next)
+            if sent == 0 { return }
+            continue
+        }
+        connection.written = 0
+        if next.request is .Some(request) { connection.requests.hand_over(request) }
+    }
+}

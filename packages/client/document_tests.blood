@@ -1,0 +1,211 @@
+namespace client
+
+priv const US: contract.ClientId = contract.ClientId { number: 1 }
+priv const COLLEAGUE: contract.ClientId = contract.ClientId { number: 2 }
+priv const FIRST_REQUEST: contract.RequestId = contract.RequestId { number: 1 }
+priv const START: contract.Revision = contract.Revision { number: 0 }
+
+priv fn notes(text: str) -> Document { Document.from_snapshot(NOTES, US, notes_holding(text)) }
+
+priv fn typed(byte: u64, text: str) -> contract.document.Replacement { replacing(byte, 0, text.clone()) }
+
+priv fn caret(byte: u64) -> contract.document.Selection {
+    contract.document.Selection { anchor_byte: byte, head_byte: byte }
+}
+
+priv fn text_in(document: Document) -> str {
+    if document.body() is .Text(text) { text.text().to_owned() } else { "<not text>" }
+}
+
+priv fn carets_in(document: Document) -> Vec<contract.document.Selection> {
+    if document.body() is .Text(text) { text.selections().to_vec() } else { [] }
+}
+
+priv fn edited_by(client: contract.ClientId, request: contract.RequestId, replacement: contract.document.Replacement) -> contract.document.Event {
+    .Edited { cause: .Client { client, request }, replacements: [replacement.clone()] }
+}
+
+priv fn refused(kind: contract.RefusalKind) -> contract.Outcome {
+    .Refused(contract.Refusal { kind, explanation: "no" })
+}
+
+priv fn later_revision() -> contract.Revision { contract.Revision { number: 1 } }
+
+test "typed text shows before the core answers" {
+    let document = notes("ab")
+    document.edit([typed(1, "x")])?
+    assert text_in(document) == "axb"
+}
+
+test "a document with typed text that the core has not confirmed is unsaved" {
+    let document = notes("ab")
+    document.edit([typed(1, "x")])?
+    assert document.standing() == .Unsaved
+}
+
+test "text a refused edit added is taken back and the rest stays" {
+    let document = notes("ab")
+    document.edit([typed(0, "refused")])?
+    document.departed(FIRST_REQUEST, START)
+    document.edit([typed(9, "kept")])?
+    let changes = document.settle(FIRST_REQUEST, refused(.Invalid), START, .Current)
+    assert text_in(document) == "abkept"
+    let action = contract.document.Action.Edit { base: START, replacements: [typed(0, "refused")] }
+    assert changes == [
+        .TextChanged { document: NOTES, replacements: [replacing(0, 7, "")] },
+        .DocumentActed { document: NOTES, action, fate: .Answered(refused(.Invalid)) },
+    ]
+}
+
+test "an edit refused as stale is sent again on the newer text" {
+    let document = notes("ab")
+    document.edit([typed(2, "x")])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, typed(0, "__")))
+    assert document.settle(FIRST_REQUEST, refused(.Stale), later_revision(), .Current) == []
+    assert document.next_action(later_revision()) == .Some(.Edit { base: later_revision(), replacements: [typed(4, "x")] })
+}
+
+test "an edit refused as stale without anything newer is taken back" {
+    let document = notes("ab")
+    document.edit([typed(2, "x")])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.settle(FIRST_REQUEST, refused(.Stale), START, .Current)
+    assert text_in(document) == "ab"
+}
+
+test "one edit travels at a time" {
+    let document = notes("ab")
+    document.edit([typed(0, "x")])?
+    document.edit([typed(1, "y")])?
+    document.departed(FIRST_REQUEST, START)
+    assert document.next_action(START) == .None
+}
+
+test "saving waits for the text typed before it" {
+    let document = notes("ab")
+    document.edit([typed(0, "x")])?
+    document.ask(.Save)
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.absorb(edited_by(US, FIRST_REQUEST, typed(0, "x")))
+    assert document.next_action(later_revision()) == .Some(.Save)
+}
+
+test "confirming an edit changes nothing on screen" {
+    let document = notes("ab")
+    document.edit([typed(0, "x")])?
+    document.departed(FIRST_REQUEST, START)
+    assert document.absorb(edited_by(US, FIRST_REQUEST, typed(0, "x"))) == .Absorbed([])
+    assert text_in(document) == "xab"
+    assert document.is_settled()
+}
+
+test "the same request number of another client confirms nothing" {
+    let document = notes("ab")
+    document.edit([typed(0, "x")])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, typed(0, "x")))
+    assert text_in(document) == "xxab"
+    assert !document.is_settled()
+}
+
+test "the caret follows the text its owner types" {
+    let document = notes("ab")
+    document.select([caret(1)])?
+    document.edit([typed(1, "xy")])?
+    assert carets_in(document) == [caret(3)]
+}
+
+test "the caret stays in its place when another person types before it or at it" {
+    let document = notes("ab")
+    document.select([caret(1)])?
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, typed(1, "after")))
+    assert carets_in(document) == [caret(1)]
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, typed(0, "é")))
+    assert carets_in(document) == [caret(3)]
+}
+
+test "a caret inside a passage another person deletes goes to where it was" {
+    let document = notes("abcdef")
+    document.select([caret(4)])?
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, replacing(1, 4, "")))
+    assert carets_in(document) == [caret(1)]
+}
+
+test "a selection is reported once the typed text has left" {
+    let document = notes("ab")
+    document.edit([typed(0, "x")])?
+    document.select([caret(0)])?
+    document.departed(FIRST_REQUEST, START)
+    assert document.next_action(START) == .None
+    let _ = document.absorb(edited_by(US, FIRST_REQUEST, typed(0, "x")))
+    assert document.next_action(later_revision()) == .Some(.MoveSelections { base: later_revision(), selections: [caret(0)] })
+}
+
+test "the core places the caret after an undo" {
+    let document = notes("ab")
+    document.select([caret(2)])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.settle(FIRST_REQUEST, .Done(.Nothing), START, .Current)
+    let _ = document.absorb(.SelectionsMoved(contract.document.ClientSelections { client: US, selections: [caret(0)] }))
+    assert carets_in(document) == [caret(0)]
+}
+
+test "taking the version on disk shows it and saves it" {
+    let document = notes("mine")
+    let _ = document.absorb(.ConflictFound("theirs"))
+    assert document.standing() == .Conflicted("theirs")
+    let _ = document.absorb(.ConflictResolved(.TakeDisk))
+    assert text_in(document) == "theirs"
+    assert document.standing() == .Saved
+}
+
+test "keeping the edited version leaves it unsaved" {
+    let document = notes("mine")
+    let _ = document.absorb(.ConflictFound("theirs"))
+    let _ = document.absorb(.ConflictResolved(.KeepEdited))
+    assert text_in(document) == "mine"
+    assert document.standing() == .Unsaved
+}
+
+test "typed text survives a fresh snapshot" {
+    let document = notes("one two")
+    document.edit([typed(7, " three")])?
+    let _ = document.reload(US, notes_holding("zero one two"))
+    assert text_in(document) == "zero one two three"
+}
+
+test "an edit with an unknown fate that the snapshot holds is not repeated" {
+    let document = notes("ab")
+    document.edit([typed(2, "c")])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.lose_track(FIRST_REQUEST)
+    assert document.reload(COLLEAGUE, notes_holding("abc")) == []
+    assert text_in(document) == "abc"
+    assert document.is_settled()
+}
+
+test "an edit with an unknown fate that the snapshot lacks is sent again" {
+    let document = notes("ab")
+    document.edit([typed(2, "c")])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.lose_track(FIRST_REQUEST)
+    let _ = document.reload(COLLEAGUE, notes_holding("ab"))
+    assert document.next_action(START) == .Some(.Edit { base: START, replacements: [typed(2, "c")] })
+}
+
+test "an edit whose fate the snapshot cannot tell is given back to the person" {
+    let document = notes("ab")
+    document.edit([typed(2, "c")])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.lose_track(FIRST_REQUEST)
+    let action = contract.document.Action.Edit { base: START, replacements: [typed(2, "c")] }
+    assert document.reload(COLLEAGUE, notes_holding("other")) == [.DocumentActed { document: NOTES, action, fate: .Unknown }]
+    assert text_in(document) == "other"
+}
+
+test "an image cannot be edited" {
+    let picture = contract.document.Snapshot { path: contract.Path { text: "/a.png" }, content: .Image([1]) }
+    let document = Document.from_snapshot(NOTES, US, picture)
+    assert (try document.edit([typed(0, "x")])) == .Err(UnusableEdit.NotText)
+}

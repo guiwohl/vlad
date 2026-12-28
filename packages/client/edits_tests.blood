@@ -1,0 +1,92 @@
+namespace client
+
+priv const LETTERS: [str; 6] = ["a", "b", "é", "日", "\n", "🙂"]
+
+priv fn drawn_text(mut t: std.Tape, longest: u64) -> str {
+    let text = ""
+    for _ in 0..t.pick(longest + 1) { text.push(LETTERS[t.pick(6)]) }
+    text
+}
+
+priv fn drawn_position(mut t: std.Tape, text: str, from: u64) -> u64 {
+    std.num.max(from, text.floor_char_boundary(from + t.pick(text.len() - from + 1)))
+}
+
+priv fn drawn_edit(mut t: std.Tape, text: str) -> Vec<contract.document.Replacement> {
+    let replacements: Vec<contract.document.Replacement> = []
+    let from: u64 = 0
+    for _ in 0..1 + t.pick(3) {
+        let start = drawn_position(mut t, text, from)
+        let end = drawn_position(mut t, text, start)
+        replacements.push(replacing(start, end - start, drawn_text(mut t, 3)))
+        from = end
+    }
+    replacements
+}
+
+test "two people editing the same text at once end with the same text" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let text = drawn_text(mut t, 12)
+        let first = drawn_edit(mut t, text)
+        let second = drawn_edit(mut t, text)
+        let first_then_second = edited(edited(text, first), rebased(second, first, .Later))
+        let second_then_first = edited(edited(text, second), rebased(first, second, .Earlier))
+        assert first_then_second == second_then_first
+    }
+}
+
+test "a rebased edit is usable where it lands" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let text = drawn_text(mut t, 12)
+        let first = drawn_edit(mut t, text)
+        let second = drawn_edit(mut t, text)
+        require_usable(edited(text, first), rebased(second, first, .Later))?
+    }
+}
+
+test "text typed inside a passage another person deletes is kept" {
+    let typed = [replacing(3, 0, "new")]
+    let deleted = [replacing(0, 6, "")]
+    assert edited(edited("abcdef", deleted), rebased(typed, deleted, .Later)) == "new"
+}
+
+test "text typed at the same place keeps the order of the core" {
+    let first = [replacing(1, 0, "1")]
+    let second = [replacing(1, 0, "2")]
+    assert edited(edited("ab", first), rebased(second, first, .Later)) == "a12b"
+}
+
+test "an inverse restores the text" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let text = drawn_text(mut t, 12)
+        let edit = drawn_edit(mut t, text)
+        assert edited(edited(text, edit), inverse(text, edit)) == text
+    }
+}
+
+test "a difference turns one text into the other" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let before = drawn_text(mut t, 8)
+        let after = drawn_text(mut t, 8)
+        let edit = difference(before, after)
+        require_usable(before, edit)?
+        assert edited(before, edit) == after
+    }
+}
+
+test "a difference leaves the unchanged beginning and end alone" {
+    assert difference("one two three", "one 2 three") == [replacing(4, 3, "2")]
+}
+
+test "an edit that ends beyond the text is refused" {
+    assert (try require_usable("abc", [replacing(2, 5, "")])) == .Err(UnusableEdit.BeyondEnd { byte: 2, length: 3 })
+}
+
+test "an edit that splits a character is refused" {
+    assert (try require_usable("é", [replacing(1, 0, "x")])) == .Err(UnusableEdit.InsideCharacter { byte: 1 })
+}
+
+test "replacements that overlap are refused" {
+    let overlapping = [replacing(0, 2, ""), replacing(1, 1, "")]
+    assert (try require_usable("abc", overlapping)) == .Err(UnusableEdit.OutOfOrder { byte: 1 })
+}

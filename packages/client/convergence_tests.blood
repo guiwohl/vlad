@@ -1,0 +1,160 @@
+namespace client
+
+priv fn joined_client(mut core: ModelCore, at: u64) -> Connection fails { Breach, contract.FrameTooLarge, std.Malformed } {
+    let connection = Connection.new()
+    connection.follow(.Document(NOTES))
+    connection.follow(.Organisation)
+    greet(mut connection, std.time.Instant { ns: 0 })
+    write_out(mut core, at, mut connection)
+    while carry_everything(mut core, at, mut connection)? {}
+    connection
+}
+
+priv fn type_something(mut t: std.Tape, mut connection: Connection) -> u64 fails { NotLoaded, UnusableEdit } {
+    let edit = [replacement.clone() for replacement in drawn_edit(mut t, shown_text(connection)) if has_effect(replacement)]
+    connection.edit(NOTES, edit)?
+    if edit.is_empty() { 0 } else { 1 }
+}
+
+priv fn carry_some(mut t: std.Tape, mut core: ModelCore, at: u64, mut connection: Connection) fails { Breach, contract.FrameTooLarge, std.Malformed } {
+    let line = if t.pick(2) == 0 { Line.ToCore } else { Line.ToClient }
+    let waiting = if line == .ToCore { core.links[at].to_core.len() } else { core.links[at].to_client.len() }
+    carry(mut core, at, line, t.pick(waiting + 1), mut connection)?
+}
+
+priv fn finish(mut core: ModelCore, mut connections: Vec<Connection>) fails { Breach, contract.FrameTooLarge, std.Malformed } {
+    let moving = true
+    while moving {
+        moving = false
+        for at in 0..connections.len() {
+            write_out(mut core, at, mut connections[at])
+            if carry_everything(mut core, at, mut connections[at])? { moving = true }
+        }
+    }
+}
+
+priv fn type_together(mut t: std.Tape, stale_edits: StaleEdits) fails { Breach, contract.FrameTooLarge, std.Malformed, NotLoaded, UnusableEdit } {
+    let core = model_core("shared text", stale_edits, 2)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    connections.push(joined_client(mut core, 1)?)
+    let typed: u64 = 0
+    for _ in 0..40 {
+        let at = t.pick(2)
+        if t.pick(3) == 0 { typed += type_something(mut t, mut connections[at])? }
+        if t.pick(12) == 0 { connections[at].act(NOTES, .Undo)? }
+        write_out(mut core, at, mut connections[at])
+        carry_some(mut t, mut core, at, mut connections[at])?
+    }
+    finish(mut core, mut connections)?
+    assert shown_text(connections[0]) == core.text
+    assert shown_text(connections[1]) == core.text
+    assert core.edits_done == typed
+    assert connections[0].is_settled() && connections[1].is_settled()
+}
+
+test "two people typing at once end with the same text" (seed: u64, mut t: std.Tape) {
+    type_together(mut t, .Rebased)?
+}
+
+test "two people typing at once end with the same text when the core refuses stale edits" (seed: u64, mut t: std.Tape) {
+    type_together(mut t, .Refused)?
+}
+
+test "a connection cut at any byte loses no command and repeats none" (seed: u64, mut t: std.Tape) {
+    let core = model_core("shared text", .Rebased, 2)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    connections.push(joined_client(mut core, 1)?)
+    let typed: u64 = 0
+    let names: Vec<str> = []
+    for turn in 0..60 {
+        let at = t.pick(2)
+        if t.pick(3) == 0 { typed += type_something(mut t, mut connections[at])? }
+        if t.pick(5) == 0 {
+            names.push("space $turn")
+            let _ = connections[at].request(creating_space("space $turn"))?
+        }
+        write_out(mut core, at, mut connections[at])
+        carry_some(mut t, mut core, at, mut connections[at])?
+        if t.pick(6) == 0 { cut_and_return(mut core, at, mut connections[at]) }
+    }
+    finish(mut core, mut connections)?
+    let created = core.space_names.clone()
+    created.sort()
+    names.sort()
+    assert created == names
+    assert core.edits_done == typed
+    for connection in connections {
+        assert shown_text(connection) == core.text
+        let .Some(organisation) = connection.mirror().organisation() else { assert false }
+        assert organisation == model_organisation(core)
+        assert connection.is_settled()
+    }
+}
+
+test "a core that forgot its clients never runs a command twice and every lost answer is reported" (seed: u64, mut t: std.Tape) {
+    let core = model_core("shared text", .Rebased, 1)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    let names: Vec<str> = []
+    let unknown: u64 = 0
+    for turn in 0..40 {
+        if t.pick(3) == 0 {
+            names.push("space $turn")
+            let _ = connections[0].request(creating_space("space $turn"))?
+        }
+        if t.pick(3) == 0 { let _ = type_something(mut t, mut connections[0])? }
+        write_out(mut core, 0, mut connections[0])
+        carry_some(mut t, mut core, 0, mut connections[0])?
+        if t.pick(6) == 0 {
+            restart(mut core)
+            cut_and_return(mut core, 0, mut connections[0])
+        }
+    }
+    finish(mut core, mut connections)?
+    let answered: u64 = 0
+    for change in connections[0].changes {
+        if change is .CommandEnded { fate: .Unknown, .. } { unknown += 1 }
+        if change is .CommandEnded { fate: .Answered(_), .. } { answered += 1 }
+    }
+    let distinct: Set<str> = []
+    for name in core.space_names { assert distinct.insert(name.clone()) }
+    assert answered + unknown == names.len()
+    assert core.space_names.len() >= answered
+    assert shown_text(connections[0]) == core.text
+}
+
+test "any split of the byte stream gives the same mirror" (seed: u64, mut t: std.Tape) {
+    let core = model_core("shared text", .Rebased, 2)
+    let writer = joined_client(mut core, 0)?
+    let _ = joined_client(mut core, 1)?
+    for turn in 0..12 {
+        let _ = type_something(mut t, mut writer)?
+        let _ = writer.request(creating_space("space $turn"))?
+        write_out(mut core, 0, mut writer)
+        while carry_everything(mut core, 0, mut writer)? {}
+    }
+    let stream: Vec<u8> = []
+    stream.append_copy(contract.frame(contract.CoreMessage.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 2 } }.encode())?)
+    stream.append_copy(contract.frame(contract.CoreMessage.Snapshot { revision: contract.Revision { number: 0 }, state: .Document { document: NOTES, snapshot: notes_holding("shared text") } }.encode())?)
+    stream.append_copy(contract.frame(contract.CoreMessage.Snapshot { revision: contract.Revision { number: 0 }, state: .Organisation(contract.organisation.Snapshot { folders: [], spaces: [], tabs: [], documents: [] }) }.encode())?)
+    stream.append_copy(core.links[1].to_client)
+    let whole = listener()
+    hear(mut whole, stream)?
+    let split = listener()
+    let at: u64 = 0
+    while at < stream.len() {
+        let end = at + t.uint_span(1, std.num.min(stream.len() - at, 90))
+        hear(mut split, stream.view_of()[at..end])?
+        at = end
+    }
+    assert whole.mirror == split.mirror
+    assert whole.changes == split.changes
+    assert shown_text(split) == core.text
+}
+
+priv fn listener() -> Connection {
+    let connection = Connection.new()
+    connection.follow(.Document(NOTES))
+    connection.follow(.Organisation)
+    greet(mut connection, std.time.Instant { ns: 0 })
+    connection
+}
