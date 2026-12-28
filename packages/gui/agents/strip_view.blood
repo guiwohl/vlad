@@ -3,7 +3,7 @@ namespace gui.agents
 @derive(Copy, Eq)
 pub struct Setting { pub theme: gui.theme.Theme, pub motion: gui.tokens.MotionChoice, pub width: f32 }
 
-pub fn strip_id() -> ui.Id { ui.key("window").child("views").child("agents").child("place").child("strip") }
+pub fn strip_id() -> ui.Id { ui.key("window").child("views").child("agents").child("place").child("strip place").child("strip").child("tabs") }
 
 pub fn tab_id(tab: contract.TabId) -> ui.Id { strip_id().child("tab ${tab.number}") }
 
@@ -14,8 +14,7 @@ pub fn tabs_that_fit(width: f32) -> u64 {
     if room < gui.tokens.NARROWEST_TAB { 1 } else { (room / (gui.tokens.NARROWEST_TAB + gui.tokens.SPACE_HAIR)).to_u64() }
 }
 
-pub fn tab_width(width: f32, shown: u64) -> f32 {
-    let room = width - ARROWS - NEW_BUTTON
+fn tab_width(room: f32, shown: u64) -> f32 {
     let share = room / shown.to_f32() - gui.tokens.SPACE_HAIR
     std.num.max<f32>(gui.tokens.NARROWEST_TAB, std.num.min<f32>(gui.tokens.WIDEST_TAB, share))
 }
@@ -28,9 +27,57 @@ pub fn show_strip(
     mut v: ui.View<StripMessage>, setting: Setting, strip: Strip, tabs: [contract.organisation.Tab], selected: Option<contract.TabId>,
 ) {
     let shown = strip.range(tabs.len, tabs_that_fit(setting.width))
-    let width = tab_width(setting.width, std.num.max<u64>(1, shown.end - shown.start))
+    let count = shown.end - shown.start
+    let arrows = if count < tabs.len { ARROWS } else { 0.0 }
+    let width = tab_width(setting.width - NEW_BUTTON - arrows, std.num.max<u64>(1, count))
+    v.stack("strip", ui.Box { h: .Fixed(gui.tokens.STRIP_HEIGHT) }) { mut v =>
+        show_tabs(mut v, setting, strip, tabs, selected, shown, width)
+        for i in shown.start..shown.end {
+            let before = if shown.start > 0 { gui.tokens.ROW_HEIGHT } else { 0.0 }
+            show_full_name(mut v, setting, tabs[i], before + (i - shown.start).to_f32() * (width + gui.tokens.SPACE_HAIR))
+        }
+    }
+}
+
+priv const REST: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.5, bounce: 0.0 }, exit: motion.Spring { duration: 0.1, bounce: 0.0 },
+}
+
+priv const RESTED: f32 = 0.95
+
+priv fn show_full_name(mut v: ui.View<StripMessage>, setting: Setting, tab: contract.organisation.Tab, left: f32) {
+    let rest = v.spring("rest ${tab.tab.number}", if v.hover_within(tab_id(tab.tab)) { 1.0 } else { 0.0 }, REST)
+    if rest < RESTED { return }
+    let theme = setting.theme
+    let place = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets { left: gui.tokens.SPACE_SMALL + left, top: gui.tokens.STRIP_HEIGHT, right: 0.0, bottom: 0.0 },
+    })
+    v.col("full name", ui.Box { h: .Hug, align: .Start, style: place }) { mut v =>
+        let style = v.style(ui.Style {
+            overlay: true,
+            blocks_input: false,
+            bg: .Some(theme.raised.ink()),
+            border: .Some(theme.border.ink()),
+            border_w: gui.tokens.BORDER_WIDTH,
+            radius: gui.tokens.RADIUS_SMALL,
+            pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, gui.tokens.SPACE_TIGHT),
+        })
+        v.col("card", ui.Box { w: .Hug, style }) { mut v =>
+            v.decorative()
+            gui.parts.words(mut v, "name", tab.name, .Label, theme.text)
+            gui.parts.words(mut v, "status", status_face(tab.status, theme).word, .Caption, theme.quiet_text)
+        }
+    }
+}
+
+priv fn show_tabs(
+    mut v: ui.View<StripMessage>, setting: Setting, strip: Strip, tabs: [contract.organisation.Tab],
+    selected: Option<contract.TabId>, shown: Range, width: f32,
+) {
     let pad = ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0)
-    v.row("strip", ui.Box { h: .Fixed(gui.tokens.STRIP_HEIGHT), gap: gui.tokens.SPACE_HAIR, align: .Center, pad }) { mut v =>
+    v.row("tabs", ui.Box { h: .Fixed(gui.tokens.STRIP_HEIGHT), gap: gui.tokens.SPACE_HAIR, align: .Center, pad }) { mut v =>
         if shown.start > 0 { arrow(mut v, setting, "earlier", .View(.Left), "Show earlier tabs", -1) }
         for i in shown.start..shown.end { show_tab(mut v, setting, strip, tabs[i], selected == .Some(tabs[i].tab), width) }
         if shown.end < tabs.len { arrow(mut v, setting, "later", .View(.Right), "Show later tabs", 1) }
@@ -48,8 +95,9 @@ priv fn show_tab(
 ) {
     let theme = setting.theme
     let id = tab_id(tab.tab)
+    let is_renamed = strip.renaming is .Some(renaming) && renaming.tab == tab.tab
     let is_carried = strip.carried is .Some(carried) && carried.tab == tab.tab
-    let ground: Option<gui.theme.Rgb> = if is_carried { .Some(theme.selection) } else if is_selected { .Some(theme.raised) } else { .None }
+    let ground: Option<gui.theme.Rgb> = if is_carried { .Some(theme.selection) } else if is_selected || is_renamed { .Some(theme.raised) } else { .None }
     let shape = ui.Style {
         bg: if ground is .Some(color) { .Some(color.ink()) } else { .None },
         hover_bg: .Some(theme.raised.ink()),
@@ -81,7 +129,7 @@ priv const TAB_FURNITURE: f32 = gui.tokens.SPACE_TIGHT + 4.0 * gui.tokens.SPACE_
 
 priv fn drag_message(event: ui.DragEvent, tab: contract.TabId) -> Option<StripMessage> {
     match event.kind {
-        .Start => .None
+        .Start => .Some(.Chosen(tab))
         .Move => if std.f32.abs(event.dx) < gui.tokens.SPACE_SMALL { .None } else {
             .Some(.Carried { tab, places: std.f32.round(event.dx / event.rect.w).to_i64() })
         }

@@ -1,0 +1,117 @@
+namespace gui.app
+
+priv const POINTS: f32 = 16.0
+
+fn Shell.take_event(mut shell: Shell, event: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    match event.kind {
+        ui.engine.EV_QUIT => shell.closing = true
+        ui.engine.EV_FOCUS => {
+            shell.tell(.FocusMoved(.Focused))
+            shell.give_to_scene(event)
+        }
+        ui.engine.EV_BLUR => {
+            shell.tell(.FocusMoved(.Elsewhere))
+            shell.give_to_scene(event)
+        }
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => shell.take_pointer(event)
+        ui.engine.EV_SCROLL => shell.take_wheel(event)
+        ui.engine.EV_KEY => shell.take_key(event)
+        ui.engine.EV_TEXT | ui.engine.EV_PREEDIT | ui.engine.EV_COMMIT | ui.engine.EV_KEY_UP | ui.engine.EV_MODS => shell.take_text(event)
+        _ => shell.give_to_scene(event)
+    }
+}
+
+fn Shell.give_to_scene(mut shell: Shell, event: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    shell.state.now = now()
+    let _ = shell.window.route_event_with(event, mut shell.scene, mut shell.state, { state, mut v => draw(state, mut v) }, hear)
+    if event.kind != ui.engine.EV_MOVE { shell.haste = .Now }
+    shell.perform(shell.state.take_effects())
+}
+
+priv fn Shell.take_key(mut shell: Shell, event: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let reach = shell.state.keyboard_reach()
+    if chord_text(event) is .Some(chord) {
+        if shell.state.preferences.shortcuts.action(chord, reach) is .Some(action) {
+            shell.tell(.Pressed(action))
+            return
+        }
+        if reach == .Terminal && shell.state.breaks_line(chord) {
+            shell.tell(.LineBroken)
+            return
+        }
+    }
+    shell.take_text(event)
+}
+
+priv fn Shell.take_text(mut shell: Shell, event: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    if shell.state.keyboard_reach() == .Terminal { shell.give_to_terminal(event) } else { shell.give_to_scene(event) }
+}
+
+priv fn Shell.give_to_terminal(mut shell: Shell, event: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let pane = shell.state.screen.pane
+    let context = ui.terminal.InputContext {
+        overlay_open: !(pane.overlay is ui.terminal.Overlay.None), has_selection: pane.selection is .Some(_),
+    }
+    let is_composed = event.kind == ui.engine.EV_PREEDIT || event.kind == ui.engine.EV_COMMIT
+    let composed = if is_composed { shell.composed_text(event) } else { "" }
+    let place = shell.pointer_in_terminal()
+    let input = ui.terminal.translate_host_event(event, pane.metrics, pane.term.size(), place.x, place.y, context, composed, mut shell.keys)
+    if input is .Some(typed) { shell.tell(.Typed(typed)) }
+}
+
+priv const COMPOSED_AT_ONCE: u64 = 4096
+
+priv fn Shell.composed_text(shell: Shell, event: ui.engine.HostEvent) -> str needs { ui.WindowHost } {
+    let letters: Vec<u8> = Vec.filled(COMPOSED_AT_ONCE, 0u8)
+    let written = if event.kind == ui.engine.EV_PREEDIT { shell.window.ime_preedit(mut letters) } else { shell.window.ime_commit(mut letters) }
+    std.text.from_utf8_lossy(letters.slice(0, std.num.min<u64>(written, COMPOSED_AT_ONCE)))
+}
+
+priv fn Shell.take_pointer(mut shell: Shell, event: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    shell.pointer = ui.canvas.Pt { x: event.a.to_f32() / POINTS, y: event.b.to_f32() / POINTS }
+    let ground = shell.grip ?? shell.ground_under_pointer()
+    if event.kind == ui.engine.EV_DOWN { shell.grip = .Some(ground) }
+    if event.kind == ui.engine.EV_UP { shell.grip = .None }
+    shell.cross_to(ground)
+    if ground == .Chrome {
+        shell.give_to_scene(event)
+        return
+    }
+    if event.kind == ui.engine.EV_DOWN && shell.state.strip.renaming is .Some(_) { shell.tell(.StripUsed(.RenameKept)) }
+    let place = shell.pointer_in_terminal()
+    let inside = ui.engine.HostEvent { a: (place.x * POINTS).to_i32(), b: (place.y * POINTS).to_i32(), ..event }
+    shell.give_to_terminal(inside)
+}
+
+priv fn Shell.cross_to(mut shell: Shell, ground: Ground) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    if ground == shell.hovered { return }
+    shell.hovered = ground
+    let _ = shell.window.set_cursor(if ground == .Terminal { .Text } else { .Default })
+    if ground == .Terminal {
+        let away = -POINTS.to_i32()
+        shell.give_to_scene(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: away, b: away, t_ns: now().ns })
+    }
+}
+
+priv fn Shell.ground_under_pointer(shell: Shell) -> Ground {
+    if !shell.state.terminal_is_open() { return .Chrome }
+    let .Some(place) = shell.scene.rect_of(terminal_id()) else { return .Chrome }
+    if place.contains(shell.pointer.x, shell.pointer.y) { .Terminal } else { .Chrome }
+}
+
+priv fn Shell.pointer_in_terminal(shell: Shell) -> ui.canvas.Pt {
+    let .Some(place) = shell.scene.rect_of(terminal_id()) else { return shell.pointer }
+    ui.canvas.Pt { x: shell.pointer.x - place.x, y: shell.pointer.y - place.y }
+}
+
+priv fn Shell.take_wheel(mut shell: Shell, event: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    if shell.ground_under_pointer() == .Chrome {
+        shell.give_to_scene(event)
+        return
+    }
+    let place = shell.pointer_in_terminal()
+    let pane = shell.state.screen.pane
+    let (column, row) = pane.metrics.hit_cell(place.x, place.y, pane.term.size())
+    let pointer = Pointer { column, row, x: place.x, y: place.y }
+    shell.tell(.WheelTurned { points: event.b.to_f32() / POINTS, pointer, held: ui.terminal.mods_from_host(event.mods) })
+}

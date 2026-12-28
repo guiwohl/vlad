@@ -1,0 +1,96 @@
+namespace gui.pictures.window_sheet
+
+const NOON: std.time.Instant = std.time.Instant { ns: 1_000_000_000_000 }
+
+const SECOND: u64 = 1_000_000_000
+
+const WINDOW: ui.Size = ui.Size { w: 1080.0, h: 640.0 }
+
+const WORK: contract.SpaceId = contract.SpaceId { number: 1 }
+
+const NOTES: contract.DocumentId = contract.DocumentId { number: 5 }
+
+const GREETING: contract.CoreMessage = .Greeting { version: contract.CURRENT, client: contract.ClientId { number: 7 } }
+
+struct Stage { state: gui.app.State, now: std.time.Instant }
+
+fn Stage.new(cell: ui.terminal.CellMetrics) -> Stage {
+    let start = gui.app.Start { home_directory: "/home/ana", cell }
+    Stage { state: gui.app.State.starting(start, NOON), now: NOON }
+}
+
+fn Stage.exchange(mut stage: Stage) needs { client.ByteStream } {
+    for _ in 0..2 {
+        let changes = stage.state.connection.step(stage.now) { => client.CoreStart.Started }
+        for change in changes { stage.send(.CoreChanged(change.clone())) }
+    }
+}
+
+fn Stage.send(mut stage: Stage, message: gui.app.Message) { let _ = stage.state.update(message, stage.now) }
+
+fn Stage.core_says(mut stage: Stage, message: contract.CoreMessage)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge }
+{
+    client.MemoryCore.deliver(contract.frame(message.encode())?)
+    stage.exchange()
+}
+
+fn Stage.connect(mut stage: Stage, tabs: [contract.organisation.Tab], spaces: [contract.organisation.Space])
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge }
+{
+    client.MemoryCore.listen()
+    stage.exchange()
+    stage.core_says(GREETING)?
+    let documents = [contract.organisation.OpenDocument { document: NOTES, path: contract.Path { text: "/work/vlad/notes.txt" } }]
+    let snapshot = contract.organisation.Snapshot { folders: [], spaces: spaces.to_vec(), tabs: tabs.to_vec(), documents: documents.to_vec() }
+    stage.core_says(first(.Organisation(snapshot)))?
+    let width = WINDOW.w - stage.state.preferences.sidebar_width
+    stage.send(.TerminalPlaced(ui.Size { w: width, h: WINDOW.h - gui.tokens.STRIP_HEIGHT }))
+}
+
+fn Stage.replay(mut stage: Stage, output: str, life: contract.terminal.Life)
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge }
+{
+    let snapshot = contract.terminal.Snapshot {
+        size: stage.state.screen.size_for_area(),
+        title: .None,
+        life,
+        replay: std.bytes.of_str(output),
+        next_output: contract.terminal.OutputOffset { bytes: output.len() },
+    }
+    stage.core_says(first(.Terminal { terminal: contract.TerminalId { number: 101 }, snapshot }))?
+}
+
+fn Stage.open_notes(mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    let text = "Release notes\n\n- The window follows one terminal at a time.\n- Closing the window ends nothing.\n- Ctrl+E brings this file back."
+    let content: contract.document.Content = .Text(contract.document.EditableText { text, standing: .Saved, selections: [] })
+    let snapshot = contract.document.Snapshot { path: contract.Path { text: "/work/vlad/notes.txt" }, content }
+    stage.core_says(first(.Document { document: NOTES, snapshot }))?
+}
+
+priv fn first(state: contract.State) -> contract.CoreMessage {
+    .Snapshot { revision: contract.Revision { number: 1 }, state: state.clone() }
+}
+
+fn space(number: u64, name: str, icon: str) -> contract.organisation.Space {
+    contract.organisation.Space {
+        space: contract.SpaceId { number },
+        place: contract.organisation.ItemPlace { parent: .None, index: number.to_u32() - 1 },
+        name: name.clone(),
+        icon: contract.organisation.Icon { name: icon.clone() },
+        colour: .Blue,
+        directory: contract.Path { text: "/work/$name" },
+        fold: .Expanded,
+    }
+}
+
+fn tab(number: u64, name: str, program: contract.organisation.Program, status: contract.agent.Status) -> contract.organisation.Tab {
+    contract.organisation.Tab {
+        tab: contract.TabId { number },
+        terminal: contract.TerminalId { number: number + 100 },
+        place: contract.organisation.TabPlace { space: WORK, index: number.to_u32() - 1 },
+        name: name.clone(),
+        program: program.clone(),
+        status,
+    }
+}
