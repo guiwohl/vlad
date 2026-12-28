@@ -118,7 +118,7 @@ goes ahead comes last. A new question needs a test in `question_tests.blood`, wh
 
 ## Notifications
 
-What the window has to say by itself is a card at the bottom left (`gui.notifications`). The newest is whole, two more
+What the window has to say by itself is a card at the bottom right (`gui.notifications`). The newest is whole, two more
 show an edge, the rest are counted. The pointer or the keyboard focus on them spreads them all. They cover what lies
 under them, never move it, and never take the keyboard. Dialogs stay above them.
 
