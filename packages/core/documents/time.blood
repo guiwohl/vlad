@@ -3,7 +3,7 @@ namespace core.documents
 pub fn State.next_deadline(state: State) -> Option<u64> {
     let earliest: Option<u64> = .None
     for text in state.texts {
-        for deadline in [text.recovery.deadline(), text.pause_ends_ms, text.save_due_ms, first_absence_ends(text.seat)] {
+        for deadline in [recovery_deadline(text), text.pause_ends_ms, text.save_due_ms, first_absence_ends(text.seat)] {
             earliest = core.sooner(earliest, deadline)
         }
     }
@@ -15,11 +15,11 @@ pub fn State.time_passed(mut state: State, preferences: Preferences, now_ms: u64
     let reaction = core.Reaction.none()
     for text in mut state.texts {
         if is_reached(text.pause_ends_ms, now_ms) {
-            text.document.finish_undo_step()
+            if text.open_step.is_none() { text.document.finish_undo_step() }
             text.pause_ends_ms = .None
         }
         if is_reached(text.save_due_ms, now_ms) { save_by_itself(mut text, mut reaction, preferences) }
-        if text.recovery.is_due(now_ms) {
+        if is_reached(recovery_deadline(text), now_ms) {
             text.recovery = .Writing
             reaction.requests.push(.Errand(.Documents(keeping_recovery(text))))
         }
@@ -41,12 +41,19 @@ pub fn State.attend(mut state: State, audience: core.hub.Audience, preferences: 
     reaction
 }
 
-pub fn State.unsaved(state: State) -> Vec<Errand> {
-    [keeping_recovery(text) for text in state.texts if text.recovery != .Settled]
+pub fn State.focus_lost(mut state: State, asker: core.Asker, preferences: Preferences) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    if preferences.save_policy == .WhenFocusLeaves {
+        for text in mut state.texts {
+            if text.seat.readers.contains(asker.client) { save_by_itself(mut text, mut reaction, preferences) }
+        }
+    }
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
 }
 
-priv fn keeping_recovery(text: EditedText) -> Errand {
-    .KeepRecovery { document: text.seat.id, place: text.seat.place.clone(), record: text.document.recovery_record().to_bytes() }
+pub fn State.unsaved(state: State) -> Vec<Errand> {
+    [keeping_recovery(text) for text in state.texts if !is_safe_from_a_crash(text)]
 }
 
 priv fn is_reached(moment: Option<u64>, now_ms: u64) -> bool {

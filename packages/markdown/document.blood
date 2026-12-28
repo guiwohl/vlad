@@ -2,36 +2,50 @@ namespace markdown
 
 @derive(Eq, Show) pub struct Replacement { pub range: Range, pub text: str }
 
-@derive(Copy, Eq, Show) pub struct BlockChange { pub first: u64, pub removed: u64, pub inserted: u64 }
+@derive(Copy, Eq, Show) pub enum LinkTargets { Kept, Changed }
+
+@derive(Copy, Eq, Show) pub struct BlockChange { pub first: u64, pub removed: u64, pub inserted: u64, pub link_targets: LinkTargets }
 
 @derive(Copy, Eq, Show) pub struct InvalidRange { pub range: Range, pub length: u64 }
 
-@derive(Eq, Show) priv struct Origin {
-    priv line_start: u64
-    priv begins: Start
-    priv labels: Vec<str>
-}
-
-@derive(Eq, Show) pub struct Document {
+pub struct Document {
     priv source: str
-    priv blocks: Vec<Block>
-    priv origins: Vec<Origin>
+    priv stretches: Vec<Stretch>
+    priv labels: Map<str, u64>
+    priv read_end: u64
 }
 
 pub fn parse(move source: str) -> Document {
-    let Scanned { scan, .. } = scan_blocks(source, 0, [])
-    let origins = origins_of(scan, source)
-    let labels = known_labels(origins)
-    let blocks = build_top_blocks(source, scan, labels)
-    Document { source: move source, blocks: move blocks, origins: move origins }
+    let length = source.len()
+    open(move source, length)
+}
+
+pub fn open(move source: str, first_part: u64) -> Document {
+    let document = Document { source: move source, stretches: [], labels: Map.new(), read_end: 0 }
+    let _ = document.read_past(first_part)
+    document
 }
 
 pub fn Document.source(document: Document) -> view str {
     document.source
 }
 
-pub fn Document.blocks(document: Document) -> [Block] {
-    document.blocks.view_of()
+pub fn Document.read_end(document: Document) -> u64 {
+    document.read_end
+}
+
+pub fn Document.is_whole(document: Document) -> bool {
+    document.read_end >= document.source.len()
+}
+
+pub fn Document.read_past(mut document: Document, position: u64) -> BlockChange {
+    let count = document.count()
+    if document.is_whole() || document.read_end > position {
+        return BlockChange { first: count, removed: 0, inserted: 0, link_targets: .Kept }
+    }
+    let Scanned { scan, resumes_at } = scan_blocks(document.source, document.read_end) { start => start > position }
+    document.read_end = resumes_at ?? document.source.len()
+    document.take(scan, Range { start: count, end: count }, Shift { removed: 0, inserted: 0 })
 }
 
 pub fn Document.replace(mut document: Document, replacement: Replacement) -> BlockChange fails { InvalidRange } {
@@ -39,119 +53,66 @@ pub fn Document.replace(mut document: Document, replacement: Replacement) -> Blo
     if !is_valid_range(document.source, range) {
         fail InvalidRange { range, length: document.source.len() }
     }
-    let source = document.source[..range.start].clone()
-    source.push(replacement.text)
-    source.push(document.source[range.end..])
-    if changes_front_matter(document, source, range) { return document.parse_again(move source) }
-    let first = first_block_to_scan(document, range.start)
-    let from = if first == 0 { 0 } else { document.origins[first].line_start }
+    let known = document.count()
+    let read = document.read_past(range.end)
+    let change = document.replace_within_read(replacement)
+    if read.inserted == 0 { return change }
+    let first = std.num.min(change.first, known)
+    BlockChange { first, removed: known - first, inserted: document.count() - first, link_targets: .Changed }
+}
+
+priv fn Document.replace_within_read(mut document: Document, replacement: Replacement) -> BlockChange {
+    let range = replacement.range
+    let source = with_replacement(document.source, replacement)
     let shift = Shift { removed: range.length(), inserted: replacement.text.len() }
-    let resumable = resumable_lines(document, range.end, shift)
-    let Scanned { scan, resumes_at } = scan_blocks(source, from, resumable)
-    let last = if resumes_at is .Some(position) { block_resuming_at(document, position, shift) } else { document.blocks.len() }
-    let origins = origins_of(scan, source)
-    if labels_in(origins) != labels_in(document.origins.view_of()[first..last]) {
-        return document.parse_again(move source)
+    let read_end = shifted_position(document.read_end, shift)
+    if changes_front_matter(document, source, range) { return document.start_over(move source, read_end) }
+    let first = first_block_to_scan(document, range.start)
+    let from = if first == 0 { 0 } else { document.line_start(first) }
+    let Scanned { scan, resumes_at } = scan_blocks(source, from) { start =>
+        start >= read_end || start + shift.removed >= range.end + shift.inserted && document.opens_fresh_block(start + shift.removed - shift.inserted)
     }
-    let blocks = build_top_blocks(source, scan, known_labels(document.origins))
-    let change = BlockChange { first, removed: last - first, inserted: blocks.len() }
-    document.splice(move blocks, move origins, change, shift)
+    let last = if resumes_at is .Some(start) { document.first_block_from_line(start + shift.removed - shift.inserted) } else { document.count() }
+    document.read_end = std.num.max(read_end, resumes_at ?? source.len())
     document.source = move source
-    change
+    document.take(scan, Range { start: first, end: last }, shift)
 }
 
-priv fn Document.parse_again(mut document: Document, move source: str) -> BlockChange {
-    let removed = document.blocks.len()
-    document = parse(move source)
-    BlockChange { first: 0, removed, inserted: document.blocks.len() }
+priv fn Document.start_over(mut document: Document, move source: str, read_end: u64) -> BlockChange {
+    let removed = document.count()
+    document = open(move source, read_end)
+    BlockChange { first: 0, removed, inserted: document.count(), link_targets: .Changed }
 }
 
-priv fn Document.splice(
-    mut document: Document,
-    move blocks: Vec<Block>,
-    move origins: Vec<Origin>,
-    change: BlockChange,
-    shift: Shift,
-) {
-    let kept_blocks = std.mem.take(mut document.blocks)
-    let kept_origins = std.mem.take(mut document.origins)
-    let index: u64 = 0
-    for block in move kept_blocks {
-        if index == change.first { document.blocks.append_move(std.mem.take(mut blocks)) }
-        if index < change.first {
-            document.blocks.push(move block)
-        } else if index >= change.first + change.removed {
-            shift_block(mut block, shift)
-            document.blocks.push(move block)
-        }
-        index += 1
+priv fn Document.take(mut document: Document, scan: Scan, replaced: Range, shift: Shift) -> BlockChange {
+    let labels = labels_of_blocks(scan, document.source)
+    let changed = document.exchange_labels(replaced, labels)
+    let had_labels = document.has_labels_in(replaced)
+    let blocks = top_blocks(document.source, scan, document.labels, labels)
+    let inserted = blocks.len()
+    let has_labels = holds_any(labels)
+    document.put_blocks(replaced, move blocks, shift)
+    document.build_again_where_named(changed)
+    BlockChange {
+        first: replaced.start,
+        removed: replaced.length(),
+        inserted,
+        link_targets: if had_labels || has_labels { .Changed } else { .Kept },
     }
-    document.blocks.append_move(move blocks)
-    index = 0
-    for origin in move kept_origins {
-        if index == change.first { document.origins.append_move(std.mem.take(mut origins)) }
-        if index < change.first {
-            document.origins.push(move origin)
-        } else if index >= change.first + change.removed {
-            origin.line_start = shifted_position(origin.line_start, shift)
-            document.origins.push(move origin)
-        }
-        index += 1
-    }
-    document.origins.append_move(move origins)
+}
+
+priv fn with_replacement(source: str, replacement: Replacement) -> str {
+    let range = replacement.range
+    let replaced = std.text.with_capacity(source.len() + replacement.text.len())
+    replaced.push(source[..range.start])
+    replaced.push(replacement.text)
+    replaced.push(source[range.end..])
+    replaced
 }
 
 priv fn is_valid_range(source: str, range: Range) -> bool {
     range.start <= range.end && range.end <= source.len()
         && source.is_char_boundary(range.start) && source.is_char_boundary(range.end)
-}
-
-priv fn build_top_blocks(source: str, scan: Scan, labels: Set<str>) -> Vec<Block> {
-    let building = Building { source, scan, labels }
-    [build_block(building, index) for index in scan.nodes[ROOT].children]
-}
-
-priv fn origins_of(scan: Scan, source: str) -> Vec<Origin> {
-    let origins: Vec<Origin> = []
-    for index in scan.nodes[ROOT].children {
-        let labels: Vec<str> = []
-        collect_labels(scan, source, index, mut labels)
-        origins.push(Origin {
-            line_start: scan.nodes[index].line_start,
-            begins: scan.nodes[index].begins,
-            labels: move labels,
-        })
-    }
-    origins
-}
-
-priv fn collect_labels(scan: Scan, source: str, index: u64, mut labels: Vec<str>) {
-    match scan.nodes[index].kind {
-        .Definition { label, .. } => labels.push(label_key(label.text(source))),
-        .Footnote { label } => labels.push(footnote_key(label.text(source))),
-        _ => {},
-    }
-    for child in scan.nodes[index].children {
-        collect_labels(scan, source, child, mut labels)
-    }
-}
-
-priv fn labels_in(origins: [Origin]) -> Vec<str> {
-    let labels: Vec<str> = []
-    for origin in origins {
-        for label in origin.labels {
-            labels.push(label.clone())
-        }
-    }
-    labels
-}
-
-priv fn known_labels(origins: [Origin]) -> Set<str> {
-    let known: Set<str> = Set.new()
-    for label in move labels_in(origins) {
-        let _ = known.insert(move label)
-    }
-    known
 }
 
 priv fn changes_front_matter(document: Document, source: str, edited: Range) -> bool {
@@ -162,33 +123,6 @@ priv fn changes_front_matter(document: Document, source: str, edited: Range) -> 
 }
 
 priv fn first_block_to_scan(document: Document, edited_from: u64) -> u64 {
-    let first: u64 = 0
-    while first < document.blocks.len() && document.blocks[first].range.end < edited_from {
-        first += 1
-    }
-    if first == 0 { return 0 }
-    first -= 1
-    while first > 0 && document.origins[first].begins == .WithinParagraph {
-        first -= 1
-    }
-    first
-}
-
-priv fn resumable_lines(document: Document, edited_to: u64, shift: Shift) -> Vec<u64> {
-    let lines: Vec<u64> = []
-    for origin in document.origins {
-        if origin.begins == .Fresh && origin.line_start >= edited_to { lines.push(shifted_position(origin.line_start, shift)) }
-    }
-    lines
-}
-
-priv fn block_resuming_at(document: Document, position: u64, shift: Shift) -> u64 {
-    let index: u64 = 0
-    while index < document.origins.len() {
-        let origin = document.origins[index]
-        let is_after_edit = origin.line_start + shift.inserted >= shift.removed
-        if is_after_edit && origin.begins == .Fresh && shifted_position(origin.line_start, shift) == position { return index }
-        index += 1
-    }
-    index
+    let first = first_failing(document.count()) { index => document.range(index).end < edited_from }
+    if first == 0 { 0 } else { document.fresh_block_at_or_before(first - 1) }
 }

@@ -126,3 +126,64 @@ test "opening a folder shows its space, and makes one the first time" {
         assert organisation_of(mut process.served).spaces.len() == 2
     }
 }
+
+priv fn recovered_places() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let recoveries = core.documents.find_recoveries(RECOVERY)?
+    let returned = core.documents.State.of(move recoveries.recovered, 0)
+    [open.path.text.clone() for open in returned.open_documents()]
+}
+
+test "unsaved text of a renamed file is never without a recovery" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "text")?
+        std.sys.Fs.make_dir_all("/state")?
+        let process = site_desk()
+        let .Some(.DocumentOpened(document)) = answer_in(ask_project(mut process, .Document(.Open(at_path("/site/a.md"))))) else {
+            fail std.NotFound {}
+        }
+        let _ = ask_project(mut process, acting(document, insertion(0, 0, "more ")))
+        work_through(mut process, process.served.time_passed(900), 900)
+        assert recovered_places()? == ["/site/a.md"]
+        let _ = ask_project(mut process, in_tree(.Rename { path: at_path("/site/a.md"), name: "b.md" }))
+        assert recovered_places()?.len() == 1
+        work_through(mut process, process.served.time_passed(1_000), 1_000)
+        assert recovered_places()? == ["/site/b.md"]
+    }
+}
+
+test "a core that ends right after a rename keeps the unsaved text under its new name" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "text")?
+        std.sys.Fs.make_dir_all("/state")?
+        let process = site_desk()
+        let .Some(.DocumentOpened(document)) = answer_in(ask_project(mut process, .Document(.Open(at_path("/site/a.md"))))) else {
+            fail std.NotFound {}
+        }
+        let _ = ask_project(mut process, acting(document, insertion(0, 0, "more ")))
+        work_through(mut process, process.served.time_passed(900), 900)
+        let _ = ask_project(mut process, in_tree(.Rename { path: at_path("/site/a.md"), name: "b.md" }))
+        for errand in process.served.unsaved() {
+            if errand is .Documents(keeping) { let _ = keeping.run(RECOVERY) }
+        }
+        assert recovered_places()? == ["/site/b.md"]
+    }
+}
+
+test "text recovered at start is not left behind by a rename" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "text")?
+        std.sys.Fs.make_dir_all("/state")?
+        let before = site_desk()
+        let .Some(.DocumentOpened(document)) = answer_in(ask_project(mut before, .Document(.Open(at_path("/site/a.md"))))) else {
+            fail std.NotFound {}
+        }
+        let _ = ask_project(mut before, acting(document, insertion(0, 0, "more ")))
+        work_through(mut before, before.served.time_passed(900), 900)
+        let returned = core.documents.State.of(move core.documents.find_recoveries(RECOVERY)?.recovered, 0)
+        assert returned.unsaved().is_empty()
+        std.sys.Fs.rename("/site/a.md", "/site/b.md")?
+        let _ = returned.relocated("/site/a.md", "/site/b.md", 0)
+        for keeping in returned.unsaved() { let _ = keeping.run(RECOVERY) }
+        assert recovered_places()? == ["/site/b.md"]
+    }
+}

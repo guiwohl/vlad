@@ -2,7 +2,8 @@ namespace gui.markdown
 
 priv fn show_tools<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
     show_copy(page, mut v, theme, send)
-    if page.outline is .Some(entries) { show_outline(page, entries, mut v, theme, send) }
+    show_marks(page, mut v, theme, send)
+    if page.outline == .Open { show_outline(page, mut v, theme, send) }
     if page.menu() is .Some(slash) { return show_menu(page, slash, mut v, theme, send) }
     if page.bar() is .Some(bar) { show_bar(page, bar, mut v, theme, send) }
 }
@@ -48,21 +49,28 @@ priv fn show_bar<Host>(page: Page, bar: Bar, mut v: ui.View<Host>, theme: gui.th
         v.row("bar", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), gap: gui.tokens.SPACE_TIGHT, align: .Center, style }) { mut v =>
             for i in 0..bar.tools.len() {
                 if i > 0 && bar.tools[i].group != bar.tools[i - 1].group { v.rect("line $i", ui.Box { w: .Fixed(gui.tokens.BORDER_WIDTH), h: .Fixed(gui.tokens.SPACE_LARGE), style: v.style(ui.Style { bg: .Some(theme.border.ink()) }) }) }
-                show_tool(mut v, bar.tools[i], theme, send)
+                show_tool(mut v, bar.tools[i], page.parts_look(), send)
             }
         }
     }
 }
 
-priv fn show_tool<Host>(mut v: ui.View<Host>, tool: Tool, theme: gui.theme.Theme, send: |move Message| -> Host) {
+fn Page.parts_look(page: Page) -> gui.parts.Look { gui.parts.Look { theme: page.sheet.theme, motion: page.sheet.look.motion } }
+
+priv fn show_tool<Host>(mut v: ui.View<Host>, tool: Tool, look: gui.parts.Look, send: |move Message| -> Host) {
+    let theme = look.theme
     let on = tool.state == .On
     let ground = if on { theme.raised.mix(theme.accent, gui.tokens.PAGE_ACTIVE).ink() } else { ui.Color.clear() }
     let ink = if on { theme.accent } else { theme.text }
-    let style = v.style(pressable(theme, ground))
-    v.row(tool.label, ui.Box { w: .Fixed(tool_width(tool)), h: .Fixed(gui.tokens.PAGE_TOOL), align: .Center, justify: .Center, style }) { mut v =>
-        v.on_click(send(.Chosen(tool.command.clone())))
-        v.describe_click_label(tool.label)
-        if tool.icon is .Some(icon) { icons.show(mut v, "icon", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: ink.ink() }) } else { gui.parts.words(mut v, "label", tool.label, .Body, ink) }
+    v.stack(tool.label, ui.Box { w: .Fixed(tool_width(tool)), h: .Fixed(gui.tokens.PAGE_TOOL) }) { mut v =>
+        let owner = v.scope_id().child("press")
+        let style = v.style(pressable(theme, ground).with_focus_for(owner))
+        v.row("press", ui.Box { h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
+            v.on_click(send(.Chosen(tool.command.clone())))
+            v.describe_click_label(tool.label)
+            if tool.icon is .Some(icon) { icons.show(mut v, "icon", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: ink.ink() }) } else { gui.parts.words(mut v, "label", tool.label, .Body, ink) }
+        }
+        if tool.icon is .Some(_) { gui.parts.hint(mut v, owner, tool.label, .Start, look) }
     }
 }
 
@@ -77,9 +85,15 @@ priv fn show_menu<Host>(page: Page, slash: Slash, mut v: ui.View<Host>, theme: g
     let style = v.style(panel(theme))
     v.col("blocks", placed(Dot { x, y })) { mut v =>
         v.col("menu", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style }) { mut v =>
+            for i in first + 1..first + rows { if slash.picks[i].group() != slash.picks[i - 1].group() { paint_group_line(mut v, (i - first).to_f32() * gui.tokens.ROW_HEIGHT, size.w, theme) } }
             for i in first..first + rows { show_dish(mut v, slash.picks[i], i, slash.chosen == i, theme, send) }
         }
     }
+}
+
+priv fn paint_group_line<Host>(mut v: ui.View<Host>, below: f32, width: f32, theme: gui.theme.Theme) {
+    let place = ui.Rect.new(gui.tokens.SPACE_MEDIUM, gui.tokens.SPACE_TIGHT + below - gui.tokens.BORDER_WIDTH / 2.0, width - gui.tokens.SPACE_MEDIUM * 2.0, gui.tokens.BORDER_WIDTH)
+    let _ = v.paint_rect(ui.PaintRect { at: place, fill: theme.border.ink() })
 }
 
 priv fn show_dish<Host>(mut v: ui.View<Host>, dish: Dish, at: u64, chosen: bool, theme: gui.theme.Theme, send: |move Message| -> Host) {
@@ -100,55 +114,19 @@ priv fn show_copy<Host>(page: Page, mut v: ui.View<Host>, theme: gui.theme.Theme
         for spot in laid.drawing.spots {
             let .Code { place, text } = spot else { continue }
             if !contains(place, pointer.x, pointer.y - top) { continue }
-            let style = v.style(pressable(theme, theme.surface.mix(theme.text, gui.tokens.PAGE_HOVER).ink()))
-            v.col("copy", placed(Dot { x: place.right() - gui.tokens.PAGE_TOOL - gui.tokens.PAGE_BAR_GAP, y: top + place.y + gui.tokens.PAGE_BAR_GAP })) { mut v =>
-                v.row("button", ui.Box { w: .Fixed(gui.tokens.PAGE_TOOL), h: .Fixed(gui.tokens.PAGE_TOOL), align: .Center, justify: .Center, style }) { mut v =>
-                    v.on_click(send(.CodeCopied(text.clone())))
-                    v.describe_click_label("Copy code")
-                    icons.show(mut v, "icon", .Action(.Copy), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+            v.stack("copy", placed(Dot { x: place.right() - gui.tokens.PAGE_TOOL - gui.tokens.PAGE_BAR_GAP, y: top + place.y + gui.tokens.PAGE_BAR_GAP })) { mut v =>
+                v.stack("tool", ui.Box { w: .Fixed(gui.tokens.PAGE_TOOL), h: .Fixed(gui.tokens.PAGE_TOOL) }) { mut v =>
+                    let owner = v.scope_id().child("press")
+                    let style = v.style(pressable(theme, theme.surface.mix(theme.text, gui.tokens.PAGE_HOVER).ink()).with_focus_for(owner))
+                    v.row("press", ui.Box { h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
+                        v.on_click(send(.CodeCopied(text.clone())))
+                        v.describe_click_label("Copy code")
+                        icons.show(mut v, "icon", .Action(.Copy), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+                    }
+                    gui.parts.hint(mut v, owner, "Copy code", .End, page.parts_look())
                 }
             }
             return
         }
-    }
-}
-
-priv const DEEPEST_INDENT: u64 = 3
-
-priv fn show_outline<Host>(page: Page, entries: [markdown.OutlineEntry], mut v: ui.View<Host>, theme: gui.theme.Theme, send: |move Message| -> Host) {
-    let style = v.style(panel(theme))
-    let most = std.num.max(((page.size.h - gui.tokens.PAGE_PANEL_EDGE * 4.0) / gui.tokens.ROW_HEIGHT).to_u64(), 1)
-    let shown = page.outline_window(entries, most)
-    let left = std.num.max(page.size.w - gui.tokens.PAGE_OUTLINE_WIDTH - gui.tokens.SPACE_LARGE, gui.tokens.PAGE_PANEL_EDGE)
-    v.col("outline", placed(Dot { x: left, y: gui.tokens.SPACE_LARGE })) { mut v =>
-        v.col("entries", ui.Box { w: .Fixed(gui.tokens.PAGE_OUTLINE_WIDTH), style }) { mut v =>
-            if entries.is_empty() { gui.parts.words(mut v, "empty", "Headings appear here", .Body, theme.quiet_text) }
-            for i in shown.from..shown.to { show_heading(mut v, entries[i], i, page.current_heading(entries) == .Some(i), theme, send) }
-        }
-    }
-}
-
-priv fn Page.outline_window(page: Page, entries: [markdown.OutlineEntry], most: u64) -> Span {
-    if entries.len() <= most { return Span { from: 0, to: entries.len() } }
-    let current = page.current_heading(entries) ?? 0
-    let from = std.num.min(if current > most / 2 { current - most / 2 } else { 0 }, entries.len() - most)
-    Span { from, to: from + most }
-}
-
-pub fn Page.current_heading(page: Page, entries: [markdown.OutlineEntry]) -> Option<u64> {
-    let place = if page.caret_use == .Used && page.is_editable() { page.selection.head } else { page.first_source() }
-    let current: Option<u64> = .None
-    for i in 0..entries.len() { if entries[i].range.start <= place { current = .Some(i) } }
-    current
-}
-
-priv fn show_heading<Host>(mut v: ui.View<Host>, entry: markdown.OutlineEntry, at: u64, current: bool, theme: gui.theme.Theme, send: |move Message| -> Host) {
-    let level: u64 = entry.level
-    let indent = std.num.min(level - 1, DEEPEST_INDENT).to_f32() * gui.tokens.PAGE_OUTLINE_INDENT
-    let style = v.style(ui.Style { pad: ui.Insets { left: gui.tokens.SPACE_SMALL + indent, right: gui.tokens.SPACE_SMALL }, ..pressable(theme, ui.Color.clear()) })
-    v.row_ix(at, ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), align: .Center, style }) { mut v =>
-        v.on_click(send(.HeadingChosen(entry.range.start)))
-        v.describe_click_label(entry.title)
-        gui.parts.words(mut v, "title", entry.title, if current { .Label } else { .Body }, if current { theme.text } else { theme.quiet_text })
     }
 }

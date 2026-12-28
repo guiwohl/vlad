@@ -40,6 +40,13 @@ terminal.
 An edit is a replacement of a range at a revision. The client shows it at once and reconciles with the
 core's event, so typing never waits for a round trip.
 
+A client may mark where one undo step begins and ends, as vim's insert mode does. Neither a pause nor a
+save splits an open step; another client's edit does. A client also says when its window loses focus,
+which saves its documents if the person chose that.
+
+A subject whose snapshot does not fit in a frame is told as too large and no longer followed; the client
+keeps everything else.
+
 ## Order and identity
 
 - The version stays 1.0 until the first release; the recorded contract may be rewritten until then.

@@ -4,6 +4,8 @@ priv const LISTEN_BACKLOG: i32 = 64
 
 priv const PRIVATE_SOCKET: u32 = 0o600
 
+priv const WORKERS_AWAITED_FOR_NS: u64 = 3_000_000_000
+
 @derive(Copy, Eq, Show) pub enum Ending { Stopped, AlreadyRunning }
 
 @derive(Eq, Show) pub enum RunError {
@@ -109,13 +111,22 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
     let reaches = std.sync.Channel.unbounded<Reach>()
     let residence = server.link.residence
     let command = server.link.command.clone()
+    let finished = std.sync.Channel.unbounded<u64>()
     let attended = scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for lane in 0..core.LANES { workers.push_linear(fork { work(lanes, lane, results, waker, locations) }) }
-        workers.push_linear(fork { reach_when_asked(wishes, reaches, waker, residence, command) })
+        for lane in 0..core.LANES { workers.push_linear(fork {
+                work(lanes, lane, results, waker, locations)
+                let _ = finished.send(lane)
+            }) }
+        workers.push_linear(fork {
+                reach_when_asked(wishes, reaches, waker, residence, command)
+                let _ = finished.send(core.LANES)
+            })
         let attended = try attend(mut server, lanes.view_linear(), results, wishes, reaches)
+        let saved = try save_rest(server.served, locations)
         wishes.close()
         for lane in lanes.view_linear() { lane.close() }
+        if !have_finished(finished) { leave_workers_behind(server.served, locations, saved.is_ok()) }
         for worker in move workers { std.tasks.Task.join_ok(move worker) }
         attended
     }
@@ -123,8 +134,26 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
     std.sync.Channel.release(move results)
     std.sync.Channel.release(move wishes)
     std.sync.Channel.close_drain(move reaches) { move reach => let_go(move reach) }
+    std.sync.Channel.release(move finished)
     std.sys.Waker.release(move waker)
     attended?
+}
+
+priv fn have_finished(finished: std.sync.Channel<u64>) -> bool needs { std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + WORKERS_AWAITED_FOR_NS
+    for _ in 0..core.LANES + 1 {
+        let left_ns = deadline_ns.saturating_sub(std.sys.Clock.now())
+        if finished.recv_timeout(left_ns).is_err() { return false }
+    }
+    true
+}
+
+priv fn leave_workers_behind(served: core.Core, locations: Locations, was_saved: bool)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    note(locations, "work that does not end was left behind to stop.")
+    let is_saved = (try save_rest(served, locations)).is_ok() && was_saved
+    std.sys.Fs.remove(locations.socket()) catch { error => note(locations, "the socket could not be removed: $error") }
+    std.sys.Process.exit(if is_saved { 0 } else { 1 })
 }
 
 priv fn save_rest(served: core.Core, locations: Locations)

@@ -133,3 +133,41 @@ test "a pasted picture is saved beside the text and read back by its reference" 
         assert refused(mut process, acting(document, .ReadImage("https://example.org/a.png")), 0) == .Some(.Invalid)
     }
 }
+
+test "whoever follows a document that is not open is told it is absent" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one\n")?
+        let unknown: contract.Subject = .Document(contract.DocumentId { number: 999 })
+        let _ = say(mut process.served, FIRST, .Subscribe(unknown), 0)
+        assert heard(mut process.served, FIRST) == [.Absent(unknown)]
+    }
+}
+
+test "a file that becomes too large on the disk is no longer shown as text" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = say(mut process.served, FIRST, .Subscribe(.Document(document)), 0)
+        written_elsewhere(mut process, std.text.repeat("x", core.documents.LARGEST_TEXT_BYTES + 1))?
+        let .Some(.Document { snapshot, .. }) = process.served.subjects.state(.Document(document)) else { fail std.NotFound {} }
+        assert snapshot.content == .TooLarge(core.documents.LARGEST_TEXT_BYTES + 1)
+    }
+}
+
+test "saving by itself that fails is told once and tried again" {
+    provide { std.sys.MemFs } {
+        let process = desk("[editor]\nsave_policy = \"after_delay\"\nsave_delay = \"500ms\"\n", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        let _ = process.served.time_passed(600)
+        let told: contract.Notice = .SavingFailed { document, explanation: "The disk is full." }
+        let refusal = refusal(.Failed, "The disk is full.")
+        for moment in [600u64, 5_600] {
+            let _ = process.served.time_passed(moment)
+            let _ = process.served.happened(.Documents(.WritingRefused { document, refusal: refusal.clone() }), moment)
+        }
+        assert notices_in(heard(mut process.served, FIRST)) == [told]
+        wait_until(mut process, 10_600)
+        assert std.sys.Fs.read_text(NOTE)? == "a one\n"
+    }
+}

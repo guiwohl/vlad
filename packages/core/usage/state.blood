@@ -9,7 +9,7 @@ namespace core.usage
 }
 
 @derive(Eq, Show) pub enum Happening {
-    Looked { restored: Vec<usage.DailyUsage>, codex: Option<usage.LimitReading>, course: Course }
+    Looked { restored: Vec<usage.DailyUsage>, claude: Option<usage.LimitReading>, codex: Option<usage.LimitReading>, course: Course }
     SliceRead { updated: Vec<usage.DailyUsage>, course: Course }
     ClaudeHeard { asker: core.Asker, reading: Option<usage.LimitReading> }
     ClaudeMisheard { asker: core.Asker }
@@ -56,12 +56,10 @@ pub fn State.time_passed(mut state: State, providers: [usage.Provider], interval
 pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
     let reaction = core.Reaction.none()
     match happening {
-        .Looked { restored, codex, course } => {
+        .Looked { restored, claude, codex, course } => {
             learn_history(mut state, mut reaction, restored)
-            if codex is .Some(reading) && state.codex != codex {
-                state.codex = codex.clone()
-                reaction.events.push(.Usage(.Measured(contract.usage.ProviderUsage { provider: .Codex, reading: shown_reading(reading) })))
-            }
+            if claude is .Some(reading) && state.claude.is_none() { learn_limits(mut state, mut reaction, .Claude, reading) }
+            if codex is .Some(reading) && state.codex != codex { learn_limits(mut state, mut reaction, .Codex, reading) }
             proceed(mut state, mut reaction, course, now_ms)
         }
         .SliceRead { updated, course } => {
@@ -69,10 +67,7 @@ pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> co
             proceed(mut state, mut reaction, course, now_ms)
         }
         .ClaudeHeard { asker, reading } => {
-            if reading is .Some(heard) {
-                state.claude = reading.clone()
-                reaction.events.push(.Usage(.Measured(contract.usage.ProviderUsage { provider: .Claude, reading: shown_reading(heard) })))
-            }
+            if reading is .Some(heard) { learn_limits(mut state, mut reaction, .Claude, heard) }
             reaction.then(core.Reaction.answering(asker, .Nothing))
         }
         .ClaudeMisheard(asker) => reaction.then(core.Reaction.refusing(asker, core.refusal(.Invalid, "That is not the document of Claude's status line.")))
@@ -98,6 +93,15 @@ priv fn proceed(mut state: State, mut reaction: core.Reaction, course: Course, n
     state.stage = .Rested(now_ms)
 }
 
+priv fn learn_limits(mut state: State, mut reaction: core.Reaction, provider: usage.Provider, reading: usage.LimitReading) {
+    match provider {
+        .Claude => { state.claude = .Some(reading.clone()) }
+        .Codex => { state.codex = .Some(reading.clone()) }
+    }
+    let shown = contract.usage.ProviderUsage { provider: shown_provider(provider), reading: shown_reading(reading) }
+    reaction.events.push(.Usage(.Measured(shown)))
+}
+
 priv fn learn_history(mut state: State, mut reaction: core.Reaction, updated: [usage.DailyUsage]) {
     if updated.is_empty() { return }
     let rows = [shown_row(row) for row in updated]
@@ -112,7 +116,7 @@ priv fn reading_of(state: State, provider: usage.Provider) -> contract.usage.Rea
     let known = if provider == .Claude { state.claude.clone() } else { state.codex.clone() }
     if known is .Some(reading) { return shown_reading(reading) }
     .Unavailable(match provider {
-        .Claude => "Claude has not told its limits since vlad started."
+        .Claude => "Claude has not told its limits yet."
         .Codex => "No Codex session has told its limits yet."
     })
 }

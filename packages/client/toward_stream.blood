@@ -1,0 +1,85 @@
+namespace client
+
+priv enum Passage {
+    Shut
+    Socket { socket: std.os.Fd }
+    Command { running: CommandLine }
+}
+
+pub layer ByteStream.Toward(place: CorePlace): ByteStream
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let passage: Shared<Mutex<Passage>> = Shared.new_mutex<Passage>(.Shut)
+    defer release_toward(move passage)
+    fn open() fails { Unreachable } {
+        let opened = opened_line(place)?
+        passage.with_mutex { mut held => end_toward(std.mem.replace(mut held, move opened)) }
+    }
+    fn descriptor() -> Option<i32> { passage.with_mutex { mut held => descriptor_of(held) } }
+    fn receive(mut into: std.bytes.Bytes) -> Arrival fails { Broken } {
+        passage.with_mutex { mut held => receive_toward(mut held, mut into)? }
+    }
+    fn send(bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } {
+        passage.with_mutex { mut held => send_toward(mut held, bytes, from)? }
+    }
+    fn close() { passage.with_mutex { mut held => end_toward(std.mem.replace(mut held, .Shut)) } }
+}
+
+priv fn opened_line(place: CorePlace) -> Passage
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs } fails { Unreachable } {
+    match place {
+        .ThisMachine(socket) => .Socket(connected_socket(socket)?)
+        .Elsewhere(bridge) => .Command(started_line(bridge)?)
+    }
+}
+
+priv fn descriptor_of(passage: Passage) -> Option<i32> {
+    match passage {
+        .Shut => .None
+        .Socket(socket) => .Some(socket.borrow().raw_fd())
+        .Command(running) => running.watched
+    }
+}
+
+priv fn receive_toward(mut passage: Passage, mut into: std.bytes.Bytes) -> Arrival needs { std.sys.Net, std.sys.Process } fails { Broken } {
+    match move std.mem.replace(mut passage, .Shut) {
+        .Shut => .Ended
+        .Socket(socket) => {
+            let arrival = try receive_from(socket, mut into)
+            end_toward(std.mem.replace(mut passage, .Socket(move socket)))
+            arrival?
+        }
+        .Command(running) => {
+            let arrival = try receive_through(mut running, mut into)
+            end_toward(std.mem.replace(mut passage, .Command(move running)))
+            arrival?
+        }
+    }
+}
+
+priv fn send_toward(mut passage: Passage, bytes: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net, std.sys.Process } fails { Broken } {
+    match move std.mem.replace(mut passage, .Shut) {
+        .Shut => fail not_open()
+        .Socket(socket) => {
+            let sent = try send_to(socket, bytes, from)
+            end_toward(std.mem.replace(mut passage, .Socket(move socket)))
+            sent?
+        }
+        .Command(running) => {
+            let sent = try send_through(mut running, bytes, from)
+            end_toward(std.mem.replace(mut passage, .Command(move running)))
+            sent?
+        }
+    }
+}
+
+priv fn end_toward(move passage: Passage) needs { std.sys.Net, std.sys.Process } {
+    match move passage {
+        .Shut => {}
+        .Socket(socket) => std.sys.Net.close_quiet(move socket)
+        .Command(running) => end_line(move running)
+    }
+}
+
+priv fn release_toward(move passage: Shared<Mutex<Passage>>) needs { std.sys.Net, std.sys.Process } {
+    Shared.release_mutex_with(move passage) { move held => end_toward(move held) }
+}

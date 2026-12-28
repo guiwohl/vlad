@@ -17,6 +17,7 @@ priv struct Link {
 }
 
 priv struct ModelCore {
+    notes: contract.DocumentId
     stale_edits: StaleEdits
     text: str
     history: Vec<Vec<contract.document.Replacement>>
@@ -29,7 +30,7 @@ priv struct ModelCore {
 
 priv fn model_core(text: str, stale_edits: StaleEdits, links: u64) -> ModelCore {
     ModelCore {
-        stale_edits, text: text.clone(), history: [], space_names: [], known: [], last_client: 0, edits_done: 0,
+        notes: NOTES, stale_edits, text: text.clone(), history: [], space_names: [], known: [], last_client: 0, edits_done: 0,
         links: [new_link() for _ in 0..links],
     }
 }
@@ -69,6 +70,7 @@ priv fn cut_and_return(mut core: ModelCore, at: u64, mut connection: Connection)
 }
 
 priv fn restart(mut core: ModelCore) {
+    core.notes = contract.DocumentId { number: core.notes.number + 1 }
     core.known = []
     core.history = []
 }
@@ -96,6 +98,10 @@ priv fn core_hears_message(mut core: ModelCore, at: u64, message: contract.Clien
             core_says(mut core, at, .Greeting { version: contract.CURRENT, client })?
         }
         .Subscribe(subject) => {
+            if subject is .Document(document) && document != core.notes {
+                core_says(mut core, at, .Absent(subject))?
+                return
+            }
             if !core.links[at].follows.contains(subject) { core.links[at].follows.push(subject) }
             core_says(mut core, at, .Snapshot { revision: revision_of(core, subject), state: state_of(core, subject) })?
         }
@@ -137,6 +143,9 @@ priv fn perform(
             announce(mut core, .Organisation(.SpaceCreated(space)))?
             .Done(.Nothing)
         }
+        .Document(.Act { document, .. }) if document != core.notes => {
+            .Refused(contract.Refusal { kind: .Missing, explanation: "The document is no longer open." })
+        }
         .Document(.Act { action: .Edit { base, replacements }, .. }) => {
             let latest = core.history.len()
             if base.number > latest || (core.stale_edits == .Refused && base.number != latest) { return stale() }
@@ -171,7 +180,7 @@ priv fn change_text(
     core.text = edited(core.text, replacements)
     core.history.push(replacements.clone())
     let cause = contract.document.Cause.Client { client, request }
-    announce(mut core, .Document { document: NOTES, event: .Edited { cause, replacements: replacements.clone() } })?
+    announce(mut core, .Document { document: core.notes, event: .Edited { cause, replacements: replacements.clone() } })?
 }
 
 priv fn announce(mut core: ModelCore, event: contract.Event) fails { contract.FrameTooLarge } {
@@ -227,7 +236,10 @@ priv fn notes_holding(text: str) -> contract.document.Snapshot {
     }
 }
 
+priv fn notes_of(connection: Connection) -> Option<contract.DocumentId> { connection.mirror().documents().get_cloned(0) }
+
 priv fn shown_text(connection: Connection) -> str {
-    let .Some(document) = connection.mirror().document(NOTES) else { return "<not loaded>" }
+    let .Some(open) = notes_of(connection) else { return "<not loaded>" }
+    let .Some(document) = connection.mirror().document(open) else { return "<not loaded>" }
     if document.body() is .Text(text) { text.text().to_owned() } else { "<not text>" }
 }
