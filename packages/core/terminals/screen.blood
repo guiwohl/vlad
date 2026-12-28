@@ -16,6 +16,8 @@ pub struct Screen {
     priv look: Option<contract.terminal.Look>
     priv cell_question: CellQuestion
     priv replayed_mid_picture: bool
+    priv transfers: u64
+    priv awaited: Option<Awaited>
 }
 
 @derive(Eq, Show) pub enum News {
@@ -29,25 +31,87 @@ pub fn Screen.blank(size: contract.terminal.Size, history_lines: u64) -> Screen 
     let grid = vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64())
     let config = vt.Config { size: grid, scrollback: .Lines(history_lines), color_scheme: .Dark }
     Screen {
-        emulator: vt.Terminal.with_config(config), recent: std.bytes.Bytes.new(), unpacked: 0, size, look: .None, cell_question: CellQuestion.unasked(),
+        emulator: vt.Terminal.with_config(config),
+        recent: std.bytes.Bytes.new(),
+        unpacked: 0,
+        size,
+        look: .None,
+        cell_question: CellQuestion.unasked(),
         replayed_mid_picture: false,
+        transfers: 0,
+        awaited: .None,
     }
 }
 
 pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
     let news: Vec<News> = []
     let from: u64 = 0
-    while screen.cell_question.end_in(output, from) is .Some(until) {
-        news.append_move(screen.show_piece(output[from..until]))
-        if screen.cell() is .Some(cell) { news.push(cell_answer(cell)) }
-        from = until
+    while from < output.len() {
+        let hearing = screen.hear(output[from..])
+        news.append_move(hearing.news.clone())
+        from += hearing.shown
+        let .Some(transfer) = hearing.transfer else { continue }
+        if screen.finish_transfer(transfer.id, .Unreadable(.Unsupported)) is .Some(completion) {
+            news.append_move(completion.news.clone())
+        }
     }
-    news.append_move(screen.show_piece(output[from..]))
     news
 }
 
-priv fn Screen.show_piece(mut screen: Screen, output: [u8]) -> Vec<News> {
-    screen.emulator.feed(output)
+pub fn Screen.hear(mut screen: Screen, output: [u8]) -> Hearing {
+    let news: Vec<News> = []
+    let from: u64 = 0
+    while from < output.len() {
+        let question = screen.cell_question.end_in(output, from)
+        let piece = screen.hear_piece(output[from..question ?? output.len()])
+        news.append_move(piece.news.clone())
+        from += piece.shown
+        if piece.transfer is .Some(transfer) {
+            screen.cell_question = CellQuestion.unasked()
+            return Hearing { news, shown: from, transfer: .Some(transfer.clone()) }
+        }
+        if question.is_some() && screen.cell() is .Some(cell) { news.push(cell_answer(cell)) }
+    }
+    Hearing { news, shown: from, transfer: .None }
+}
+
+pub fn Screen.awaits_transfer(screen: Screen) -> bool { screen.awaited is .Some(_) }
+
+pub fn Screen.finish_transfer(mut screen: Screen, id: TransferId, fetched: Fetched) -> Option<Completion> {
+    let awaited = std.mem.replace(mut screen.awaited, .None)?
+    if awaited.id != id {
+        screen.awaited = .Some(awaited)
+        return .None
+    }
+    let direct = if fetched is .Read(bytes) && awaited.purpose == .Showing { directly(awaited, bytes) } else { [] }
+    screen.emulator.complete_kitty_transfer(match fetched {
+        .Read(bytes) => .Ok(bytes.clone())
+        .Unreadable(error) => .Err(error)
+    })
+    .Some(Completion { news: screen.news(), shown_directly: direct })
+}
+
+pub fn Screen.give_up_transfer(mut screen: Screen) {
+    let .Some(awaited) = screen.awaited.clone() else { return }
+    let _ = screen.finish_transfer(awaited.id, .Unreadable(.Unsupported))
+}
+
+priv fn Screen.hear_piece(mut screen: Screen, output: [u8]) -> Hearing {
+    let step = screen.emulator.feed_until_kitty_transfer(output)
+    let transfer: Option<Transfer> = .None
+    if step.request is .Some(request) {
+        screen.transfers += 1
+        let id = TransferId { number: screen.transfers }
+        let read = screen.recent.view_of().to_vec()
+        read.append_move(output[..step.consumed].to_vec())
+        screen.awaited = .Some(awaited_transfer(id, read, request))
+        transfer = .Some(Transfer { id, request: request.clone() })
+    }
+    let news = screen.take_in(output[..step.consumed])
+    Hearing { news, shown: step.consumed, transfer }
+}
+
+priv fn Screen.take_in(mut screen: Screen, output: [u8]) -> Vec<News> {
     if is_between_sequences(screen.emulator) {
         screen.recent.clear()
     } else {

@@ -31,6 +31,12 @@ Programs learn that pictures are drawn from `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1
 because it knows only a few terminals by name. A value set by the person is left as it is. The terminal
 interface does not draw pictures: it shows `[picture]` in the place Claude Code keeps for one.
 
+A picture named by file, temporary file or shared memory is read by the core, at most 11 MiB, and travels
+to clients as bytes. While it is read, what the program wrote after it waits. Only regular files are read,
+never through a link at the end of the path, never under `/dev`, `/proc` or `/sys`. A temporary file is
+removed only if it lies in a folder for temporary files and bears the mark the Kitty protocol asks for.
+Output a restarted core reads again never makes it read a file.
+
 ## Questions a program asks its terminal
 
 Only the core answers, so an answer comes once however many clients watch, and in the order asked. Clients

@@ -1,6 +1,10 @@
 namespace gui.app
 
-priv const PICTURE: [u8; 3] = [255, 0, 255]
+priv const BY_BYTES: [u8; 3] = [255, 0, 255]
+
+priv const BY_FILE: [u8; 3] = [0, 255, 255]
+
+priv const BY_SHARED_MEMORY: [u8; 3] = [255, 255, 0]
 
 priv const PICTURE_PROGRAM: str = r#"
 said=$(env | grep -E '^(TERM|COLORTERM|TERM_PROGRAM|CLAUDE_CODE_FORCE_TERMINAL_IMAGES)=' | sort | tr '\n' ' ')
@@ -17,7 +21,17 @@ cell=$(printf '\364\216\273\256')
 for row in $(printf '\314\205 \314\215 \314\216'); do
     printf '\033[38;2;0;0;42m%s%s%s%s%s%s%s\033[39m\n' "$cell$row" "$cell" "$cell" "$cell" "$cell" "$cell"
 done
-echo pictures-shown
+printf '\000\377\377' > "$HOME/cyan"
+printf '\033_Ga=T,U=1,q=2,i=43,f=24,s=1,v=1,c=2,r=1,t=f;%s\033\\' "$(printf %s "$HOME/cyan" | base64 -w0)"
+printf '\033[38;2;0;0;43m%s%s\033[39m\n' "$cell$(printf '\314\205')" "$cell"
+shared="vlad-trial-$$"
+printf '\377\377\000' > "/dev/shm/$shared"
+printf '\033_Ga=T,q=2,i=44,f=24,s=1,v=1,c=2,r=1,t=s;%s\033\\' "$(printf %s "/$shared" | base64 -w0)"
+stty raw -echo min 1 time 20
+printf '\033[6n'; dd bs=1 count=6 2>/dev/null >/dev/null
+stty sane
+if [ -e "/dev/shm/$shared" ]; then rm "/dev/shm/$shared"; echo; echo shared-memory-kept; exit; fi
+printf '\npictures-shown\n'
 "#
 
 @derive(Copy, Eq, Show) priv struct Spot { left: u64, top: u64, right: u64, bottom: u64 }
@@ -37,14 +51,15 @@ priv fn spot_of(seen: image.Image, colour: [u8; 3]) -> Option<Spot> {
     found
 }
 
-priv fn Trial.shows_picture(mut trial: Trial, name: str) -> Option<Spot>
+priv fn Trial.shows_pictures(mut trial: Trial, name: str) -> Vec<Option<Spot>>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, client.ByteStream, Desktop } fails { std.sys.IoError, gui.pictures.RenderError }
 {
     trial.photograph(name)?
-    spot_of(gui.pictures.photograph(trial.shell.window)?, PICTURE)
+    let seen = gui.pictures.photograph(trial.shell.window)?
+    [spot_of(seen, colour) for colour in [BY_BYTES, BY_FILE, BY_SHARED_MEMORY]]
 }
 
-priv fn Trial.show_picture(mut trial: Trial) -> Option<Spot>
+priv fn Trial.show_pictures(mut trial: Trial) -> Vec<Option<Spot>>
     needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, client.ByteStream, Desktop }
     fails { TrialError, std.sys.IoError, gui.pictures.RenderError }
 {
@@ -56,13 +71,13 @@ priv fn Trial.show_picture(mut trial: Trial) -> Option<Spot>
     trial.until { shell => shell.state.terminal_is_open() }?
     trial.types("sh picture.sh")
     trial.strikes(ENTER, 0)
-    trial.until { shell => screen_shows(shell, "pictures-shown") || screen_shows(shell, "no-pictures-here") }?
-    trial.shows_picture("picture-by-a-program")?
+    trial.until { shell => screen_shows(shell, "pictures-shown") || screen_shows(shell, "no-pictures-here") || screen_shows(shell, "shared-memory-kept") }?
+    trial.shows_pictures("picture-by-a-program")?
 }
 
 @tag("processes")
 @timeout(ms: 600_000)
-test "a picture shown the way Claude Code shows it is drawn, and drawn again in the same place for a new window" {
+test "pictures sent as bytes, by file and by shared memory are drawn, and drawn again in the same place for a new window" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
         let place = std.r#test.TempDir.new_in("/tmp", "vlad_picture")?
         defer std.r#test.TempDir.close_quiet(move place)
@@ -72,19 +87,19 @@ test "a picture shown the way Claude Code shows it is drawn, and drawn again in 
         std.sys.Fs.write_atomic("$folder/picture.sh", std.bytes.of_str(PICTURE_PROGRAM))?
         provide { client.ByteStream.UnixSocket("$folder/vlad/window/core.sock"), Desktop.Silent } {
             let first = Trial { folder: folder.clone(), program: program.clone(), environment: environment.clone(), shell: window_of(folder), step: 20 }
-            let shown: Option<Option<Spot>> = try first.show_picture()
+            let shown: Option<Vec<Option<Spot>>> = try first.show_pictures()
             close_shell(mut first.shell)
             let answers: Option<str> = try std.sys.Fs.read_text("$folder/answers")
             let second = Trial { shell: window_of(folder), step: 30, ..first }
             let opened: Option<()> = try second.until { shell => screen_shows(shell, "pictures-shown") }
-            let shown_again: Option<Option<Spot>> = try second.shows_picture("picture-in-a-new-window")
+            let shown_again: Option<Vec<Option<Spot>>> = try second.shows_pictures("picture-in-a-new-window")
             close_shell(mut second.shell)
             let _ = run_vlad(program, environment, ["core", "stop", "--stop-working-agents"])
             end_holder(folder)
             assert opened is .Some(_)
             let .Some(answered) = answers else { assert false }
             assert answered == "\x1b_Gi=31;OK\x1b\\\x1b[6;20;8t\x1b[4;580;720t\x1b]11;rgb:1616/1717/1919\x1b\\\x1b[?62;22c"
-            assert shown is .Some(.Some(_))
+            assert (shown ?? [.None]).all { spot => spot.is_some() }
             assert shown_again == shown
         }
     }

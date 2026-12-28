@@ -88,6 +88,7 @@ pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> He
         }
         .OutputProduced { offset, bytes } => state.heard_output(terminal, offset, bytes, now_ms)
         .Ended(ending) => state.ended(terminal, ending)
+        .PictureFetched { transfer, fetched } => state.picture_fetched(terminal, transfer, fetched, now_ms)
     }
 }
 
@@ -105,6 +106,7 @@ pub fn State.rejoin(mut state: State, survivor: Survivor) -> core.Reaction {
         reaction.requests.push(.Terminal(Request { terminal: survivor.terminal, action: .Follow(survivor.oldest) }))
         return reaction
     }
+    stop_postponing(mut state.held[at])
     let is_awaited = state.held[at].condition == .Live && state.held[at].process.is_none()
     if survivor.process.is_none() && (is_awaited || state.has_ended(survivor.terminal)) { return reaction }
     if state.has_ended(survivor.terminal) { reaction.events.push(event_of(state.held[at], .Restarted)) }
@@ -194,6 +196,10 @@ priv fn State.failed_to_open(mut state: State, terminal: contract.TerminalId, ex
 priv fn State.heard_output(mut state: State, terminal: contract.TerminalId, offset: u64, output: [u8], now_ms: u64) -> Heard {
     let heard = unheard()
     let .Some(at) = state.place_of(terminal) else { return heard }
+    if state.held[at].screen.awaits_transfer() {
+        state.held[at].postponed.push(.OutputProduced { offset, bytes: output.to_vec() })
+        return heard
+    }
     write_down(mut state.held[at], mut heard, offset, output, now_ms)
     let .Some(directory) = state.held[at].screen.directory() else { return heard }
     if state.directories.get_view(terminal) != .Some(directory) {
@@ -206,6 +212,10 @@ priv fn State.heard_output(mut state: State, terminal: contract.TerminalId, offs
 priv fn State.ended(mut state: State, terminal: contract.TerminalId, ending: contract.terminal.Ending) -> Heard {
     let heard = unheard()
     let .Some(at) = state.place_of(terminal) else { return heard }
+    if state.held[at].screen.awaits_transfer() {
+        state.held[at].postponed.push(.Ended(ending))
+        return heard
+    }
     state.held[at].condition = .Ended(ending)
     heard.reaction.events.push(event_of(state.held[at], .Ended(ending)))
     heard

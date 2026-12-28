@@ -1,0 +1,55 @@
+namespace core.pictures
+
+priv fn asked(medium: vt.KittyMedium, path: str) -> vt.KittyTransferRequest {
+    vt.KittyTransferRequest { medium, path: path.clone(), offset: 0, size: 0, max_bytes: 1_000_000, is_query: false }
+}
+
+priv fn pixels() -> Vec<u8> { [1, 2, 3, 4] }
+
+test "a picture in a file is read, whole or in part, and the file stays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let place = std.r#test.TempDir.with_prefix("vlad-fetch")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let path = "${place.path()}/pixels"
+        std.sys.Fs.write(path, pixels())?
+        assert fetch(asked(.File, path), []) == .Read([1, 2, 3, 4])
+        assert fetch(vt.KittyTransferRequest { offset: 1, size: 2, ..asked(.File, path) }, []) == .Read([2, 3])
+        assert fetch(vt.KittyTransferRequest { offset: 3, size: 2, ..asked(.File, path) }, []) == .Unreadable(.InvalidOffset)
+        assert fetch(vt.KittyTransferRequest { max_bytes: 3, ..asked(.File, path) }, []) == .Unreadable(.TooLarge)
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "a temporary picture is removed once shown, but only where and as temporary pictures are kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let place = std.r#test.TempDir.with_prefix("vlad-fetch")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let marked = "${place.path()}/tty-graphics-protocol-1"
+        let unmarked = "${place.path()}/letter"
+        for path in [marked.clone(), unmarked.clone()] { std.sys.Fs.write(path, pixels())? }
+        let folders: [str] = [place.path().clone()]
+        assert fetch(asked(.TempFile, unmarked), folders) == .Unreadable(.InvalidPath)
+        assert fetch(asked(.TempFile, marked), ["/elsewhere"]) == .Unreadable(.AccessDenied)
+        assert fetch(asked(.TempFile, "/elsewhere/../tty-graphics-protocol"), ["/elsewhere"]) == .Unreadable(.InvalidPath)
+        assert fetch(vt.KittyTransferRequest { is_query: true, ..asked(.TempFile, marked) }, folders) is .Read(_)
+        assert std.sys.Fs.exists(marked)?
+        assert fetch(asked(.TempFile, marked), folders) == .Read([1, 2, 3, 4])
+        assert !std.sys.Fs.exists(marked)? && std.sys.Fs.exists(unmarked)?
+    }
+}
+
+test "links, devices, folders and names that lead elsewhere are not read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let place = std.r#test.TempDir.with_prefix("vlad-fetch")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        std.sys.Fs.write("${place.path()}/pixels", pixels())?
+        std.sys.Fs.symlink("${place.path()}/pixels", "${place.path()}/link")?
+        assert fetch(asked(.File, "${place.path()}/link"), []) is .Unreadable(_)
+        assert fetch(asked(.File, place.path()), []) == .Unreadable(.AccessDenied)
+        assert fetch(asked(.File, "/dev/zero"), []) == .Unreadable(.AccessDenied)
+        assert fetch(asked(.File, "/proc/self/environ"), []) == .Unreadable(.AccessDenied)
+        assert fetch(asked(.File, "pixels"), []) == .Unreadable(.InvalidPath)
+        assert fetch(asked(.File, "${place.path()}/missing"), []) == .Unreadable(.NotFound)
+        assert fetch(asked(.SharedMem, "/../etc/hostname"), []) == .Unreadable(.InvalidPath)
+    }
+}
