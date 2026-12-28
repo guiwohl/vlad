@@ -36,5 +36,5 @@ just check            everything the pull request will be judged on
 ## Continuous integration
 
 Guard, check and lint; tests; real-process tests. Pictures depend on fonts and on the graphics card, so
-they run on the development machine; a software graphics driver in CI comes with the first release. A release is
+they run on the development machine, and so does `just pace`, which times typing; a software graphics driver in CI comes with the first release. A release is
 built only from a green main.

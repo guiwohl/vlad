@@ -54,6 +54,10 @@ window draws "Starting" meanwhile and shows what a failed start said.
 
 `Desktop` is the way out: addresses, the bell, font files and the theme file, which is read once a second.
 
+A font never keeps the window from opening. `gui.fonts.Faces` tries the family that was asked for, then its nearest
+weight, then the face already in use, then the generic family, then any sans-serif. A notice names the family that is
+missing. Only a machine where no face opens is refused.
+
 `Errands` holds the programs whose answer the window awaits. They are read without waiting, every 10 ms while
 the clipboard is read and four times a second while a notification stays open. No frame is drawn for that.
 

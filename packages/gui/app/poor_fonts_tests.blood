@@ -1,0 +1,47 @@
+namespace gui.app
+
+priv const SETTINGS_OF_FONTS: str = "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\"><fontconfig><dir>FOLDER/faces</dir><cachedir>FOLDER/cache</cachedir></fontconfig>"
+
+priv const FACES: [(str, gui.fonts.Weight); 4] = [("sans-serif", .Regular), ("sans-serif", .Bold), ("monospace", .Regular), ("monospace", .Bold)]
+
+priv fn poor_fonts(folder: str) -> str needs { std.sys.Fs, gui.fonts.Installed } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/faces")?
+    for (family, weight) in FACES {
+        let .Some(file) = gui.fonts.installed_file(family, weight) else { assert false }
+        std.sys.Fs.write_atomic("$folder/faces/${gui.code.name_of(file)}", std.sys.Fs.read(file)?)?
+    }
+    std.sys.write_text("$folder/fonts.conf", SETTINGS_OF_FONTS.replace("FOLDER", folder))?
+    "$folder/fonts.conf"
+}
+
+priv extern service FontSettings {
+    fn set(name: std.ffi.CStr, value: std.ffi.CStr, replacing: i32) -> i32 = "setenv"
+    fn unset(name: std.ffi.CStr) -> i32 = "unsetenv"
+    fn read_again() -> i32 = "FcInitReinitialize"
+}
+
+priv fn use_fonts_of(settings: str) needs { FontSettings } fails { std.Malformed } {
+    provide { std.mem.Arena } { let _ = FontSettings.set(c"FONTCONFIG_FILE", std.ffi.CStr.from_str(settings)?, 1) }
+    assert FontSettings.read_again() == 1
+}
+
+priv fn use_usual_fonts() needs { FontSettings } {
+    let _ = FontSettings.unset(c"FONTCONFIG_FILE")
+    let _ = FontSettings.read_again()
+}
+
+@tag("processes")
+test "a machine with a few plain faces opens the window, and a mistyped font only gets named" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, ui.WindowHost, gui.fonts.Installed, FontSettings, Desktop.Silent } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_fonts")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        use_fonts_of(poor_fonts(folder.path())?)?
+        defer use_usual_fonts()
+        let .Some(monospaced) = gui.fonts.installed_file("monospace", .Regular) else { assert false }
+        assert monospaced.starts_with(folder.path())
+        let shell = window_of("/home/ana")
+        let mistyped = gui.fonts.FontChoice { terminal_family: "Mistyped Mono", ..Preferences.standard().fonts }
+        assert load_fonts(mut shell.window, mut shell.faces, mistyped)? == ["Mistyped Mono"]
+        close_shell(mut shell)
+    }
+}

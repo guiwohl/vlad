@@ -20,10 +20,12 @@ test *targets:
 
 test-processes: (tagged "processes")
 
+pace: (tagged "pace")
+
 pictures *request:
     {{blood}} run gui.pictures.main {{request}}
 
-check: guard lint (test "--skip-tag" "processes") test-processes pictures
+check: guard lint (test "--skip-tag" "processes" "--skip-tag" "pace") test-processes pace pictures
 
 build:
     {{blood}} build cli.main -o build/vlad
