@@ -1,123 +1,183 @@
 namespace gui.settings_page
 
-priv const NAVIGATION_WIDTH: f32 = 176.0
+pub struct Contents { pub snapshot: Option<contract.settings.Snapshot>, pub desktop: Option<gui.theme.Palette> }
 
-priv const BESIDE_WIDTH: f32 = 560.0
-
-pub fn settings_page(mut v: ui.View<Event>, key: str, state: State, snapshot: Option<contract.settings.Snapshot>, width: f32, look: gui.parts.Look) {
-    let ground = v.style(ui.Style { bg: .Some(look.theme.surface.ink()) })
-    v.row(key, ui.Box { w: .Fixed(width), h: .Fill, style: ground }) { mut v =>
-        navigation(mut v, state, look)
-        let room = width - NAVIGATION_WIDTH
-        let .Some(known) = snapshot else {
-            return v.col("loading", ui.Box { pad: ui.Insets.all(gui.tokens.SPACE_WIDE) }) { mut v => gui.parts.words(mut v, "words", "Loading settings…", .Body, look.theme.quiet_text, look.theme.measure) }
+pub fn settings_page(mut v: ui.View<Event>, key: str, state: State, contents: Contents, size: ui.Size, telling: gui.motion.Telling, look: gui.parts.Look) {
+    v.row(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        let lines: Vec<Line> = match contents.snapshot {
+            .Some(snapshot) => lines_of(snapshot),
+            .None => [],
         }
-        v.col("content", ui.Box { w: .Fixed(room), h: .Fill }) { mut v => content(mut v, state, known, room, look) }
-        if state.typing.is_some() {
-            v.key(.Enter, ui.Mods {}, .TypingFinished)
-            v.key(.Escape, ui.Mods {}, .TypingAbandoned)
+        let found: Vec<Chapter> = if state.is_searching() { found_chapters(lines, state.query) } else { [] }
+        navigation(mut v, state, found, look)
+        v.rect("divider", ui.Box { w: .Fixed(gui.tokens.BORDER_WIDTH), h: .Fill, style: v.style(ui.Style { bg: .Some(look.theme.hairline().ink()) }) })
+        let room = size.w - NAVIGATION_WIDTH - gui.tokens.BORDER_WIDTH
+        v.stack("content", ui.Box { w: .Fixed(room), h: .Fill }) { mut v =>
+            let .Some(snapshot) = contents.snapshot else { return loading(mut v, look) }
+            let page = Page { state: state.clone(), lines, found, problems: snapshot.problems.clone(), desktop: contents.desktop, width: column_width(room), telling, look }
+            content(mut v, page, ui.Size { w: room, h: size.h })
         }
+        page_keys(mut v, state)
     }
 }
 
 pub fn over(mut v: ui.View<Event>, key: str, state: State, look: gui.parts.Look) {
+    if state.fonts.is_some() { return font_list(mut v, state, look) }
     let .Some(choosing) = state.choosing else { return }
     gui.parts.menu(mut v, key, choosing.menu, look, { event => .OptionMenu(event) })
 }
 
-pub fn page_area(page: ui.Id) -> ui.Id { page.child("content").child("page") }
+pub fn page_area(page: ui.Id) -> ui.Id { page.child("content").child("arriving").child("page") }
 
-priv fn navigation(mut v: ui.View<Event>, state: State, look: gui.parts.Look) {
-    let ground = v.style(ui.Style { bg: .Some(look.theme.raised.ink()) })
-    v.col("navigation", ui.Box { w: .Fixed(NAVIGATION_WIDTH), h: .Fill, gap: gui.tokens.SPACE_MEDIUM, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, gui.tokens.SPACE_WIDE), style: ground }) { mut v =>
-        v.row("title", ui.Box { pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v => gui.parts.words(mut v, "words", "Settings", .Title, look.theme.text, look.theme.measure) }
-        gui.parts.search_field(mut v, "search", "Search settings", state.query, look, { move query => .QueryTyped(query) })
-        v.col("sections", ui.Box {}) { mut v =>
-            for section in settings.Section.all() { section_row(mut v, section, state, look) }
+pub fn search_id(page: ui.Id) -> ui.Id { page.child("navigation").child("search").child("query") }
+
+struct Page {
+    state: State,
+    lines: Vec<Line>,
+    found: Vec<Chapter>,
+    problems: Vec<contract.settings.FileProblem>,
+    desktop: Option<gui.theme.Palette>,
+    width: f32,
+    telling: gui.motion.Telling,
+    look: gui.parts.Look,
+}
+
+fn Page.is_narrow(page: Page) -> bool { page.width < NARROW_PAGE }
+
+fn Page.query(page: Page) -> str { if page.state.is_searching() { page.state.query.clone() } else { "" } }
+
+priv fn page_keys(mut v: ui.View<Event>, state: State) {
+    if state.typing.is_some() { v.key(.Enter, ui.Mods {}, .TypingFinished) }
+    if state.meaning_of_escape() is .Some(meant) { v.key(.Escape, ui.Mods {}, meant.clone()) }
+    if state.typing.is_some() || state.is_searching() { return }
+    v.key(.Up, ui.Mods {}, .SectionStepped(.Up))
+    v.key(.Down, ui.Mods {}, .SectionStepped(.Down))
+}
+
+priv fn loading(mut v: ui.View<Event>, look: gui.parts.Look) {
+    v.col("loading", ui.Box { pad: ui.Insets.xy(CONTENT_SIDE, CONTENT_SIDE) }) { mut v =>
+        gui.parts.words(mut v, "words", "Loading settings…", .Body, look.theme.quiet_text, look.theme.measure)
+    }
+}
+
+priv fn content(mut v: ui.View<Event>, page: Page, room: ui.Size) {
+    let left = way_left(mut v, page.state)
+    if left > LEAVING_ENDS && page.state.place.offset <= 0.0 {
+        let leaving = Page { state: page.state.before_turning(), lines: page.lines.clone(), found: [], problems: [], desktop: page.desktop, telling: gui.motion.Telling.over(), ..page }
+        v.col("leaving", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: leaving_strength(left), blocks_input: false, clip_children: true }) }) { mut v =>
+            v.decorative()
+            header(mut v, leaving, room)
+            page_top(mut v, leaving, room, SLIDE)
+            v.col("page", ui.Box { h: .Fill }) { mut v => page_lines(mut v, leaving, room) }
         }
     }
-}
-
-priv fn section_row(mut v: ui.View<Event>, section: settings.Section, state: State, look: gui.parts.Look) {
-    let selected = state.section == section && state.query.trim().is_empty()
-    let ground = if selected { look.theme.selection.ink() } else { ui.Color.clear() }
-    let style = v.style(ui.Style {
-        radius: gui.tokens.RADIUS_SMALL,
-        bg: .Some(ground),
-        hover_bg: .Some(if selected { ground } else { look.theme.hover_ink() }),
-        pressed_bg: .Some(if selected { ground } else { look.theme.press_ink() }),
-        pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0),
-        focus_for: v.scope_id().child(section.identifier()),
-    })
-    v.row(section.identifier(), ui.Box { h: .Fixed(look.theme.measure.row()), align: .Center, style }) { mut v =>
-        v.on_click(.SectionPicked(section))
-        v.describe_click_label(section.title())
-        v.describe(if selected { ui.SELECTED } else { 0 }, "")
-        gui.parts.words(mut v, "title", section.title(), if selected { .Label } else { .Body }, look.theme.text, look.theme.measure)
+    v.col("arriving", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: 1.0 - left, clip_children: true }) }) { mut v =>
+        header(mut v, page, room)
+        page_top(mut v, page, room, SLIDE + SLIDE * page.state.heading() * left)
+        gui.parts.scroll_area(mut v, "page", page.state.place, page.look, { offset => .Scrolled(offset) }) { mut v => page_lines(mut v, page, room) }
     }
 }
 
-priv fn content(mut v: ui.View<Event>, state: State, snapshot: contract.settings.Snapshot, width: f32, look: gui.parts.Look) {
-    let inner = std.num.min(width - 2.0 * gui.tokens.SPACE_WIDE, gui.tokens.READING_WIDTH)
-    let groups = shown_groups(lines_of(snapshot), state.section, state.query)
-    gui.parts.scroll_area(mut v, "page", state.place, look, { offset => .Scrolled(offset) }) { mut v =>
-        v.col("column", ui.Box { w: .Fixed(inner + 2.0 * gui.tokens.SPACE_WIDE), gap: gui.tokens.SPACE_WIDE, pad: ui.Insets.all(gui.tokens.SPACE_WIDE) }) { mut v =>
-            for i in 0..snapshot.problems.len() {
-                let problem = snapshot.problems[i].clone()
-                v.col("problem $i", ui.Box {}) { mut v => gui.parts.notice(mut v, "notice", .Failure, "Line ${problem.line} of the settings file is not used. ${problem.explanation}", look) }
+fn Page.key(page: Page) -> str { if page.state.is_searching() { "found" } else { page.state.section.identifier() } }
+
+priv fn Page.pins_preview(page: Page, room: ui.Size) -> bool { page.has_preview() && room.h >= SHORTEST_WITH_PINNED_PREVIEW }
+
+priv fn Page.side(page: Page, room: ui.Size) -> f32 { (room.w - page.width) / 2.0 }
+
+priv fn page_top(mut v: ui.View<Event>, page: Page, room: ui.Size, above: f32) {
+    v.spacer("above", .Fill, .Fixed(above))
+    if !page.pins_preview(room) { return }
+    let edges = ui.Insets { left: page.side(room), right: page.side(room), bottom: gui.tokens.SPACE_LARGE }
+    v.row("pinned ${page.key()}", ui.Box { pad: edges, style: v.style(entering(page.look)) }) { mut v => preview(mut v, page) }
+}
+
+priv fn page_lines(mut v: ui.View<Event>, page: Page, room: ui.Size) {
+    let side = page.side(room) - LINE_INSET
+    let edges = ui.Insets { left: side, top: gui.tokens.SPACE_SMALL, right: side, bottom: gui.tokens.SPACE_VAST }
+    v.col(page.key(), ui.Box { gap: gui.tokens.SPACE_WIDE, pad: edges, style: v.style(entering(page.look)) }) { mut v =>
+        if page.has_preview() && !page.pins_preview(room) { v.row("preview", ui.Box { pad: ui.Insets.xy(LINE_INSET, 0.0) }) { mut v => preview(mut v, page) } }
+        file_problems(mut v, page)
+        chapters(mut v, page)
+    }
+}
+
+fn entering(look: gui.parts.Look) -> ui.Style {
+    if look.motion == .Full { return ui.Style {} }
+    ui.Style { transition: .Curve(gui.motion.Gesture.Touch.spring()), fade_enter: true }
+}
+
+fn way_left(mut v: ui.View<Event>, state: State) -> f32 {
+    let turns = state.turns.to_f32()
+    ui.clamp01(turns - gui.motion.travel(mut v, "section turns", turns, .Move))
+}
+
+priv fn header(mut v: ui.View<Event>, page: Page, room: ui.Size) {
+    let title = if page.state.is_searching() { found_title(page.found) } else { page.state.section.title() }
+    let side = page.side(room)
+    v.row("header", ui.Box { h: .Fixed(HEADER_HEIGHT), align: .Center, pad: ui.Insets { left: side, top: gui.tokens.SPACE_SMALL, right: side } }) { mut v =>
+        v.describe_heading()
+        gui.parts.words(mut v, "words", title, .Title, page.look.theme.text, page.look.theme.measure)
+    }
+}
+
+priv fn found_title(found: Vec<Chapter>) -> str {
+    let count: u64 = 0
+    for chapter in found { count += chapter.count() }
+    match count {
+        0 => "Nothing found",
+        1 => "1 setting",
+        _ => "$count settings",
+    }
+}
+
+priv fn file_problems(mut v: ui.View<Event>, page: Page) {
+    for i in 0..page.problems.len() {
+        let problem = page.problems[i]
+        v.col("problem $i", ui.Box { pad: ui.Insets.xy(LINE_INSET, 0.0) }) { mut v => gui.parts.notice(mut v, "notice", .Failure, "Line ${problem.line} of the settings file is not used. ${problem.explanation}", page.look) }
+    }
+}
+
+priv fn chapters(mut v: ui.View<Event>, page: Page) {
+    let state = page.state
+    if !state.is_searching() {
+        return clusters(mut v, page, section_chapter(page.lines, state.section))
+    }
+    if page.found.is_empty() { return nothing_found(mut v, "No setting matches “${state.query.trim()}”", "Try another word, or walk the sections at the left.", .QueryTyped(""), page.look) }
+    for chapter in page.found {
+        v.col("in ${chapter.section.identifier()}", ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            v.row("section", ui.Box { align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.xy(LINE_INSET, 0.0) }) { mut v =>
+                v.describe_heading()
+                icons.show(mut v, "icon", section_icon(chapter.section), gui.tokens.ICON_MEDIUM, icons.Brush { ink: page.look.theme.quiet_text.ink() })
+                gui.parts.words(mut v, "title", chapter.section.title(), .Heading, page.look.theme.text, page.look.theme.measure)
             }
-            if groups.is_empty() { nothing_found(mut v, state, look) }
-            for group in groups { group_part(mut v, state, group, inner, look) }
+            v.col("lines", ui.Box {}) { mut v => for cluster in chapter.clusters { cluster_lines(mut v, page, cluster) } }
         }
     }
 }
 
-priv fn nothing_found(mut v: ui.View<Event>, state: State, look: gui.parts.Look) {
-    gui.parts.empty_state(mut v, "nothing", .Action(.Search), "No setting matches “${state.query.trim()}”", "Try another word, or look through the sections at the left.", look) { mut v =>
-        gui.parts.button(mut v, "clear", "Clear search", .Secondary, look, .QueryTyped(""))
+priv fn nothing_found(mut v: ui.View<Event>, title: str, advice: str, clear: Event, look: gui.parts.Look) {
+    gui.parts.empty_state(mut v, "nothing", .Action(.Search), title, advice, look) { mut v =>
+        gui.parts.button(mut v, "clear", "Clear search", .Secondary, look, clear.clone())
     }
 }
 
-priv fn group_part(mut v: ui.View<Event>, state: State, group: Group, width: f32, look: gui.parts.Look) {
-    v.col(group.section.identifier(), ui.Box { gap: gui.tokens.SPACE_WIDE }) { mut v =>
-        gui.parts.words(mut v, "title", group.section.title(), .Heading, look.theme.text, look.theme.measure)
-        for line in group.lines { setting_line(mut v, state, line, width, look) }
-    }
-}
-
-priv fn setting_line(mut v: ui.View<Event>, state: State, line: Line, width: f32, look: gui.parts.Look) {
-    v.col(line.setting.key(), ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
-        if width >= BESIDE_WIDTH {
-            v.row("line", ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v =>
-                line_words(mut v, line, look)
-                v.row("control", ui.Box { w: .Hug, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
-                    control(mut v, state, line, width / 2.0 - look.theme.measure.control() - gui.tokens.SPACE_TIGHT, look)
-                    reset_control(mut v, line, look)
-                }
+priv fn clusters(mut v: ui.View<Event>, page: Page, chapter: Chapter) {
+    for i in 0..chapter.clusters.len() {
+        let cluster = chapter.clusters[i]
+        let told = page.telling.at(i + 1).tell(mut v, "${chapter.section.identifier()} ${cluster.title}", 1.0)
+        v.col(cluster.title, ui.Box { gap: gui.tokens.SPACE_TIGHT, style: v.style(ui.Style { opacity: ui.clamp01(told) }) }) { mut v =>
+            v.row("title", ui.Box { pad: ui.Insets.xy(LINE_INSET, 0.0) }) { mut v =>
+                v.describe_heading()
+                gui.parts.words(mut v, "words", cluster.title, .Caption, page.look.theme.quiet_text, page.look.theme.measure)
             }
-        } else {
-            line_words(mut v, line, look)
-            v.row("control", ui.Box { gap: gui.tokens.SPACE_TIGHT }) { mut v =>
-                control(mut v, state, line, width - look.theme.measure.control() - gui.tokens.SPACE_TIGHT, look)
-                reset_control(mut v, line, look)
-            }
+            cluster_lines(mut v, page, cluster)
         }
-        if refused_text(state, line) is .Some(problem) { gui.parts.notice(mut v, "problem", .Failure, problem, look) }
-        if state.recording == .Some(line.setting.key()) { gui.parts.words(mut v, "how", "Backspace removes the shortcut. Escape keeps the old one.", .Caption, look.theme.quiet_text, look.theme.measure) }
     }
 }
 
-priv fn line_words(mut v: ui.View<Event>, line: Line, look: gui.parts.Look) {
-    v.col("words", ui.Box { gap: gui.tokens.SPACE_HAIR }) { mut v =>
-        v.row("title", ui.Box { align: .Baseline, gap: gui.tokens.SPACE_SMALL }) { mut v =>
-            gui.parts.words(mut v, "words", line.setting.title, .Label, look.theme.text, look.theme.measure)
-            if line.source == .Chosen { gui.parts.words(mut v, "changed", "Changed", .Caption, look.theme.accent, look.theme.measure) }
-        }
-        gui.parts.paragraph(mut v, "explanation", line.setting.explanation, .Body, look.theme.quiet_text, look.theme.measure)
-    }
-}
-
-priv fn reset_control(mut v: ui.View<Event>, line: Line, look: gui.parts.Look) {
-    if line.source == .Default { return v.spacer("reset", .Fixed(look.theme.measure.control()), .Fixed(look.theme.measure.control())) }
-    gui.parts.icon_button(mut v, "reset", "Reset to ${line.default_text()}", .Action(.Undo), .End, look, .ResetAsked(line.setting.key()))
+priv fn cluster_lines(mut v: ui.View<Event>, page: Page, cluster: Cluster) {
+    let folds = !page.state.is_searching()
+    for line in cluster.lines { if !folds || !is_tab_shortcut(line) { setting_line(mut v, page, line) } }
+    let tabs = [line.clone() for line in cluster.lines if folds && is_tab_shortcut(line)]
+    if !tabs.is_empty() { tab_lines_part(mut v, page, tabs) }
 }
