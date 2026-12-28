@@ -9,7 +9,7 @@ fn State.follow_terminal(mut state: State) {
     }
     state.watched_terminal = wanted
     state.pane = .None
-    state.early_presses = []
+    state.early_typing = []
     let .Some(terminal) = wanted else { return }
     state.attach()
     state.connection.follow(.Terminal(terminal))
@@ -30,7 +30,12 @@ fn State.replay_terminal(mut state: State, terminal: contract.TerminalId, replay
     if state.watched_terminal != .Some(terminal) { return }
     let .Some(held) = state.connection.mirror().terminal(terminal) else { return }
     state.pane = .Some(tui.pane.Pane.of(held.size, state.values.count("terminal.history_lines"), replay))
-    for press in std.mem.take(mut state.early_presses) { state.type_into_pane(press) }
+    for typed in std.mem.take(mut state.early_typing) {
+        match typed {
+            .Press(press) => state.type_into_pane(press)
+            .Paste(text) => state.paste_into_pane(text)
+        }
+    }
 }
 
 fn State.hear_terminal(mut state: State, terminal: contract.TerminalId, event: contract.terminal.Event) {
@@ -39,7 +44,7 @@ fn State.hear_terminal(mut state: State, terminal: contract.TerminalId, event: c
     match event {
         .OutputProduced { bytes, .. } => {
             let heard = pane.show_output(bytes)
-            state.send_input(heard.answer)
+            state.send_input(heard.answer, .Other)
             if heard.bell == .Rang && state.values.name("terminal.bell") != "none" { state.effects.push(.RingBell) }
         }
         .Resized(size) => pane.resize(size)
@@ -56,7 +61,7 @@ fn State.change_pane(mut state: State, change: |mut tui.pane.Pane| -> ()) {
 
 fn State.type_into_pane(mut state: State, press: tui.keys.Press) {
     let .Some(pane) = std.mem.replace(mut state.pane, .None) else {
-        state.early_presses.push(press.clone())
+        state.early_typing.push(.Press(press.clone()))
         return
     }
     if pane.search is .Some(_) {
@@ -68,14 +73,19 @@ fn State.type_into_pane(mut state: State, press: tui.keys.Press) {
     let bytes = if breaks_line { std.bytes.of_str("\n") } else { pane.key_bytes(press) }
     state.pane = .Some(pane)
     state.claim_terminal()
-    state.send_input(bytes)
+    state.send_typing(bytes)
 }
 
 fn State.paste_into_pane(mut state: State, text: str) {
     let .Some(terminal) = state.watched_terminal else { return }
     if state.ending() is .Some(_) { return }
+    let .Some(pane) = std.mem.replace(mut state.pane, .None) else { return state.early_typing.push(.Paste(text.clone())) }
+    let is_searched = pane.search is .Some(_)
+    if is_searched { pane.paste_search(text) }
+    state.pane = .Some(pane)
+    if is_searched { return }
     state.claim_terminal()
-    state.ask(.Terminal { terminal, command: .Paste(text.clone()) }, .Other)
+    state.ask(.Terminal { terminal, command: .Paste(text.clone()) }, .Typing(terminal))
 }
 
 priv fn State.claim_terminal(mut state: State) {
@@ -83,10 +93,12 @@ priv fn State.claim_terminal(mut state: State) {
     state.report_size()
 }
 
-fn State.send_input(mut state: State, bytes: [u8]) {
+fn State.send_typing(mut state: State, bytes: [u8]) { if state.watched_terminal is .Some(terminal) { state.send_input(bytes, .Typing(terminal)) } }
+
+priv fn State.send_input(mut state: State, bytes: [u8], asked: Asked) {
     let .Some(terminal) = state.watched_terminal else { return }
     if bytes.len() == 0 || state.ending() is .Some(_) { return }
-    state.ask(.Terminal { terminal, command: .Input(bytes.to_vec()) }, .Other)
+    state.ask(.Terminal { terminal, command: .Input(bytes.to_vec()) }, asked)
 }
 
 priv fn State.report_size(mut state: State) {
@@ -107,5 +119,5 @@ fn State.fit_pane(mut state: State) {
 fn State.move_attention(mut state: State, attention: tui.pane.Attention) {
     state.attention = attention
     let bytes = if state.pane is .Some(pane) { pane.focus_bytes(attention) } else { [] }
-    state.send_input(bytes)
+    state.send_input(bytes, .Other)
 }

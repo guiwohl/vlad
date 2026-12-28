@@ -1,0 +1,134 @@
+namespace tui
+
+fn Stage.answer_everything(mut stage: Stage) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    for message in std.mem.take(mut stage.told) {
+        if message is .Command { request, .. } { stage.core_says(.Reply { request, outcome: .Done(.Nothing) })? }
+    }
+}
+
+priv fn Stage.settled() -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.at_work(80, 24)?
+    stage.answer_everything()?
+    stage.effects.clear()
+    stage
+}
+
+priv fn Stage.waits(mut stage: Stage, milliseconds: u64) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.clock += milliseconds
+    stage.send(.TimePassed)?
+}
+
+test "a path opened by somebody else leaves this person where they are" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.settled()?
+        stage.happens(.Organisation(.PathOpened(.Document(NOTES))))?
+        assert stage.state.document == .None
+        assert stage.state.panel == .Closed
+        stage.happens(.Organisation(.PathOpened(.Space(contract.SpaceId { number: 12 }))))?
+        assert stage.state.place == .Agents
+        assert stage.state.current_space() == .Some(contract.SpaceId { number: 10 })
+    }
+}
+
+test "a file or a tab opened by somebody else leaves this person where they are" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.settled()?
+        let document = contract.organisation.OpenDocument { document: contract.DocumentId { number: 6 }, path: contract.Path { text: "/site/other.md" } }
+        stage.happens(.Organisation(.DocumentOpened(document)))?
+        stage.happens(.Organisation(.TabCreated(tui.agents.sample_tab(30, 10, 2, .Idle))))?
+        assert stage.state.document == .None
+        assert stage.state.current_tab().map({ move tab => tab.tab }) == .Some(tab_id(20))
+    }
+}
+
+test "leaving waits until the core has what was typed" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.settled()?
+        stage.press(["l", "Ctrl+Space", "D"])?
+        assert !stage.effects.contains(.Leave)
+        stage.answer_everything()?
+        assert stage.state.wakes_at() == .Some(moment_after(0).instant)
+        stage.waits(0)?
+        assert stage.effects.contains(.Leave)
+    }
+}
+
+test "leaving asks when the core does not confirm in time, and staying is the first answer offered" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.settled()?
+        stage.press(["l", "Ctrl+Space", "D"])?
+        stage.waits(2_000)?
+        assert !stage.effects.contains(.Leave)
+        assert stage.screen().contains("Leave before everything has arrived?")
+        stage.press(["Enter"])?
+        stage.waits(10_000)?
+        assert !stage.effects.contains(.Leave)
+        stage.press(["Ctrl+Space", "D"])?
+        stage.waits(2_000)?
+        stage.press(["Up", "Enter"])?
+        assert stage.effects.contains(.Leave)
+    }
+}
+
+test "text pasted into the search of a terminal is searched and not given to the program" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.settled()?
+        stage.press(["Ctrl+Space", "F"])?
+        stage.send(.Pasted("Compiling"))?
+        assert stage.screen().contains("1 of 1")
+        assert !stage.told.any({ message => message is .Command { command: .Terminal { command: .Paste(_), .. }, .. } })
+    }
+}
+
+test "text pasted before a terminal arrives keeps its place among the keys" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.press(["l"])?
+        stage.send(.Pasted("one two"))?
+        stage.press(["s"])?
+        stage.replays(20, "$ ")?
+        let given: Vec<contract.terminal.Command> = []
+        for message in stage.told {
+            if message is .Command { command: .Terminal { command, .. }, .. } && command is .Input(_) | .Paste(_) { given.push(command.clone()) }
+        }
+        assert given == [.Input(std.bytes.of_str("l")), .Paste("one two"), .Input(std.bytes.of_str("s"))]
+    }
+}
+
+test "a question about a file waits until the name being typed is finished" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.reading(80, 24)?
+        stage.press(["Ctrl+Space", "R", "x"])?
+        stage.holds(.Document { document: NOTES, snapshot: document_holding("old\n", .Conflicted { disk_text: "other\n" }) })?
+        stage.send(.CoreChanged(.Happened(.Document { document: NOTES, event: .ConflictFound("other\n") })))?
+        stage.press(["y"])?
+        assert stage.screen().contains("tab 20xy") || stage.screen().contains("api serverxy")
+        stage.press(["Enter"])?
+        assert stage.screen().contains("This file changed on disk")
+    }
+}
+
+test "a question that no longer matters is not asked" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.reading(80, 24)?
+        stage.press(["Ctrl+Space", "R"])?
+        stage.send(.CoreChanged(.Happened(.Document { document: NOTES, event: .ConflictFound("other\n") })))?
+        stage.press(["Escape"])?
+        assert stage.state.panel == .Closed
+    }
+}
+
+test "typing the core may never have received is told and not sent again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.settled()?
+        stage.press(["l"])?
+        stage.told.clear()
+        client.MemoryCore.cut()
+        stage.exchange()?
+        stage.clock += 100
+        stage.exchange()?
+        stage.core_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 8 } })?
+        assert stage.screen().contains("may not have arrived")
+        assert !stage.typed(20, "l")
+    }
+}
