@@ -1,0 +1,72 @@
+namespace cli
+
+priv const FROM_CALLER: u64 = 0
+
+priv const FROM_CORE: u64 = 1
+
+priv const CARRIED_AT_ONCE: u64 = 65_536
+
+priv const STANDARD_INPUT: i32 = 0
+
+@derive(Copy) priv enum Flow { Open, Closed }
+
+pub fn join_to_local_core() needs { Reach, std.sys.Stdio, std.sys.Poll } fails { Failure } {
+    start_local_core()?
+    let socket = local_socket()?
+    let core = std.sys.Unix.connect(socket) catch {
+        std.sys.IoError { kind, .. } => fail unreachable("The core at $socket cannot be reached: ${kind.message()}.")
+    }
+    defer std.sys.Net.close_quiet(move core)
+    carry_until_closed(core) catch {
+        std.sys.IoError { kind, path } => fail not_done("The bridge broke at $path: ${kind.message()}.")
+    }
+}
+
+priv fn carry_until_closed(core: std.os.Fd) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let watch = std.sys.Poll.open()?
+    std.sys.Poll.register(mut watch, STANDARD_INPUT, .{ raw: FROM_CALLER }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut watch, core.borrow().raw_fd(), .{ raw: FROM_CORE }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let carried = std.bytes.Bytes.with_capacity(CARRIED_AT_ONCE)
+    let flow = Flow.Open
+    while flow is .Open {
+        let _ = std.sys.Poll.wait(mut watch, mut ready, .None)?
+        for event in ready {
+            carried.clear()
+            flow = if event.token.raw == FROM_CALLER { carry_to_core(core, mut carried)? } else { carry_to_caller(core, mut carried)? }
+            if flow is .Closed { break }
+        }
+    }
+    std.sys.Poll.close(mut watch)?
+}
+
+priv fn carry_to_core(core: std.os.Fd, mut carried: std.bytes.Bytes) -> Flow
+    needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    if std.sys.Stdio.read_in(mut carried)? == 0 { return .Closed }
+    let sent: u64 = 0
+    while sent < carried.len() {
+        sent += std.sys.Net.send_from(core, carried, sent) catch {
+            std.sys.IoError { kind, path } => {
+                if is_hung_up(kind) { return .Closed }
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+    .Open
+}
+
+priv fn carry_to_caller(core: std.os.Fd, mut carried: std.bytes.Bytes) -> Flow
+    needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let received = std.sys.Net.recv_upto(core, mut carried, CARRIED_AT_ONCE) catch {
+        std.sys.IoError { kind, path } => {
+            if is_hung_up(kind) { return .Closed }
+            fail std.sys.io(kind, path)
+        }
+    }
+    if received == 0 || !std.sys.Stdio.write_out_or_broken_pipe(carried.view_of())? { return .Closed }
+    .Open
+}
+
+priv fn is_hung_up(kind: std.sys.IoKind) -> bool {
+    kind == .BrokenPipe || kind == .Other(std.os.ECONNRESET) || kind == .Other(std.os.EPIPE)
+}

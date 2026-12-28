@@ -73,3 +73,27 @@ Services stand only where a test already needs a replacement: file system, clock
 and pseudo-terminals. Blood provides most of them. We add none for symmetry.
 Icons are named by meaning (`agent.working`, `file.markdown`); only `icons` knows the drawings, so
 changing the icon set is a change to one package.
+
+## Remote
+
+With `VLAD_HOST` set to a host name or `user@host`, the window, `vlad tui` and the commands speak to
+the core of that machine. The client runs `ssh -T -o BatchMode=yes -- HOST vlad bridge` and the
+contract travels through its pipes; nothing above the byte stream knows the difference. There is no
+port of our own and no encryption of our own.
+
+- `ssh` never prompts, so the host must accept a key or an agent. What `ssh` says on failure is the
+  explanation shown.
+- `vlad` must be on the `PATH` of a command run over `ssh` on the other machine. `vlad bridge` starts
+  the core there when needed. `VLAD_INSTANCE` is not carried across.
+- A connection that breaks is opened again with the same delays as a local one.
+
+What a core elsewhere cannot do:
+
+| Not possible | Why, and what to do |
+|---|---|
+| Open a file or folder of this machine | Paths belong to the core's machine. Commands take only paths that start with `/`, and do not check them here |
+| `vlad config path` and `edit`, and changing settings while the core is unreachable | The settings file is over there; run these through `ssh` |
+| Check the socket in `vlad doctor` | Run `ssh HOST vlad doctor` |
+| Report an agent or a status line across machines | Hooks always speak to the core of the machine their terminal runs on |
+
+Clipboard pictures and file contents already travel as bytes in the contract, so they need nothing more.
