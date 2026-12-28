@@ -1,0 +1,159 @@
+namespace cli
+
+@derive(Copy, Eq, Show) pub enum AgentProgram {
+    Claude
+    Codex
+}
+
+@derive(Eq, Show) pub struct Plan {
+    pub document: std.json.Value
+    pub changes: Vec<str>
+}
+
+priv struct Hook {
+    event: str
+    matcher: Option<str>
+    state: str
+}
+
+pub fn AgentProgram.all() -> Vec<AgentProgram> { [.Claude, .Codex] }
+
+pub fn AgentProgram.name(program: AgentProgram) -> str {
+    match program {
+        .Claude => "Claude"
+        .Codex => "Codex"
+    }
+}
+
+priv fn hooks_of(program: AgentProgram) -> Vec<Hook> {
+    match program {
+        .Claude => [
+            hook("UserPromptSubmit", "working"),
+            hook("PreToolUse", "working"),
+            hook("PostToolUse", "working"),
+            Hook { event: "Notification", matcher: .Some("permission_prompt|elicitation_dialog"), state: "waiting" },
+            hook("Stop", "finished"),
+        ]
+        .Codex => [
+            hook("UserPromptSubmit", "working"),
+            hook("PreToolUse", "working"),
+            hook("PostToolUse", "working"),
+            hook("PermissionRequest", "waiting"),
+            hook("Stop", "finished"),
+        ]
+    }
+}
+
+priv fn hook(event: str, state: str) -> Hook { Hook { event: event.clone(), matcher: .None, state: state.clone() } }
+
+pub fn installation(document: std.json.Value, program: AgentProgram, vlad: str) -> Plan fails { Failure } {
+    let changes: Vec<str> = []
+    let root = members_of(document, "the settings")?
+    let events = members_of(value_of(root, "hooks") ?? empty_object(), "hooks")?
+    for wanted in hooks_of(program) {
+        let command = "${quoted(vlad)} agent report ${wanted.state}"
+        let groups = items_of(value_of(events, wanted.event) ?? list([]), wanted.event)?
+        if holds_only(groups, wanted, command) { continue }
+        let kept = without_ours(groups, wanted.event)?
+        kept.push(group_for(wanted, command))
+        put(mut events, wanted.event, list(kept))
+        changes.push("run \"$command\" on ${wanted.event}")
+    }
+    if !changes.is_empty() { put(mut root, "hooks", object_of(events)) }
+    if program == .Claude { wrap_status_line(mut root, vlad, mut changes)? }
+    Plan { document: object_of(root), changes }
+}
+
+pub fn removal(document: std.json.Value, program: AgentProgram) -> Plan fails { Failure } {
+    let changes: Vec<str> = []
+    let root = members_of(document, "the settings")?
+    if value_of(root, "hooks") is .Some(hooks) { remove_hooks(mut root, hooks, mut changes)? }
+    if program == .Claude { unwrap_status_line(mut root, mut changes)? }
+    Plan { document: object_of(root), changes }
+}
+
+priv fn remove_hooks(mut root: Vec<Member>, hooks: std.json.Value, mut changes: Vec<str>) fails { Failure } {
+    let events = members_of(hooks, "hooks")?
+    let kept: Vec<Member> = []
+    let removed = false
+    for event in events {
+        let groups = items_of(event.value, event.key)?
+        let remaining = without_ours(groups, event.key)?
+        if list(remaining) == event.value {
+            kept.push(event.clone())
+            continue
+        }
+        removed = true
+        changes.push("stop reporting to vlad on ${event.key}")
+        if !remaining.is_empty() { kept.push(Member { key: event.key.clone(), value: list(remaining) }) }
+    }
+    if !removed { return }
+    if kept.is_empty() {
+        drop_member(mut root, "hooks")
+        return
+    }
+    put(mut root, "hooks", object_of(kept))
+}
+
+priv fn holds_only(groups: [std.json.Value], wanted: Hook, command: str) -> bool {
+    let ours: Vec<str> = []
+    let matched = false
+    for group in groups {
+        for held in commands_in(group) {
+            if !is_report(held) { continue }
+            ours.push(held.clone())
+            let matcher = group.get_view("matcher").and_then { move found => found.as_str() }
+            matched = matched || (held == command && matcher == wanted.matcher)
+        }
+    }
+    matched && ours.len() == 1
+}
+
+priv fn commands_in(group: std.json.Value) -> Vec<str> {
+    let commands: Vec<str> = []
+    let .Some(hooks) = group.get_view("hooks") else { return commands }
+    for at in 0..hooks.len() {
+        if hooks.at_view(at) is .Some(entry) && command_of(entry) is .Some(command) { commands.push(command) }
+    }
+    commands
+}
+
+priv fn command_of(entry: std.json.Value) -> Option<str> {
+    let .Some(command) = entry.get_view("command") else { return .None }
+    command.as_str()
+}
+
+priv fn without_ours(groups: [std.json.Value], event: str) -> Vec<std.json.Value> fails { Failure } {
+    let kept: Vec<std.json.Value> = []
+    for group in groups {
+        if !holds_a_report(group) {
+            kept.push(group.clone())
+            continue
+        }
+        let members = members_of(group, event)?
+        let others: Vec<std.json.Value> = []
+        for entry in items_of(value_of(members, "hooks") ?? list([]), event)? {
+            if command_of(entry) is .Some(command) && is_report(command) { continue }
+            others.push(entry.clone())
+        }
+        if others.is_empty() { continue }
+        put(mut members, "hooks", list(others))
+        kept.push(object_of(members))
+    }
+    kept
+}
+
+priv fn holds_a_report(group: std.json.Value) -> bool {
+    for command in commands_in(group) {
+        if is_report(command) { return true }
+    }
+    false
+}
+
+priv fn group_for(wanted: Hook, command: str) -> std.json.Value {
+    let entry = object([("type", json_text("command")), ("command", json_text(command))])
+    let members: Vec<Member> = []
+    if wanted.matcher is .Some(matcher) { members.push(Member { key: "matcher", value: json_text(matcher) }) }
+    members.push(Member { key: "hooks", value: list([entry]) })
+    object_of(members)
+}

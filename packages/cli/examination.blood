@@ -1,0 +1,76 @@
+namespace cli
+
+priv const LIBRARY_NAME: str = "libwgpu_native.so"
+
+pub fn examine() -> Vec<Finding> needs { Reach, std.sys.Fs, std.sys.Process } {
+    let findings: Vec<Finding> = [finding("versions", .Fine, "vlad $VERSION, contract ${contract.CURRENT.major}.${contract.CURRENT.minor}.")]
+    findings.push(core_finding())
+    findings.push(found_socket())
+    for font in found_fonts() { findings.push(font.clone()) }
+    findings.push(library_finding(found_library()))
+    findings
+}
+
+priv fn core_finding() -> Finding needs { Reach } {
+    let seen = try look_at(.Organisation)
+    match seen {
+        .Ok(_) => finding("core", .Fine, "Running and speaking the same contract.")
+        .Err(failure) => finding("core", .Note, failure.explanation)
+    }
+}
+
+priv fn found_socket() -> Finding needs { std.sys.Env, std.sys.Fs } {
+    let path = try client.socket_path()
+    match path {
+        .Ok(socket) => {
+            let status = try std.sys.Fs.stat(socket)
+            match status {
+                .Ok(found) => socket_finding(socket, .Some(found.mode.to_u32() & PERMISSION_BITS))
+                .Err(_) => socket_finding(socket, .None)
+            }
+        }
+        .Err(problem) => finding("socket", .Problem, problem.explanation())
+    }
+}
+
+priv fn found_fonts() -> Vec<Finding> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let installed = installed_families()
+    let locations = try core.edges.Locations.from_environment()
+    let .Ok(found) = locations else { return [finding("settings", .Problem, "The settings file has no place; check HOME.")] }
+    try { font_findings(core.settings.read_file(found.settings())?, installed) } catch {
+        std.sys.IoError { kind, .. } => unreadable_settings("${found.settings()} cannot be read: ${kind.message()}.")
+        std.Malformed { .. } => unreadable_settings("${found.settings()} is not text.")
+    }
+}
+
+priv fn unreadable_settings(move explanation: str) -> Vec<Finding> { [finding("settings", .Problem, explanation)] }
+
+priv fn font_findings(text: str, installed: Option<Vec<str>>) -> Vec<Finding> {
+    let resolved = settings.Settings.resolve(text)
+    let findings: Vec<Finding> = []
+    for setting in settings.catalogue() {
+        if !(setting.kind is .FontFamily { .. }) { continue }
+        let value = resolved.value(setting.key()) ?? setting.kind.default_value()
+        findings.push(font_finding(setting.key(), value.text(), installed))
+    }
+    findings
+}
+
+priv fn installed_families() -> Option<Vec<str>> needs { std.sys.Process } {
+    let listing = std.sys.Command { args: [":", "family"], ..std.sys.command("fc-list") }
+    let ran = try std.sys.Process.run_status(listing)
+    match ran {
+        .Ok(output) => if output.status == .Code(0) { .Some(families_listed(output.stdout)) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn found_library() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let folders: Vec<str> = ["/usr/lib", "/usr/local/lib"]
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { folders.push("$home/.local/wgpu-native/lib") }
+    for folder in folders {
+        let path = "$folder/$LIBRARY_NAME"
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}

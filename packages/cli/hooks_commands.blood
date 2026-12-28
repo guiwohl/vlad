@@ -1,0 +1,151 @@
+namespace cli
+
+const PERMISSION_BITS: u32 = 0o777
+
+priv struct Settings {
+    program: AgentProgram
+    path: str
+}
+
+pub fn run_hooks(action: cli.HooksAction) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    match action {
+        .Show(program) => planned(program, .Show)?
+        .Install(program) => planned(program, .Install)?
+        .Remove(program) => planned(program, .Remove)?
+    }
+}
+
+@derive(Copy, Eq) priv enum Intent {
+    Show
+    Install
+    Remove
+}
+
+priv fn planned(named: Option<str>, intent: Intent) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let chosen = programs_named(named)?
+    let reports: Vec<str> = []
+    for program in chosen {
+        let found = settings_of(program)?
+        if named.is_none() && !is_set_up(found)? {
+            reports.push("${program.name()} is not set up here; skipped.")
+            continue
+        }
+        reports.push(carried_out(found, intent)?)
+    }
+    told(std.text.join(reports, "\n"))
+}
+
+priv fn programs_named(named: Option<str>) -> Vec<AgentProgram> fails { Failure } {
+    let .Some(name) = named else { return AgentProgram.all() }
+    match name {
+        "claude" => [.Claude]
+        "codex" => [.Codex]
+        _ => fail wrong_usage("There are hooks for claude and codex, not for $name.")
+    }
+}
+
+priv fn settings_of(program: AgentProgram) -> Settings needs { std.sys.Env } fails { Failure } {
+    let (variable, usual, file) = match program {
+        .Claude => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json")
+        .Codex => ("CODEX_HOME", ".codex", "hooks.json")
+    }
+    let folder = match std.sys.Env.var_non_empty(variable) {
+        .Some(chosen) => chosen
+        .None => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail not_done("HOME is not set.") }
+            "$home/$usual"
+        }
+    }
+    Settings { program, path: "$folder/$file" }
+}
+
+priv fn is_set_up(found: Settings) -> bool needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.exists(std.path.parent(found.path)?)?
+    } catch {
+        std.NotFound {} => false
+        std.sys.IoError { kind, path } => fail not_done("$path cannot be read: ${kind.message()}.")
+    }
+}
+
+priv fn carried_out(found: Settings, intent: Intent) -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let name = found.program.name()
+    let before = document_at(found.path)?
+    let document = before ?? empty_object()
+    let plan = match intent {
+        .Show | .Install => installation(document, found.program, own_path()?)?
+        .Remove => removal(document, found.program)?
+    }
+    if plan.changes.is_empty() { return "$name: nothing to change in ${found.path}." }
+    let listed = std.text.join(["  ${change}" for change in plan.changes], "\n")
+    if intent == .Show { return "$name: installing would change ${found.path}:\n$listed" }
+    let kept = replace(found.path, plan.document, before.is_some())?
+    let backup = match kept {
+        .Some(path) => "\nThe file as it was is at $path."
+        .None => ""
+    }
+    let trust = if found.program == .Codex && intent == .Install { "\nCodex asks you to trust new hooks: open /hooks in Codex once." } else { "" }
+    "$name: changed ${found.path}:\n$listed$backup$trust"
+}
+
+priv fn own_path() -> str needs { std.sys.Process } fails { Failure } {
+    std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => fail not_done("vlad cannot find its own program: ${kind.message()}.")
+    }
+}
+
+priv fn document_at(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Failure } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)
+    } catch {
+        std.sys.IoError { kind, .. } => fail not_done("$path cannot be read: ${kind.message()}.")
+        std.Malformed { .. } => fail not_done("Nothing was changed: $path is not text.")
+        std.json.Bad { .. } => fail not_done("Nothing was changed: $path is not valid JSON.")
+    }
+}
+
+priv fn replace(path: str, document: std.json.Value, existed: bool) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    try {
+        let text = "${std.json.format_pretty(document.encode())?}\n"
+        if !existed {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.write_text(path, text)?
+            return .None
+        }
+        let backup = backed_up(path)?
+        std.sys.Fs.write(std.sys.Fs.resolve(path)?, std.bytes.of_str(text))?
+        .Some(backup)
+    } catch {
+        std.sys.IoError { kind, path: at } => fail not_done("$at could not be written: ${kind.message()}.")
+        std.NotFound {} => fail not_done("$path has no folder to be in.")
+        std.json.Bad { .. } => fail not_done("Nothing was changed: the new settings for $path could not be written out.")
+    }
+}
+
+priv fn unused_backup_name(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "$path.vlad-backup"
+    let attempt: u64 = 2
+    while std.sys.Fs.exists(name)? {
+        name = "$path.vlad-backup-$attempt"
+        attempt += 1
+    }
+    name
+}
+
+priv fn backed_up(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backup = unused_backup_name(path)?
+    let mode = std.sys.Fs.stat(path)?.mode.to_u32() & PERMISSION_BITS
+    let content = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at }
+    }
+    let copy = std.sys.Fs.open(backup, .CreateNew)?
+    let written = try {
+        std.sys.set_file_mode(copy, mode)?
+        std.sys.Fs.write_all(copy, content)?
+    }
+    std.sys.Fs.close_quiet(move copy)
+    written?
+    backup
+}
