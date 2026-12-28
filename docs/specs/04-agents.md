@@ -19,6 +19,11 @@ Status is decided by the core from, in order: what the agent reports through its
 (`vlad agent report`), terminal notifications and titles, then the foreground process and its output.
 Colour never carries a status alone.
 
+A notification of any other program (OSC 9, 777 or 99) marks its tab as finished until the tab is viewed. Its
+words, cut to one line, reach the desktop while the window is not in front, unless `terminal.notifications` is
+off; the terminal interface tells them in its message line. A client older than contract 2.1 shows the mark once
+it connects again.
+
 ## What a terminal shows again
 
 The core keeps one screen per terminal, so a client that arrives, or a core that restarts, shows the
