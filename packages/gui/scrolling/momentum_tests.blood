@@ -1,0 +1,131 @@
+namespace gui.scrolling
+
+priv const GLIDING: Feel = Feel { inertia: .Gliding, motion: .Full }
+
+priv fn at(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: 1_000_000_000 + milliseconds * 1_000_000 } }
+
+priv fn touched(points: f32, milliseconds: u64) -> Turn { Turn { points, source: .Touch, at: at(milliseconds) } }
+
+priv fn notched(points: f32, milliseconds: u64) -> Turn { Turn { points, source: .Notches, at: at(milliseconds) } }
+
+priv fn Momentum.flick(mut momentum: Momentum, points: f32, start: u64) -> f32 {
+    let moved: f32 = 0.0
+    for step in 0..5 {
+        momentum.take(touched(points, start + step * 8), GLIDING)
+        moved += momentum.advance(at(start + step * 8), GLIDING)
+    }
+    moved
+}
+
+priv fn Momentum.run(mut momentum: Momentum, start: u64, pause: u64, feel: Feel) -> f32 {
+    let moved: f32 = 0.0
+    let moment = start
+    while moment < start + 10_000 {
+        moved += momentum.advance(at(moment), feel)
+        moment += pause
+    }
+    moved
+}
+
+test "a flick whose first event is already fast glides on and comes to rest" {
+    let momentum = Momentum.still()
+    assert momentum.source_of(-52.5) == .Touch
+    assert momentum.flick(-52.5, 0) == -262.5
+    let glided = momentum.run(62, 8, GLIDING)
+    assert glided < -1000.0 && glided > -4000.0
+    assert !momentum.is_moving() && momentum.wakes_at() is .None
+}
+
+test "a glide slows down all the way" {
+    let momentum = Momentum.still()
+    let _ = momentum.flick(20.0, 0)
+    let _ = momentum.advance(at(62), GLIDING)
+    let last = momentum.advance(at(78), GLIDING)
+    for step in 2..20 {
+        let next = momentum.advance(at(62 + step * 16), GLIDING)
+        assert next < last && next > 0.0
+        last = next
+    }
+}
+
+test "the distance of a glide does not depend on the frame rate" {
+    let slow = Momentum.still()
+    let fast = Momentum.still()
+    let _ = slow.flick(20.0, 0)
+    let _ = fast.flick(20.0, 0)
+    let _ = slow.advance(at(62), GLIDING)
+    let _ = fast.advance(at(62), GLIDING)
+    assert (slow.run(95, 33, GLIDING) - fast.run(66, 4, GLIDING)).abs() < 0.5
+}
+
+test "a notch of a wheel takes a short smooth step of its own length and never glides" {
+    let momentum = Momentum.still()
+    assert momentum.source_of(36.0) == .Notches && momentum.source_of(-72.0) == .Notches
+    momentum.take(notched(36.0, 0), GLIDING)
+    let first = momentum.advance(at(30), GLIDING)
+    assert first > 0.0 && first < 36.0
+    let rest = momentum.advance(at(120), GLIDING)
+    assert (first + rest - 36.0).abs() < 0.01
+    assert !momentum.is_moving() && momentum.wakes_at() is .None
+}
+
+test "notches that follow each other add up" {
+    let momentum = Momentum.still()
+    momentum.take(notched(36.0, 0), GLIDING)
+    let first = momentum.advance(at(40), GLIDING)
+    momentum.take(notched(36.0, 40), GLIDING)
+    assert (first + momentum.run(40, 8, GLIDING) - 72.0).abs() < 0.01
+}
+
+test "stopping ends the glide at once" {
+    let momentum = Momentum.still()
+    let _ = momentum.flick(20.0, 0)
+    let _ = momentum.advance(at(62), GLIDING)
+    assert momentum.is_gliding()
+    momentum.stop()
+    assert momentum.run(70, 8, GLIDING) == 0.0 && !momentum.is_moving()
+}
+
+test "a gesture the other way stops the glide and moves by its own points" {
+    let momentum = Momentum.still()
+    let _ = momentum.flick(20.0, 0)
+    let _ = momentum.advance(at(62), GLIDING)
+    momentum.take(touched(-3.0, 100), GLIDING)
+    assert momentum.advance(at(100), GLIDING) == -3.0
+    assert momentum.run(140, 8, GLIDING) == 0.0
+}
+
+test "a second flick the same way goes further than the first" {
+    let once = Momentum.still()
+    let _ = once.flick(20.0, 200)
+    let twice = Momentum.still()
+    let _ = twice.flick(20.0, 0)
+    let _ = twice.advance(at(62), GLIDING)
+    let _ = twice.flick(20.0, 200)
+    assert twice.run(262, 8, GLIDING) > once.run(262, 8, GLIDING) * 1.2
+}
+
+test "fingers that move slowly leave the page where they left it" {
+    let momentum = Momentum.still()
+    let _ = momentum.flick(0.25, 0)
+    assert momentum.run(62, 8, GLIDING) == 0.0
+}
+
+test "the release is known at once when the host tells it, and after a short silence when not" {
+    let momentum = Momentum.still()
+    let _ = momentum.flick(20.0, 0)
+    assert momentum.wakes_at() == .Some(at(62)) && !momentum.is_moving()
+    momentum.lift(at(33), GLIDING)
+    assert momentum.is_gliding()
+}
+
+test "without inertia nothing glides, and with reduced motion a notch lands at once" {
+    for feel in [Feel { inertia: .Off, motion: .Full }, Feel { inertia: .Gliding, motion: .Reduced }] {
+        let momentum = Momentum.still()
+        for step in 0..5 { momentum.take(touched(20.0, step * 8), feel) }
+        assert momentum.run(32, 8, feel) == 100.0
+    }
+    let still = Momentum.still()
+    still.take(notched(36.0, 0), Feel { inertia: .Gliding, motion: .Reduced })
+    assert still.advance(at(0), GLIDING) == 36.0 && !still.is_moving()
+}
