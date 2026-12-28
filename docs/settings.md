@@ -9,13 +9,13 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
 | `appearance.theme` | Theme | `omarchy` | one of omarchy, dark, light | Which colours Vlad uses. Omarchy follows the desktop theme and changes with it. |
-| `appearance.accent_source` | Accent colour | `theme` | one of theme, custom | Whether the accent comes from the theme or from the custom accent below. |
+| `appearance.accent_source` | Accent colour | `theme` | one of theme, custom | Whether the accent comes from the theme or is the custom accent. |
 | `appearance.custom_accent` | Custom accent | `#7aa2f7` | a colour written as #rrggbb | The accent used when the accent colour is set to custom. |
 | `appearance.interface_font` | Interface font | `sans-serif` | the name of a font family | The font of menus, tabs and the sidebar. |
-| `appearance.interface_font_size` | Interface text size | `13` | a whole number from 9 to 24 | The size of text in menus, tabs and the sidebar, in points. |
+| `appearance.interface_font_size` | Text size | `13` | a whole number from 9 to 24 | The size of text in menus, tabs and the sidebar, in points. |
 | `appearance.density` | Density | `comfortable` | one of compact, comfortable, spacious | How much room rows and tabs take. |
-| `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
 | `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks the whole interface on top of the display scale. |
+| `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
 
 ## Terminal
 
@@ -24,15 +24,15 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.font` | Font | `monospace` | the name of a font family | The font of every terminal. |
 | `terminal.font_size` | Text size | `13` | a whole number from 6 to 72 | The size of terminal text, in points. |
 | `terminal.line_height` | Line height | `1.2` | a number from 1.0 to 2.0 in steps of 0.05 | The height of a line as a multiple of the text size. |
+| `terminal.padding` | Padding | `8` | a whole number from 0 to 32 | The empty space around the text of a terminal, in pixels. |
 | `terminal.cursor_shape` | Cursor shape | `block` | one of block, bar, underline | What the cursor looks like unless a program asks for another. |
 | `terminal.cursor_blink` | Blinking cursor | `true` | true or false | Whether the cursor blinks while the terminal has focus. |
 | `terminal.history_lines` | History | `10000` | a whole number from 0 to 200000 in steps of 1000 | How many lines each terminal keeps above the screen. |
 | `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. |
 | `terminal.copy_on_select` | Copy on select | `false` | true or false | Puts selected text on the clipboard without a shortcut. |
 | `terminal.programs_may_copy` | Programs may copy | `true` | true or false | Programs in a terminal may write the clipboard. They can never read it. |
+| `terminal.shell` | Shell | empty | text of at most 1024 bytes | What a new terminal runs. Empty uses your login shell. |
 | `terminal.bell` | Bell | `visual` | one of none, visual, sound | What happens when a program rings the bell. |
-| `terminal.padding` | Padding | `8` | a whole number from 0 to 32 | The empty space around the text of a terminal, in pixels. |
-| `terminal.shell` | Shell | empty | text of at most 1024 bytes | The program a new terminal runs. Empty uses your login shell. |
 
 ## Agents
 
@@ -51,8 +51,8 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
-| `sidebar.width` | Width | `260` | a whole number from 160 to 600 in steps of 10 | The width of the sidebar, in pixels. |
 | `sidebar.side` | Side | `left` | one of left, right | Which side of the window the sidebar is on. |
+| `sidebar.width` | Width | `260` | a whole number from 160 to 600 in steps of 10 | The width of the sidebar, in pixels. |
 | `sidebar.sections` | Sections | `meters, usage, spaces, files` | a list of distinct names among meters, usage, spaces, files | Which parts the sidebar shows, from top to bottom. |
 
 ## Meters
@@ -81,29 +81,29 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `editor.font` | Font | `monospace` | the name of a font family | The font of source code. |
 | `editor.font_size` | Text size | `13` | a whole number from 6 to 72 | The size of editor text, in points. |
 | `editor.line_numbers` | Line numbers | `absolute` | one of off, absolute, relative | How lines are numbered. |
+| `editor.highlight_current_line` | Highlight current line | `true` | true or false | Marks the line the cursor is on. |
 | `editor.wrap` | Line wrap | `prose` | one of off, prose, window, column | Where long lines wrap. Prose is the source of a Markdown file; code keeps its lines whole. |
 | `editor.wrap_column` | Wrap column | `100` | a whole number from 40 to 200 | The column long lines wrap at when wrapping at a column. |
-| `editor.tab_width` | Tab width | `4` | a whole number from 1 to 16 | How many columns a tab takes. |
+| `editor.vim` | Vim keys | `false` | true or false | Edits with Vim keys. |
 | `editor.indentation` | Indentation | `spaces` | one of spaces, tabs | What the Tab key inserts in a new file. Existing files keep their own. |
+| `editor.tab_width` | Tab width | `4` | a whole number from 1 to 16 | How many columns a tab takes. |
 | `editor.save_policy` | Saving | `manual` | one of manual, on_focus_loss, after_delay | When changes are written to the file. |
 | `editor.save_delay` | Save delay | `1s` | a time from 200ms to 1m, written like 500ms, 2s, 5m or 1h | How long a pause lasts before saving after a pause. |
 | `editor.trim_trailing_whitespace` | Trim trailing spaces | `false` | true or false | Removes spaces at the end of lines when saving. |
 | `editor.final_newline` | Final newline | `true` | true or false | Ends a saved file with a newline. |
-| `editor.highlight_current_line` | Highlight current line | `true` | true or false | Marks the line the cursor is on. |
-| `editor.vim` | Vim keys | `false` | true or false | Edits with Vim keys. |
 
 ## Markdown
 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
-| `markdown.view` | View | `live` | one of live, source, split | How a Markdown file opens. |
-| `markdown.reading_width` | Reading width | `880` | a whole number from 480 to 1600 in steps of 20 | The width of the column of rendered text, in pixels. |
 | `markdown.font` | Text font | `sans-serif` | the name of a font family | The font of rendered text. |
 | `markdown.font_size` | Text size | `16` | a whole number from 9 to 32 | The size of rendered text, in points. |
 | `markdown.line_height` | Line height | `1.5` | a number from 1.0 to 2.4 in steps of 0.05 | The height of a rendered line as a multiple of the text size. |
+| `markdown.reading_width` | Reading width | `880` | a whole number from 480 to 1600 in steps of 20 | The width of the column of rendered text, in pixels. |
+| `markdown.view` | View | `live` | one of live, source, split | How a Markdown file opens. |
 | `markdown.continue_lists` | Continue lists | `true` | true or false | Enter starts the next list item or quote line. |
-| `markdown.picture_folder` | Picture folder | `assets` | text of at most 255 bytes | Where pasted pictures are saved, relative to the file. |
 | `markdown.list_marker` | List marker | `dash` | one of dash, asterisk, plus | The character new list items start with. |
+| `markdown.picture_folder` | Picture folder | `assets` | text of at most 255 bytes | Where pasted pictures are saved, relative to the file. |
 
 ## Files
 
@@ -111,15 +111,25 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 |---|---|---|---|---|
 | `files.hidden` | Hidden files | `shown` | one of shown, hidden | Whether files whose names start with a dot appear in the tree. |
 | `files.ignored` | Git ignored files | `dimmed` | one of shown, dimmed, hidden | How files that git ignores appear in the tree. |
-| `files.excluded` | Excluded names | `.git, .DS_Store` | a list of texts | Names that never appear in the tree. |
 | `files.sort_order` | Sort order | `folders_first` | one of folders_first, mixed | How the tree orders its entries. |
+| `files.excluded` | Excluded names | `.git, .DS_Store` | a list of texts | Names that never appear in the tree. |
 | `files.large_file_limit` | Large file limit | `10` | a whole number from 1 to 512 | The size in megabytes above which a file is not opened as text. |
 
-## Keys
+## Shortcuts
 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
 | `keys.switch_view` | Switch view | `Ctrl+Q` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Switches between Agents and Editor. |
+| `keys.last_file` | Last file | `Ctrl+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows the last file, or minimises it again. |
+| `keys.toggle_sidebar` | Sidebar | `Ctrl+Shift+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or hides the sidebar. |
+| `keys.focus_sidebar` | Focus sidebar | `Ctrl+Shift+S` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Moves the keyboard to the sidebar and back. |
+| `keys.usage` | Usage | `Ctrl+Shift+U` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the usage page. |
+| `keys.settings` | Settings | `Ctrl+,` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the settings. |
+| `keys.new_terminal` | New terminal | `Ctrl+Shift+T` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Opens a terminal in a new tab. |
+| `keys.rename_tab` | Rename tab | `Ctrl+Shift+R` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Lets you type a new name for the selected tab. |
+| `keys.close_terminal` | Close terminal | `Ctrl+Shift+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Closes the selected terminal. |
+| `keys.next_tab` | Next tab | `Ctrl+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the next tab. |
+| `keys.previous_tab` | Previous tab | `Ctrl+Shift+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the previous tab. |
 | `keys.go_to_tab_1` | Go to tab 1 | `Alt+1` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 1. |
 | `keys.go_to_tab_2` | Go to tab 2 | `Alt+2` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 2. |
 | `keys.go_to_tab_3` | Go to tab 3 | `Alt+3` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 3. |
@@ -129,16 +139,6 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.go_to_tab_7` | Go to tab 7 | `Alt+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 7. |
 | `keys.go_to_tab_8` | Go to tab 8 | `Alt+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 8. |
 | `keys.go_to_tab_9` | Go to tab 9 | `Alt+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 9. |
-| `keys.next_tab` | Next tab | `Ctrl+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the next tab. |
-| `keys.previous_tab` | Previous tab | `Ctrl+Shift+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the previous tab. |
-| `keys.new_terminal` | New terminal | `Ctrl+Shift+T` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Opens a terminal in a new tab. |
-| `keys.rename_tab` | Rename tab | `Ctrl+Shift+R` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Lets you type a new name for the selected tab. |
-| `keys.close_terminal` | Close terminal | `Ctrl+Shift+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Closes the selected terminal. |
-| `keys.last_file` | Last file | `Ctrl+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows the last file, or minimises it again. |
-| `keys.toggle_sidebar` | Sidebar | `Ctrl+Shift+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or hides the sidebar. |
-| `keys.focus_sidebar` | Focus sidebar | `Ctrl+Shift+S` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Moves the keyboard to the sidebar and back. |
-| `keys.usage` | Usage | `Ctrl+Shift+U` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the usage page. |
-| `keys.settings` | Settings | `Ctrl+,` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the settings. |
 | `keys.larger_text` | Larger terminal text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text larger. |
 | `keys.smaller_text` | Smaller terminal text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text smaller. |
 | `keys.terminal_copy` | Copy | `Ctrl+Shift+C` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Copies the selection of a terminal. |
