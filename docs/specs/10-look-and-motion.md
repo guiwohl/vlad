@@ -65,6 +65,13 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 
 Escape, the same shortcut and a click outside all return a panel to where it came from.
 
+## Questions
+
+Every question about deleting, closing or ending something appears with the answer that goes ahead already focused,
+visibly. Enter goes ahead, Escape cancels, Tab and the arrows reach the other answers. The key that brought the
+question up does not answer it: a held key counts only after its release. The answer keeps the look of a destructive
+action. With three answers, for unsaved text, the focused one saves. How it is kept: [the window](../window.md#questions).
+
 ## Proof
 
 A movement is checked as a film: its frames side by side in one picture, and the numbers of its curve in tests.

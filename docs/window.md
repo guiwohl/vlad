@@ -20,8 +20,9 @@ rests three times as long as that frame took, and keeps reading. A key is always
 
 ## What is followed
 
-Only what is on screen: the terminal of the selected tab, or the shown document with the files and
-changes of its space. A hidden terminal is replayed when it returns.
+What is on screen: the terminal of the selected tab, or the shown document with the files and changes of its
+space. The last file stays followed while minimised, so it returns at once with its cursor, scroll and unsaved words.
+A hidden terminal is replayed when it returns. The machine and the usage are followed only while something shows them.
 
 ## Keys
 
@@ -32,10 +33,36 @@ has the focus, Vim is asked before the shortcuts it shares, such as Ctrl+W.
 The sidebar takes the keyboard when it is used and gives it back with Escape. While a shortcut is being
 recorded on the settings page, every key belongs to the recorder.
 
-## Pages
+## Panels
 
-The usage and the settings take the place of the terminal or the file, and leave with the key that opened
-them. The machine and the usage are followed only while something on screen shows them.
+The last file, the usage and the settings float over the window. Each grows out of what opened it and returns there:
+`Origins` is read from the scene when a key or button goes down, never during the movement. Without an origin on screen
+the panel grows from the middle. The same key, Escape and a press outside minimise it; pressing again on the way turns
+it back. The terminal beneath stays alive and keeps its size. Escape first ends what a text is in the middle of (a Vim
+mode, a menu of blocks).
+
+The text of the last file is laid out for the panel at rest and only scaled while it moves. In the panel a Markdown
+page has no line numbers and smaller headings (`Paper.Small`).
+
+Agents and Editor change as one movement of 28 px. The view that leaves is gone before anything of the other is seen.
+It stays drawn, unseen, until the movement ends: rows removed earlier would fade over the new view.
+
+After something the person did, moving frames follow the display for 0.7 s. Otherwise they come every 16 ms.
+
+## Questions
+
+Every question about deleting, closing or ending something follows one rule, kept by the shell (`question.blood`):
+
+| | |
+|---|---|
+| Focus | On the answer that goes ahead, visibly, as soon as the question shows. With unsaved text, that is saving |
+| Enter | Goes ahead. A key still held from before never answers; it counts after its release |
+| Escape, a press outside | Cancels |
+| Tab, arrows | Reach the other answers. The focus stays among them |
+| Afterwards | The focus returns to where it was |
+
+A new question joins `State.question` and `State.answers`, and is drawn with `gui.parts.confirmation`. The answer that
+goes ahead comes last. A new question needs a test in `question_tests.blood`, which goes through the real keys.
 
 ## Opening it twice
 

@@ -1,0 +1,89 @@
+namespace gui.app
+
+priv const MILLISECOND: u64 = 1_000_000
+
+priv struct Take { moments: Vec<u64>, shapes: Vec<ui.Rect> }
+
+fn Room.orders_with(mut room: Room, key: i32) -> std.time.Instant needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let pressed = now()
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: CONTROL, a: key, b: 0, t_ns: pressed.ns })
+    pressed
+}
+
+priv fn Room.films(mut room: Room, shape: ui.Id, pressed: std.time.Instant, frames: u64) -> Take needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop } {
+    let take = Take { moments: [], shapes: [] }
+    let shown_at = room.shell.framed_at
+    while take.moments.len() < frames {
+        take_turn(mut room.shell) { => client.CoreStart.Started }
+        if room.shell.framed_at == shown_at { continue }
+        shown_at = room.shell.framed_at
+        take.moments.push(now().ns - pressed.ns)
+        take.shapes.push(room.shell.scene.rect_of(shape) ?? ui.Rect.zero())
+    }
+    take
+}
+
+priv fn Take.tell(take: Take, name: str) needs { std.sys.Stdio } {
+    for i in 0..take.moments.len() { std.sys.Stdio.eprintln("$name ${take.moments[i] / 1000} us x ${take.shapes[i].x} w ${take.shapes[i].w}") }
+}
+
+@tag("processes")
+test "a movement begins one frame after its key however long the window rested, and rests again" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(700)
+
+            let terminal = room.shell.state.screen.area
+            let terminal_size = room.shell.state.screen.size_for_area()
+            let button = room.shell.scene.rect_of(settings_button_id(.Agents)) ?? ui.Rect.zero()
+            assert button.h > 0.0
+            let opening = room.films(page_id(.Settings), room.orders_with(','), 3)
+            opening.tell("settings")
+            assert opening.shapes[0].w > 0.0 && opening.shapes[0].h <= button.h * 1.5
+            assert opening.shapes[1].w > opening.shapes[0].w && opening.shapes[1].w < 600.0
+            assert opening.moments[1] < 200 * MILLISECOND
+
+            let turning = room.films(page_id(.Settings), room.orders_with(','), 2)
+            turning.tell("settings turned back")
+            assert (turning.shapes[0].w - opening.shapes[2].w).abs() < 220.0 && turning.shapes[0].w > 0.0
+            let _ = room.rest(700)
+            assert room.shell.scene.rect_of(page_id(.Settings)) is .None
+
+            let crossing = room.films(view_id(.Editor), room.orders_with('q'), 3)
+            crossing.tell("editor")
+            assert crossing.shapes[0].x + crossing.shapes[0].w < WINDOW.w && crossing.shapes[0].w > 0.0
+            assert crossing.shapes[1].w > crossing.shapes[0].w && crossing.shapes[1].w < WINDOW.w
+            assert crossing.moments[1] < 200 * MILLISECOND
+            let _ = room.rest(900)
+            assert room.shell.scene.rect_of(view_id(.Agents)) is .None
+            let leaving = room.films(view_id(.Editor), room.orders_with('q'), 2)
+            leaving.tell("editor leaving")
+            assert leaving.shapes[0].w > 0.0 && leaving.shapes[1].w > 0.0
+            let _ = room.rest(900)
+            assert room.shell.scene.rect_of(view_id(.Editor)) is .None
+            let replayed = contract.terminal.Snapshot {
+                size: terminal_size, title: .None, life: .Running,
+                replay: std.bytes.of_str("hello again"), next_output: contract.terminal.OutputOffset { bytes: 11 },
+            }
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Terminal { terminal: terminal_of(1), snapshot: replayed } })?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(900)
+            assert room.rest(500) == 0
+            assert room.shell.state.screen.area == terminal
+            close_shell(mut room.shell)
+        }
+    }
+}
