@@ -1,0 +1,134 @@
+namespace gui.text
+
+@derive(Copy)
+priv struct Sheet { priv theme: gui.theme.Theme, priv grid: Grid, priv font: ui.Font }
+
+pub fn Cell.measured(window: ui.Window, font_size: f32) -> Cell needs { ui.WindowHost } {
+    Cell { width: window.measure_text("M", font_size, gui.fonts.TERMINAL_REGULAR, ""), height: std.f32.ceil(font_size * LINE_SPACING) }
+}
+
+priv const LINE_SPACING: f32 = 1.54
+
+pub fn show(mut v: ui.View<Message>, key: str, surface: Surface, page: client.WorkingText, theme: gui.theme.Theme) {
+    let ground = v.style(ui.Style { bg: .Some(theme.surface.ink()) })
+    v.col(key, ui.Box { h: .Fill, style: ground }) { mut v =>
+        if surface.bar.kind != .Closed { show_bar(mut v, surface, page, theme) }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.row("text", ui.Box { h: .Fill }) { mut v => show_text(mut v, surface, page, theme) }
+            v.describe(0, spoken_line(surface, page))
+            v.on_input { move event => answer(surface, page, move event) }
+            show_scrollbar(mut v, surface, theme)
+        }
+    }
+}
+
+pub fn text_id(surface_id: ui.Id) -> ui.Id { surface_id.child("body").child("text") }
+
+pub fn bar_id(surface_id: ui.Id, kind: BarKind) -> ui.Id {
+    let bar = surface_id.child("bar")
+    if kind == .GoToLine { bar.child("line-row").child("line") } else { bar.child("find").child("query") }
+}
+
+priv fn spoken_line(surface: Surface, page: client.WorkingText) -> str {
+    let text = page.text()
+    let .Some(selection) = last_selection(page.selections()) else { return "" }
+    let line = surface.lines.line_at(selection.head_byte)
+    let end = std.num.min(written_end(text, surface.lines, line), surface.lines.start(line) + LONGEST_SPOKEN_LINE)
+    if text.is_char_boundary(end) { text[surface.lines.start(line)..end].clone() } else { "" }
+}
+
+priv const LONGEST_SPOKEN_LINE: u64 = 1000
+
+priv fn show_text(mut v: ui.View<Message>, surface: Surface, page: client.WorkingText, theme: gui.theme.Theme) {
+    let grid = grid_of(surface)
+    let sheet = Sheet {
+        theme, grid,
+        font: ui.Font { size_pt: surface.options.font_size, line_height: surface.cell.height, ..gui.tokens.TextRole.Code.font() },
+    }
+    let rows = visible_rows(surface, page.text(), grid)
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.stack("numbers", ui.Box { w: .Fixed(gutter_width(surface)), h: .Fill, style: clipped }) { mut v =>
+        paint_numbers(mut v, surface, page, rows, sheet)
+    }
+    v.stack("words", ui.Box { h: .Fill, style: clipped }) { mut v => paint_page(mut v, surface, page, rows, sheet) }
+}
+
+@derive(Copy)
+priv struct VisibleRow { priv row: Row, priv start: u64, priv end: u64, priv top: f32 }
+
+priv fn visible_rows(surface: Surface, text: str, grid: Grid) -> Vec<VisibleRow> {
+    let rows: Vec<VisibleRow> = []
+    let top = -surface.scroll.offset
+    let line = surface.scroll.first.line
+    let first_part = surface.scroll.first.part
+    while line < surface.lines.count() && top < grid.height {
+        let line_start = surface.lines.start(line)
+        let line_end = written_end(text, surface.lines, line)
+        let starts: Vec<u64> = if grid.limit is .None { [0] } else { row_starts(text[line_start..line_end], grid.limit, grid.tab_width) }
+        for part in std.num.min(first_part, starts.len() - 1)..starts.len() {
+            if top >= grid.height { break }
+            let end = if part + 1 < starts.len() { line_start + starts[part + 1] } else { line_end }
+            rows.push(VisibleRow { row: Row { line, part }, start: line_start + starts[part], end, top })
+            top += grid.cell.height
+        }
+        first_part = 0
+        line += 1
+    }
+    rows
+}
+
+priv fn paint_numbers(mut v: ui.View<Message>, surface: Surface, page: client.WorkingText, rows: [VisibleRow], sheet: Sheet) {
+    if surface.options.line_numbers == .Hidden { return }
+    let current = current_line(surface, page)
+    for shown in rows {
+        if shown.row.part > 0 { continue }
+        let line = shown.row.line
+        let is_current = current == .Some(line)
+        let number = if surface.options.line_numbers == .Relative && !is_current && current is .Some(caret_line) {
+            if line > caret_line { line - caret_line } else { caret_line - line }
+        } else {
+            line + 1
+        }
+        let color = if is_current { sheet.theme.text } else { sheet.theme.quiet_text }
+        let _ = v.paint_text("$number", ui.PaintText {
+            at: ui.Rect { x: -gui.tokens.SPACE_LARGE, y: shown.top, w: gutter_width(surface) - gui.tokens.SPACE_LARGE, h: sheet.grid.cell.height },
+            color: color.ink(),
+            font: ui.Font { align: .Right, ..sheet.font },
+            pin_x: .End,
+        })
+    }
+}
+
+priv fn current_line(surface: Surface, page: client.WorkingText) -> Option<u64> {
+    let selection = last_selection(page.selections())?
+    .Some(surface.lines.line_at(selection.head_byte))
+}
+
+priv fn show_scrollbar(mut v: ui.View<Message>, surface: Surface, theme: gui.theme.Theme) {
+    let grid = grid_of(surface)
+    let shown = grid.height / grid.cell.height
+    let count = surface.lines.count().to_f32()
+    v.stack("scrollbar", ui.Box { w: .Fixed(SCROLLBAR_WIDTH), h: .Fill }) { mut v =>
+        if count > shown || surface.scroll != Scroll.top() {
+            let height = std.num.max(grid.height * shown / (count + shown), SHORTEST_THUMB)
+            let share = surface.scroll.first.line.to_f32() / std.num.max(count - shown, 1.0)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect {
+                    x: gui.tokens.SPACE_TIGHT, y: (grid.height - height) * std.num.min(share, 1.0),
+                    w: gui.tokens.SPACE_TIGHT, h: height,
+                },
+                fill: theme.border.ink(),
+                radius: gui.tokens.SPACE_HAIR,
+            })
+        }
+    }
+    v.decorative()
+    v.on_drag { event =>
+        match event.kind {
+            .Start | .Move => .Some(.ScrolledTo { share: ui.clamp01((event.y - event.rect.y) / std.num.max(event.rect.h, 1.0)) })
+            _ => .None
+        }
+    }
+}
+
+priv const SHORTEST_THUMB: f32 = 28.0
