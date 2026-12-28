@@ -6,19 +6,37 @@ pub enum WindowPage { Usage, Settings }
 @derive(Copy, Eq, Show)
 pub enum ScrolledPart { Spaces, Usage, Settings }
 
-fn page_id(view: View) -> ui.Id {
-    ui.key("window").child("views").child(if view == .Agents { "agents" } else { "editor" }).child("place").child("page")
+priv fn WindowPage.key(page: WindowPage) -> str {
+    match page {
+        .Usage => "usage"
+        .Settings => "settings"
+    }
 }
 
-fn usage_id(view: View) -> ui.Id { page_id(view).child("usage").child("dashboard") }
+priv const USAGE_WIDEST: f32 = 1280.0
 
-fn settings_id(view: View) -> ui.Id { page_id(view).child("settings").child("list") }
+priv const USAGE_SHARE_OF_HEIGHT: f32 = 0.93
+
+priv const SETTINGS_SIZE: gui.parts.PanelSize = gui.parts.PanelSize { widest: 960.0, tallest: 680.0 }
+
+fn WindowPage.size(page: WindowPage, window: ui.Size) -> gui.parts.PanelSize {
+    match page {
+        .Usage => gui.parts.PanelSize { widest: USAGE_WIDEST, tallest: window.h * USAGE_SHARE_OF_HEIGHT, clear_of_edges: 0.0 }
+        .Settings => SETTINGS_SIZE
+    }
+}
+
+fn page_id(page: WindowPage) -> ui.Id { ui.key("window").child(page.key()).child("place").child("panel") }
+
+fn page_contents_id(page: WindowPage) -> ui.Id { page_id(page).child("page").child("contents").child("contents") }
+
+priv fn minimise_id(page: WindowPage) -> ui.Id { page_id(page).child("page").child("corner").child("minimise").child("press") }
 
 fn State.scroll_area(state: State, part: ScrolledPart) -> ui.Id {
     match part {
         .Spaces => gui.sidebar.tree_area(sidebar_id())
-        .Usage => gui.dashboard.page_area(usage_id(state.view))
-        .Settings => gui.settings_page.page_area(settings_id(state.view))
+        .Usage => gui.dashboard.page_area(page_contents_id(.Usage))
+        .Settings => gui.settings_page.page_area(page_contents_id(.Settings))
     }
 }
 
@@ -46,7 +64,7 @@ fn State.turn_page(mut state: State, page: WindowPage) {
     state.panel = .Closed
     state.keyboard = .Work
     state.page = .Some(page)
-    state.effects.push(.FocusOn(page_id(state.view).child("header").child("ground").child("leave").child("press")))
+    state.effects.push(.FocusOn(minimise_id(page)))
 }
 
 fn State.leave_page(mut state: State) {
@@ -81,25 +99,41 @@ fn State.scroll_to(mut state: State, part: ScrolledPart, offset: f32) {
     state.effects.push(.ScrollTo { area: state.scroll_area(part), offset })
 }
 
-fn show_page(state: State, mut v: ui.View<Message>, page: WindowPage, width: f32) {
+fn State.page_panel(state: State, page: WindowPage) -> gui.parts.PanelState {
+    let origin = state.origins.of_page(page)
+    if state.page == .Some(page) { gui.parts.PanelState.opened_from(origin) } else { gui.parts.PanelState.returned_to(origin) }
+}
+
+fn show_page_panels(state: State, mut v: ui.View<Message>) {
+    for page in [WindowPage.Usage, .Settings] {
+        let size = page.size(v.vp())
+        let room = size.within(v.vp())
+        gui.parts.floating_panel(mut v, page.key(), state.page_panel(page), size, state.parts_look(), Message.PageLeft) { mut v, move telling =>
+            show_page(state, mut v, page, ui.Size { w: room.w, h: room.h }, telling)
+        }
+    }
+}
+
+priv fn show_page(state: State, mut v: ui.View<Message>, page: WindowPage, size: ui.Size, telling: gui.motion.Telling) {
     let look = state.parts_look()
     v.stack("page", ui.Box { h: .Fill }) { mut v =>
         match page {
-            .Usage => v.scope("usage", { move event: gui.dashboard.Event => Message.DashboardUsed(event) }) { mut v =>
-                gui.dashboard.dashboard(mut v, "dashboard", state.dashboard, state.dashboard_contents(), width, look)
-            }
-            .Settings => v.scope("settings", { move event: gui.settings_page.Event => Message.SettingsUsed(event) }) { mut v =>
-                gui.settings_page.settings_page(mut v, "list", state.settings_page, gui.settings_page.Contents { snapshot: state.held_settings(), desktop: state.desktop_palette }, ui.Size { w: width, h: v.vp().h }, gui.motion.Telling.over(), look)
-            }
+            .Usage => v.scope("contents", { move event: gui.dashboard.Event => Message.DashboardUsed(event) }) { mut v => show_usage(state, mut v, size, telling) }
+            .Settings => v.scope("contents", { move event: gui.settings_page.Event => Message.SettingsUsed(event) }) { mut v => show_settings(state, mut v, size, telling) }
         }
-        v.row("header", ui.Box { justify: .End, pad: ui.Insets.all((state.theme.measure.strip() - state.theme.measure.control()) / 2.0) }) { mut v =>
-            let ground = v.style(ui.Style { bg: .Some(state.theme.surface.ink()), radius: gui.tokens.RADIUS_SMALL })
-            v.row("ground", ui.Box { w: .Hug, style: ground }) { mut v =>
-                gui.parts.icon_button(mut v, "leave", "Close", .Action(.Close), .End, look, Message.PageLeft)
-            }
+        v.row("corner", ui.Box { justify: .End, pad: ui.Insets.all(gui.tokens.SPACE_SMALL) }) { mut v =>
+            gui.parts.icon_button(mut v, "minimise", "Minimise", .View(.Minimise), .End, look, Message.PageLeft)
         }
-        if !(page == .Settings && state.settings_page.holds_escape()) { v.key(.Escape, ui.Mods {}, Message.PageLeft) }
     }
+}
+
+priv fn show_usage(state: State, mut v: ui.View<gui.dashboard.Event>, size: ui.Size, _telling: gui.motion.Telling) {
+    gui.dashboard.dashboard(mut v, "contents", state.dashboard, state.dashboard_contents(), size.w, state.parts_look())
+}
+
+priv fn show_settings(state: State, mut v: ui.View<gui.settings_page.Event>, size: ui.Size, telling: gui.motion.Telling) {
+    let contents = gui.settings_page.Contents { snapshot: state.held_settings(), desktop: state.desktop_palette }
+    gui.settings_page.settings_page(mut v, "contents", state.settings_page, contents, size, telling, state.parts_look())
 }
 
 fn show_over_page(state: State, mut v: ui.View<Message>) {
