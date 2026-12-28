@@ -28,6 +28,36 @@ priv fn ticks_spent_in(seconds: u64, process: u32) -> u64
     ticks_spent_by(process)? - before
 }
 
+priv fn allow_descriptors(process: u32, most: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = ["--pid", "$process", "--nofile=$most:"]
+    let _ = std.sys.Process.run_status(std.sys.Command { args: words, ..std.sys.command("prlimit") })?
+}
+
+priv fn lowest_unused_descriptor(process: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let descriptor: u64 = 0
+    let used = std.sys.Fs.list("/proc/$process/fd")?
+    while used.any({ entry => entry.name == "$descriptor" }) { descriptor += 1 }
+    descriptor
+}
+
+priv fn await_words(path: str, words: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { TrialError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    loop {
+        let written = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
+        if written.contains(words) { return }
+        if std.sys.Clock.now() > deadline { fail late("\"$words\" in $path") }
+        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
+    }
+}
+
+priv fn leave_room_for_one(trial: Trial, process: u32)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { TrialError, std.sys.IoError } {
+    await_words(errors_file(trial.folder), "the log could not be written")?
+    allow_descriptors(process, lowest_unused_descriptor(process)? + 1)?
+}
+
+priv fn journal_of(trial: Trial) -> str { "${trial.folder}/state/vlad/trial/core.log" }
+
 priv fn join(mut crowd: Vec<std.os.Fd>, socket: str) needs { std.sys.Unix } {
     let reached = try std.sys.Unix.connect(socket)
     if move reached is .Ok(visitor) { crowd.push_linear(move visitor) }
@@ -55,6 +85,34 @@ test "a core that can take no more clients rests, keeps serving, and takes the n
         assert answered == .Some(.Done(.Nothing))
         let next = call_core(trial)?
         hang_up(move next)
-        assert std.sys.Fs.read_text("${trial.folder}/state/vlad/trial/core.log")?.split("no more clients could be taken").len() == 2
+        await_words(journal_of(trial), "no more clients could be taken")?
+        assert std.sys.Fs.read_text(journal_of(trial))?.split("no more clients could be taken").len() == 2
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "the reason clients had to wait reaches the log even when the log could not be opened at first" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let first = call_core(trial)?
+        defer hang_up(move first)
+        allow_descriptors(child.pid(), 3)?
+        let socket = std.sys.Unix.connect("${trial.folder}/vlad/trial/core.sock")?
+        leave_room_for_one(trial, child.pid()) catch {
+            error => {
+                std.sys.Net.close_quiet(move socket)
+                fail error
+            }
+        }
+        let waiting = introduce(trial, move socket)?
+        defer hang_up(move waiting)
+        allow_descriptors(child.pid(), 256)?
+        await_words(journal_of(trial), "no more clients could be taken")?
     }
 }
