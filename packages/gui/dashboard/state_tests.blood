@@ -1,19 +1,65 @@
 namespace gui.dashboard
 
-test "the keyboard starts at the latest day and stops at both ends" {
+priv const NOON: contract.Timestamp = contract.Timestamp { unix_milliseconds: 1_800_000_000_000 }
+
+priv fn told() -> State {
+    let hour = NOON.unix_milliseconds / 3_600_000
+    let row = contract.usage.Spending {
+        hour: contract.usage.LocalHour { hours_since_unix_epoch: hour.to_u32() }, provider: .Claude, model: 0, project: .Some(0), session: .None, worker: .Main,
+        tokens: contract.usage.TokenCounts { input: 10, output: 10, cache_read: 10, cache_write: 10 }, hour_long_writes: 0,
+    }
+    let levels = presenting.figures.Levels { high: 75, critical: 90 }
     let state = State.new()
-    let _ = state.receive(.PeriodPicked(.Week))
-    let _ = state.receive(.DayStepped(.Later))
-    assert state.pointed == .Some(6)
-    let _ = state.receive(.DayStepped(.Later))
-    assert state.pointed == .Some(6)
-    for _ in 0..9 { let _ = state.receive(.DayStepped(.Earlier)) }
-    assert state.pointed == .Some(0)
+    state.hear(Contents {
+        choices: presenting.figures.Choices {
+            meters: [], meter_levels: levels, temperature_warning: 85, providers: [], usage_levels: levels, usage_refreshed_every: 300_000,
+            resting: presenting.figures.RestingHours { from: 0, until: 8 },
+        },
+        usage: .Some(contract.usage.Snapshot { providers: [], history: [], offset_minutes: 0 }),
+        detail: .Some(contract.usage.Detail { progress: .CaughtUp, offset_minutes: 0, projects: ["/work/shop"], models: ["claude-opus-5-6"], sessions: [], spending: [row], last_hour: [], courses: [] }),
+        working_agents: 0,
+        now: NOON,
+    })
+    state
 }
 
-test "another period forgets the day that was pointed at" {
+test "the keyboard starts at the latest day and stops at both ends" {
+    let state = told()
+    let _ = state.receive(.BarStepped(.Later))
+    assert state.pointed_bar == .Some(6)
+    for _ in 0..9 { let _ = state.receive(.BarStepped(.Earlier)) }
+    assert state.pointed_bar == .Some(0)
+}
+
+test "another period forgets the day that was pointed at and remembers what it came from" {
+    let state = told()
+    let _ = state.receive(.BarPointed(3))
+    let _ = state.receive(.SpanPicked(.Month))
+    assert state.pointed_bar == .None && state.span == .Month && state.span_before == .Week && state.turns == 1
+    let _ = state.receive(.SpanPicked(.Month))
+    assert state.turns == 1
+}
+
+test "hidden names replace every project name and come back" {
+    let state = told()
+    let _ = state.receive(.NamesTurned)
+    let .Some(hidden) = state.stories else { fail std.NotFound {} }
+    assert hidden.spans[1].projects[0].name.name != "shop" && hidden.hue_names[0] != "shop"
+    let _ = state.receive(.NamesTurned)
+    let .Some(shown) = state.stories else { fail std.NotFound {} }
+    assert shown.spans[1].projects[0].name.name == "shop"
+}
+
+test "the arrows walk the year by weeks and by days" {
+    let state = told()
+    let _ = state.receive(.DayStepped(0 - 7))
+    let last = state.last_day()
+    assert state.pointed_day == .Some(last)
+    let _ = state.receive(.DayStepped(0 - 7))
+    assert state.pointed_day == .Some(last - 7)
+}
+
+test "asking to look again is passed on" {
     let state = State.new()
-    let _ = state.receive(.DayPointed(29))
-    let _ = state.receive(.PeriodPicked(.Week))
-    assert state.pointed == .None
+    assert state.receive(.RefreshAsked) == [Request.Refresh]
 }

@@ -59,7 +59,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
-| `meters.shown` | Meters | `processor, graphics, memory, temperature` | a list of distinct names among processor, graphics, memory, temperature | Which meters appear, in order. |
+| `meters.shown` | Meters | `processor, graphics, memory, temperature, disk` | a list of distinct names among processor, graphics, memory, temperature, disk | Which meters appear, in order. |
 | `meters.refresh_interval` | Refresh interval | `2s` | a time from 500ms to 1m, written like 500ms, 2s, 5m or 1h | How often the meters are read. |
 | `meters.warning_level` | Warning level | `75` | a whole number from 1 to 100 | The percentage from which a meter is marked as high. |
 | `meters.critical_level` | Critical level | `90` | a whole number from 1 to 100 | The percentage from which a meter is marked as critical. |
@@ -73,6 +73,8 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `usage.refresh_interval` | Refresh interval | `5m` | a time from 30s to 1h, written like 500ms, 2s, 5m or 1h | How often the limits are asked for. |
 | `usage.warning_level` | Warning level | `75` | a whole number from 1 to 100 | The percentage of a limit used from which it is marked as high. |
 | `usage.critical_level` | Critical level | `90` | a whole number from 1 to 100 | The percentage of a limit used from which it is marked as critical. |
+| `usage.rest_from` | Rest from | `0` | a whole number from 0 to 24 | The hour at which you stop working; the pace of a week does not count your hours of rest. |
+| `usage.rest_until` | Rest until | `8` | a whole number from 0 to 24 | The hour at which you start working again; the same hour as the start means that you never rest. |
 
 ## Editor
 

@@ -1,67 +1,140 @@
 namespace gui.dashboard
 
-priv const SIDE_BY_SIDE: f32 = 640.0
+priv const HEADER_HEIGHT: f32 = 48.0
 
-pub fn dashboard(mut v: ui.View<Event>, key: str, state: State, contents: Contents, width: f32, look: gui.parts.Look) {
-    let inner = std.num.min(width - 2.0 * gui.tokens.SPACE_WIDE, gui.tokens.READING_WIDTH)
-    let ground = v.style(ui.Style { bg: .Some(look.theme.surface.ink()) })
-    v.stack(key, ui.Box { w: .Fixed(width), h: .Fill, style: ground }) { mut v =>
+priv const ROOM_FOR_LEAVING: f32 = 48.0
+
+priv const THREE_COLUMNS: f32 = 1000.0
+
+priv const TWO_COLUMNS: f32 = 680.0
+
+pub fn dashboard(mut v: ui.View<Event>, key: str, state: State, size: ui.Size, telling: gui.motion.Telling, look: gui.parts.Look) {
+    v.col(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        header(mut v, state, look)
         gui.parts.scroll_area(mut v, "page", state.place, look, { offset => .Scrolled(offset) }) { mut v =>
-            v.col("middle", ui.Box { align: .Center, pad: ui.Insets.all(gui.tokens.SPACE_WIDE) }) { mut v =>
-                v.col("column", ui.Box { w: .Fixed(inner), gap: gui.tokens.SPACE_VAST }) { mut v =>
-                    gui.parts.words(mut v, "title", "Usage", .Title, look.theme.text, look.theme.measure)
-                    limits_part(mut v, contents, inner, look)
-                    history_part(mut v, state, contents, inner, look)
-                }
+            let inner = size.w - 2.0 * gui.tokens.SPACE_WIDE
+            v.col("sections", ui.Box { gap: gui.tokens.SPACE_VAST, pad: ui.Insets { left: gui.tokens.SPACE_WIDE, top: gui.tokens.SPACE_SMALL, right: gui.tokens.SPACE_WIDE, bottom: gui.tokens.SPACE_WIDE } }) { mut v =>
+                sections(mut v, state, inner, telling, look)
             }
         }
+        shortcuts(mut v)
     }
 }
 
 pub fn page_area(dashboard: ui.Id) -> ui.Id { dashboard.child("page") }
 
-priv fn limits_part(mut v: ui.View<Event>, contents: Contents, width: f32, look: gui.parts.Look) {
-    let limits = presenting.figures.provider_limits(contents.usage, contents.choices, contents.now)
-    if limits.is_empty() { return }
-    v.col("limits", ui.Box { gap: gui.tokens.SPACE_MEDIUM }) { mut v =>
-        gui.parts.words(mut v, "title", "Limits now", .Heading, look.theme.text, look.theme.measure)
-        let beside = width >= SIDE_BY_SIDE && limits.len() > 1
-        let each = if beside { (width - gui.tokens.SPACE_VAST) / 2.0 } else { width }
-        if beside {
-            v.row("providers", ui.Box { gap: gui.tokens.SPACE_VAST }) { mut v => for provider in limits { gui.sidebar.limits_of_provider(mut v, provider, each, look) } }
-        } else {
-            v.col("providers", ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v => for provider in limits { gui.sidebar.limits_of_provider(mut v, provider, each, look) } }
+priv fn shortcuts(mut v: ui.View<Event>) {
+    let digits: [ui.KeyIn; 4] = [.Char('1'), .Char('2'), .Char('3'), .Char('4')]
+    for i in 0..digits.len { v.key(digits[i], ui.Mods {}, .SpanPicked(presenting.spending.SPANS[i])) }
+    v.key(.Char('r'), ui.Mods {}, .RefreshAsked)
+    v.key(.Char('h'), ui.Mods {}, .NamesTurned)
+}
+
+priv fn header(mut v: ui.View<Event>, state: State, look: gui.parts.Look) {
+    let measure = look.theme.measure
+    v.row("header", ui.Box { h: .Fixed(HEADER_HEIGHT), align: .Center, gap: gui.tokens.SPACE_MEDIUM, pad: ui.Insets { left: gui.tokens.SPACE_WIDE, right: ROOM_FOR_LEAVING } }) { mut v =>
+        gui.parts.words(mut v, "title", "Usage", .Title, look.theme.text, measure)
+        gui.parts.words(mut v, "agents", state.agents_words(), .Body, look.theme.quiet_text, measure)
+        v.space()
+        gui.parts.words(mut v, "age", state.age_words(), .Caption, look.theme.quiet_text, measure)
+        v.row("tools", ui.Box { w: .Hug }) { mut v =>
+            let (label, icon): (str, icons.Name) = if state.naming == .Shown { ("Hide names (H)", .View(.Hide)) } else { ("Show names (H)", .View(.Show)) }
+            gui.parts.icon_button(mut v, "names", label, icon, .End, look, .NamesTurned)
+            gui.parts.icon_button(mut v, "refresh", "Look again (R)", .Action(.Refresh), .End, look, .RefreshAsked)
         }
     }
 }
 
-priv fn history_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32, look: gui.parts.Look) {
-    let .Some(usage) = contents.usage else { return gui.parts.words(mut v, "loading", "Reading past usage…", .Body, look.theme.quiet_text, look.theme.measure) }
-    if usage.history.is_empty() {
-        return gui.parts.empty_state(mut v, "empty", .Meter(.Usage), "No tokens used yet", "Start Claude or Codex in any tab and its tokens are counted here, day by day.", look) { mut _ => }
-    }
-    let summary = presenting.usage.summarise(usage.history, state.period, presenting.usage.day_of(contents.now))
-    v.col("history", ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v =>
-        history_title(mut v, state, summary, look)
-        if summary.total == 0 { return }
-        if width >= SIDE_BY_SIDE {
-            v.row("figure", ui.Box { gap: gui.tokens.SPACE_WIDE }) { mut v =>
-                chart(mut v, state, summary, width - gui.tokens.LEGEND_WIDTH - gui.tokens.SPACE_WIDE, look)
-                legend(mut v, state, summary, look)
-            }
-        } else {
-            v.col("figure", ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v =>
-                chart(mut v, state, summary, width, look)
-                legend(mut v, state, summary, look)
-            }
-        }
-        model_table(mut v, summary, width, look)
+priv fn State.agents_words(state: State) -> str {
+    let .Some(contents) = state.contents else { return "" }
+    match contents.working_agents {
+        0 => "No agent working",
+        1 => "1 agent working",
+        _ => "${contents.working_agents} agents working",
     }
 }
 
-priv fn history_title(mut v: ui.View<Event>, state: State, summary: presenting.usage.Summary, look: gui.parts.Look) {
-    v.row("top", ui.Box { align: .Center, gap: gui.tokens.SPACE_LARGE }) { mut v =>
-        v.col("finding", ui.Box {}) { mut v => gui.parts.paragraph(mut v, "text", summary.finding(), .Heading, look.theme.text, look.theme.measure) }
-        gui.parts.choice(mut v, "period", [presenting.usage.Period.Week.title(), presenting.usage.Period.Month.title(), presenting.usage.Period.Quarter.title()], state.period.position(), look, { at => .PeriodPicked(presenting.usage.PERIODS[at]) })
+priv fn State.age_words(state: State) -> str {
+    let .Some(stories) = state.stories else { return "" }
+    if stories.is_reading { return "Still reading the past" }
+    for limits in stories.limits { if limits.reading is .Known { age, .. } { return "Limits read $age" } }
+    ""
+}
+
+priv fn sections(mut v: ui.View<Event>, state: State, width: f32, telling: gui.motion.Telling, look: gui.parts.Look) {
+    let .Some(stories) = state.stories else { return waiting(mut v, width, look) }
+    limits_part(mut v, state, stories, width, telling, look)
+    let everything = stories.spans[presenting.spending.Span.Everything.position()].total
+    if everything == 0 {
+        if stories.is_reading { return gui.parts.words(mut v, "reading", "Reading past usage…", .Body, look.theme.quiet_text, look.theme.measure) }
+        return gui.parts.empty_state(mut v, "empty", .Meter(.Usage), "No tokens used yet", "Start Claude or Codex in any tab and its tokens are counted here, by project and by day.", look) { mut _ => }
+    }
+    span_part(mut v, state, stories, width, telling, look)
+    year_part(mut v, state, stories.year, width, telling, look)
+}
+
+priv const SHAPES: [(f32, f32); 5] = [(0.42, 24.0), (0.64, 16.0), (1.0, 12.0), (1.0, 176.0), (0.3, 20.0)]
+
+priv fn waiting(mut v: ui.View<Event>, width: f32, look: gui.parts.Look) {
+    v.col("waiting", ui.Box { gap: gui.tokens.SPACE_MEDIUM }) { mut v =>
+        v.describe(0, "Reading past usage")
+        let shape = v.style(ui.Style { bg: .Some(look.theme.hover_ink()), radius: gui.tokens.RADIUS_SMALL })
+        for i in 0..SHAPES.len {
+            let (share, height) = SHAPES[i]
+            v.col_ix(i, ui.Box { w: .Fixed(width * share), h: .Fixed(height), style: shape }) { mut _ => }
+        }
+    }
+}
+
+priv fn span_part(mut v: ui.View<Event>, state: State, stories: Stories, width: f32, telling: gui.motion.Telling, look: gui.parts.Look) {
+    let story = stories.spans[state.span.position()].clone()
+    v.col("span", ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v =>
+        totals_part(mut v, state, story, width, telling.at(2), look)
+        if story.total == 0 { return }
+        columns_part(mut v, state, stories, story, width, telling, look)
+        sessions_part(mut v, state, story, width, look)
+    }
+}
+
+priv const PROJECTS_WIDTH: f32 = 408.0
+
+priv const MODELS_WIDTH: f32 = 272.0
+
+priv fn columns_part(mut v: ui.View<Event>, state: State, stories: Stories, story: presenting.spending.SpanStory, width: f32, telling: gui.motion.Telling, look: gui.parts.Look) {
+    let gap = gui.tokens.SPACE_VAST
+    if width >= THREE_COLUMNS {
+        let days = width - PROJECTS_WIDTH - MODELS_WIDTH - 2.0 * gap
+        v.row("columns", ui.Box { gap }) { mut v =>
+            column(mut v, "projects", PROJECTS_WIDTH) { mut v => projects_part(mut v, state, story, PROJECTS_WIDTH, telling.at(3), look) }
+            column(mut v, "days", days) { mut v => bars_part(mut v, state, stories, days, telling.at(3), look) }
+            column(mut v, "models", MODELS_WIDTH) { mut v => models_part(mut v, story, MODELS_WIDTH, telling.at(4), look) }
+        }
+        return
+    }
+    if width >= TWO_COLUMNS {
+        let half = (width - gap) / 2.0
+        v.row("columns", ui.Box { gap }) { mut v =>
+            column(mut v, "projects", half) { mut v => projects_part(mut v, state, story, half, telling.at(3), look) }
+            column(mut v, "days", half) { mut v => bars_part(mut v, state, stories, half, telling.at(3), look) }
+        }
+        models_part(mut v, story, width, telling.at(4), look)
+        return
+    }
+    column(mut v, "all", width) { mut v =>
+        bars_part(mut v, state, stories, width, telling.at(3), look)
+        projects_part(mut v, state, story, width, telling.at(3), look)
+        models_part(mut v, story, width, telling.at(4), look)
+    }
+}
+
+priv fn column(mut v: ui.View<Event>, key: str, width: f32, body: |mut ui.View<Event>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(width), gap: gui.tokens.SPACE_VAST }) { mut v => body(mut v) }
+}
+
+fn section(mut v: ui.View<Event>, key: str, title: str, look: gui.parts.Look, body: |mut ui.View<Event>| -> ()) {
+    v.col(key, ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+        gui.parts.paragraph(mut v, "title", title, .Heading, look.theme.text, look.theme.measure)
+        v.describe_heading()
+        body(mut v)
     }
 }

@@ -1,0 +1,67 @@
+namespace presenting.spending
+
+@derive(Copy, Eq, Show)
+struct Entry {
+    hour: u64,
+    provider: contract.usage.Provider,
+    model: u64,
+    project: Option<u32>,
+    session: Option<u32>,
+    worker: contract.usage.Worker,
+    tokens: contract.usage.TokenCounts,
+    total: u64,
+    cost: Cost,
+}
+
+struct Book { entries: Vec<Entry>, first_hour: Option<u64> }
+
+fn Book.of(detail: contract.usage.Detail) -> Book {
+    let entries = [entry_of(detail, spending) for spending in detail.spending]
+    correct_by_recorded_costs(mut entries, detail.sessions)
+    let first_hour: Option<u64> = .None
+    for entry in entries { first_hour = .Some(std.num.min(first_hour ?? entry.hour, entry.hour)) }
+    Book { entries, first_hour }
+}
+
+priv fn entry_of(detail: contract.usage.Detail, spending: contract.usage.Spending) -> Entry {
+    let model = detail.models.get_cloned(spending.model.to_u64()) ?? ""
+    Entry {
+        hour: spending.hour.hours_since_unix_epoch.to_u64(),
+        provider: spending.provider,
+        model: spending.model.to_u64(),
+        project: spending.project,
+        session: spending.session,
+        worker: spending.worker,
+        tokens: spending.tokens,
+        total: presenting.usage.all_tokens(spending.tokens),
+        cost: cost_of(model, spending.tokens, spending.hour_long_writes),
+    }
+}
+
+priv fn correct_by_recorded_costs(mut entries: Vec<Entry>, sessions: Vec<contract.usage.Session>) {
+    let estimated = Vec.filled(sessions.len(), FREE)
+    for entry in entries {
+        if entry.session is .Some(session) && session.to_u64() < sessions.len() { estimated[session.to_u64()] = estimated[session.to_u64()].plus(entry.cost) }
+    }
+    for i in 0..entries.len() {
+        let .Some(session) = entries[i].session else { continue }
+        if session.to_u64() >= sessions.len() { continue }
+        let .Some(recorded) = sessions[session.to_u64()].recorded_nanodollars else { continue }
+        let whole = estimated[session.to_u64()]
+        if whole.nanodollars == 0 || whole.unpriced_tokens > 0 { continue }
+        entries[i].cost.nanodollars = (entries[i].cost.nanodollars.to_f64() * recorded.to_f64() / whole.nanodollars.to_f64()).to_u64()
+    }
+}
+
+fn nothing() -> contract.usage.TokenCounts { contract.usage.TokenCounts { input: 0, output: 0, cache_read: 0, cache_write: 0 } }
+
+fn added(first: contract.usage.TokenCounts, second: contract.usage.TokenCounts) -> contract.usage.TokenCounts {
+    contract.usage.TokenCounts {
+        input: first.input + second.input,
+        output: first.output + second.output,
+        cache_read: first.cache_read + second.cache_read,
+        cache_write: first.cache_write + second.cache_write,
+    }
+}
+
+fn share_of(part: f64, whole: f64) -> f32 { if whole <= 0.0 { 0.0 } else { (part / whole).to_f32() } }

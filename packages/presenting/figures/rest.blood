@@ -1,0 +1,59 @@
+namespace presenting.figures
+
+@derive(Copy, Eq, Show)
+pub struct Rest { pub from_minute: u64, pub to_minute: u64, pub offset_minutes: i32 }
+
+@derive(Copy, Eq, Show)
+pub struct RestingHours { pub from: u64, pub until: u64 }
+
+pub fn RestingHours.at(hours: RestingHours, offset_minutes: i32) -> Rest {
+    Rest { from_minute: hours.from * 60, to_minute: hours.until * 60, offset_minutes }
+}
+
+priv const MILLISECONDS_IN_MINUTE: u64 = 60_000
+
+priv const MILLISECONDS_IN_DAY: u64 = 86_400_000
+
+priv const HALVINGS: u64 = 48
+
+pub fn Rest.never(offset_minutes: i32) -> Rest { Rest { from_minute: 0, to_minute: 0, offset_minutes } }
+
+pub fn Rest.active_day(rest: Rest) -> u64 { rest.active_within_day(MILLISECONDS_IN_DAY) }
+
+pub fn Rest.active_between(rest: Rest, from: contract.Timestamp, to: contract.Timestamp) -> u64 {
+    rest.active_until(to).saturating_sub(rest.active_until(from))
+}
+
+pub fn Rest.after_active(rest: Rest, from: contract.Timestamp, active_milliseconds: u64) -> contract.Timestamp {
+    let earliest = from.unix_milliseconds
+    let latest = earliest + (active_milliseconds / std.num.max<u64>(rest.active_day(), 1) + 2) * MILLISECONDS_IN_DAY
+    for _ in 0..HALVINGS {
+        if earliest + 1 >= latest { break }
+        let middle = earliest + (latest - earliest) / 2
+        if rest.active_between(from, contract.Timestamp { unix_milliseconds: middle }) >= active_milliseconds { latest = middle } else { earliest = middle }
+    }
+    if active_milliseconds == 0 { from } else { contract.Timestamp { unix_milliseconds: latest } }
+}
+
+pub fn Rest.is_resting(rest: Rest, moment: contract.Timestamp) -> bool {
+    let after = contract.Timestamp { unix_milliseconds: moment.unix_milliseconds + 1 }
+    rest.active_between(moment, after) == 0
+}
+
+pub fn local_milliseconds(moment: contract.Timestamp, offset_minutes: i32) -> u64 {
+    std.num.max<i64>(moment.unix_milliseconds.to_i64() + offset_minutes.to_i64() * MILLISECONDS_IN_MINUTE.to_i64(), 0).to_u64()
+}
+
+priv fn Rest.active_until(rest: Rest, moment: contract.Timestamp) -> u64 {
+    let local = local_milliseconds(moment, rest.offset_minutes)
+    local / MILLISECONDS_IN_DAY * rest.active_day() + rest.active_within_day(local % MILLISECONDS_IN_DAY)
+}
+
+priv fn Rest.active_within_day(rest: Rest, until: u64) -> u64 {
+    let from = rest.from_minute * MILLISECONDS_IN_MINUTE
+    let to = rest.to_minute * MILLISECONDS_IN_MINUTE
+    let rested = if from <= to { overlap(from, to, until) } else { overlap(0, to, until) + overlap(from, MILLISECONDS_IN_DAY, until) }
+    until - rested
+}
+
+priv fn overlap(from: u64, to: u64, until: u64) -> u64 { std.num.min(to, until).saturating_sub(from) }
