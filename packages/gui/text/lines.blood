@@ -1,0 +1,164 @@
+namespace gui.text
+
+priv const LARGEST_CHUNK: u64 = 256
+
+priv struct Chunk { priv start_byte: u64, priv first_line: u64, priv starts: Vec<u32> }
+
+pub struct Lines { priv chunks: Vec<Chunk>, priv byte_count: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Rechunked { pub first: u64, pub removed: u64, pub inserted: u64 }
+
+pub fn Lines.of(text: str) -> Lines {
+    let starts: Vec<u64> = [0]
+    push_line_starts(mut starts, 0, text)
+    let lines = Lines { chunks: chunked(starts), byte_count: text.len() }
+    renumber(mut lines, 0)
+    lines
+}
+
+pub fn Lines.count(lines: Lines) -> u64 {
+    let last = lines.chunks.len() - 1
+    lines.chunks[last].first_line + lines.chunks[last].starts.len()
+}
+
+pub fn Lines.start(lines: Lines, line: u64) -> u64 {
+    let at = chunk_of_line(lines, line)
+    lines.chunks[at].start_byte + lines.chunks[at].starts[line - lines.chunks[at].first_line].to_u64()
+}
+
+pub fn Lines.end(lines: Lines, line: u64) -> u64 {
+    if line + 1 < lines.count() { lines.start(line + 1) - 1 } else { lines.byte_count }
+}
+
+pub fn Lines.line_at(lines: Lines, byte: u64) -> u64 {
+    let at = chunk_of_byte(lines, byte)
+    let within = byte - lines.chunks[at].start_byte
+    let low: u64 = 0
+    let high = lines.chunks[at].starts.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if lines.chunks[at].starts[middle].to_u64() <= within { low = middle } else { high = middle }
+    }
+    lines.chunks[at].first_line + low
+}
+
+pub fn Lines.follow(mut lines: Lines, replacements: [contract.document.Replacement]) -> Vec<Rechunked> {
+    let rechunked: Vec<Rechunked> = []
+    let remaining = replacements.len()
+    while remaining > 0 {
+        remaining -= 1
+        rechunked.push(replace_lines(mut lines, replacements[remaining]))
+    }
+    rechunked
+}
+
+priv fn replace_lines(mut lines: Lines, replacement: contract.document.Replacement) -> Rechunked {
+    let start = replacement.range.start_byte
+    let end = start + replacement.range.byte_count
+    let first = chunk_of_byte(lines, start)
+    let last = chunk_of_byte(lines, end)
+    let starts: Vec<u64> = []
+    for at in first..last + 1 {
+        for offset in lines.chunks[at].starts {
+            let line_start = lines.chunks[at].start_byte + offset.to_u64()
+            if line_start <= start { starts.push(line_start) }
+        }
+    }
+    push_line_starts(mut starts, start, replacement.text)
+    for at in first..last + 1 {
+        for offset in lines.chunks[at].starts {
+            let line_start = lines.chunks[at].start_byte + offset.to_u64()
+            if line_start > end { starts.push(line_start - end + start + replacement.text.len()) }
+        }
+    }
+    let fresh = chunked(starts)
+    let inserted = fresh.len()
+    for at in last + 1..lines.chunks.len() {
+        lines.chunks[at].start_byte = lines.chunks[at].start_byte - end + start + replacement.text.len()
+    }
+    splice_chunks(mut lines, first, last + 1, move fresh)
+    lines.byte_count = lines.byte_count - replacement.range.byte_count + replacement.text.len()
+    renumber(mut lines, first)
+    Rechunked { first, removed: last + 1 - first, inserted }
+}
+
+priv fn splice_chunks(mut lines: Lines, first: u64, end: u64, move fresh: Vec<Chunk>) {
+    if fresh.len() == end - first {
+        let at = first
+        for chunk in move fresh {
+            lines.chunks[at] = chunk
+            at += 1
+        }
+        return
+    }
+    let kept: Vec<Chunk> = []
+    let position: u64 = 0
+    let pending = move fresh
+    for chunk in move std.mem.take(mut lines.chunks) {
+        if position == first { kept.append_move(std.mem.take(mut pending)) }
+        if position < first || position >= end { kept.push(chunk) }
+        position += 1
+    }
+    lines.chunks = kept
+}
+
+priv fn push_line_starts(mut starts: Vec<u64>, offset: u64, text: str) {
+    let bytes: [u8] = text
+    for at in 0..bytes.len() { if bytes[at] == '\n' { starts.push(offset + at + 1) } }
+}
+
+priv fn chunked(starts: [u64]) -> Vec<Chunk> {
+    let chunks: Vec<Chunk> = []
+    let from: u64 = 0
+    while from < starts.len() {
+        let end = std.num.min(from + LARGEST_CHUNK, starts.len())
+        let start_byte = starts[from]
+        chunks.push(Chunk { start_byte, first_line: 0, starts: [(start - start_byte).to_u32() for start in starts[from..end]] })
+        from = end
+    }
+    chunks
+}
+
+priv fn renumber(mut lines: Lines, from: u64) {
+    let line = if from == 0 { 0 } else { lines.chunks[from - 1].first_line + lines.chunks[from - 1].starts.len() }
+    for at in from..lines.chunks.len() {
+        lines.chunks[at].first_line = line
+        line += lines.chunks[at].starts.len()
+    }
+}
+
+priv fn chunk_of_line(lines: Lines, line: u64) -> u64 {
+    let low: u64 = 0
+    let high = lines.chunks.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if lines.chunks[middle].first_line <= line { low = middle } else { high = middle }
+    }
+    low
+}
+
+priv fn chunk_of_byte(lines: Lines, byte: u64) -> u64 {
+    let low: u64 = 0
+    let high = lines.chunks.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if lines.chunks[middle].start_byte <= byte { low = middle } else { high = middle }
+    }
+    low
+}
+
+@derive(Copy)
+priv struct ChunkRange { priv first_line: u64, priv line_count: u64, priv byte_count: u64 }
+
+priv fn chunk_count(lines: Lines) -> u64 { lines.chunks.len() }
+
+
+priv fn chunk_range(lines: Lines, at: u64) -> ChunkRange {
+    let next_byte = if at + 1 < lines.chunks.len() { lines.chunks[at + 1].start_byte } else { lines.byte_count }
+    ChunkRange {
+        first_line: lines.chunks[at].first_line,
+        line_count: lines.chunks[at].starts.len(),
+        byte_count: next_byte - lines.chunks[at].start_byte,
+    }
+}

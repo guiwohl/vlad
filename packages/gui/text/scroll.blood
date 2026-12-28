@@ -1,0 +1,86 @@
+namespace gui.text
+
+@derive(Copy, Eq, Show)
+pub struct Scroll { pub first: Row, pub offset: f32, pub across: f32 }
+
+priv const COLUMNS_KEPT_ASIDE: f32 = 4.0
+
+pub fn Scroll.top() -> Scroll { Scroll { first: Row { line: 0, part: 0 }, offset: 0.0, across: 0.0 } }
+
+priv fn scrolled(text: str, lines: Lines, scroll: Scroll, down: f32, grid: Grid) -> Scroll {
+    let reach = scroll.offset + down
+    let rows = std.f32.floor(reach / grid.cell.height)
+    let offset = reach - rows * grid.cell.height
+    if rows < 0.0 {
+        let distance = (-rows).to_u64()
+        let first = row_above(text, lines, scroll.first, distance, grid)
+        let stopped = first == (Row { line: 0, part: 0 }) && row_below(text, lines, first, distance, grid) != scroll.first
+        return Scroll { first, offset: if stopped { 0.0 } else { offset }, across: scroll.across }
+    }
+    let first = row_below(text, lines, scroll.first, rows.to_u64(), grid)
+    settled(text, lines, Scroll { first, offset, across: scroll.across }, grid)
+}
+
+priv fn settled(text: str, lines: Lines, scroll: Scroll, grid: Grid) -> Scroll {
+    let furthest = lowest(text, lines, grid)
+    let first = furthest.first
+    let past = is_above(first, scroll.first) || (first == scroll.first && scroll.offset > furthest.offset)
+    if past { Scroll { across: scroll.across, ..furthest } } else { scroll }
+}
+
+priv fn lowest(text: str, lines: Lines, grid: Grid) -> Scroll {
+    let rows = std.num.max(std.f32.ceil(grid.height / grid.cell.height), 1.0)
+    let last = last_row(text, lines, grid)
+    let above = rows.to_u64() - 1
+    let first = row_above(text, lines, last, above, grid)
+    if first == (Row { line: 0, part: 0 }) && row_below(text, lines, first, above, grid) == last && !fills(text, lines, last, above, grid) {
+        return Scroll.top()
+    }
+    Scroll { first, offset: rows * grid.cell.height - grid.height, across: 0.0 }
+}
+
+priv fn fills(text: str, lines: Lines, last: Row, above: u64, grid: Grid) -> bool {
+    if above == 0 { return true }
+    row_below(text, lines, Row { line: 0, part: 0 }, above - 1, grid) != last
+}
+
+priv fn revealed(text: str, lines: Lines, scroll: Scroll, byte: u64, grid: Grid) -> Scroll {
+    let row = row_of(text, lines, byte, grid)
+    let whole_rows = std.num.max(std.f32.floor(grid.height / grid.cell.height), 1.0)
+    let across = across_to(text, lines, scroll.across, byte, grid)
+    if is_above(row, scroll.first) || row == scroll.first { return Scroll { first: row, offset: 0.0, across } }
+    let first = row_above(text, lines, row, whole_rows.to_u64() - 1, grid)
+    let slack = grid.height - whole_rows * grid.cell.height
+    if is_above(scroll.first, first) || (first == scroll.first && scroll.offset + slack < 0.0) {
+        return Scroll { first, offset: 0.0, across }
+    }
+    Scroll { across, ..scroll }
+}
+
+priv fn centred(text: str, lines: Lines, scroll: Scroll, byte: u64, grid: Grid) -> Scroll {
+    let shown = revealed(text, lines, scroll, byte, grid)
+    if shown.first == scroll.first { return shown }
+    let half = (grid.height / grid.cell.height / 2.0).to_u64()
+    let first = row_above(text, lines, row_of(text, lines, byte, grid), half, grid)
+    settled(text, lines, Scroll { first, offset: 0.0, across: shown.across }, grid)
+}
+
+priv fn across_to(text: str, lines: Lines, across: f32, byte: u64, grid: Grid) -> f32 {
+    if grid.limit is .Some(_) { return 0.0 }
+    let x = column_in_row(text, lines, byte, grid).to_f32() * grid.cell.width
+    let aside = std.num.min(COLUMNS_KEPT_ASIDE * grid.cell.width, grid.width / 4.0)
+    if x < grid.width - aside && across == 0.0 { return 0.0 }
+    if x - aside < across { return std.num.max(x - aside, 0.0) }
+    if x + aside > across + grid.width { return x + aside - grid.width }
+    across
+}
+
+priv fn byte_at_point(text: str, lines: Lines, scroll: Scroll, x: f32, y: f32, grid: Grid) -> u64 {
+    let distance = std.f32.floor((y + scroll.offset) / grid.cell.height)
+    let row = if distance < 0.0 {
+        row_above(text, lines, scroll.first, (-distance).to_u64(), grid)
+    } else {
+        row_below(text, lines, scroll.first, distance.to_u64(), grid)
+    }
+    byte_in_row(text, lines, row, std.num.max((x + scroll.across) / grid.cell.width, 0.0), grid)
+}

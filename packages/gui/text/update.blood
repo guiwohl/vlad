@@ -1,0 +1,133 @@
+namespace gui.text
+
+pub fn Surface.update(mut surface: Surface, page: client.WorkingText, message: Message) -> Vec<Request> {
+    let text = page.text()
+    let selections = page.selections()
+    match message {
+        .Keyed(keystroke) => {
+            if surface.shortcuts.command(keystroke) is .Some(command) { return surface.command(page, command) }
+            []
+        }
+        .Typed(typed) => {
+            surface.composition = .None
+            edited(mut surface, insertion(selections, typed))
+        }
+        .Composing { text: composing, caret } => {
+            surface.composition = if composing.is_empty() { .None } else { .Some(Composition { text: composing.clone(), caret }) }
+            []
+        }
+        .Pressed { x, y, clicks, reach } => {
+            let byte = byte_at_point(text, surface.lines, surface.scroll, x - gutter_width(surface), y, grid_of(surface))
+            pressed_at(mut surface, text, selections, byte, clicks, reach)
+        }
+        .Dragged { x, y } => {
+            let .Some(press) = surface.press else { return [] }
+            let byte = byte_at_point(text, surface.lines, surface.scroll, x - gutter_width(surface), y, grid_of(surface))
+            surface.attention = .Reveal
+            let (start, end) = around(text, surface.lines, byte, press.clicks)
+            let held = selections[..std.num.min(press.kept, selections.len())].to_vec()
+            held.push(if start < press.anchor_start {
+                contract.document.Selection { anchor_byte: press.anchor_end, head_byte: start }
+            } else {
+                contract.document.Selection { anchor_byte: press.anchor_start, head_byte: end }
+            })
+            [.Select(held)]
+        }
+        .Released => {
+            surface.press = .None
+            if selections.len() > 1 { [.Select(merged(selections))] } else { [] }
+        }
+        .Scrolled { across, down } => {
+            let grid = grid_of(surface)
+            surface.scroll = scrolled(text, surface.lines, surface.scroll, down, grid)
+            if grid.limit is .None { surface.scroll.across = std.num.max(surface.scroll.across + across, 0.0) }
+            []
+        }
+        .ScrolledTo { share } => {
+            let line = (share * surface.lines.count().to_f64().to_f32()).to_u64()
+            surface.scroll = settled(
+                text, surface.lines,
+                Scroll { first: Row { line: std.num.min(line, surface.lines.count() - 1), part: 0 }, offset: 0.0, across: surface.scroll.across },
+                grid_of(surface),
+            )
+            []
+        }
+        .Focused => {
+            surface.focus = .Text
+            []
+        }
+        .Blurred => {
+            surface.focus = .Elsewhere
+            surface.composition = .None
+            surface.press = .None
+            []
+        }
+        .QueryTyped(query) => {
+            surface.bar.query = query.clone()
+            searched(mut surface, page, first_of(selections))
+        }
+        .CaseRuleChosen(rule) => {
+            surface.bar.rule = rule
+            searched(mut surface, page, first_of(selections))
+        }
+        .ReplacementTyped(replacement) => {
+            surface.bar.replacement = replacement.clone()
+            []
+        }
+        .LineTyped(line) => {
+            surface.bar.line = line.clone()
+            []
+        }
+        .Chosen(command) => surface.command(page, command)
+    }
+}
+
+priv fn edited(mut surface: Surface, move edit: Edit) -> Vec<Request> {
+    surface.attention = .Reveal
+    surface.preferred = []
+    if edit.replacements.is_empty() { return [.Select(edit.selections)] }
+    [.Edit(edit.replacements), .Select(edit.selections)]
+}
+
+priv fn selecting(mut surface: Surface, move selections: Vec<contract.document.Selection>) -> Vec<Request> {
+    surface.attention = .Reveal
+    [.Select(selections)]
+}
+
+priv fn first_of(selections: [contract.document.Selection]) -> u64 {
+    if first_selection(selections) is .Some(selection) { first_byte(selection) } else { 0 }
+}
+
+priv fn searched(mut surface: Surface, page: client.WorkingText, from: u64) -> Vec<Request> {
+    let text = page.text()
+    surface.bar.forget()
+    let _ = surface.bar.count_matches(text, WORK_AT_ONCE)
+    if next_match(text, surface.bar.query, from, surface.bar.rule) is .Some(at) { return found_at(mut surface, at) }
+    []
+}
+
+priv fn found_at(mut surface: Surface, at: u64) -> Vec<Request> {
+    surface.attention = .Centre
+    surface.preferred = []
+    [.Select([contract.document.Selection { anchor_byte: at, head_byte: at + surface.bar.query.len() }])]
+}
+
+priv fn around(text: str, lines: Lines, byte: u64, clicks: u32) -> (u64, u64) {
+    if clicks == 2 { return word_around(text, byte) }
+    if clicks < 3 { return (byte, byte) }
+    let line = lines.line_at(byte)
+    (lines.start(line), if line + 1 < lines.count() { lines.start(line + 1) } else { text.len() })
+}
+
+priv fn pressed_at(
+    mut surface: Surface, text: str, selections: [contract.document.Selection], byte: u64, clicks: u32, reach: PressReach,
+) -> Vec<Request> {
+    surface.preferred = []
+    surface.composition = .None
+    let (start, end) = around(text, surface.lines, byte, clicks)
+    let kept: Vec<contract.document.Selection> = if reach == .Add { selections.to_vec() } else { [] }
+    let anchor = if reach == .Extend && last_selection(selections) is .Some(last) { last.anchor_byte } else { start }
+    surface.press = .Some(Press { anchor_start: anchor, anchor_end: if reach == .Extend { anchor } else { end }, clicks, kept: kept.len() })
+    kept.push(contract.document.Selection { anchor_byte: anchor, head_byte: end })
+    [.Select(kept)]
+}

@@ -1,0 +1,73 @@
+namespace gui.text
+
+priv const WHOLE_TEXT: u64 = 1_000_000_000
+
+priv fn change(start_byte: u64, byte_count: u64, text: str) -> contract.document.Replacement {
+    contract.document.Replacement { range: contract.document.Range { start_byte, byte_count }, text: text.clone() }
+}
+
+priv fn long_source() -> str { std.text.repeat("let a = 1; // note\n", 3000) }
+
+test "a comment opened above recolours everything below it" {
+    let text = long_source()
+    let lines = Lines.of(text)
+    let colours = Colours.of(.Rust, lines)
+    let _ = colours.catch_up(text, lines, WHOLE_TEXT)
+    assert colours.spans(text, lines, 2900, 2901)[0][0].tone == .Keyword
+    let opened = "/*$text"
+    colours.follow(lines.follow([change(0, 0, "/*")]))
+    let _ = colours.catch_up(opened, lines, WHOLE_TEXT)
+    assert colours.spans(opened, lines, 2900, 2901)[0][0].tone == .Comment
+}
+
+test "an edit that changes nothing below is settled at once" {
+    let text = long_source()
+    let lines = Lines.of(text)
+    let colours = Colours.of(.Rust, lines)
+    let _ = colours.catch_up(text, lines, WHOLE_TEXT)
+    colours.follow(lines.follow([change(4, 1, "b")]))
+    let edited = "let b${text[5..]}"
+    assert colours.catch_up(edited, lines, 1) == .Settled
+}
+
+test "a harmless edit above does not hide a comment opened below it" {
+    let text = long_source()
+    let lines = Lines.of(text)
+    let colours = Colours.of(.Rust, lines)
+    let _ = colours.catch_up(text, lines, WHOLE_TEXT)
+    let opening = lines.start(1500)
+    let edits = [change(4, 1, "b"), change(opening, 0, "/*")]
+    let edited = client.edited(text, edits)
+    colours.follow(lines.follow(edits))
+    let _ = colours.catch_up(edited, lines, WHOLE_TEXT)
+    assert colours.spans(edited, lines, 2900, 2901)[0][0].tone == .Comment
+}
+
+test "catching up stops when its share of work is spent" {
+    let text = long_source()
+    let lines = Lines.of(text)
+    let colours = Colours.of(.Rust, lines)
+    assert colours.catch_up(text, lines, 1) == .Behind
+}
+
+test "colours after any edits equal the colours of a fresh reading" (seed: u64) {
+    let random = seed * 6151 + 5
+    let text = std.text.repeat("let a = \"b\";\n/* c */ fn d() {}\n", 900)
+    let lines = Lines.of(text)
+    let colours = Colours.of(.Rust, lines)
+    let _ = colours.catch_up(text, lines, WHOLE_TEXT)
+    let pieces = ["/*", "*/", "\"", "\n", "x"]
+    for _ in 0..12u64 {
+        random = (random * 48271) % 2147483647
+        let start = random % text.len()
+        let piece = if random % 11 == 0 { std.text.repeat("fn e() {}\n", 600) } else { pieces[random % 5].clone() }
+        let removed = std.num.min(random % 7, text.len() - start)
+        text = "${text[..start]}${piece}${text[start + removed..]}"
+        colours.follow(lines.follow([change(start, removed, piece)]))
+        if random % 3 == 0 { let _ = colours.catch_up(text, lines, 3000) }
+    }
+    let _ = colours.catch_up(text, lines, WHOLE_TEXT)
+    let fresh = Colours.of(.Rust, lines)
+    let _ = fresh.catch_up(text, lines, WHOLE_TEXT)
+    assert colours.spans(text, lines, 0, lines.count()) == fresh.spans(text, lines, 0, lines.count())
+}

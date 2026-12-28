@@ -1,0 +1,107 @@
+namespace gui.text
+
+pub fn Surface.command(mut surface: Surface, page: client.WorkingText, command: Command) -> Vec<Request> {
+    let text = page.text()
+    let selections = page.selections()
+    let indentation = surface.options.indentation
+    match command {
+        .Move(target) => move_carets(mut surface, page, target, .Dropped)
+        .Extend(target) => move_carets(mut surface, page, target, .Kept)
+        .SelectAll => [.Select([contract.document.Selection { anchor_byte: 0, head_byte: text.len() }])]
+        .AddCaret(way) => add_caret(mut surface, page, way)
+        .Erase { direction, reach } => edited(mut surface, erasure(text, selections, direction, reach))
+        .BreakLine => edited(mut surface, new_line(text, selections, indentation))
+        .Indent => edited(mut surface, indented(text, surface.lines, selections, indentation))
+        .Outdent => edited(mut surface, outdented(text, surface.lines, selections, indentation))
+        .ToggleComment => {
+            let .Some(comment) = surface.language.line_comment() else { return [] }
+            edited(mut surface, comment_toggled(text, surface.lines, selections, comment))
+        }
+        .DuplicateLines => edited(mut surface, duplicated(text, surface.lines, selections))
+        .MoveLines(way) => edited(mut surface, lines_moved(text, surface.lines, selections, way))
+        .Copy => [.Copy(copied(text, surface.lines, selections))]
+        .Cut => {
+            let taken = copied(text, surface.lines, selections)
+            let requests: Vec<Request> = [.Copy(taken)]
+            for request in edited(mut surface, insertion(taken_whole(text, surface.lines, selections), "")) { requests.push(request.clone()) }
+            requests
+        }
+        .Paste => [.Paste]
+        .Undo => acted(mut surface, .Undo)
+        .Redo => acted(mut surface, .Redo)
+        .Save => [.Act(.Save)]
+        .OpenFind => open_bar(mut surface, page, .Find)
+        .OpenReplace => open_bar(mut surface, page, .Replace)
+        .OpenGoToLine => open_bar(mut surface, page, .GoToLine)
+        .FindNext => find_from(mut surface, page, .Forward)
+        .FindPrevious => find_from(mut surface, page, .Backward)
+        .ReplaceMatch => replace_match(mut surface, page)
+        .ReplaceEveryMatch => replace_every_match(mut surface, page)
+        .ConfirmBar => confirm_bar(mut surface, page)
+        .Dismiss => dismiss(mut surface, selections)
+    }
+}
+
+pub fn Surface.answers(surface: Surface, page: client.WorkingText, keystroke: Keystroke) -> bool {
+    if surface.options.key_order == .EngineFirst { return true }
+    let .Some(command) = surface.shortcuts.command(keystroke) else { return false }
+    if command != .Dismiss { return true }
+    let selections = page.selections()
+    surface.bar.kind != .Closed || selections.len() > 1 || (selections.len() == 1 && !is_caret(selections[0]))
+}
+
+@derive(Copy, Eq)
+priv enum Anchor { Kept, Dropped }
+
+priv fn acted(mut surface: Surface, move action: contract.document.Action) -> Vec<Request> {
+    surface.attention = .Reveal
+    [.Act(action)]
+}
+
+priv fn move_carets(mut surface: Surface, page: client.WorkingText, target: Target, anchor: Anchor) -> Vec<Request> {
+    let text = page.text()
+    let selections = page.selections()
+    let grid = grid_of(surface)
+    if surface.preferred.len() != selections.len() || !keeps_column(target) {
+        surface.preferred = [column_in_row(text, surface.lines, selection.head_byte, grid) for selection in selections]
+    }
+    let reached: Vec<contract.document.Selection> = []
+    for index in 0..selections.len() {
+        let selection = selections[index]
+        let leaving = if anchor == .Dropped { moved_from(selection, target) } else { Option<u64>.None }
+        let head = leaving ?? target_byte(text, surface.lines, selection.head_byte, target, surface.preferred[index], grid)
+        reached.push(contract.document.Selection { anchor_byte: if anchor == .Kept { selection.anchor_byte } else { head }, head_byte: head })
+    }
+    if !keeps_column(target) { surface.preferred = [] }
+    selecting(mut surface, merged(reached))
+}
+
+priv fn add_caret(mut surface: Surface, page: client.WorkingText, way: Way) -> Vec<Request> {
+    let text = page.text()
+    let selections = page.selections()
+    let edge = if way == .Up { first_selection(selections) } else { last_selection(selections) }
+    let .Some(from) = edge else { return [] }
+    let grid = grid_of(surface)
+    let column = column_in_row(text, surface.lines, from.head_byte, grid)
+    let all = selections.to_vec()
+    all.push(at_byte(rows_away(text, surface.lines, from.head_byte, way, 1, column, grid)))
+    selecting(mut surface, merged(all))
+}
+
+priv fn taken_whole(text: str, lines: Lines, selections: [contract.document.Selection]) -> Vec<contract.document.Selection> {
+    if selections.any({ selection => !is_caret(selection) }) { return merged(selections) }
+    let whole: Vec<contract.document.Selection> = []
+    for selection in merged(selections) {
+        let (start, end) = around(text, lines, selection.head_byte, 3)
+        if last_selection(whole) is .Some(last) && last.anchor_byte == start { continue }
+        whole.push(contract.document.Selection { anchor_byte: start, head_byte: end })
+    }
+    whole
+}
+
+priv fn copied(text: str, lines: Lines, selections: [contract.document.Selection]) -> str {
+    let whole = taken_whole(text, lines, selections)
+    let pieces = [text[first_byte(selection)..last_byte(selection)].clone() for selection in whole if !is_caret(selection)]
+    let of_lines = selections.all({ selection => is_caret(selection) })
+    std.text.join(pieces, if of_lines { "" } else { "\n" })
+}

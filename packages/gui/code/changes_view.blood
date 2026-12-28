@@ -1,0 +1,140 @@
+namespace gui.code
+
+priv const COMMIT_HEIGHT: f32 = 128.0
+
+pub fn show_changes(mut v: ui.View<ChangesMessage>, key: str, changes: Changes, snapshot: Option<view contract.git.Snapshot>, root: contract.Path, theme: gui.theme.Theme) {
+    v.col(key, ui.Box { h: .Fill }) { mut v =>
+        let .Some(shown) = snapshot else {
+            show_empty(mut v, .Action(.Branch), "Reading changes", "They appear here in a moment.", theme)
+            return
+        }
+        let .Repository { head, .. } = shown else {
+            show_empty(mut v, .Action(.Branch), "No Git repository", "Run “git init” here to start one.", theme)
+            return
+        }
+        show_commit(mut v, changes, shown, head, theme)
+        let rows = change_rows(shown)
+        if rows.is_empty() {
+            show_empty(mut v, .Action(.Confirm), "Nothing has changed", "Changed files are listed here.", theme)
+            return
+        }
+        v.stack("rows", ui.Box { h: .Fill }) { mut v =>
+            let window = changes.rolling.window(rows.len())
+            v.list("list", ui.Box { h: .Fill }, window) { mut v =>
+                for index in window.first..window.end { show_change_row(mut v, changes, rows[index], index, root, theme) }
+            }
+            if noted_change(changes) is .Some(row) && row < rows.len() && rows[row] is .File(change) { show_whole_change(mut v, change, root, far_edge(changes.rolling, row), changes.rolling.width, theme) }
+        }
+        v.on_input { move event => changes_answer(changes, rows, move event) }
+    }
+}
+
+priv fn noted_change(changes: Changes) -> Option<u64> {
+    if changes.pointed is .Some(_) || changes.focus != .Text { return changes.pointed }
+    .Some(changes.current)
+}
+
+priv fn show_commit(mut v: ui.View<ChangesMessage>, changes: Changes, snapshot: contract.git.Snapshot, head: contract.git.Head, theme: gui.theme.Theme) {
+    let style = v.style(ui.Style { pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, gui.tokens.SPACE_SMALL) })
+    let obstacle = changes.commit_obstacle(snapshot)
+    let count = staged_count(snapshot)
+    v.col("commit", ui.Box { h: .Fixed(COMMIT_HEIGHT), gap: gui.tokens.SPACE_SMALL, style }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), gap: gui.tokens.SPACE_SMALL, align: .Center }) { mut v =>
+            icons.show(mut v, "icon", .Action(.Branch), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+            v.decorative()
+            show_name(mut v, "name", head_words(head), theme.text, changes.rolling.width - gui.tokens.SPACE_WIDE - gui.tokens.ICON_LARGE)
+        }
+        v.field("message", "Commit message", changes.message, gui.text.field_spec(mut v, changes.message, theme)) { move text => .MessageTyped(text) }
+        v.on_input { move event => if event.kind is .Key { key: .Enter, .. } { .Send(.CommitConfirmed) } else { .Pass } }
+        v.row("send", ui.Box { gap: gui.tokens.SPACE_SMALL, align: .Center }) { mut v =>
+            let label = if count == 1 { "Commit 1 file" } else if count == 0 { "Commit" } else { "Commit $count files" }
+            gui.text.word_button(mut v, "button", label, .Primary, if obstacle is .None { .Available } else { .Unavailable }, theme, .CommitConfirmed)
+            let reason = match obstacle {
+                .None => ""
+                .Some(.NothingStaged) => "Stage a file first."
+                .Some(.NoMessage) => "Write a message first."
+            }
+            gui.parts.words(mut v, "reason", reason, .Caption, theme.quiet_text)
+        }
+    }
+}
+
+priv fn head_words(head: contract.git.Head) -> str {
+    match head {
+        .Branch { name } => name.clone()
+        .Detached { commit } => "No branch, at ${commit.hash[..std.num.min(commit.hash.len(), 7)]}"
+    }
+}
+
+priv fn show_change_row(mut v: ui.View<ChangesMessage>, changes: Changes, row: ChangeRow, index: u64, root: contract.Path, theme: gui.theme.Theme) {
+    let current = changes.current == index && changes.focus == .Text
+    let style = v.style(ui.Style {
+        radius: gui.tokens.RADIUS_SMALL,
+        pad: ui.Insets { left: gui.tokens.SPACE_SMALL, top: 0.0, right: 0.0, bottom: 0.0, specified: true },
+        bg: if current { .Some(theme.selection.ink()) } else if changes.pointed == .Some(index) { .Some(theme.raised.ink()) } else { .None },
+    })
+    let (words, button) = match row {
+        .Title { area, count } => (if area == .Staged { "Staged, $count" } else { "Not staged, $count" }, if area == .Staged { icons.ActionIcon.Unstage } else { icons.ActionIcon.Stage })
+        .File(change) => (change.path.text.clone(), if change.area == .Staged { icons.ActionIcon.Unstage } else { icons.ActionIcon.Stage })
+    }
+    v.row_ix(index, ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), gap: gui.tokens.SPACE_SMALL, align: .Center, style }) { mut v =>
+        match row {
+            .Title { .. } => {
+                gui.parts.words(mut v, "title", words, .Label, theme.quiet_text)
+                v.space()
+            }
+            .File(change) => show_change(mut v, change, root, changes.rolling.width, theme)
+        }
+        v.row("button", ui.Box { w: .Fixed(gui.tokens.ROW_HEIGHT), h: .Fixed(gui.tokens.ROW_HEIGHT), align: .Center, justify: .Center }) { mut v =>
+            icons.show(mut v, "icon", .Action(button), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+        }
+        v.decorative()
+    }
+    v.describe(if current { ui.SELECTED } else { 0 }, words)
+}
+
+priv fn file_room(width: f32) -> f32 { width - gui.tokens.ICON_MEDIUM * 2.0 - gui.tokens.ROW_HEIGHT - gui.tokens.SPACE_SMALL * 5.0 }
+
+priv fn beside_name(change: contract.git.Change, root: contract.Path) -> str {
+    match change.kind {
+        .Renamed { from } => "was ${name_of(from.text)}"
+        _ => folder_words(change.path.text, root)
+    }
+}
+
+priv fn show_whole_change(mut v: ui.View<ChangesMessage>, change: contract.git.Change, root: contract.Path, edge: Edge, width: f32, theme: gui.theme.Theme) {
+    let words = "${name_of(change.path.text)}  ${beside_name(change, root)}"
+    if !fits(mut v, words, file_room(width)) { show_whole(mut v, words, edge, theme) }
+}
+
+priv fn show_change(mut v: ui.View<ChangesMessage>, change: contract.git.Change, root: contract.Path, width: f32, theme: gui.theme.Theme) {
+    let name = name_of(change.path.text)
+    icons.show(mut v, "icon", .File(icons.FileIcon.of(name)), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+    v.decorative()
+    let room = file_room(width)
+    show_name(mut v, "file", name, theme.text, room)
+    let left = room - std.num.min(v.measure_text(name, gui.tokens.TextRole.Body.font()), room)
+    let folder = beside_name(change, root)
+    if left > gui.tokens.SPACE_VAST { show_name(mut v, "folder", folder, theme.quiet_text, left) }
+    v.space()
+    show_mark(mut v, mark_of(change.kind), theme)
+}
+
+priv fn changes_answer(changes: Changes, rows: [ChangeRow], move event: ui.InputEvent) -> ui.Reply<ChangesMessage> {
+    match event.kind {
+        .Down { button, .. } => {
+            if button != .Left { return .Pass }
+            .Send(.Pressed { y: event.y, zone: if event.x > event.rect.w - gui.tokens.ROW_HEIGHT { .Button } else { .Row } })
+        }
+        .Move => if changes.rolling.row_at(event.y, rows.len()) != changes.pointed { .Send(.PointerMoved { y: event.y }) } else { .Pass }
+        .Leave => .Send(.PointerLeft)
+        .Wheel { dy, .. } => .Send(.Rolled { down: dy })
+        .Key { key, .. } => match key {
+            .Down | .Up | .Space | .Enter => .Send(.Keyed(gui.text.Keystroke { key, mods: event.mods }))
+            _ => .Pass
+        }
+        .Focus => .Send(.Focused)
+        .Blur => .Send(.Blurred)
+        _ => .Pass
+    }
+}

@@ -1,0 +1,77 @@
+namespace gui.text
+
+priv const LONGEST_SUGGESTED_QUERY: u64 = 200
+
+priv fn open_bar(mut surface: Surface, page: client.WorkingText, kind: BarKind) -> Vec<Request> {
+    let text = page.text()
+    surface.bar.kind = kind
+    surface.bar.line = ""
+    if last_selection(page.selections()) is .Some(selection) {
+        let chosen: view str = text[first_byte(selection)..last_byte(selection)]
+        if kind != .GoToLine && !chosen.is_empty() && chosen.len() <= LONGEST_SUGGESTED_QUERY && !chosen.contains("\n") {
+            surface.bar.query = chosen.to_owned()
+        }
+    }
+    surface.bar.forget()
+    let _ = surface.bar.count_matches(text, WORK_AT_ONCE)
+    surface.attention = .Reveal
+    [.FocusBar]
+}
+
+priv fn find_from(mut surface: Surface, page: client.WorkingText, direction: Direction) -> Vec<Request> {
+    let text = page.text()
+    let query = surface.bar.query.clone()
+    if query.is_empty() { return open_bar(mut surface, page, .Find) }
+    let selections = page.selections()
+    let found = match direction {
+        .Forward => next_match(text, query, if last_selection(selections) is .Some(last) { last_byte(last) } else { 0 }, surface.bar.rule)
+        .Backward => previous_match(text, query, first_of(selections), surface.bar.rule)
+    }
+    if found is .Some(at) { found_at(mut surface, at) } else { [] }
+}
+
+priv fn replace_match(mut surface: Surface, page: client.WorkingText) -> Vec<Request> {
+    let text = page.text()
+    let query = surface.bar.query.clone()
+    let selections = page.selections()
+    let .Some(selection) = last_selection(selections) else { return [] }
+    let start = first_byte(selection)
+    let held = !query.is_empty() && last_byte(selection) == start + query.len() && matches_at(text, query, start, surface.bar.rule)
+    if !held { return find_from(mut surface, page, .Forward) }
+    let swapped: Vec<contract.document.Replacement> = [replacing(start, start + query.len(), surface.bar.replacement.clone())]
+    let after = client.edited(text, swapped)
+    let resume = start + surface.bar.replacement.len()
+    let requests: Vec<Request> = [.Edit(swapped)]
+    let following = if next_match(after, query, resume, surface.bar.rule) is .Some(at) { found_at(mut surface, at) } else { selecting(mut surface, [at_byte(resume)]) }
+    for request in following { requests.push(request.clone()) }
+    requests
+}
+
+priv fn replace_every_match(mut surface: Surface, page: client.WorkingText) -> Vec<Request> {
+    let text = page.text()
+    let length = surface.bar.query.len()
+    let starts = matches_in(text, surface.bar.query, 0, text.len(), surface.bar.rule)
+    if starts.is_empty() { return [] }
+    [.Edit([replacing(start, start + length, surface.bar.replacement.clone()) for start in starts])]
+}
+
+priv fn confirm_bar(mut surface: Surface, page: client.WorkingText) -> Vec<Request> {
+    if surface.bar.kind != .GoToLine { return find_from(mut surface, page, .Forward) }
+    let wanted: Option<u64> = try std.text.parse_u64(surface.bar.line.trim())
+    surface.bar.kind = .Closed
+    let .Some(number) = wanted else { return [.FocusText] }
+    let line = std.num.min(std.num.max(number, 1) - 1, surface.lines.count() - 1)
+    surface.attention = .Centre
+    surface.preferred = []
+    [.Select([at_byte(surface.lines.start(line))]), .FocusText]
+}
+
+priv fn dismiss(mut surface: Surface, selections: [contract.document.Selection]) -> Vec<Request> {
+    if surface.bar.kind != .Closed {
+        surface.bar.kind = .Closed
+        return [.FocusText]
+    }
+    let .Some(first) = first_selection(selections) else { return [] }
+    if selections.len() > 1 { return [.Select([first])] }
+    [.Select([at_byte(first.head_byte)])]
+}

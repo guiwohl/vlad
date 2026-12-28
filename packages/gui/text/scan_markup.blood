@@ -1,0 +1,114 @@
+namespace gui.text
+
+@derive(Copy, Eq)
+priv enum Embedded { Nothing, Script, Style }
+
+@derive(Copy, Eq)
+pub enum MarkupPlace {
+    Text
+    Comment
+    Tag(Embedded)
+    Value { quote: u8, embedded: Embedded }
+    Script(syntax.Lexer)
+    Style(StylePlace)
+}
+
+priv fn scan_markup(place: MarkupPlace, line: str, mut spans: Vec<syntax.Span>) -> MarkupPlace {
+    let current = place
+    let at: u64 = 0
+    while at < line.len() {
+        let (end, next) = match current {
+            .Text => markup_text(line, at, mut spans)
+            .Comment => markup_comment(line, at, mut spans)
+            .Tag(embedded) => markup_tag(embedded, line, at, mut spans)
+            .Value { quote, embedded } => markup_value(quote, embedded, line, at, mut spans)
+            .Script(_) | .Style(_) => embedded_code(current, line, at, mut spans)
+        }
+        at = end
+        current = next
+    }
+    current
+}
+
+priv fn markup_text(line: str, at: u64, mut spans: Vec<syntax.Span>) -> (u64, MarkupPlace) {
+    if line[at..].starts_with("<!--") {
+        mark(mut spans, at, at + 4, .Comment)
+        return (at + 4, .Comment)
+    }
+    if line.byte(at) == '<' {
+        let name_start = at + (if line[at..].starts_with("</") || line[at..].starts_with("<!") || line[at..].starts_with("<?") { 2u64 } else { 1u64 })
+        let end = dashed_name_end(line, name_start)
+        mark(mut spans, at, name_start, .Punctuation)
+        mark(mut spans, name_start, end, .Keyword)
+        let embedded: Embedded = match line[at..end].lower() {
+            "<script" => .Script
+            "<style" => .Style
+            _ => .Nothing
+        }
+        return (end, .Tag(embedded))
+    }
+    let open = found_from(line, "<", at) ?? line.len()
+    mark(mut spans, at, open, .Plain)
+    (open, .Text)
+}
+
+priv fn markup_comment(line: str, at: u64, mut spans: Vec<syntax.Span>) -> (u64, MarkupPlace) {
+    let .Some(found) = found_from(line, "-->", at) else {
+        mark(mut spans, at, line.len(), .Comment)
+        return (line.len(), .Comment)
+    }
+    mark(mut spans, at, found + 3, .Comment)
+    (found + 3, .Text)
+}
+
+priv fn markup_tag(embedded: Embedded, line: str, at: u64, mut spans: Vec<syntax.Span>) -> (u64, MarkupPlace) {
+    let byte = line.byte(at)
+    if byte == '>' {
+        mark(mut spans, at, at + 1, .Punctuation)
+        let inside: MarkupPlace = match embedded {
+            .Nothing => .Text
+            .Script => .Script(shipped_lexer(.TypeScript))
+            .Style => .Style(style_start())
+        }
+        return (at + 1, inside)
+    }
+    if byte == '"' || byte == '\'' {
+        mark(mut spans, at, at + 1, .StringLit)
+        return (at + 1, .Value { quote: byte, embedded })
+    }
+    if is_name_byte(byte) || byte == '@' || byte == ':' {
+        let end = dashed_name_end(line, at + 1)
+        mark(mut spans, at, end, .Property)
+        return (end, .Tag(embedded))
+    }
+    mark(mut spans, at, at + 1, if byte == ' ' || byte == '\t' { .Space } else { .Punctuation })
+    (at + 1, .Tag(if byte == '/' { .Nothing } else { embedded }))
+}
+
+priv fn markup_value(quote: u8, embedded: Embedded, line: str, from: u64, mut spans: Vec<syntax.Span>) -> (u64, MarkupPlace) {
+    let at = from
+    while at < line.len() && line.byte(at) != quote { at += 1 }
+    if at == line.len() {
+        mark(mut spans, from, at, .StringLit)
+        return (at, .Value { quote, embedded })
+    }
+    mark(mut spans, from, at + 1, .StringLit)
+    (at + 1, .Tag(embedded))
+}
+
+priv fn embedded_code(place: MarkupPlace, line: str, at: u64, mut spans: Vec<syntax.Span>) -> (u64, MarkupPlace) {
+    let closing = if place is .Script(_) { "</script" } else { "</style" }
+    let end = found_from(line, closing, at) ?? line.len()
+    let inner: Vec<syntax.Span> = []
+    let next = match place {
+        .Script(lexer) => {
+            let moving = lexer
+            syntax.lex_line(mut moving, line[at..end], mut inner)
+            MarkupPlace.Script(moving)
+        }
+        .Style(style) => MarkupPlace.Style(scan_style(style, line[at..end], mut inner))
+        _ => place
+    }
+    for span in inner { mark(mut spans, at + span.start, at + span.end, span.tone) }
+    (end, if end < line.len() { .Text } else { next })
+}

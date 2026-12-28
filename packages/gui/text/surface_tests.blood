@@ -1,0 +1,199 @@
+namespace gui.text
+
+pub struct Desk { priv surface: Surface, priv document: client.Document, priv asked: Vec<Request> }
+
+priv fn desk(text: str) -> Desk {
+    let snapshot = contract.document.Snapshot {
+        path: contract.Path { text: "/work/main.rs" },
+        content: .Text(contract.document.EditableText { text: text.clone(), selections: [], standing: .Saved }),
+    }
+    let document = client.Document.from_snapshot(contract.DocumentId { number: 1 }, contract.ClientId { number: 1 }, snapshot)
+    let surface = Surface.open(contract.Path { text: "/work/main.rs" }, page(document), Options.standard())
+    surface.resize(ui.Size { w: 640.0, h: 200.0 }, Cell { width: 10.0, height: 20.0 })
+    let desk = Desk { surface, document, asked: [] }
+    desk.place([caret(0)])
+    desk
+}
+
+pub fn Desk.place(mut desk: Desk, selections: [contract.document.Selection]) { desk.perform([.Select(selections.to_vec())]) }
+
+pub fn Desk.perform(mut desk: Desk, requests: [Request]) {
+    for request in requests {
+        match request {
+            .Edit(replacements) => {
+                desk.document.edit(replacements) catch { _ => assert false }
+                desk.surface.follow(page(desk.document), replacements)
+            }
+            .Select(selections) => { desk.document.select(selections) catch { _ => assert false } }
+            _ => desk.asked.push(request.clone())
+        }
+    }
+    desk.surface.settle(page(desk.document))
+}
+
+priv fn page(document: client.Document) -> client.WorkingText {
+    match document.body() {
+        .Text { text } => text.clone()
+        _ => {
+            assert false
+            page(document)
+        }
+    }
+}
+
+pub fn Desk.send(mut desk: Desk, message: Message) { desk.perform(desk.surface.update(page(desk.document), message)) }
+
+pub fn Desk.command(mut desk: Desk, command: Command) { desk.perform(desk.surface.command(page(desk.document), command)) }
+
+pub fn Desk.text(desk: Desk) -> str { page(desk.document).text().to_owned() }
+
+pub fn Desk.selections(desk: Desk) -> Vec<contract.document.Selection> { page(desk.document).selections().to_vec() }
+
+test "typed text goes in at the caret and the caret follows" {
+    let desk = desk("b")
+    desk.send(.Typed("á"))
+    assert desk.text() == "áb"
+    assert desk.selections() == [caret(2)]
+}
+
+test "moving down keeps the column over a shorter line" {
+    let desk = desk("abcd\nx\nabcd")
+    desk.place([caret(3)])
+    desk.command(.Move(.RowBelow))
+    assert desk.selections() == [caret(6)]
+    desk.command(.Move(.RowBelow))
+    assert desk.selections() == [caret(10)]
+}
+
+test "moving left out of a selection goes to its start" {
+    let desk = desk("abcd")
+    desk.place([selected(1, 3)])
+    desk.command(.Move(.CharacterBefore))
+    assert desk.selections() == [caret(1)]
+}
+
+test "extending keeps the anchor" {
+    let desk = desk("one two")
+    desk.command(.Extend(.WordAfter))
+    desk.command(.Extend(.WordAfter))
+    assert desk.selections() == [selected(0, 7)]
+}
+
+test "Home goes to the first written character and then to the edge" {
+    let desk = desk("    ab")
+    desk.place([caret(6)])
+    desk.command(.Move(.LineStart))
+    assert desk.selections() == [caret(4)]
+    desk.command(.Move(.LineStart))
+    assert desk.selections() == [caret(0)]
+}
+
+test "several carets type together" {
+    let desk = desk("a\nb")
+    desk.command(.AddCaret(.Down))
+    assert desk.selections() == [caret(0), caret(2)]
+    desk.send(.Typed("-"))
+    assert desk.text() == "-a\n-b"
+}
+
+test "copying without a selection takes the whole line and cutting removes it" {
+    let desk = desk("one\ntwo")
+    desk.command(.Copy)
+    assert desk.asked == [.Copy("one\n")]
+    desk.command(.Cut)
+    assert desk.text() == "two"
+}
+
+test "a dead key shows its text without changing the document" {
+    let desk = desk("a")
+    desk.send(.Composing { text: "´", caret: 2 })
+    assert desk.text() == "a"
+    desk.send(.Typed("é"))
+    assert desk.text() == "éa"
+}
+
+test "two presses select the word and three the line" {
+    let desk = desk("one two\nend")
+    let x = gutter_width(desk.surface) + 52.0
+    desk.send(.Pressed { x, y: 5.0, clicks: 2, reach: .Replace })
+    assert desk.selections() == [selected(4, 7)]
+    desk.send(.Pressed { x, y: 5.0, clicks: 3, reach: .Replace })
+    assert desk.selections() == [selected(0, 8)]
+}
+
+test "dragging selects from where the press began" {
+    let desk = desk("abcdef")
+    let left = gutter_width(desk.surface)
+    desk.send(.Pressed { x: left + 11.0, y: 5.0, clicks: 1, reach: .Replace })
+    desk.send(.Dragged { x: left + 41.0, y: 5.0 })
+    desk.send(.Released)
+    desk.send(.Dragged { x: left, y: 5.0 })
+    assert desk.selections() == [selected(1, 4)]
+}
+
+test "finding selects the next match and replacing moves on" {
+    let desk = desk("cat dog cat")
+    desk.command(.OpenReplace)
+    desk.send(.QueryTyped("cat"))
+    assert desk.selections() == [selected(0, 3)]
+    desk.send(.ReplacementTyped("fox"))
+    desk.command(.ReplaceMatch)
+    assert desk.text() == "fox dog cat"
+    assert desk.selections() == [selected(8, 11)]
+    desk.command(.ReplaceEveryMatch)
+    assert desk.text() == "fox dog fox"
+}
+
+test "replacing leaves a selection that is not a match alone" {
+    let desk = desk("cat dog")
+    desk.command(.OpenReplace)
+    desk.send(.QueryTyped("dog"))
+    desk.send(.ReplacementTyped("fox"))
+    desk.place([selected(0, 3)])
+    desk.command(.ReplaceMatch)
+    assert desk.text() == "cat dog"
+    assert desk.selections() == [selected(4, 7)]
+}
+
+test "going to a line past the end goes to the last line" {
+    let desk = desk("a\nb\nc")
+    desk.command(.OpenGoToLine)
+    desk.send(.LineTyped("2"))
+    desk.command(.ConfirmBar)
+    assert desk.selections() == [caret(2)]
+    desk.command(.OpenGoToLine)
+    desk.send(.LineTyped("99"))
+    desk.command(.ConfirmBar)
+    assert desk.selections() == [caret(4)]
+}
+
+test "Escape closes the bar first and then leaves one caret" {
+    let desk = desk("a\nb")
+    desk.command(.AddCaret(.Down))
+    desk.command(.OpenFind)
+    desk.command(.Dismiss)
+    assert desk.selections().len() == 2
+    desk.command(.Dismiss)
+    assert desk.selections() == [caret(0)]
+}
+
+test "the caret stays in view while typing new lines" {
+    let desk = desk("")
+    for _ in 0..40u64 { desk.command(.BreakLine) }
+    assert desk.surface.first_visible_line() == 31
+}
+
+test "lines added above by someone else do not move what is shown" {
+    let desk = desk(std.text.join(["line $n" for n in 0..100u64], "\n"))
+    desk.send(.Scrolled { across: 0.0, down: 400.0 })
+    assert desk.surface.first_visible_line() == 20
+    desk.perform([.Edit([contract.document.Replacement { range: contract.document.Range { start_byte: 0, byte_count: 0 }, text: "new\n" }])])
+    assert desk.surface.first_visible_line() == 21
+}
+
+test "keys follow the shortcuts and unknown ones are left for others" {
+    let keys = Shortcuts.standard()
+    assert keys.command(Keystroke { key: .Char { ch: 100 }, mods: ui.Mods { cmd: true, shift: true } }) == .Some(.DuplicateLines)
+    assert keys.command(Keystroke { key: .Left, mods: ui.Mods { cmd: true } }) == .Some(.Move(.WordBefore))
+    assert keys.command(Keystroke { key: .Char { ch: 112 }, mods: ui.Mods { cmd: true } }) == .None
+}
