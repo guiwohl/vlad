@@ -40,6 +40,8 @@ chosen by name and seen in the window.
 
 ## Leaving
 
+Vlad first waits up to two seconds for the core to confirm what was typed or asked for, and asks when it does not.
+
 The terminal gets back its screen, cursor and modes on exit, and also when vlad itself fails.
 
 ## Left to the window
