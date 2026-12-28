@@ -1,0 +1,166 @@
+namespace client
+
+priv struct Onlooker { document: contract.DocumentId, text: str }
+
+priv fn onlooker_of(mut connection: Connection) -> Onlooker {
+    let _ = take_changes(mut connection)
+    Onlooker { document: notes_of(connection) ?? NOTES, text: shown_text(connection) }
+}
+
+priv fn look(mut onlooker: Onlooker, mut connection: Connection) fails { UnusableEdit } {
+    do_postponed(mut connection)
+    for change in take_changes(mut connection) {
+        match change {
+            .TextChanged { document, replacements } if document == onlooker.document => {
+                require_usable(onlooker.text, replacements)?
+                onlooker.text = edited(onlooker.text, replacements)
+                assert onlooker.text == shown_text(connection)
+            }
+            .Loaded(.Document(document)) if document == onlooker.document => { onlooker.text = shown_text(connection) }
+            .DocumentRenumbered { before, now } if before == onlooker.document => { onlooker.document = now }
+            _ => {}
+        }
+    }
+    assert onlooker.text == shown_text(connection)
+}
+
+priv fn write_as_a_person(mut t: std.Tape, mut connection: Connection, mut onlooker: Onlooker) fails { NotLoaded, UnusableEdit } {
+    if connection.mirror().document(onlooker.document) is .None { return }
+    let edit = drawn_edit(mut t, shown_text(connection))
+    connection.edit(onlooker.document, edit)?
+    onlooker.text = edited(onlooker.text, edit)
+    assert onlooker.text == shown_text(connection)
+}
+
+priv fn act_as_a_person(mut t: std.Tape, mut connection: Connection, onlooker: Onlooker) fails { NotLoaded } {
+    if connection.mirror().document(onlooker.document) is .None { return }
+    let actions: [contract.document.Action; 3] = [.Undo, .ResolveConflict(.TakeDisk), .ResolveConflict(.KeepEdited)]
+    connection.act(onlooker.document, actions[t.pick(3)])?
+}
+
+test "whoever applies only the changes told always has the text shown" (seed: u64, mut t: std.Tape) {
+    let core = model_core("shared text", .Rebased, 2)
+    let connections: Vec<Connection> = [joined_client(mut core, 0)?]
+    connections.push(joined_client(mut core, 1)?)
+    let onlookers: Vec<Onlooker> = [onlooker_of(mut connections[0])]
+    onlookers.push(onlooker_of(mut connections[1]))
+    for _ in 0..90 {
+        let at = t.pick(2)
+        if t.pick(2) == 0 {
+            look(mut onlookers[at], mut connections[at])?
+            if t.pick(4) == 0 { act_as_a_person(mut t, mut connections[at], onlookers[at])? }
+            write_as_a_person(mut t, mut connections[at], mut onlookers[at])?
+        }
+        write_out(mut core, at, mut connections[at])
+        carry_some(mut t, mut core, at, mut connections[at])?
+        if t.pick(12) == 0 { cut_and_return(mut core, at, mut connections[at]) }
+        if t.pick(25) == 0 {
+            die_and_recover(mut core, mut t)
+            for each in 0..2 { cut_and_return(mut core, each, mut connections[each]) }
+        }
+        if t.pick(4) == 0 { look(mut onlookers[at], mut connections[at])? }
+    }
+    finish(mut core, mut connections)?
+    for at in 0..2 { look(mut onlookers[at], mut connections[at])? }
+}
+
+test "two changes made elsewhere that arrive together are told as one that fits the text" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("one two three")?
+        core_message(.Event { revision: later_revision(), event: .Document { document: NOTES, event: edited_by(COLLEAGUE, FIRST_REQUEST, replacing(0, 3, "1")) } })?
+        core_message(.Event { revision: contract.Revision { number: 2 }, event: .Document { document: NOTES, event: edited_by(COLLEAGUE, FIRST_REQUEST, replacing(5, 6, "")) } })?
+        assert connection.step(NOON) { => already_started() } == [
+            .TextChanged { document: NOTES, replacements: [replacing(0, 3, "1"), replacing(7, 6, "")] },
+        ]
+        assert shown_text(connection) == "1 two"
+    }
+}
+
+test "a document loaded in a step is told as loaded and nothing else of its text" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("one two")?
+        notes_arrive(NOTES, "one two three")?
+        core_message(.Event { revision: later_revision(), event: .Document { document: NOTES, event: edited_by(COLLEAGUE, FIRST_REQUEST, replacing(3, 10, "")) } })?
+        assert connection.step(NOON) { => already_started() } == [.Loaded(.Document(NOTES))]
+    }
+}
+
+test "text too large to send is taken back in a step, never while the person types" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        connection.edit(NOTES, [typed(0, "x".repeat(contract.MAX_PAYLOAD_BYTES))])?
+        assert shown_text(connection).len() == contract.MAX_PAYLOAD_BYTES + 2
+        assert connection.wake_at().is_some()
+        let _ = connection.step(NOON) { => already_started() }
+        assert shown_text(connection) == "ab"
+    }
+}
+
+test "a change that arrives with the new number of its document is told under that number" {
+    let connection = Connection.new()
+    connection.mirror.follow(.Document(NOTES))
+    let _ = connection.mirror.load(START, .Document { document: NOTES, snapshot: notes_holding("ab") })
+    connection.mirror.renumber(NOTES, NOTES_AGAIN)
+    connection.changes = [
+        .TextChanged { document: NOTES, replacements: [typed(0, "a")] },
+        .DocumentRenumbered { before: NOTES, now: NOTES_AGAIN },
+    ]
+    assert take_changes(mut connection) == [
+        .DocumentRenumbered { before: NOTES, now: NOTES_AGAIN },
+        .TextChanged { document: NOTES_AGAIN, replacements: [typed(0, "a")] },
+    ]
+}
+
+test "a document that took the place of an open one is told as loaded" {
+    let connection = Connection.new()
+    for (document, text) in [(NOTES, "typed"), (NOTES_AGAIN, "fresh")] {
+        connection.mirror.follow(.Document(document))
+        let _ = connection.mirror.load(START, .Document { document, snapshot: notes_holding(text) })
+    }
+    take_new_number(mut connection, NOTES, NOTES_AGAIN)
+    assert take_changes(mut connection) == [.DocumentRenumbered { before: NOTES, now: NOTES_AGAIN }, .Loaded(.Document(NOTES_AGAIN))]
+}
+
+test "another person's selection is told where it stands in the text delivered" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("one two")?
+        let moved = contract.document.ClientSelections { client: COLLEAGUE, selections: [caret(7)] }
+        core_message(.Event { revision: later_revision(), event: .Document { document: NOTES, event: .SelectionsMoved(moved) } })?
+        core_message(.Event { revision: contract.Revision { number: 2 }, event: .Document { document: NOTES, event: edited_by(US, FIRST_REQUEST, replacing(3, 4, "")) } })?
+        let told = contract.document.ClientSelections { client: COLLEAGUE, selections: [caret(3)] }
+        assert connection.step(NOON) { => already_started() } == [
+            .TextChanged { document: NOTES, replacements: [replacing(3, 4, "")] },
+            .Happened(.Document { document: NOTES, event: .SelectionsMoved(told) }),
+        ]
+    }
+}
+
+test "a document whose place is taken is told as loaded only after the new number" {
+    let connection = Connection.new()
+    connection.mirror.follow(.Document(NOTES_AGAIN))
+    let _ = connection.mirror.load(START, .Document { document: NOTES_AGAIN, snapshot: notes_holding("ab") })
+    let saved: Change = .Happened(.Document { document: NOTES_AGAIN, event: .Saved })
+    let renumbered: Change = .DocumentRenumbered { before: NOTES, now: NOTES_AGAIN }
+    let loaded: Change = .Loaded(.Document(NOTES_AGAIN))
+    connection.changes = [loaded.clone(), saved.clone(), renumbered.clone(), loaded.clone()]
+    assert take_changes(mut connection) == [saved, renumbered, loaded]
+}
+
+test "taking the file changes the text in the next step, where it is told" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("one two")?
+        connection.edit(NOTES, [replacing(4, 3, "2")])?
+        let _ = connection.step(NOON) { => already_started() }
+        return_as_another_core(mut connection)?
+        let .Some(opening) = request_to_open(heard_by_core()?) else { assert false }
+        core_message(.Reply { request: opening, outcome: .Done(.DocumentOpened(NOTES_AGAIN)) })?
+        notes_arrive(NOTES_AGAIN, "one TWO")?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        connection.act(NOTES_AGAIN, .ResolveConflict(.TakeDisk))?
+        assert shown_text(connection) == "one 2"
+        assert !connection.is_settled()
+        let changes = connection.step(after_ms(100)) { => already_started() }
+        assert shown_text(connection) == "one TWO"
+        assert changes[0] == .TextChanged { document: NOTES_AGAIN, replacements: [replacing(4, 1, "TWO")] }
+    }
+}

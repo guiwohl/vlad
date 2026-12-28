@@ -22,6 +22,7 @@ pub struct Connection {
     priv requests: Requests
     priv mirror: Mirror
     priv changes: Vec<Change>
+    priv postponed: Vec<Postponed>
     priv departing: Vec<contract.DocumentId>
 }
 
@@ -36,6 +37,7 @@ pub fn Connection.new() -> Connection {
         requests: Requests.new(),
         mirror: Mirror.new(),
         changes: [],
+        postponed: [],
         departing: [],
     }
 }
@@ -47,12 +49,17 @@ pub fn Connection.mirror(connection: Connection) -> view Mirror { connection.mir
 pub fn Connection.has_unsent_bytes(connection: Connection) -> bool { !connection.outgoing.is_empty() }
 
 pub fn Connection.is_settled(connection: Connection) -> bool {
-    connection.requests.unanswered().is_empty() && connection.mirror.documents().all { document =>
-        if connection.mirror.document(document) is .Some(held) { held.is_settled() } else { true }
-    }
+    !connection.requests.unanswered().any({ unanswered => unanswered.sender == .Caller })
+        && connection.mirror.documents().all({ document => is_safe_with_the_core(connection.mirror, document) })
+}
+
+priv fn is_safe_with_the_core(mirror: Mirror, document: contract.DocumentId) -> bool {
+    let .Some(held) = mirror.document(document) else { return true }
+    held.is_settled() && (mirror.freshness(.Document(document)) == .Current || held.standing() == .Saved)
 }
 
 pub fn Connection.wake_at(connection: Connection) -> Option<std.time.Instant> {
+    if !connection.postponed.is_empty() || !connection.changes.is_empty() { return .Some(std.time.Instant { ns: 0 }) }
     match connection.status {
         .Greeting(deadline) => .Some(deadline)
         .Waiting { retry_at, .. } => .Some(retry_at)
@@ -104,6 +111,10 @@ pub fn Connection.select(
 pub fn Connection.act(
     mut connection: Connection, document: contract.DocumentId, action: contract.document.Action,
 ) fails { NotLoaded } {
+    if connection.mirror.document(document) is .Some(held) && held.choice == .Awaited {
+        connection.postponed.push(.Answer { document, action: action.clone() })
+        return
+    }
     let changed = connection.mirror.change_document(document) { mut held => held.ask(action) }
     let .Some(changes) = changed else { fail NotLoaded { document } }
     connection.changes.append_move(changes)
@@ -111,7 +122,7 @@ pub fn Connection.act(
 }
 
 priv fn dispatch(mut connection: Connection, document: contract.DocumentId) {
-    if connection.status != .Connected { return }
+    if connection.status != .Connected || is_to_be_taken_back(connection, document) { return }
     let .Some(base) = connection.mirror.current_revision(.Document(document)) else { return }
     let .Some(held) = connection.mirror.document(document) else { return }
     let .Some(action) = held.next_action(base) else { return }
@@ -121,20 +132,8 @@ priv fn dispatch(mut connection: Connection, document: contract.DocumentId) {
             let _ = connection.mirror.change_document(document) { mut sending => sending.departed(request, base) }
             enqueue_request(mut connection, request)
         }
-        .Err(too_large) => {
-            refuse_oversized(mut connection, document, base, too_large)
-            dispatch(mut connection, document)
-        }
+        .Err(too_large) => connection.postponed.push(.TakeBack { document, too_large })
     }
-}
-
-priv fn refuse_oversized(
-    mut connection: Connection, document: contract.DocumentId, base: contract.Revision, too_large: contract.FrameTooLarge,
-) {
-    let explanation = "This is too large to send at once: ${too_large.payload_bytes} bytes of at most ${contract.MAX_PAYLOAD_BYTES}."
-    let refusal = contract.Refusal { kind: .Invalid, explanation }
-    let ended = connection.mirror.change_document(document) { mut held => held.refuse_next(base, refusal) } ?? []
-    connection.changes.append_move(ended)
 }
 
 priv fn leave_when_settled(mut connection: Connection, document: contract.DocumentId) {
