@@ -1,0 +1,174 @@
+# Settings reference
+
+Produced from the settings catalogue; do not edit by hand.
+
+Settings live in `~/.config/vlad/config.toml`. Only values that differ from the default are written there.
+
+## Appearance
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `appearance.theme` | Theme | `omarchy` | one of omarchy, dark, light | Which colours Vlad uses. Omarchy follows the desktop theme and changes with it. |
+| `appearance.accent_source` | Accent colour | `theme` | one of theme, custom | Whether the accent comes from the theme or from the custom accent below. |
+| `appearance.custom_accent` | Custom accent | `#7aa2f7` | a colour written as #rrggbb | The accent used when the accent colour is set to custom. |
+| `appearance.interface_font` | Interface font | `sans-serif` | the name of a font family | The font of menus, tabs and the sidebar. |
+| `appearance.interface_font_size` | Interface text size | `13` | a whole number from 9 to 24 | The size of text in menus, tabs and the sidebar, in points. |
+| `appearance.density` | Density | `comfortable` | one of compact, comfortable, spacious | How much room rows and tabs take. |
+| `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
+| `appearance.scale` | Scale | `1.0` | a number from 0.5 to 3.0 in steps of 0.05 | Enlarges or shrinks the whole interface on top of the display scale. |
+
+## Terminal
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `terminal.font` | Font | `monospace` | the name of a font family | The font of every terminal. |
+| `terminal.font_size` | Text size | `13` | a whole number from 6 to 72 | The size of terminal text, in points. |
+| `terminal.line_height` | Line height | `1.2` | a number from 1.0 to 2.0 in steps of 0.05 | The height of a line as a multiple of the text size. |
+| `terminal.cursor_shape` | Cursor shape | `block` | one of block, bar, underline | What the cursor looks like unless a program asks for another. |
+| `terminal.cursor_blink` | Blinking cursor | `true` | true or false | Whether the cursor blinks while the terminal has focus. |
+| `terminal.history_lines` | History | `10000` | a whole number from 0 to 200000 in steps of 1000 | How many lines each terminal keeps above the screen. |
+| `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. |
+| `terminal.copy_on_select` | Copy on select | `false` | true or false | Puts selected text on the clipboard without a shortcut. |
+| `terminal.bell` | Bell | `visual` | one of none, visual, sound | What happens when a program rings the bell. |
+| `terminal.ligatures` | Ligatures | `false` | true or false | Joins character pairs such as -> into one shape when the font has them. |
+| `terminal.padding` | Padding | `8` | a whole number from 0 to 32 | The empty space around the text of a terminal, in pixels. |
+| `terminal.shell` | Shell | empty | text of at most 1024 bytes | The program a new terminal runs. Empty uses your login shell. |
+
+## Agents
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `agents.claude_command` | Claude command | `claude` | a list of texts, at least 1 | The program and arguments that start Claude. |
+| `agents.codex_command` | Codex command | `codex` | a list of texts, at least 1 | The program and arguments that start Codex. |
+| `agents.notify_waiting` | Notify when waiting | `true` | true or false | Sends a desktop notification when an agent needs an answer or a permission. |
+| `agents.notify_finished` | Notify when finished | `true` | true or false | Sends a desktop notification when an agent finishes. |
+| `agents.notification_sound` | Notification sound | `false` | true or false | Plays a sound with agent notifications. |
+| `agents.seen_when` | Finished counts as seen | `viewed` | one of viewed, typed | When a finished agent stops being marked as unseen. |
+| `agents.seen_after` | Seen delay | `1s` | a time from 0ms to 1m, written like 500ms, 2s, 5m or 1h | How long a finished agent has to be on screen before it counts as seen. |
+| `agents.confirm_close` | Ask before closing | `working` | one of working, always, never | When closing a tab asks first. |
+
+## Sidebar
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `sidebar.width` | Width | `260` | a whole number from 160 to 600 in steps of 10 | The width of the sidebar, in pixels. |
+| `sidebar.side` | Side | `left` | one of left, right | Which side of the window the sidebar is on. |
+| `sidebar.sections` | Sections | `meters, usage, spaces, files` | a list of distinct names among meters, usage, spaces, files | Which parts the sidebar shows, from top to bottom. |
+
+## Meters
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `meters.shown` | Meters | `processor, graphics, memory, temperature` | a list of distinct names among processor, graphics, memory, temperature | Which meters appear, in order. |
+| `meters.refresh_interval` | Refresh interval | `2s` | a time from 500ms to 1m, written like 500ms, 2s, 5m or 1h | How often the meters are read. |
+| `meters.warning_level` | Warning level | `75` | a whole number from 1 to 100 | The percentage from which a meter is marked as high. |
+| `meters.critical_level` | Critical level | `90` | a whole number from 1 to 100 | The percentage from which a meter is marked as critical. |
+| `meters.temperature_warning` | Temperature warning | `85` | a whole number from 40 to 110 | The temperature in degrees Celsius from which it is marked as high. |
+
+## Usage
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `usage.providers` | Providers | `claude, codex` | a list of distinct names among claude, codex | Whose limits are shown, in order. |
+| `usage.refresh_interval` | Refresh interval | `5m` | a time from 30s to 1h, written like 500ms, 2s, 5m or 1h | How often the limits are asked for. |
+| `usage.warning_level` | Warning level | `75` | a whole number from 1 to 100 | The percentage of a limit used from which it is marked as high. |
+| `usage.critical_level` | Critical level | `90` | a whole number from 1 to 100 | The percentage of a limit used from which it is marked as critical. |
+
+## Editor
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `editor.font` | Font | `monospace` | the name of a font family | The font of source code. |
+| `editor.font_size` | Text size | `13` | a whole number from 6 to 72 | The size of editor text, in points. |
+| `editor.line_numbers` | Line numbers | `absolute` | one of off, absolute, relative | How lines are numbered. |
+| `editor.wrap` | Line wrap | `off` | one of off, window, column | Where long lines of source code wrap. |
+| `editor.wrap_column` | Wrap column | `100` | a whole number from 40 to 200 | The column long lines wrap at when wrapping at a column. |
+| `editor.tab_width` | Tab width | `4` | a whole number from 1 to 16 | How many columns a tab takes. |
+| `editor.indentation` | Indentation | `spaces` | one of spaces, tabs | What the Tab key inserts in a new file. Existing files keep their own. |
+| `editor.save_policy` | Saving | `manual` | one of manual, on_focus_loss, after_delay | When changes are written to the file. |
+| `editor.save_delay` | Save delay | `1s` | a time from 200ms to 1m, written like 500ms, 2s, 5m or 1h | How long a pause lasts before saving after a pause. |
+| `editor.trim_trailing_whitespace` | Trim trailing spaces | `false` | true or false | Removes spaces at the end of lines when saving. |
+| `editor.final_newline` | Final newline | `true` | true or false | Ends a saved file with a newline. |
+| `editor.highlight_current_line` | Highlight current line | `true` | true or false | Marks the line the cursor is on. |
+| `editor.vim` | Vim keys | `false` | true or false | Edits with Vim keys. |
+
+## Markdown
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `markdown.view` | View | `live` | one of live, source, split | How a Markdown file opens. |
+| `markdown.reading_width` | Reading width | `72` | a whole number from 40 to 160 in steps of 2 | The longest line of rendered text, in characters. |
+| `markdown.font` | Text font | `sans-serif` | the name of a font family | The font of rendered text. |
+| `markdown.font_size` | Text size | `15` | a whole number from 9 to 32 | The size of rendered text, in points. |
+| `markdown.line_height` | Line height | `1.6` | a number from 1.0 to 2.4 in steps of 0.05 | The height of a rendered line as a multiple of the text size. |
+| `markdown.spell_check` | Spell check | `false` | true or false | Underlines misspelled words. |
+| `markdown.continue_lists` | Continue lists | `true` | true or false | Enter starts the next list item or quote line. |
+| `markdown.picture_folder` | Picture folder | `assets` | text of at most 255 bytes | Where pasted pictures are saved, relative to the file. |
+| `markdown.list_marker` | List marker | `dash` | one of dash, asterisk, plus | The character new list items start with. |
+
+## Files
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `files.hidden` | Hidden files | `shown` | one of shown, hidden | Whether files whose names start with a dot appear in the tree. |
+| `files.ignored` | Git ignored files | `dimmed` | one of shown, dimmed, hidden | How files that git ignores appear in the tree. |
+| `files.excluded` | Excluded names | `.git, .DS_Store` | a list of texts | Names that never appear in the tree. |
+| `files.sort_order` | Sort order | `folders_first` | one of folders_first, mixed, modified | How the tree orders its entries. |
+| `files.large_file_limit` | Large file limit | `10` | a whole number from 1 to 512 | The size in megabytes above which a file is not opened as text. |
+
+## Keys
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `keys.switch_view` | Switch view | `Ctrl+Q` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Switches between Agents and Editor. |
+| `keys.go_to_tab_1` | Go to tab 1 | `Alt+1` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 1. |
+| `keys.go_to_tab_2` | Go to tab 2 | `Alt+2` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 2. |
+| `keys.go_to_tab_3` | Go to tab 3 | `Alt+3` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 3. |
+| `keys.go_to_tab_4` | Go to tab 4 | `Alt+4` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 4. |
+| `keys.go_to_tab_5` | Go to tab 5 | `Alt+5` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 5. |
+| `keys.go_to_tab_6` | Go to tab 6 | `Alt+6` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 6. |
+| `keys.go_to_tab_7` | Go to tab 7 | `Alt+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 7. |
+| `keys.go_to_tab_8` | Go to tab 8 | `Alt+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 8. |
+| `keys.go_to_tab_9` | Go to tab 9 | `Alt+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 9. |
+| `keys.next_tab` | Next tab | `Ctrl+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the next tab. |
+| `keys.previous_tab` | Previous tab | `Ctrl+Shift+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the previous tab. |
+| `keys.new_terminal` | New terminal | `Ctrl+Shift+T` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Opens a terminal in a new tab. |
+| `keys.close_terminal` | Close terminal | `Ctrl+Shift+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Closes the selected terminal. |
+| `keys.last_file` | Last file | `Ctrl+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows the last file, or minimises it again. |
+| `keys.toggle_sidebar` | Sidebar | `Ctrl+Shift+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or hides the sidebar. |
+| `keys.larger_text` | Larger terminal text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text larger. |
+| `keys.smaller_text` | Smaller terminal text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text smaller. |
+| `keys.terminal_copy` | Copy | `Ctrl+Shift+C` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Copies the selection of a terminal. |
+| `keys.terminal_paste` | Paste | `Ctrl+Shift+V` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Pastes into a terminal. |
+| `keys.terminal_search` | Search history | `Ctrl+Shift+F` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Searches the history of a terminal. |
+| `keys.terminal_page_up` | Scroll up a page | `Alt+Shift+PageUp` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Scrolls a terminal one page up. |
+| `keys.terminal_page_down` | Scroll down a page | `Alt+Shift+PageDown` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Scrolls a terminal one page down. |
+| `keys.save` | Save | `Ctrl+S` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Saves the file. |
+| `keys.undo` | Undo | `Ctrl+Z` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Undoes the last change. |
+| `keys.redo` | Redo | `Ctrl+Shift+Z` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Redoes the last undone change. |
+| `keys.cut` | Cut | `Ctrl+X` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Cuts the selection. |
+| `keys.copy` | Copy | `Ctrl+C` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Copies the selection. |
+| `keys.paste` | Paste | `Ctrl+V` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Pastes the clipboard. |
+| `keys.select_all` | Select all | `Ctrl+A` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Selects the whole file. |
+| `keys.find` | Find | `Ctrl+F` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Searches the file. |
+| `keys.replace` | Replace | `Ctrl+H` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Searches and replaces. |
+| `keys.find_next` | Next match | `F3` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Goes to the next match. |
+| `keys.find_previous` | Previous match | `Shift+F3` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Goes to the previous match. |
+| `keys.go_to_line` | Go to line | `Ctrl+G` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Moves the cursor to a line by number. |
+| `keys.quick_open` | Open file | `Ctrl+P` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Finds a file by name and opens it. |
+| `keys.close_file` | Close file | `Ctrl+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Closes the open file. |
+| `keys.toggle_comment` | Comment lines | `Ctrl+/` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Comments or uncomments the selected lines. |
+| `keys.duplicate_line` | Duplicate line | `Ctrl+Shift+D` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Copies the line below itself. |
+| `keys.move_line_up` | Move line up | `Alt+Up` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Moves the line up. |
+| `keys.move_line_down` | Move line down | `Alt+Down` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Moves the line down. |
+| `keys.fold` | Fold | `Ctrl+Shift+[` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Folds the block at the cursor. |
+| `keys.unfold` | Unfold | `Ctrl+Shift+]` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Unfolds the block at the cursor. |
+| `keys.bold` | Bold | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Makes the selection bold. |
+| `keys.italic` | Italic | `Ctrl+I` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Makes the selection italic. |
+| `keys.strikethrough` | Strikethrough | `Ctrl+Shift+X` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Strikes the selection through. |
+| `keys.inline_code` | Inline code | `` Ctrl+` `` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Formats the selection as code. |
+| `keys.link` | Link | `Ctrl+K` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Turns the selection into a link. |
+| `keys.toggle_task` | Tick task | `Ctrl+Enter` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Ticks or unticks the task at the cursor. |
+| `keys.change_view` | Change view | `Ctrl+Shift+M` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Cycles between live preview, source and split. |
+| `keys.outline` | Outline | `Ctrl+Shift+O` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Shows or hides the outline. |
+| `keys.prefix` | Prefix key | `Ctrl+Space` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the terminal app | Reaches the shortcuts a terminal cannot deliver: press it, then the shortcut. |
