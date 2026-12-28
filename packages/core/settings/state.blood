@@ -24,10 +24,11 @@ pub struct State {
     priv values: Map<str, settings.Value>
     priv problems: Vec<contract.settings.FileProblem>
     priv read_at_ms: Option<u64>
+    priv unreadable: Option<str>
 }
 
 pub fn State.of(text: str) -> State {
-    let state = State { values: Map.new(), problems: [], read_at_ms: .None }
+    let state = State { values: Map.new(), problems: [], read_at_ms: .None, unreadable: .None }
     for setting in settings.catalogue() { state.values.insert(setting.key(), setting.kind.default_value()) }
     let _ = state.adopt(text)
     state
@@ -51,14 +52,28 @@ pub fn State.obey(state: State, command: contract.settings.Command, asker: core.
     }
 }
 
+pub fn State.standing_notice(state: State) -> Option<contract.Notice> {
+    if state.unreadable is .Some(explanation) { .Some(.SettingsUnreadable(explanation.clone())) } else { .None }
+}
+
 pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
+    let before = state.standing_notice()
+    let reaction = state.take_in(happening, now_ms)
+    if state.standing_notice() is .Some(notice) && before != .Some(notice.clone()) { reaction.notices.push(notice) }
+    reaction
+}
+
+priv fn State.take_in(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
     match happening {
         .FileTouched => {
             state.read_at_ms = .Some(now_ms + READ_AFTER_MS)
             core.Reaction.none()
         }
         .FileRead(text) => core.Reaction { events: state.adopt(text), ..core.Reaction.none() }
-        .FileUnreadable(explanation) => core.Reaction { events: state.replace_problems([file_problem(explanation)]), ..core.Reaction.none() }
+        .FileUnreadable(explanation) => {
+            state.unreadable = .Some(explanation.clone())
+            core.Reaction { events: state.replace_problems([file_problem(explanation)]), ..core.Reaction.none() }
+        }
         .FileChanged { asker, text } => {
             let reaction = core.Reaction.answering(asker, .Nothing)
             reaction.events = state.adopt(text)
@@ -80,7 +95,8 @@ pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
 priv fn State.adopt(mut state: State, text: str) -> Vec<contract.Event> {
     let resolved = settings.Settings.resolve(text)
     let events: Vec<contract.Event> = []
-    if !is_unreadable(resolved.problems) {
+    state.unreadable = unreadable_part(resolved.problems)
+    if state.unreadable.is_none() {
         for setting in settings.catalogue() {
             let key = setting.key()
             let .Some(value) = resolved.value(key) else { continue }
@@ -131,8 +147,11 @@ priv fn file_problem(explanation: str) -> contract.settings.FileProblem {
     contract.settings.FileProblem { line: 1, explanation: explanation.clone() }
 }
 
-priv fn is_unreadable(problems: Vec<settings.Problem>) -> bool {
-    problems.any { problem => problem.cause == .Unreadable }
+priv fn unreadable_part(problems: Vec<settings.Problem>) -> Option<str> {
+    for problem in problems {
+        if problem.cause == .Unreadable { return .Some("line ${problem.line}: ${problem.message}") }
+    }
+    .None
 }
 
 priv fn has_bad_value(problems: Vec<settings.Problem>, key: str) -> bool {
