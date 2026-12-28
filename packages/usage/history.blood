@@ -11,14 +11,30 @@ namespace usage
 
 @derive(Copy, Eq, Show) pub struct UtcOffset { pub minutes: i32 }
 
-@derive(Eq, Ord, Hash, bind.Pack) struct Tally {
-    day: Day
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack) pub enum Worker { Main, Subagent }
+
+@derive(Copy, Eq, Ord, Hash, bind.Pack) struct Tally {
+    hour: u32
     provider: Provider
-    model: str
+    model: u32
+    folder: Option<u32>
+    session: Option<u64>
+    worker: Worker
 }
 
-@derive(bind.Pack) struct Total {
+@derive(Copy, bind.Pack) struct Total {
     tally: Tally
+    tokens: TokenCounts
+}
+
+@derive(Copy, Eq, Hash, bind.Pack) struct DayOfModel {
+    day: Day
+    provider: Provider
+    model: u32
+}
+
+@derive(Copy, bind.Pack) struct DayTotal {
+    of: DayOfModel
     tokens: TokenCounts
 }
 
@@ -26,23 +42,37 @@ pub struct History {
     priv offset: UtcOffset
     priv totals: Vec<Total>
     priv total_of: Map<Tally, u64>
+    priv read_before: Vec<DayTotal>
+    priv models: Names
+    priv folders: Names
+    priv homes: Map<u32, str>
+    priv sessions: Map<u64, Session>
     priv messages: Map<u64, Counted>
     priv feeds: Map<str, Feed>
     priv newest: Moment
+    priv folded_on: Day
     priv forget_above: u64
     priv damaged: u64
 }
 
-priv const SECONDS_PER_DAY: i64 = 86_400
+const HOURS_IN_DAY: u32 = 24
+
+priv const SECONDS_IN_HOUR: i64 = 3_600
 
 pub fn History.starting(offset: UtcOffset) -> History {
     History {
         offset,
         totals: [],
         total_of: [],
+        read_before: [],
+        models: Names.none(),
+        folders: Names.none(),
+        homes: [],
+        sessions: [],
         messages: [],
         feeds: [],
         newest: Moment { unix_seconds: 0 },
+        folded_on: Day { days_since_unix_epoch: 0 },
         forget_above: FEWEST_MESSAGES_WORTH_FORGETTING,
         damaged: 0,
     }
@@ -50,31 +80,56 @@ pub fn History.starting(offset: UtcOffset) -> History {
 
 pub fn History.daily(history: History) -> Vec<DailyUsage> {
     let rows: Vec<DailyUsage> = []
-    for total in history.totals {
-        rows.push(DailyUsage { day: total.tally.day, provider: total.tally.provider, model: total.tally.model.clone(), tokens: total.tokens })
+    for total in history.day_totals() {
+        rows.push(DailyUsage { day: total.of.day, provider: total.of.provider, model: history.models.name(total.of.model), tokens: total.tokens })
     }
     rows.sort_by { left, right => left.day.cmp(right.day).then(left.provider.cmp(right.provider)).then(left.model.cmp(right.model)) }
     rows
 }
 
+priv fn History.day_totals(history: History) -> Vec<DayTotal> {
+    let days = history.counted_days()
+    let place_of: Map<DayOfModel, u64> = []
+    for i in 0..days.len() { place_of.insert(days[i].of, i) }
+    for before in history.read_before {
+        if place_of.lookup(before.of) is .Some(at) { days[at].tokens = days[at].tokens.largest_of(before.tokens) } else { days.push(before) }
+    }
+    days
+}
+
+fn History.counted_days(history: History) -> Vec<DayTotal> {
+    let days: Vec<DayTotal> = []
+    let place_of: Map<DayOfModel, u64> = []
+    for total in history.totals {
+        let of = DayOfModel { day: Day { days_since_unix_epoch: total.tally.hour / HOURS_IN_DAY }, provider: total.tally.provider, model: total.tally.model }
+        if place_of.lookup(of) is .Some(at) { days[at].tokens = days[at].tokens.plus(total.tokens); continue }
+        place_of.insert(of, days.len())
+        days.push(DayTotal { of, tokens: total.tokens })
+    }
+    days
+}
+
+pub fn History.offset(history: History) -> UtcOffset { history.offset }
+
 pub fn History.damaged_lines(history: History) -> u64 {
     history.damaged
 }
 
-fn History.day_of(history: History, moment: Moment) -> Day {
+fn History.hour_of(history: History, moment: Moment) -> u32 {
     let local_seconds = moment.unix_seconds.to_i64() + history.offset.minutes.to_i64() * 60
-    Day { days_since_unix_epoch: (std.num.max(local_seconds, 0) / SECONDS_PER_DAY).to_u32() }
+    (std.num.max(local_seconds, 0) / SECONDS_IN_HOUR).to_u32()
 }
+
+fn History.day_of(history: History, moment: Moment) -> Day { Day { days_since_unix_epoch: history.hour_of(moment) / HOURS_IN_DAY } }
 
 fn History.add_to_total(mut history: History, tally_index: u64, more: TokenCounts) {
     history.totals[tally_index].tokens = history.totals[tally_index].tokens.plus(more)
 }
 
-fn History.total_index(mut history: History, day: Day, provider: Provider, model: str) -> u64 {
-    let tally = Tally { day, provider, model: model.clone() }
+fn History.total_index(mut history: History, tally: Tally) -> u64 {
     if history.total_of.lookup(tally) is .Some(index) { return index }
     let index = history.totals.len()
-    history.total_of.insert(tally.clone(), index)
+    history.total_of.insert(tally, index)
     history.totals.push(Total { tally, tokens: no_tokens() })
     index
 }

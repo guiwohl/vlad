@@ -1,0 +1,83 @@
+namespace usage
+
+priv const DAY_SECONDS: u64 = 86_400
+
+priv fn reply(day: u64, hour: u64, message: str, folder: str, output: u64) -> str {
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: ((day * DAY_SECONDS + hour * 3_600) * 1_000_000_000).to_i64() })
+    "{\"type\":\"assistant\",\"cwd\":\"$folder\",\"timestamp\":\"$time\",\"message\":{\"id\":\"$message\",\"model\":\"opus\",\"usage\":{\"input_tokens\":0,\"output_tokens\":$output,\"cache_creation_input_tokens\":100,\"cache_creation\":{\"ephemeral_1h_input_tokens\":60}}}}\n"
+}
+
+priv fn cost(dollars: str, start: u64) -> str { "{\"type\":\"cost-state\",\"totalCostUSD\":$dollars,\"startTime\":$start}\n" }
+
+priv fn at(day: u64, hour: u64) -> Moment { Moment { unix_seconds: day * DAY_SECONDS + hour * 3_600 } }
+
+test "what a subagent spends belongs to the session and the project that sent it" {
+    let history = in_utc()
+    history.absorb(.Claude, "/p/one.jsonl", "${reply(100, 9, "a", "/work/shop", 10)}{\"type\":\"ai-title\",\"aiTitle\":\"Paint the shop\"}\n")
+    history.absorb(.Claude, "/p/one/subagents/agent-x.jsonl", reply(100, 10, "b", "/work/shop/deep", 20))
+    let detail = history.detail(at(100, 12))
+    assert detail.sessions.len() == 1 && detail.sessions[0].title == .Some("Paint the shop") && detail.sessions[0].last_at == at(100, 10)
+    assert [row.worker for row in detail.spending] == [Worker.Main, .Subagent] && [row.hour for row in detail.spending] == [2_409u32, 2_410]
+    for row in detail.spending { assert detail.projects[(row.project ?? 9).to_u64()] == "/work/shop" && row.session == .Some(0) && row.tokens.hour_long_writes == 60 }
+}
+
+test "folders of one repository are one project" {
+    let history = in_utc()
+    history.absorb(.Claude, "one", reply(100, 9, "a", "/work/shop", 10))
+    history.absorb(.Claude, "two", reply(100, 9, "b", "/work/shop/.worktrees/red", 10))
+    assert history.unplaced_folders() == ["/work/shop", "/work/shop/.worktrees/red"]
+    history.place("/work/shop", "/work/shop")
+    history.place("/work/shop/.worktrees/red", "/work/shop")
+    let detail = history.detail(at(100, 12))
+    assert history.unplaced_folders().is_empty() && detail.projects == ["/work/shop"] && [row.project for row in detail.spending] == [.Some(0u32), .Some(0)]
+}
+
+test "a Codex session tells its folder and whose helper it is" {
+    let history = in_utc()
+    let introduction = r#"{"type":"session_meta","payload":{"id":"child","session_id":"parent","cwd":"/work/shop","source":{"subagent":"review"}}}"#
+    history.absorb(.Codex, "rollout-1.jsonl", "$introduction\n${codex_model_line("astra")}${codex_count_line("1970-01-02T10:00:00Z", 100)}")
+    let row = history.detail(at(1, 11)).spending[0]
+    assert row.worker == .Subagent && row.project == .Some(0) && history.detail(at(1, 11)).last_hour.is_empty()
+    assert history.detail(Moment { unix_seconds: DAY_SECONDS + 36_060 }).last_hour.len() == 1
+}
+
+test "a cost the agent recorded counts until the session goes on, and a resumed session keeps only its increase" {
+    let history = in_utc()
+    history.absorb(.Claude, "one", "${reply(100, 9, "a", "/work/shop", 10)}${cost("1.5", 7)}")
+    history.absorb(.Claude, "two", "${reply(100, 10, "b", "/work/shop", 10)}${cost("4", 7)}")
+    history.absorb(.Claude, "three", "${cost("9", 8)}${reply(100, 10, "c", "/work/shop", 10)}")
+    assert [session.recorded_nanodollars for session in history.detail(at(100, 12)).sessions] == [.Some(1_500_000_000u64), .Some(2_500_000_000), .None]
+}
+
+test "after nine days the hours are folded into days, after a month the session is let go, and nothing is lost" {
+    let history = in_utc()
+    history.absorb(.Claude, "old", "${reply(100, 9, "a", "/work/shop", 10)}${reply(100, 11, "b", "/work/shop", 5)}")
+    history.absorb(.Claude, "recent", "${reply(120, 9, "c", "/work/blog", 7)}${reply(135, 9, "d", "/work/blog", 1)}${reply(135, 10, "e", "/work/blog", 1)}")
+    let daily = history.daily()
+    history.fold()
+    let rows = history.detail(at(135, 12)).spending
+    assert history.daily() == daily && [row.hour for row in rows] == [2_400u32, 2_880, 3_249, 3_250]
+    assert rows[0].session == .None && rows[0].project == .Some(0) && rows[0].tokens.output == 15 && rows[1].session == .Some(0)
+    history.absorb(.Claude, "recent", reply(135, 10, "e", "/work/blog", 4))
+    assert history.detail(at(135, 12)).spending[3].tokens.output == 4
+    let restored = History.restore(history.save(), UtcOffset { minutes: 0 })?
+    assert restored.detail(at(135, 12)) == history.detail(at(135, 12))
+}
+
+fn first_format_of(rows: Vec<(u32, u64)>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    bind.Pack.pack(FirstHistory { offset_minutes: 0, newest: at(100, 0), damaged: 0, totals: [first_total(day, output) for (day, output) in rows] }, mut body.items)
+    body.push(0)
+    body.push(0)
+    sealed("vladhist", 1, move body)
+}
+
+test "a history saved before projects were known is read again, and what its files no longer hold is kept" {
+    let history = History.restore(first_format_of([(90, 500), (100, 10)]), UtcOffset { minutes: 0 })?
+    history.absorb(.Claude, "one", reply(100, 9, "a", "/work/shop", 25))
+    assert [day.tokens.output for day in history.daily()] == [500u64, 25]
+    let rows = history.detail(at(100, 12)).spending
+    assert rows.len() == 2 && rows[1].project == .None && rows[1].tokens.output == 500 && rows[1].hour == 2_160
+    let again = History.restore(history.save(), UtcOffset { minutes: 0 })?
+    assert again.daily() == history.daily()
+}

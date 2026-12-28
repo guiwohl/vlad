@@ -3,13 +3,28 @@ namespace usage
 fn codex_entry(text: [u8]) -> HistoryEntry fails { std.json.Bad } {
     let .Some(line) = whole_object(text) else { return .Damaged }
     if line.opt_str("type")? is .Some(record) && record == "turn_context" { return chosen_model(line)? }
+    if line.opt_str("type")? is .Some(record) && record == "session_meta" { return introduced(line)? }
     let .Some(payload) = event_of_type(line, "event_msg", "token_count")? else { return .Unrelated }
     let .Some(info) = payload.opt_field("info")? else { return .Unrelated }
     let .Some(total) = info.opt_field("total_token_usage")? else { return .Unrelated }
     let .Some(last) = info.opt_field("last_token_usage")? else { return .Unrelated }
     let .Some(sent_at) = moment_of(line.opt_str("timestamp")? ?? "") else { return .Damaged }
     let identity = usage_fingerprint(codex_tokens(total)?, codex_tokens(last)?)
-    .Message(CountedMessage { identity, model: .None, sent_at, tokens: codex_tokens(last)? })
+    .Message(CountedMessage { identity, model: .None, sent_at, tokens: codex_tokens(last)?, folder: .None, worker: .Main })
+}
+
+priv fn introduced(line: std.json.Cursor) -> HistoryEntry fails { std.json.Bad } {
+    let .Some(payload) = line.opt_field("payload")? else { return .Unrelated }
+    let shared = payload.opt_str("session_id")?
+    let own = payload.opt_str("id")?
+    let .Some(session) = if shared.is_some() { shared } else { own } else { return .Unrelated }
+    .Introduced(Introduction { session, folder: payload.opt_str("cwd")?, worker: codex_worker(payload)? })
+}
+
+priv fn codex_worker(payload: std.json.Cursor) -> Worker fails { std.json.Bad } {
+    if payload.opt_str("thread_source")? == .Some("subagent") { return .Subagent }
+    let .Some(source) = payload.opt_field("source")? else { return .Main }
+    if source.kind()? is .Object && source.opt_field("subagent")? is .Some(_) { .Subagent } else { .Main }
 }
 
 priv fn chosen_model(line: std.json.Cursor) -> HistoryEntry fails { std.json.Bad } {
@@ -34,5 +49,6 @@ priv fn codex_tokens(usage: std.json.Cursor) -> TokenCounts fails { std.json.Bad
         output: usage.opt_u64("output_tokens")? ?? 0,
         cache_read,
         cache_write,
+        hour_long_writes: 0,
     }
 }

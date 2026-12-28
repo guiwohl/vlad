@@ -1,0 +1,115 @@
+namespace usage
+
+@derive(Copy, Eq, Show, bind.Pack) pub struct LimitPoint { pub at: Moment, pub used: Share }
+
+@derive(Eq, Show, bind.Pack) pub struct LimitCourse {
+    pub provider: Provider
+    pub resets_at: Moment
+    pub points: Vec<LimitPoint>
+    priv doubted_at: Option<Moment>
+}
+
+@derive(bind.Pack) pub struct LimitTrail { priv courses: Vec<LimitCourse> }
+
+@derive(Copy, Eq, Show) pub enum Lesson { Learned, NothingNew }
+
+priv const SAME_RESET_WITHIN_SECONDS: u64 = 10_800
+
+priv const CONFIRMED_AFTER_SECONDS: u64 = 600
+
+priv const SMALLEST_FALL: u16 = 300
+
+priv const MOST_POINTS: u64 = 512
+
+priv const WEEKS_KEPT: u64 = 13
+
+pub fn LimitTrail.empty() -> LimitTrail { LimitTrail { courses: [] } }
+
+pub fn LimitTrail.courses(trail: LimitTrail) -> Vec<LimitCourse> { trail.courses.clone() }
+
+pub fn LimitTrail.hear(mut trail: LimitTrail, provider: Provider, reading: LimitReading) -> Lesson {
+    for window in reading.windows {
+        let .Some(resets_at) = window.resets_at else { continue }
+        if window.window == .Week { return trail.hear_week(provider, LimitPoint { at: reading.measured_at, used: window.used }, resets_at) }
+    }
+    .NothingNew
+}
+
+priv fn LimitTrail.hear_week(mut trail: LimitTrail, provider: Provider, point: LimitPoint, resets_at: Moment) -> Lesson {
+    let .Some(at) = trail.latest_of(provider) else { return trail.begin(provider, point, resets_at) }
+    let current = trail.courses[at].clone()
+    let last = current.points[current.points.len() - 1]
+    if point.at <= last.at || resets_at.unix_seconds + SAME_RESET_WITHIN_SECONDS < current.resets_at.unix_seconds { return .NothingNew }
+    if resets_at.unix_seconds > current.resets_at.unix_seconds + SAME_RESET_WITHIN_SECONDS {
+        if point.at < current.resets_at {
+            if !trail.is_confirmed(at, point.at) { return .Learned }
+            trail.courses[at].resets_at = point.at
+        }
+        trail.close(at)
+        return trail.begin(provider, point, resets_at)
+    }
+    if point.used.basis_points + SMALLEST_FALL <= last.used.basis_points {
+        if !trail.is_confirmed(at, point.at) { return .Learned }
+        trail.courses[at].points.push(point)
+        return .Learned
+    }
+    trail.courses[at].doubted_at = .None
+    if point.used.basis_points <= last.used.basis_points || current.points.len() >= MOST_POINTS { return .NothingNew }
+    trail.courses[at].points.push(point)
+    .Learned
+}
+
+priv fn LimitTrail.latest_of(trail: LimitTrail, provider: Provider) -> Option<u64> {
+    let latest: Option<u64> = .None
+    for i in 0..trail.courses.len() { if trail.courses[i].provider == provider { latest = .Some(i) } }
+    latest
+}
+
+priv fn LimitTrail.is_confirmed(mut trail: LimitTrail, course: u64, now: Moment) -> bool {
+    let .Some(doubted_at) = trail.courses[course].doubted_at else {
+        trail.courses[course].doubted_at = .Some(now)
+        return false
+    }
+    if now.unix_seconds < doubted_at.unix_seconds + CONFIRMED_AFTER_SECONDS { return false }
+    trail.courses[course].doubted_at = .None
+    true
+}
+
+priv fn LimitTrail.close(mut trail: LimitTrail, course: u64) {
+    let peak = trail.courses[course].points[0]
+    for point in trail.courses[course].points { if point.used.basis_points > peak.used.basis_points { peak = point } }
+    trail.courses[course].points = [peak]
+    trail.courses[course].doubted_at = .None
+}
+
+priv fn LimitTrail.begin(mut trail: LimitTrail, provider: Provider, point: LimitPoint, resets_at: Moment) -> Lesson {
+    trail.courses.push(LimitCourse { provider, resets_at, points: [point], doubted_at: .None })
+    let held: u64 = 0
+    for course in trail.courses { if course.provider == provider { held += 1 } }
+    if held > WEEKS_KEPT && trail.courses.find_index({ course => course.provider == provider }) is .Some(oldest) { let _ = trail.courses.remove(oldest) catch { std.NotFound {} => return .Learned } }
+    .Learned
+}
+
+priv const TRAIL_MARK: str = "vladweek"
+
+priv const TRAIL_VERSION: u8 = 1
+
+pub fn LimitTrail.save(trail: LimitTrail) -> Vec<u8> {
+    let body: Vec<u8> = []
+    bind.Pack.pack(trail, mut body.items)
+    sealed(TRAIL_MARK, TRAIL_VERSION, move body)
+}
+
+pub fn LimitTrail.restore(saved: [u8]) -> LimitTrail fails { UnusableSavedLimits } {
+    let trail = unpacked_trail(saved) catch { _ => fail UnusableSavedLimits {} }
+    for course in trail.courses { if course.points.is_empty() { fail UnusableSavedLimits {} } }
+    trail
+}
+
+priv fn unpacked_trail(saved: [u8]) -> LimitTrail fails { SealBroken, std.Malformed, bind.TooLarge } {
+    let body = unsealed(saved, TRAIL_MARK, TRAIL_VERSION)?
+    let reader = bind.reader_with_limit(body, body.len())?
+    let trail = bind.Pack.unpack<LimitTrail>(body, mut reader)?
+    bind.finished(body, reader)?
+    trail
+}
