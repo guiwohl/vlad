@@ -30,7 +30,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 |---|---|---|
 | Touch | hover, press, focus | 90 ms, ease out |
 | Move | selection sliding between rows, switches, disclosure | spring, 180 ms, no overshoot |
-| Arrive | panels, menus | spring, 260 ms, overshoot under 2 % |
+| Arrive | panels, menus | spring, 200 ms, overshoot under 1 %, at rest by 260 ms |
 | Leave | the same things going away | 160 ms, always quicker than arriving |
 | Tell | bars, charts and figures reaching their value | spring, 200 ms, staggered by 18 ms over the first five, once per opening |
 
