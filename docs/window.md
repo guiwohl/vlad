@@ -45,6 +45,11 @@ space, folders and file in the editor. Folders in the middle give way first when
 | Left, Right | Go to the list of the part before or after |
 | Middle press on a tab or an open file | Closes it, through the same question as its shortcut |
 
+The three dots at the top of the sidebar open what concerns the whole window: the sidebar itself, the usage, the last
+file, the search of sessions, the settings and their shortcuts. With the sidebar hidden they stand before the breadcrumb,
+so there is always a way back. The settings grow out of them. Only what can be done now is listed, with the keys in use.
+Escape returns the keyboard and the focus to where they were.
+
 Tabs are put in order in the tree of the sidebar: by dragging, or with Alt and the arrows.
 
 A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the

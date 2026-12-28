@@ -1,0 +1,176 @@
+namespace gui.app
+
+priv fn offered_options(state: State) -> Vec<str> {
+    let .Some(open) = state.more else { return [] }
+    [if item is .Choice { label, .. } { label.clone() } else { "" } for item in open.menu.items]
+}
+
+priv fn keys_of(state: State, wanted: str) -> str {
+    let .Some(open) = state.more else { return "closed" }
+    for item in open.menu.items { if item is .Choice { label, shortcut, .. } && label == wanted { return shortcut.clone() } }
+    "absent"
+}
+
+priv fn Stage.picks(mut stage: Stage, wanted: str) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.send(.MoreOptionsAsked)?
+    let offered = offered_options(stage.state)
+    let .Some(index) = offered.find_index({ label => label == wanted }) else { assert false }
+    stage.effects.clear()
+    stage.send(.MoreOptionsUsed(.Pick(index)))?
+}
+
+test "the options name what can be done now, with the keys in use" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.MoreOptionsAsked)?
+        assert offered_options(stage.state) == ["Hide sidebar", "Usage", "Find a session", "", "Settings", "Keyboard shortcuts"]
+        assert keys_of(stage.state, "Hide sidebar") == "Ctrl+Shift+E" && keys_of(stage.state, "Settings") == "Ctrl+,"
+        assert keys_of(stage.state, "Find a session") == "${stage.state.preferences.jump_prefix} /"
+        let changed = Stage.with_files([setting("keys.usage", .Text("Ctrl+Shift+Y"))])?
+        changed.send(.MoreOptionsAsked)?
+        assert keys_of(changed.state, "Usage") == "Ctrl+Shift+Y"
+    }
+}
+
+test "the last file is offered over the agents, and only when there is one" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, "one two", .Saved)?
+        stage.send(.MoreOptionsAsked)?
+        assert !offered_options(stage.state).contains("Last file")
+        stage.send(.Pressed(.SwitchView))?
+        stage.picks("Last file")?
+        assert stage.state.panel == .LastFile && stage.state.more is .None
+    }
+}
+
+test "the sidebar is hidden and shown again from the options" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.picks("Hide sidebar")?
+        assert stage.state.sidebar_shown == .Hidden && stage.state.more is .None
+        stage.picks("Show sidebar")?
+        assert stage.state.sidebar_shown == .Visible
+    }
+}
+
+test "the options take the keyboard from the terminal and give it back" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.replays(1, "")?
+        assert stage.state.keyboard_reach() == .Terminal
+        stage.send(.MoreOptionsAsked)?
+        assert stage.state.keyboard_reach() == .Window && !stage.state.terminal_is_open()
+        assert stage.effects.contains(.FocusOn(more_row_id(0)))
+        stage.send(.MoreOptionsUsed(.Next))?
+        assert stage.effects.contains(.FocusOn(more_row_id(1)))
+        stage.send(.MoreOptionsUsed(.Dismiss))?
+        assert stage.state.more is .None && stage.state.keyboard_reach() == .Terminal
+    }
+}
+
+test "Escape returns the focus to where it was" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.Pressed(.FocusSidebar))?
+        let button = options_button_id(stage.state).child("press")
+        stage.state.origins.focused = .Some(button)
+        stage.send(.MoreOptionsAsked)?
+        stage.effects.clear()
+        stage.send(.MoreOptionsUsed(.Dismiss))?
+        assert stage.effects.contains(.FocusOn(button)) && stage.state.keyboard == .Sidebar
+    }
+}
+
+test "the options lead to the usage, the search, the settings and their shortcuts" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.picks("Find a session")?
+        assert stage.state.panel == .Seeking
+        stage.send(.Dismissed)?
+        stage.picks("Usage")?
+        assert stage.state.page == .Some(.Usage) && stage.state.keyboard == .Work
+        stage.send(.PageLeft)?
+        stage.picks("Settings")?
+        assert stage.state.page == .Some(.Settings)
+        assert !stage.effects.contains(.ScrollTo { area: stage.state.scroll_area(.Settings), offset: 0.0 })
+        stage.send(.PageLeft)?
+        stage.picks("Keyboard shortcuts")?
+        assert stage.state.page == .Some(.Settings)
+        assert stage.effects.contains(.ScrollTo { area: stage.state.scroll_area(.Settings), offset: 0.0 })
+    }
+}
+
+test "going anywhere else closes the options" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.MoreOptionsAsked)?
+        assert stage.state.more is .Some(_)
+        stage.send(.Pressed(.GoToTab(2)))?
+        assert stage.state.more is .None
+    }
+}
+
+priv fn Room.presses_key(mut room: Room, core: std.os.Fd, key: i32)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: key, b: 0, t_ns: now().ns })
+    room.turn(core)?
+}
+
+@tag("processes")
+test "the button opens the options, the keys walk them and the terminal types again afterwards" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let _ = room.rest(400)
+
+            let .Some(button) = room.shell.scene.rect_of(options_button_id(room.shell.state)) else { assert false }
+            assert button.x < 20.0 && button.y < 20.0
+            room.press(button, 0)
+            room.turn(core)?
+            assert room.shell.scene.focused() == more_row_id(0)
+            let _ = room.rest(400)
+            let .Some(first) = room.shell.scene.rect_of(more_row_id(0)) else { assert false }
+            assert first.y >= button.y + button.h && first.y < button.y + button.h + 16.0
+
+            room.presses_key(core, ui.engine.HOST_KEY_ESCAPE)?
+            assert room.shell.state.more is .None && room.shell.state.keyboard_reach() == .Terminal
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 108, t_ns: now().ns })
+            room.turn(core)?
+            assert room.asked(.Terminal { terminal: terminal_of(1), command: .Input([108]) })
+
+            room.press(button, 0)
+            room.turn(core)?
+            room.presses_key(core, ui.engine.HOST_KEY_ENTER)?
+            assert room.shell.state.sidebar_shown == .Hidden && room.shell.state.more is .None
+            let _ = room.rest(500)
+            let .Some(left) = room.shell.scene.rect_of(options_button_id(room.shell.state)) else { assert false }
+            assert left.w > 0.0 && left.x < 20.0 && left.y == button.y
+            assert room.shell.scene.rect_of(crumb_id(.Agents, 0)) is .Some(crumb) && crumb.x >= left.x + left.w
+            close_shell(mut room.shell)
+        }
+    }
+}
+
+test "without a space the button is still there when the sidebar is hidden" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.empty()
+        stage.send(.Pressed(.ToggleSidebar))?
+        let scene = ui.Scene.open<Message>(4096, 1000.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(stage.state, mut shell, ui.OutlineText {}, { state, mut v => draw(state, mut v) })
+        assert scene.rect_of(options_button_id(stage.state)) is .Some(_)
+    }
+}
