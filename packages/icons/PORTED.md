@@ -178,6 +178,6 @@ Apache License, Version 2.0. They are translated from Rust to Blood and scaled t
 
 | Vlad | Winc |
 |---|---|
-| `format.inline_mathematics` | `WritingGlyph::InlineMath` |
+| `format.formula` | `WritingGlyph::InlineMath` |
 | `format.details` | `WritingGlyph::Details` |
 | `format.date` | `WritingGlyph::Date` |
