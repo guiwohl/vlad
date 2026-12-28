@@ -5,6 +5,7 @@ priv const LINES_PER_NOTCH: i64 = 3
 fn State.take_pointer(mut state: State, pointer: Pointer) {
     if state.panel != .Closed && state.panel != .LastFile { return }
     let layout = state.layout()
+    if state.pane is .Some(pane) && pane.pressed is .Some(_) { return state.point_at_pane(layout.main, pointer) }
     if layout.list is .Some(area) && area.contains(pointer.column, pointer.row) { return state.point_at_list(area, pointer) }
     if layout.header.contains(pointer.column, pointer.row) {
         if pointer.act == .Pressed && state.tab_under(layout.header, pointer.column) is .Some(tab) { state.select_tab(tab) }
@@ -45,7 +46,9 @@ priv fn State.point_at_document(mut state: State, pointer: Pointer) {
     match pointer.act {
         .WheelUp => reader.roll(-LINES_PER_NOTCH, area.height)
         .WheelDown => reader.roll(LINES_PER_NOTCH, area.height)
-        .Pressed | .Dragged => if reader.reading == .Source && area.contains(pointer.column, pointer.row) && state.document_text() is .Some(working) {
+        .Pressed | .Dragged => if reader.reading == .Page {
+            reader.mark(pointer.act, pointer.row.saturating_sub(area.row), pointer.column.saturating_sub(area.column + PAGE_MARGIN))
+        } else if area.contains(pointer.column, pointer.row) && state.document_text() is .Some(working) {
             let column = (pointer.column - area.column).saturating_sub(reader.surface.gutter(state.line_numbers()))
             let head = reader.surface.byte_under(working.text(), pointer.row - area.row, column, state.values.count("editor.tab_width"))
             let anchor = if pointer.act == .Pressed { head } else { selection_of(working).anchor_byte }
@@ -60,13 +63,31 @@ priv fn State.point_at_document(mut state: State, pointer: Pointer) {
 priv fn State.point_at_pane(mut state: State, area: tui.drawing.Area, pointer: Pointer) {
     let .Some(pane) = std.mem.replace(mut state.pane, .None) else { return }
     let bytes: Vec<u8> = []
-    if pane.follows_mouse() {
+    if pane.follows_mouse() && pane.pressed is .None && pointer.modifiers & terminal.MOD_SHIFT == 0 {
         bytes = pane.mouse_bytes(pane_pointer(area, pointer))
-    } else if pointer.act == .WheelUp || pointer.act == .WheelDown {
-        bytes = pane.wheel(if pointer.act == .WheelUp { .Older } else { .Newer }, LINES_PER_NOTCH.to_u64())
+    } else {
+        bytes = point_in_pane(mut pane, area, pointer)
     }
+    let chosen = if pointer.act == .Released && state.values.toggle("terminal.copy_on_select") { pane.selected_text() } else { "" }
     state.pane = .Some(pane)
+    state.put_on_clipboard(chosen)
     state.send_input(bytes)
+}
+
+priv fn point_in_pane(mut pane: tui.pane.Pane, area: tui.drawing.Area, pointer: Pointer) -> Vec<u8> {
+    let column = pointer.column.saturating_sub(area.column)
+    match pointer.act {
+        .WheelUp => return pane.wheel(.Older, LINES_PER_NOTCH.to_u64())
+        .WheelDown => return pane.wheel(.Newer, LINES_PER_NOTCH.to_u64())
+        .Pressed => if pointer.button == 0 { pane.press_at(pointer.row - area.row, column) }
+        .Released => pane.release()
+        .Dragged => {
+            if pointer.row < area.row { pane.scroll_line(.Older) }
+            if pointer.row >= area.row + area.height { pane.scroll_line(.Newer) }
+            pane.drag_to(pointer.row.saturating_sub(area.row), column)
+        }
+    }
+    []
 }
 
 priv fn pane_pointer(area: tui.drawing.Area, pointer: Pointer) -> vt.MouseEvent {
