@@ -4,7 +4,7 @@ namespace gui.dashboard
 pub enum Page { Limits, Spending }
 
 @derive(Copy, Eq, Show)
-enum Block { Provider { position: u64 }, LastHour, PastWeeks, Totals, Projects, Days, Models, Sessions, Year, Invitation }
+enum Block { Headlines, Rulers, Charts, Burning, Toolbar, Projects, Days, Sessions, Models, Machines, Year, Records, PastWeeks, Invitation }
 
 @derive(Copy, Eq)
 struct Cell { block: Block, at: ui.Rect }
@@ -12,151 +12,185 @@ struct Cell { block: Block, at: ui.Rect }
 @derive(Copy, Eq, Show)
 enum Pages { Together, Apart }
 
+@derive(Copy, Eq)
+struct Divider { x: f32, y: f32, width: f32 }
+
 @derive(Eq)
-struct Arrangement { cells: Vec<Cell>, pages: Pages, gutter: f32 }
+struct Arrangement { cells: Vec<Cell>, dividers: Vec<Divider>, pages: Pages }
 
 @derive(Copy, Eq, Show)
-struct Facts {
-    providers: u64,
-    headline_width: f32,
-    advice_width: f32,
-    other_limits: u64,
-    burning: u64,
-    past_owners: u64,
-    has_use: bool,
-    sessions: u64,
-    model_rows: u64,
-}
+struct Facts { headlines: u64, rulers: u64, charts: u64, burning: u64, past_owners: u64, has_use: bool, sessions: u64, model_rows: u64 }
 
-priv const ROOMY: f32 = 1500.0
+const SIDE: f32 = gui.tokens.SPACE_WIDE
 
-priv const PROVIDER_NARROWEST: f32 = 340.0
+priv const BETWEEN_COLUMNS: f32 = gui.tokens.SPACE_VAST
 
-priv const COLUMN_NARROWEST: f32 = 300.0
+priv const PLOT_LOWEST: f32 = 100.0
 
-priv const SIDE_NARROWEST: f32 = 240.0
+priv const PLOT_AT_REST: f32 = 204.0
 
-priv const SIDE_WIDEST: f32 = 300.0
+priv const COLUMNS_LEAST: f32 = 172.0
 
-priv const SIDE_SHARE: f32 = 0.19
+priv const COLUMNS_BESIDE_A_YEAR: f32 = 230.0
 
-priv const PLOT_LOWEST: f32 = 120.0
+priv const COLUMNS_AT_REST: f32 = 341.0
 
-priv const PLOT_COMFORTABLE: f32 = 140.0
+priv const TOGETHER_FROM: f32 = 900.0
 
-priv const PLOT_HIGHEST: f32 = 420.0
+priv const THREE_COLUMNS_FROM: f32 = 760.0
 
-priv const FEWEST_LINES: f32 = 6.0
-
-priv const COMFORTABLE_LINES: f32 = 7.0
-
-priv const FEWEST_IN_A_HALF: f32 = 4.0
-
-fn gutter_in(size: ui.Size) -> f32 { if size.w >= ROOMY { gui.tokens.SPACE_VAST } else { gui.tokens.SPACE_WIDE } }
-
-fn header_height(measure: gui.tokens.Measure) -> f32 { measure.line(.Title) + 2.0 * gui.tokens.SPACE_MEDIUM }
+struct Sheet { facts: Facts, measure: gui.tokens.Measure, size: ui.Size, cells: Vec<Cell>, dividers: Vec<Divider> }
 
 fn arrangement(size: ui.Size, facts: Facts, page: Page, measure: gui.tokens.Measure) -> Arrangement {
-    let gutter = gutter_in(size)
+    let sheet = Sheet { facts, measure, size, cells: [], dividers: [] }
     let top = header_height(measure)
-    let room = ui.Rect.new(gutter, top, size.w - 2.0 * gutter, size.h - top - gutter)
-    let sheet = Sheet { facts, measure, gutter, cells: [] }
-    let pages: Pages = if sheet.fits_together(room) { .Together } else { .Apart }
-    match pages {
-        .Together => sheet.lay_together(room),
-        .Apart => if page == .Limits { sheet.lay_limits(room) } else { sheet.lay_spending(room) },
+    sheet.divide(0.0, top - 1.0, size.w)
+    let spare = size.h - top - sheet.limits_height(0.0) - sheet.spending_frame()
+    let is_together = size.w >= measure.scaled(TOGETHER_FROM) && spare >= sheet.plot_lowest() + measure.scaled(COLUMNS_LEAST)
+    if is_together {
+        sheet.lay_together(top, spare)
+    } else if page == .Limits {
+        sheet.lay_limits_alone(top)
+    } else {
+        sheet.lay_spending_alone(top)
     }
-    Arrangement { cells: sheet.cells.clone(), pages, gutter }
+    Arrangement { cells: sheet.cells.clone(), dividers: sheet.dividers.clone(), pages: if is_together { .Together } else { .Apart } }
 }
-
-struct Sheet { facts: Facts, measure: gui.tokens.Measure, gutter: f32, cells: Vec<Cell> }
 
 fn Sheet.put(mut sheet: Sheet, block: Block, x: f32, y: f32, w: f32, h: f32) { sheet.cells.push(Cell { block, at: ui.Rect.new(x.round(), y.round(), w.floor(), h.floor()) }) }
 
-fn Sheet.side(sheet: Sheet, width: f32) -> f32 { std.num.clamp<f32>(width * SIDE_SHARE, sheet.measure.scaled(SIDE_NARROWEST), sheet.measure.scaled(SIDE_WIDEST)).round() }
+fn Sheet.divide(mut sheet: Sheet, x: f32, y: f32, width: f32) { sheet.dividers.push(Divider { x, y: y.round(), width }) }
 
-fn Sheet.main_column(sheet: Sheet, width: f32) -> f32 { (width - sheet.side(width) - 2.0 * sheet.gutter) / 2.0 }
+fn Sheet.width(sheet: Sheet) -> f32 { sheet.size.w - 2.0 * SIDE }
 
-fn Sheet.has_beside(sheet: Sheet) -> bool { sheet.facts.burning > 0 || sheet.facts.past_owners > 0 }
+priv fn Sheet.plot_lowest(sheet: Sheet) -> f32 { if sheet.facts.charts == 0 { 0.0 } else { PLOT_LOWEST } }
 
-priv fn Sheet.fits_together(sheet: Sheet, room: ui.Rect) -> bool {
-    let column = sheet.main_column(room.w)
-    if column < sheet.measure.scaled(PROVIDER_NARROWEST) { return false }
-    let limits = if sheet.facts.providers == 0 { 0.0 } else { charted_height(sheet.facts, column, PLOT_LOWEST, sheet.measure) + sheet.gutter }
-    if !sheet.facts.has_use { return limits + invitation_height(sheet.measure) <= room.h }
-    limits + sheet.spending_above() + sheet.lines_height(FEWEST_LINES) <= room.h
+priv fn Sheet.lay_together(mut sheet: Sheet, top: f32, spare: f32) {
+    let measure = sheet.measure
+    let strip = strip_height(measure)
+    let has_strip = sheet.facts.has_use && spare - strip >= sheet.plot_lowest() + measure.scaled(COLUMNS_BESIDE_A_YEAR)
+    let room = if has_strip { spare - strip } else { spare }
+    let plot = if sheet.facts.charts == 0 { 0.0 } else { std.num.clamp<f32>(room - measure.scaled(COLUMNS_AT_REST), PLOT_LOWEST, PLOT_AT_REST) + std.num.max<f32>(room - measure.scaled(COLUMNS_AT_REST) - PLOT_AT_REST, 0.0) / 2.0 }
+    let middle = sheet.lay_limits(top, plot, sheet.facts.burning)
+    sheet.divide(0.0, middle, sheet.size.w)
+    sheet.lay_spending(middle, sheet.size.h - middle - if has_strip { strip } else { gui.tokens.SPACE_LARGE })
+    if has_strip { sheet.lay_strip(sheet.size.h - strip) }
 }
 
-fn Sheet.spending_above(sheet: Sheet) -> f32 { totals_height(sheet.measure) + gui.tokens.SPACE_LARGE }
+priv fn Sheet.lay_limits_alone(mut sheet: Sheet, top: f32) {
+    let room = sheet.size.h - top - SIDE
+    let strip = strip_height(sheet.measure)
+    let burning = if room >= sheet.limits_height(sheet.plot_lowest()) { sheet.facts.burning } else { 0 }
+    sheet.facts.burning = burning
+    if room < sheet.limits_height(sheet.plot_lowest()) { sheet.facts.charts = 0 }
+    let left = room - sheet.limits_height(0.0)
+    let has_strip = sheet.facts.has_use && left + SIDE - strip >= PLOT_AT_REST
+    let plot = std.num.max<f32>(if has_strip { left + SIDE - strip } else { left }, 0.0)
+    sheet.lay_limits(top, plot, burning)
+    if has_strip { sheet.lay_strip(sheet.size.h - strip) }
+}
 
-fn Sheet.lines_height(sheet: Sheet, lines: f32) -> f32 { heading_height(sheet.measure) + lines * line_height(sheet.measure) }
+priv fn Sheet.lay_spending_alone(mut sheet: Sheet, top: f32) {
+    let strip = strip_height(sheet.measure)
+    let has_strip = sheet.facts.has_use && sheet.size.h - top - sheet.spending_frame() - strip >= sheet.measure.scaled(COLUMNS_BESIDE_A_YEAR)
+    sheet.lay_spending(top, sheet.size.h - top - if has_strip { strip } else { gui.tokens.SPACE_LARGE })
+    if has_strip { sheet.lay_strip(sheet.size.h - strip) }
+}
 
-priv fn Sheet.lay_together(mut sheet: Sheet, room: ui.Rect) {
-    let column = sheet.main_column(room.w)
-    let fixed = if sheet.facts.providers == 0 { 0.0 } else { charted_height(sheet.facts, column, 0.0, sheet.measure) }
-    let gap = if sheet.facts.providers == 0 { 0.0 } else { sheet.gutter }
-    if !sheet.facts.has_use {
-        let limits = if fixed == 0.0 { 0.0 } else { fixed + std.num.min<f32>(room.h - fixed - gap - invitation_height(sheet.measure), PLOT_HIGHEST) }
-        sheet.lay_limits_row(ui.Rect.new(room.x, room.y, room.w, limits))
-        sheet.put(.Invitation, room.x, room.y + limits + gap, room.w, invitation_height(sheet.measure))
-        return
+fn Sheet.spending_frame(sheet: Sheet) -> f32 { toolbar_height(sheet.measure) + 2.0 * gui.tokens.SPACE_SMALL + gui.tokens.SPACE_LARGE }
+
+priv const PROJECTS_SHARE: f32 = 0.3417
+
+priv const DAYS_SHARE: f32 = 0.3482
+
+fn Sheet.lay_spending(mut sheet: Sheet, top: f32, height: f32) {
+    let width = sheet.width()
+    let measure = sheet.measure
+    if !sheet.facts.has_use { return sheet.put(.Invitation, SIDE, top + gui.tokens.SPACE_LARGE, width, height - gui.tokens.SPACE_LARGE) }
+    let bar = toolbar_height(measure)
+    sheet.put(.Toolbar, SIDE, top + gui.tokens.SPACE_SMALL, width, bar)
+    let start = top + bar + 2.0 * gui.tokens.SPACE_SMALL
+    let room = top + height - start - gui.tokens.SPACE_SMALL
+    if width < measure.scaled(THREE_COLUMNS_FROM) { return sheet.lay_two_columns(start, room) }
+    let projects = (width * PROJECTS_SHARE).floor()
+    let days = (width * DAYS_SHARE).floor()
+    let models = width - projects - days - 2.0 * BETWEEN_COLUMNS
+    sheet.put(.Projects, SIDE, start, projects, room)
+    sheet.lay_days_and_sessions(SIDE + projects + BETWEEN_COLUMNS, start, days, room)
+    sheet.lay_models_and_machines(SIDE + width - models, start, models, room)
+}
+
+priv fn Sheet.lay_days_and_sessions(mut sheet: Sheet, x: f32, y: f32, width: f32, height: f32) {
+    let measure = sheet.measure
+    let bars = bars_height(measure)
+    let below = height - bars - gui.tokens.SPACE_MEDIUM
+    if sheet.facts.sessions == 0 || below < sessions_height(std.num.min<u64>(sheet.facts.sessions, FEWEST_SESSIONS), measure) { return sheet.put(.Days, x, y, width, std.num.min(height, 2.0 * bars)) }
+    sheet.put(.Days, x, y, width, bars)
+    sheet.put(.Sessions, x, y + bars + gui.tokens.SPACE_MEDIUM, width, below)
+}
+
+priv const FEWEST_SESSIONS: u64 = 2
+
+priv const MODEL_ROWS_BESIDE_MACHINES: u64 = 5
+
+priv fn Sheet.lay_models_and_machines(mut sheet: Sheet, x: f32, y: f32, width: f32, height: f32) {
+    let machines = machines_height(sheet.measure)
+    let above = height - machines - gui.tokens.SPACE_MEDIUM
+    if above < rows_height(std.num.min<u64>(sheet.facts.model_rows, MODEL_ROWS_BESIDE_MACHINES), sheet.measure) { return sheet.put(.Models, x, y, width, height) }
+    sheet.put(.Models, x, y, width, above)
+    sheet.divide(x, y + height - machines - 1.0, width)
+    sheet.put(.Machines, x, y + height - machines, width, machines)
+}
+
+priv const LOWER_SHARE: f32 = 0.45
+
+priv const FEWEST_ROWS: u64 = 3
+
+priv fn Sheet.lay_two_columns(mut sheet: Sheet, top: f32, height: f32) {
+    let column = ((sheet.width() - BETWEEN_COLUMNS) / 2.0).floor()
+    let right = SIDE + column + BETWEEN_COLUMNS
+    let bars = bars_height(sheet.measure)
+    let lower = height - bars - gui.tokens.SPACE_LARGE
+    if lower < rows_height(FEWEST_ROWS, sheet.measure) {
+        sheet.put(.Projects, SIDE, top, column, height)
+        return sheet.put(.Days, right, top, column, std.num.min(height, 2.0 * bars))
     }
-    let foot = sheet.foot_height()
-    let comfortable = fixed + gap + sheet.spending_above() + sheet.lines_height(COMFORTABLE_LINES) + if fixed > 0.0 { PLOT_COMFORTABLE } else { 0.0 }
-    let has_foot = comfortable + sheet.gutter + foot <= room.h
-    let below = if has_foot { sheet.gutter + foot } else { 0.0 }
-    let lines = sheet.lines_height(if has_foot { COMFORTABLE_LINES } else { FEWEST_LINES })
-    let plot = if fixed == 0.0 { 0.0 } else if has_foot { PLOT_COMFORTABLE } else { PLOT_LOWEST }
-    let spare = room.h - fixed - plot - gap - sheet.spending_above() - lines - below
-    let limits = fixed + plot + if fixed == 0.0 { 0.0 } else { spare * PLOT_SHARE_OF_SPARE }
-    sheet.lay_limits_row(ui.Rect.new(room.x, room.y, room.w, limits))
-    let top = room.y + limits + gap
-    sheet.lay_three_columns(ui.Rect.new(room.x, top, room.w, room.y + room.h - top), if has_foot { sheet.grown_foot(room.w, foot, spare) } else { 0.0 })
+    let sessions = sessions_height(std.num.min<u64>(sheet.facts.sessions, FEWEST_SESSIONS), sheet.measure)
+    let has_sessions = sheet.facts.sessions > 0 && height * LOWER_SHARE >= sessions
+    let below = std.num.max(sessions, (height * LOWER_SHARE).floor())
+    sheet.put(.Projects, SIDE, top, column, if has_sessions { height - below - gui.tokens.SPACE_LARGE } else { height })
+    if has_sessions { sheet.put(.Sessions, SIDE, top + height - below, column, below) }
+    sheet.put(.Days, right, top, column, bars)
+    sheet.put(.Models, right, top + bars + gui.tokens.SPACE_LARGE, column, lower)
 }
 
-fn Sheet.grown_foot(sheet: Sheet, width: f32, foot: f32, spare: f32) -> f32 {
-    let year = if sheet.facts.sessions == 0 { width } else { width - sheet.main_column(width) - sheet.gutter }
-    std.num.max(foot, std.num.min(foot + spare * FOOT_SHARE_OF_SPARE, year_height(year, sheet.measure)))
-}
+priv const CELL_AT_REST: f32 = 13.0
 
-priv const PLOT_SHARE_OF_SPARE: f32 = 0.5
+priv const CELL_LEAST: f32 = 8.0
 
-priv const FOOT_SHARE_OF_SPARE: f32 = 0.35
+priv const RECORDS_WIDTH: f32 = 200.0
 
-fn Sheet.foot_height(sheet: Sheet) -> f32 { heading_height(sheet.measure) + stacked(SESSIONS_AT_REST, two_lines(sheet.measure), gui.tokens.SPACE_MEDIUM) }
+priv const PAST_WIDTH: f32 = 170.0
 
-priv const SESSIONS_AT_REST: u64 = 3
+const WEEKDAY_ROOM: f32 = 30.0
 
-priv fn Sheet.lay_limits_row(mut sheet: Sheet, room: ui.Rect) {
-    let count = sheet.facts.providers
-    if count == 0 { return }
-    let side = if sheet.has_beside() { sheet.side(room.w) + sheet.gutter } else { 0.0 }
-    let each = (room.w - side - sheet.gutter * (count - 1).to_f32()) / count.to_f32()
-    for i in 0..count { sheet.put(.Provider(i), room.x + i.to_f32() * (each + sheet.gutter), room.y, each, room.h) }
-    if side == 0.0 { return }
-    let width = side - sheet.gutter
-    let left = room.x + room.w - width
-    let past = past_height(sheet.facts.past_owners, sheet.measure)
-    if sheet.facts.burning == 0 { return sheet.put(.PastWeeks, left, room.y, width, room.h) }
-    let over = room.h - past - gui.tokens.SPACE_WIDE
-    if sheet.facts.past_owners == 0 || over < burning_lowest(sheet.facts.burning, sheet.measure) { return sheet.put(.LastHour, left, room.y, width, room.h) }
-    sheet.put(.LastHour, left, room.y, width, over)
-    sheet.put(.PastWeeks, left, room.y + room.h - past, width, past)
-}
+priv const BETWEEN_YEARS: f32 = 36.0
 
-fn Sheet.lay_three_columns(mut sheet: Sheet, room: ui.Rect, foot: f32) {
-    sheet.put(.Totals, room.x, room.y, room.w, totals_height(sheet.measure))
-    let top = room.y + sheet.spending_above()
-    let below = if foot > 0.0 { foot + sheet.gutter } else { 0.0 }
-    let height = room.y + room.h - top - below
-    let side = sheet.side(room.w)
-    let column = sheet.main_column(room.w)
-    sheet.put(.Projects, room.x, top, column, height)
-    sheet.put(.Days, room.x + column + sheet.gutter, top, column, height)
-    sheet.put(.Models, room.x + room.w - side, top, side, height)
-    if foot <= 0.0 { return }
-    let start = room.y + room.h - foot
-    if sheet.facts.sessions == 0 { return sheet.put(.Year, room.x, start, room.w, foot) }
-    sheet.put(.Sessions, room.x, start, column, foot)
-    sheet.put(.Year, room.x + column + sheet.gutter, start, room.w - column - sheet.gutter, foot)
+fn Sheet.lay_strip(mut sheet: Sheet, top: f32) {
+    let measure = sheet.measure
+    sheet.divide(0.0, top, sheet.size.w)
+    let y = top + gui.tokens.SPACE_SMALL
+    let height = strip_height(measure) - gui.tokens.SPACE_SMALL - gui.tokens.SPACE_LARGE
+    let weeks = presenting.spending.YEAR_WEEKS.to_f32()
+    let names = measure.scaled(WEEKDAY_ROOM)
+    let records = measure.scaled(RECORDS_WIDTH) + BETWEEN_YEARS
+    let past = if sheet.facts.past_owners == 0 { 0.0 } else { measure.scaled(PAST_WIDTH) + BETWEEN_YEARS }
+    let least = names + weeks * CELL_LEAST
+    let has_records = sheet.width() - records >= least
+    let has_past = past > 0.0 && has_records && sheet.width() - records - past >= least
+    let taken = if has_records { records } else { 0.0 } + if has_past { past } else { 0.0 }
+    let calendar = names + weeks * std.num.min<f32>((sheet.width() - taken - names) / weeks, CELL_AT_REST)
+    sheet.put(.Year, SIDE, y, calendar, height)
+    if has_records { sheet.put(.Records, SIDE + calendar.floor() + BETWEEN_YEARS, y, measure.scaled(RECORDS_WIDTH), height) }
+    if has_past { sheet.put(.PastWeeks, SIDE + calendar.floor() + records + BETWEEN_YEARS, y, sheet.width() - calendar.floor() - records - BETWEEN_YEARS, height) }
 }
