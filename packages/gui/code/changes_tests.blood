@@ -1,0 +1,58 @@
+namespace gui.code
+
+priv fn change(at: str, area: contract.git.Area, move kind: contract.git.ChangeKind) -> contract.git.Change {
+    contract.git.Change { path: contract.Path { text: at.clone() }, area, kind }
+}
+
+priv fn repository(changes: [contract.git.Change]) -> contract.git.Snapshot {
+    contract.git.Snapshot.Repository { head: .Branch { name: "main" }, changes: changes.to_vec() }
+}
+
+priv fn some_changes() -> contract.git.Snapshot {
+    repository([change("/w/a.rs", .Staged, .Modified), change("/w/b.rs", .Unstaged, .Untracked), change("/w/c.rs", .Unstaged, .Deleted)])
+}
+
+priv fn at(text: str) -> contract.Path { contract.Path { text: text.clone() } }
+
+test "staged files are listed before the others, each part under its title" {
+    let titles = [match row { .Title { area, count } => if area == .Staged { "Staged $count" } else { "Not staged $count" }, .File(change) => name_of(change.path.text) } for row in change_rows(some_changes())]
+    assert titles == ["Staged 1", "a.rs", "Not staged 2", "b.rs", "c.rs"]
+}
+
+test "a commit needs a message and a staged file" {
+    let changes = Changes.new()
+    assert changes.commit_obstacle(some_changes()) == .Some(.NoMessage)
+    let _ = changes.update(some_changes(), .MessageTyped("feat: it"))
+    assert changes.commit_obstacle(repository([change("/w/b.rs", .Unstaged, .Untracked)])) == .Some(.NothingStaged)
+    assert changes.update(some_changes(), .CommitConfirmed) == [.Ask(.Commit { message: "feat: it" })]
+}
+
+test "the message stays until the commit has happened" {
+    let changes = Changes.new()
+    let _ = changes.update(some_changes(), .MessageTyped("feat: it"))
+    let _ = changes.update(some_changes(), .CommitConfirmed)
+    assert changes.message == "feat: it"
+    changes.committed()
+    assert changes.message == ""
+}
+
+test "the button at the end of a row moves the file to the other part" {
+    let changes = Changes.new()
+    changes.resize(ui.Size { w: 300.0, h: 400.0 }, some_changes())
+    assert changes.update(some_changes(), .Pressed { y: 30.0, zone: .Button }) == [.Ask(.Unstage { paths: [at("/w/a.rs")] })]
+    assert changes.update(some_changes(), .Pressed { y: 3.0 * 28.0 + 1.0, zone: .Button }) == [.Ask(.Stage { paths: [at("/w/b.rs")] })]
+}
+
+test "the button of a title moves every file of its part" {
+    let changes = Changes.new()
+    changes.resize(ui.Size { w: 300.0, h: 400.0 }, some_changes())
+    assert changes.update(some_changes(), .Pressed { y: 2.0 * 28.0 + 1.0, zone: .Button }) == [.Ask(.Stage { paths: [at("/w/b.rs"), at("/w/c.rs")] })]
+}
+
+test "choosing a file asks for its difference" {
+    let changes = Changes.new()
+    changes.resize(ui.Size { w: 300.0, h: 400.0 }, some_changes())
+    assert changes.update(some_changes(), .Pressed { y: 30.0, zone: .Row }) == [.Ask(.RequestDifference { path: at("/w/a.rs"), area: .Staged })]
+    let _ = changes.update(some_changes(), .Keyed(gui.text.Keystroke { key: .Down, mods: ui.Mods {} }))
+    assert changes.update(some_changes(), .Keyed(gui.text.Keystroke { key: .Space, mods: ui.Mods {} })) == [.Ask(.Stage { paths: [at("/w/b.rs"), at("/w/c.rs")] })]
+}

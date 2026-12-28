@@ -1,0 +1,136 @@
+namespace gui.pictures.text_scenes
+
+priv const SOURCE: str = r##"namespace shop.orders
+
+@derive(Eq, Show)
+pub enum Problem { Empty, Unknown { product: str } }
+
+pub fn total(order: Order, prices: Map<str, u64>) -> u64 fails { Problem } {
+    if order.lines.is_empty() { fail Problem.Empty }
+    let sum: u64 = 0
+    for line in order.lines {
+        let price = prices.get(line.product) ?? { fail Problem.Unknown { product: line.product.clone() } }
+        sum += price * line.count
+    }
+    sum
+}
+
+test "an order without lines has no total" {
+    assert total(Order { lines: [] }, Map.new()) is .Err(.Empty)
+}
+
+priv const GREETING: str = "Olá, 日本語, ação"
+
+pub fn greeting(name: str) -> str { "$GREETING $name" }
+"##
+
+@derive(Copy)
+enum Look { Editing, Searching, Replacing, Together, Wrapped, GoingToLine }
+
+pub struct Desk { theme: gui.theme.Theme, surface: gui.text.Surface, page: client.WorkingText }
+
+pub fn editing(theme: gui.theme.Theme) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
+    gui.pictures.render(ui.Size { w: 1240.0, h: 1240.0 }, theme, { mut window => desks(window, theme) }, { desks, mut v => draw(desks, theme, mut v) })?
+}
+
+priv fn desks(window: ui.Window, theme: gui.theme.Theme) -> Vec<Desk> needs { ui.WindowHost } {
+    [desk(window, theme, look) for look in [Look.Editing, .Searching, .Replacing, .Together, .Wrapped, .GoingToLine]]
+}
+
+priv const PANE: ui.Size = ui.Size { w: 580.0, h: 340.0 }
+
+priv fn selection(anchor_byte: u64, head_byte: u64) -> contract.document.Selection { contract.document.Selection { anchor_byte, head_byte } }
+
+priv fn desk(window: ui.Window, theme: gui.theme.Theme, look: Look) -> Desk needs { ui.WindowHost } {
+    let place = SOURCE.find("order.lines") ?? 0
+    let bracket = SOURCE.find("{ fail Problem.Empty") ?? 0
+    let mine: Vec<contract.document.Selection> = match look {
+        .Editing => [selection(bracket, bracket)]
+        .Together => [selection(place, place + 5), selection(place + 60, place + 60)]
+        _ => [selection(place, place + 5)]
+    }
+    let others: Vec<contract.document.ClientSelections> = match look {
+        .Together => [contract.document.ClientSelections { client: contract.ClientId { number: 2 }, selections: [selection(place + 90, place + 112)] }]
+        _ => []
+    }
+    let page = written(SOURCE, mine, others)
+    let options = gui.text.Options {
+        wrap: if look is .Wrapped { .AtWindow } else { .Never },
+        line_numbers: if look is .Together { .Relative } else { .Absolute },
+        ..gui.text.Options.standard()
+    }
+    let surface = gui.text.Surface.open(contract.Path { text: "orders.blood" }, page, gui.text.Options.standard())
+    surface.choose(options)
+    surface.resize(PANE, gui.text.Cell.measured(window, options.font_size))
+    let _ = surface.update(page, .Focused)
+    match look {
+        .Searching => {
+            let _ = surface.command(page, .OpenFind)
+            let _ = surface.update(page, .QueryTyped("order"))
+        }
+        .Replacing => {
+            let _ = surface.command(page, .OpenReplace)
+            let _ = surface.update(page, .QueryTyped("nothing like this"))
+        }
+        .GoingToLine => { let _ = surface.command(page, .OpenGoToLine) }
+        .Editing => return typed(theme, surface, page)
+        _ => {}
+    }
+    Desk { theme, surface, page }
+}
+
+priv fn typed(theme: gui.theme.Theme, move surface: gui.text.Surface, page: client.WorkingText) -> Desk {
+    let words = "|| late "
+    for request in surface.update(page, .Typed(words.clone())) {
+        let .Edit(replacements) = request else { continue }
+        let place = replacements[0].range.start_byte + words.len()
+        let after = written(client.edited(page.text(), replacements), [selection(place, place)], [])
+        surface.follow(after, replacements)
+        surface.settle(after)
+        return Desk { theme, surface, page: after }
+    }
+    Desk { theme, surface, page: page.clone() }
+}
+
+pub fn searching(window: ui.Window, theme: gui.theme.Theme) -> Desk needs { ui.WindowHost } { desk(window, theme, .Searching) }
+
+pub fn show_desk(mut v: ui.View<gui.pictures.Silent>, desk: Desk) {
+    v.scope("scope", |move _: gui.text.Message| -> gui.pictures.Silent { .Nothing }) { mut v => gui.text.show(mut v, "surface", desk.surface, desk.page, desk.theme) }
+}
+
+pub fn written(text: str, mine: [contract.document.Selection], move others: Vec<contract.document.ClientSelections>) -> client.WorkingText {
+    let us = contract.ClientId { number: 1 }
+    others.push(contract.document.ClientSelections { client: us, selections: mine.to_vec() })
+    let content = contract.document.Content.Text(contract.document.EditableText { text: text.clone(), standing: .Saved, selections: others })
+    let document = client.Document.from_snapshot(
+        contract.DocumentId { number: 1 }, us, contract.document.Snapshot { path: contract.Path { text: "sample" }, content },
+    )
+    match document.body() {
+        .Text { text: shown } => shown.clone()
+        _ => {
+            assert false
+            written(text, mine, [])
+        }
+    }
+}
+
+priv fn draw(desks: [Desk], theme: gui.theme.Theme, mut v: ui.View<gui.pictures.Silent>) {
+    gui.pictures.sheet(mut v, theme) { mut v =>
+        v.scope("conflict", |move _: gui.text.Choice| -> gui.pictures.Silent { .Nothing }) { mut v => gui.text.show_conflict(mut v, "notice", theme) }
+        v.row("standing", ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v =>
+            gui.text.show_standing(mut v, "unsaved", .Unsaved, theme)
+            gui.text.show_standing(mut v, "conflicted", .Conflicted { disk_text: "" }, theme)
+        }
+        for row in 0..desks.len() / 2 {
+            v.row_ix(row, ui.Box { gap: gui.tokens.SPACE_WIDE }) { mut v =>
+                for column in 0..2u64 {
+                    let desk = desks[row * 2 + column]
+                    let frame = v.style(ui.Style { border_w: gui.tokens.BORDER_WIDTH, border: .Some(theme.border.ink()) })
+                    v.col_ix(column, ui.Box { w: .Fixed(PANE.w), h: .Fixed(PANE.h), style: frame }) { mut v =>
+                        show_desk(mut v, desk)
+                    }
+                }
+            }
+        }
+    }
+}

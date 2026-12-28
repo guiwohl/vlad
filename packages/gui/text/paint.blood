@@ -1,0 +1,208 @@
+namespace gui.text
+
+priv fn paint_page(mut v: ui.View<Message>, surface: Surface, page: client.WorkingText, rows: [VisibleRow], sheet: Sheet) {
+    if rows.len() == 0 { return }
+    let text = page.text()
+    let first_line = rows[0].row.line
+    let spans = surface.colours.spans(text, surface.lines, first_line, rows[rows.len() - 1].row.line + 1)
+    let brackets = lone_caret(page.selections()).and_then({ move caret => bracket_pair(text, caret) })
+    for shown in rows {
+        let pen = Pen.over(surface, text, shown, sheet)
+        paint_current_line(mut v, surface, page, shown, sheet)
+        for other in page.other_selections() { for selection in other.selections { paint_other_selection(mut v, pen, selection, sheet) } }
+        paint_matches(mut v, pen, surface.bar, text, sheet)
+        for selection in page.selections() { paint_selection(mut v, pen, surface.lines, selection, sheet) }
+        if brackets is .Some((open, close)) { for at in [open, close] { paint_bracket(mut v, pen, at, sheet) } }
+        paint_words(mut v, pen, spans[shown.row.line - first_line], sheet)
+        for other in page.other_selections() { for selection in other.selections { paint_other_caret(mut v, pen, selection.head_byte, sheet) } }
+        if surface.focus == .Text {
+            for selection in page.selections() { paint_caret(mut v, pen, surface, selection.head_byte, sheet) }
+        }
+    }
+}
+
+priv struct Pen {
+    priv line: str
+    priv line_start: u64
+    priv start: u64
+    priv end: u64
+    priv ends_line: bool
+    priv top: f32
+    priv left: f32
+    priv first_column: u64
+    priv tab_width: u64
+    priv cell: Cell
+}
+
+priv fn Pen.over(surface: Surface, text: str, shown: VisibleRow, sheet: Sheet) -> Pen {
+    let line_start = surface.lines.start(shown.row.line)
+    let line_end = written_end(text, surface.lines, shown.row.line)
+    let line = text[line_start..line_end].clone()
+    let first_column = column_at(line, shown.start - line_start, sheet.grid.tab_width)
+    Pen {
+        line, line_start, start: shown.start, end: shown.end, ends_line: shown.end == line_end, top: shown.top,
+        left: -surface.scroll.across, first_column, tab_width: sheet.grid.tab_width, cell: sheet.grid.cell,
+    }
+}
+
+priv fn Pen.holds(pen: Pen, byte: u64) -> bool { byte >= pen.start && (byte < pen.end || (byte == pen.end && pen.ends_line)) }
+
+priv fn Pen.x(pen: Pen, byte: u64) -> f32 { pen.column_x(column_at(pen.line, byte - pen.line_start, pen.tab_width)) }
+
+priv fn Pen.column_x(pen: Pen, column: u64) -> f32 { pen.left + (column - pen.first_column).to_f32() * pen.cell.width }
+
+priv fn Pen.stretch(pen: Pen, start: u64, end: u64) -> Option<ui.Rect> {
+    let from = std.num.max(start, pen.start)
+    let to = std.num.min(end, pen.end)
+    if from >= to { return .None }
+    let x = pen.x(from)
+    .Some(ui.Rect { x, y: pen.top, w: pen.x(to) - x, h: pen.cell.height })
+}
+
+priv fn lone_caret(selections: [contract.document.Selection]) -> Option<u64> {
+    if selections.len() == 1 && is_caret(selections[0]) { .Some(selections[0].head_byte) } else { .None }
+}
+
+priv fn paint_current_line(mut v: ui.View<Message>, surface: Surface, page: client.WorkingText, shown: VisibleRow, sheet: Sheet) {
+    if surface.options.current_line == .Unmarked || current_line(surface, page) != .Some(shown.row.line) { return }
+    let at = ui.Rect { x: 0.0, y: shown.top, w: sheet.grid.width, h: sheet.grid.cell.height }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: sheet.theme.raised.ink(), radius: gui.tokens.RADIUS_SMALL })
+}
+
+priv fn paint_selection(mut v: ui.View<Message>, pen: Pen, lines: Lines, selection: contract.document.Selection, sheet: Sheet) {
+    let start = first_byte(selection)
+    let end = last_byte(selection)
+    let fill = sheet.theme.selection.ink()
+    if pen.stretch(start, end) is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at, fill }) }
+    if pen.ends_line && start <= pen.end && end > pen.end {
+        let at = ui.Rect { x: pen.x(pen.end), y: pen.top, w: pen.cell.width / 2.0, h: pen.cell.height }
+        let _ = v.paint_rect(ui.PaintRect { at, fill })
+    }
+}
+
+priv fn paint_other_selection(mut v: ui.View<Message>, pen: Pen, selection: contract.document.Selection, sheet: Sheet) {
+    let .Some(at) = pen.stretch(first_byte(selection), last_byte(selection)) else { return }
+    let under = ui.Rect { y: at.y + at.h - gui.tokens.SPACE_HAIR, h: gui.tokens.BORDER_WIDTH, ..at }
+    let _ = v.paint_rect(ui.PaintRect { at: under, fill: sheet.theme.quiet_text.ink() })
+}
+
+priv fn paint_matches(mut v: ui.View<Message>, pen: Pen, bar: Bar, text: str, sheet: Sheet) {
+    if !bar.searches() { return }
+    let from = pen.start - pen.line_start
+    let reach = std.num.min(pen.line.len(), pen.end - pen.line_start + bar.query.len())
+    for start in matches_in(pen.line, bar.query, from, reach, bar.rule) {
+        let .Some(at) = pen.stretch(pen.line_start + start, pen.line_start + start + bar.query.len()) else { continue }
+        paint_outline(mut v, at, sheet)
+    }
+}
+
+priv fn paint_bracket(mut v: ui.View<Message>, pen: Pen, byte: u64, sheet: Sheet) {
+    if pen.stretch(byte, byte + 1) is .Some(at) { paint_outline(mut v, at, sheet) }
+}
+
+priv fn paint_outline(mut v: ui.View<Message>, at: ui.Rect, sheet: Sheet) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at, fill: sheet.theme.border.ink(), radius: gui.tokens.SPACE_HAIR,
+        border_w: gui.tokens.BORDER_WIDTH, border_color: sheet.theme.quiet_text.ink(),
+    })
+}
+
+priv fn paint_other_caret(mut v: ui.View<Message>, pen: Pen, byte: u64, sheet: Sheet) {
+    if !pen.holds(byte) { return }
+    let at = ui.Rect { x: pen.x(byte), y: pen.top + gui.tokens.SPACE_HAIR, w: gui.tokens.BORDER_WIDTH, h: pen.cell.height - gui.tokens.SPACE_TIGHT }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: sheet.theme.quiet_text.ink() })
+}
+
+priv fn paint_caret(mut v: ui.View<Message>, pen: Pen, surface: Surface, byte: u64, sheet: Sheet) {
+    if !pen.holds(byte) { return }
+    let x = pen.x(byte)
+    if surface.composition is .Some(composing) {
+        let width = column_at(composing.text, composing.text.len(), 1).to_f32() * pen.cell.width
+        let at = ui.Rect { x, y: pen.top, w: width, h: pen.cell.height }
+        let _ = v.paint_rect(ui.PaintRect { at, fill: sheet.theme.raised.ink() })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { y: pen.top + pen.cell.height - gui.tokens.SPACE_HAIR, h: gui.tokens.BORDER_WIDTH, ..at }, fill: sheet.theme.accent.ink() })
+        let _ = v.paint_text(composing.text, ui.PaintText { at, color: sheet.theme.text.ink(), font: sheet.font })
+        return
+    }
+    let at = match surface.caret_shape {
+        .Bar => ui.Rect { x, y: pen.top, w: gui.tokens.SPACE_HAIR, h: pen.cell.height }
+        .Block => ui.Rect { x, y: pen.top, w: pen.cell.width, h: pen.cell.height }
+        .Underline => ui.Rect { x, y: pen.top + pen.cell.height - gui.tokens.SPACE_HAIR, w: pen.cell.width, h: gui.tokens.SPACE_HAIR }
+    }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: sheet.theme.accent.ink() })
+    if surface.caret_shape == .Block && byte < pen.end {
+        let line_at = byte - pen.line_start
+        let under = pen.line[line_at..std.text.cluster_bounded(pen.line, line_at, pen.line.len()).end].clone()
+        let _ = v.paint_text(under, ui.PaintText { at, color: sheet.theme.surface.ink(), font: sheet.font })
+    }
+}
+
+priv fn paint_words<Shown>(mut v: ui.View<Shown>, pen: Pen, spans: [syntax.Span], sheet: Sheet) {
+    let last_column = pen.first_column + ((sheet.grid.width - pen.left) / pen.cell.width).to_u64() + 1
+    let hidden = ((-pen.left) / pen.cell.width).to_u64()
+    let at = pen.start - pen.line_start
+    let end = pen.end - pen.line_start
+    let column = pen.first_column
+    let span: u64 = 0
+    let run = Run { start: at, column, tone: .Plain }
+    while at < end && column < last_column {
+        while span < spans.len() && spans[span].end <= at { span += 1 }
+        let tone: syntax.Tone = if span < spans.len() && spans[span].start <= at { spans[span].tone } else { .Plain }
+        let glyph = glyph_at(pen.line, at, column, pen.tab_width)
+        let alone = glyph.end > at + 1 || pen.line.byte(at) == '\t' || column < pen.first_column + hidden
+        if tone != run.tone || alone {
+            paint_run(mut v, pen, run, at, sheet)
+            run = Run { start: at, column, tone }
+        }
+        at = glyph.end
+        column += glyph.columns
+        if alone {
+            if column > pen.first_column + hidden { paint_run(mut v, pen, run, at, sheet) }
+            run = Run { start: at, column, tone }
+        }
+    }
+    paint_run(mut v, pen, run, at, sheet)
+}
+
+@derive(Copy)
+priv struct Run { priv start: u64, priv column: u64, priv tone: syntax.Tone }
+
+priv fn paint_run<Shown>(mut v: ui.View<Shown>, pen: Pen, run: Run, end: u64, sheet: Sheet) {
+    let words: view str = pen.line[run.start..end]
+    if words.trim().is_empty() { return }
+    let x = pen.column_x(run.column)
+    let _ = v.paint_text(words, ui.PaintText {
+        at: ui.Rect { x, y: pen.top, w: (words.len() + 1).to_f32() * pen.cell.width, h: pen.cell.height },
+        color: tone_color(run.tone, sheet.theme).ink(),
+        font: sheet.font,
+    })
+}
+
+pub fn paint_code<Shown>(
+    mut v: ui.View<Shown>, line: str, spans: [syntax.Span], at: ui.Rect, across: f32, cell: Cell, theme: gui.theme.Theme,
+) {
+    let pen = Pen {
+        line: line.clone(), line_start: 0, start: 0, end: line.len(), ends_line: true, top: at.y, left: at.x - across,
+        first_column: 0, tab_width: Options.standard().indentation.width, cell,
+    }
+    let grid = Grid { cell, limit: .None, tab_width: pen.tab_width, width: at.x + at.w, height: at.h }
+    paint_words(mut v, pen, spans, Sheet { theme, grid, font: code_font(cell, Options.standard().font_size) })
+}
+
+pub fn tone_color(tone: syntax.Tone, theme: gui.theme.Theme) -> gui.theme.Rgb {
+    let code = theme.code
+    match tone {
+        .Plain | .Space | .Variable | .Parameter => theme.text
+        .Keyword | .Info => code.keyword
+        .StringLit => code.text
+        .Comment => code.comment
+        .Number => code.number
+        .Type => code.type_name
+        .Function => code.function
+        .Property => code.property
+        .Constant => code.constant
+        .Operator | .Punctuation => code.punctuation
+        .Addition => code.added
+        .Deletion => code.removed
+    }
+}

@@ -1,0 +1,211 @@
+namespace gui.code
+
+pub fn Tree.update(mut tree: Tree, files: contract.tree.Snapshot, message: TreeMessage) -> Vec<TreeRequest> {
+    let rows = tree.rows(files)
+    match message {
+        .Keyed(keystroke) => return tree_key(mut tree, files, rows, keystroke.key)
+        .Typed(typed) => go_to_name(mut tree, rows, typed)
+        .Pressed { y } => press(mut tree, rows, y)
+        .PointerMoved { y } => move_pointer(mut tree, files, rows, y)
+        .PointerLeft => { tree.pointed = .None }
+        .Released => return release(mut tree, rows)
+        .Rolled { down } => {
+            tree.turned = .None
+            tree.rolling.roll(down, rows.len())
+        }
+        .Focused => {
+            tree.focus = .Text
+            if tree.current is .None && rows.len() > 0 { tree.current = .Some(rows[0].path.clone()) }
+        }
+        .Blurred => {
+            tree.focus = .Elsewhere
+            tree.carry = .None
+        }
+        .NameTyped(name) => { tree.name = name.clone() }
+        .NameConfirmed => return confirm_name(mut tree, files)
+        .NameAbandoned => {
+            tree.naming = .None
+            return [.FocusTree]
+        }
+        .Chosen(command) => return tree_command(mut tree, files, rows, command)
+    }
+    []
+}
+
+priv fn tree_key(mut tree: Tree, files: contract.tree.Snapshot, rows: [TreeRow], key: ui.KeyIn) -> Vec<TreeRequest> {
+    if tree.trashing is .Some(_) {
+        match key {
+            .Enter => return tree_command(mut tree, files, rows, .ConfirmTrash)
+            .Escape => return tree_command(mut tree, files, rows, .KeepFile)
+            _ => {}
+        }
+    }
+    let at = current_row(tree, rows)
+    match key {
+        .Down => go_to_row(mut tree, rows, if at is .Some(row) { row + 1 } else { 0 })
+        .Up => go_to_row(mut tree, rows, if at is .Some(row) && row > 0 { row - 1 } else { 0 })
+        .Home => go_to_row(mut tree, rows, 0)
+        .End => go_to_row(mut tree, rows, rows.len())
+        .PageDown => go_to_row(mut tree, rows, (at ?? 0) + tree.rolling.rows_in_view())
+        .PageUp => go_to_row(mut tree, rows, (at ?? 0) - std.num.min(at ?? 0, tree.rolling.rows_in_view()))
+        .Right => return if at is .Some(row) { go_in(mut tree, rows, row) } else { [] }
+        .Left => return if at is .Some(row) { go_out(mut tree, rows, row) } else { [] }
+        .Enter | .Space => return if at is .Some(row) { activate(mut tree, rows[row]) } else { [] }
+        .F { n } => { if n == 2 { return tree_command(mut tree, files, rows, .Rename) } }
+        .Delete => return tree_command(mut tree, files, rows, .Trash)
+        .Escape => { tree.carry = .None }
+        _ => {}
+    }
+    []
+}
+
+priv fn current_row(tree: Tree, rows: [TreeRow]) -> Option<u64> {
+    let .Some(path) = tree.current else { return .None }
+    position(rows, path.text)
+}
+
+priv fn go_to_row(mut tree: Tree, rows: [TreeRow], wanted: u64) {
+    if rows.len() == 0 { return }
+    let row = std.num.min(wanted, rows.len() - 1)
+    tree.current = .Some(rows[row].path.clone())
+    tree.rolling.reveal(row, rows.len())
+}
+
+priv fn go_in(mut tree: Tree, rows: [TreeRow], row: u64) -> Vec<TreeRequest> {
+    if rows[row].role == .ClosedFolder { return activate(mut tree, rows[row]) }
+    if rows[row].role == .OpenFolder && row + 1 < rows.len() && rows[row + 1].depth > rows[row].depth { go_to_row(mut tree, rows, row + 1) }
+    []
+}
+
+priv fn go_out(mut tree: Tree, rows: [TreeRow], row: u64) -> Vec<TreeRequest> {
+    if rows[row].role == .OpenFolder { return activate(mut tree, rows[row]) }
+    if position(rows, parent_of(rows[row].path.text)) is .Some(parent) { go_to_row(mut tree, rows, parent) }
+    []
+}
+
+priv fn activate(mut tree: Tree, row: TreeRow) -> Vec<TreeRequest> {
+    match row.role {
+        .File | .Link => [.Open(row.path.clone())]
+        .Naming => []
+        .ClosedFolder => {
+            tree.turned = .Some(row.path.clone())
+            [.Ask(.Expand { folder: row.path.clone() })]
+        }
+        .OpenFolder => {
+            tree.turned = .None
+            [.Ask(.Collapse { folder: row.path.clone() })]
+        }
+    }
+}
+
+priv fn go_to_name(mut tree: Tree, rows: [TreeRow], typed: str) {
+    let wanted = typed.lower()
+    let from = if current_row(tree, rows) is .Some(row) { row + 1 } else { 0 }
+    for step in 0..rows.len() {
+        let row = (from + step) % rows.len()
+        if !wanted.trim().is_empty() && rows[row].name.lower().starts_with(wanted) { return go_to_row(mut tree, rows, row) }
+    }
+}
+
+priv const SHORTEST_CARRY: f32 = 5.0
+
+priv fn press(mut tree: Tree, rows: [TreeRow], y: f32) {
+    let .Some(row) = tree.rolling.row_at(y, rows.len()) else { return }
+    if rows[row].role == .Naming { return }
+    tree.current = .Some(rows[row].path.clone())
+    tree.carry = .Some(Carry { path: rows[row].path.clone(), start_y: y, folder: .None, travelled: false })
+}
+
+priv fn move_pointer(mut tree: Tree, files: contract.tree.Snapshot, rows: [TreeRow], y: f32) {
+    tree.pointed = tree.rolling.row_at(y, rows.len())
+    let .Some(carry) = tree.carry.clone() else { return }
+    let distance = std.f32.abs(y - carry.start_y)
+    if !carry.travelled && distance < SHORTEST_CARRY { return }
+    let folder = landing_folder(files, rows, tree.pointed)
+    let useful = !is_inside(folder, carry.path.text) && parent_of(carry.path.text) != folder
+    tree.carry = .Some(Carry { folder: if useful { .Some(contract.Path { text: folder }) } else { .None }, travelled: true, ..carry })
+}
+
+priv fn landing_folder(files: contract.tree.Snapshot, rows: [TreeRow], pointed: Option<u64>) -> str {
+    let .Some(row) = pointed else { return files.root.text.clone() }
+    match rows[row].role {
+        .OpenFolder | .ClosedFolder => rows[row].path.text.clone()
+        .File | .Link | .Naming => parent_of(rows[row].path.text)
+    }
+}
+
+priv fn release(mut tree: Tree, rows: [TreeRow]) -> Vec<TreeRequest> {
+    let .Some(carry) = tree.carry.clone() else { return [] }
+    tree.carry = .None
+    if carry.travelled {
+        let .Some(folder) = carry.folder else { return [] }
+        return [.Ask(.Move { path: carry.path, folder })]
+    }
+    let .Some(row) = position(rows, carry.path.text) else { return [] }
+    activate(mut tree, rows[row])
+}
+
+priv fn tree_command(mut tree: Tree, files: contract.tree.Snapshot, rows: [TreeRow], command: TreeCommand) -> Vec<TreeRequest> {
+    match command {
+        .NewFile => start_creating(mut tree, files, rows, .File)
+        .NewFolder => start_creating(mut tree, files, rows, .Folder)
+        .Rename => {
+            let .Some(path) = tree.current.clone() else { return [] }
+            tree.name = name_of(path.text)
+            tree.naming = .Some(.Renaming { path })
+            [.FocusName]
+        }
+        .Trash => {
+            tree.trashing = tree.current.clone()
+            []
+        }
+        .KeepFile => {
+            tree.trashing = .None
+            []
+        }
+        .ConfirmTrash => {
+            let .Some(path) = tree.trashing.clone() else { return [] }
+            tree.trashing = .None
+            if current_row(tree, rows) is .Some(row) && tree.current == .Some(path.clone()) {
+                tree.current = .None
+                if row > 0 { tree.current = .Some(rows[row - 1].path.clone()) }
+            }
+            [.Ask(.Trash { path })]
+        }
+        .CollapseAll => {
+            tree.turned = .None
+            [.Ask(.Collapse { folder: open.folder.clone() }) for open in files.expanded if open.folder != files.root]
+        }
+    }
+}
+
+priv fn start_creating(mut tree: Tree, files: contract.tree.Snapshot, rows: [TreeRow], entry: contract.tree.NewEntry) -> Vec<TreeRequest> {
+    let folder = contract.Path { text: landing_folder(files, rows, current_row(tree, rows)) }
+    tree.name = ""
+    tree.naming = .Some(.Creating { folder: folder.clone(), entry })
+    let asked: Vec<TreeRequest> = []
+    if entries_of(files, folder.text).is_none() { asked.push(.Ask(.Expand { folder })) }
+    asked.push(.FocusName)
+    let now = tree.rows(files)
+    for index in 0..now.len() { if now[index].role == .Naming { tree.rolling.reveal(index, now.len()) } }
+    asked
+}
+
+priv fn confirm_name(mut tree: Tree, files: contract.tree.Snapshot) -> Vec<TreeRequest> {
+    let .Some(naming) = tree.naming.clone() else { return [] }
+    if tree.name_problem(files) is .Some(_) { return [] }
+    let name = tree.name.trim().clone()
+    tree.naming = .None
+    match naming {
+        .Renaming { path } => {
+            if name_of(path.text) == name { return [.FocusTree] }
+            tree.current = .Some(child_path(parent_of(path.text), name))
+            [.Ask(.Rename { path: path.clone(), name }), .FocusTree]
+        }
+        .Creating { folder, entry } => {
+            let path = child_path(folder.text, name)
+            tree.current = .Some(path.clone())
+            [.Ask(.Create { path, entry }), .FocusTree]
+        }
+    }
+}

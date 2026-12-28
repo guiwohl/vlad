@@ -1,0 +1,100 @@
+namespace gui.text
+
+@derive(Copy, Eq, Show)
+pub struct Cell { pub width: f32, pub height: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Row { pub line: u64, pub part: u64 }
+
+@derive(Copy)
+priv struct Grid {
+    priv cell: Cell
+    priv limit: Option<u64>
+    priv tab_width: u64
+    priv width: f32
+    priv height: f32
+}
+
+@derive(Copy)
+priv struct Stretch { priv start: u64, priv end: u64 }
+
+priv fn written_end(text: str, lines: Lines, line: u64) -> u64 {
+    let end = lines.end(line)
+    if end > lines.start(line) && text.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+priv fn row_count(text: str, lines: Lines, line: u64, grid: Grid) -> u64 {
+    if grid.limit is .None { return 1 }
+    row_starts(text[lines.start(line)..written_end(text, lines, line)], grid.limit, grid.tab_width).len()
+}
+
+priv fn row_stretch(text: str, lines: Lines, row: Row, grid: Grid) -> Stretch {
+    let line_start = lines.start(row.line)
+    let line_end = written_end(text, lines, row.line)
+    if grid.limit is .None { return Stretch { start: line_start, end: line_end } }
+    let starts = row_starts(text[line_start..line_end], grid.limit, grid.tab_width)
+    let part = std.num.min(row.part, starts.len() - 1)
+    Stretch { start: line_start + starts[part], end: if part + 1 < starts.len() { line_start + starts[part + 1] } else { line_end } }
+}
+
+priv fn row_of(text: str, lines: Lines, byte: u64, grid: Grid) -> Row {
+    let line = lines.line_at(byte)
+    if grid.limit is .None { return Row { line, part: 0 } }
+    let line_start = lines.start(line)
+    let part: u64 = 0
+    let starts = row_starts(text[line_start..written_end(text, lines, line)], grid.limit, grid.tab_width)
+    while part + 1 < starts.len() && line_start + starts[part + 1] <= byte { part += 1 }
+    Row { line, part }
+}
+
+priv fn row_below(text: str, lines: Lines, from: Row, distance: u64, grid: Grid) -> Row {
+    if grid.limit is .None { return Row { line: std.num.min(from.line + distance, lines.count() - 1), part: 0 } }
+    let left = distance
+    let row = from
+    loop {
+        let below = row_count(text, lines, row.line, grid) - row.part - 1
+        if left <= below { return Row { line: row.line, part: row.part + left } }
+        if row.line + 1 == lines.count() { return Row { line: row.line, part: row.part + below } }
+        left -= below + 1
+        row = Row { line: row.line + 1, part: 0 }
+    }
+}
+
+priv fn row_above(text: str, lines: Lines, from: Row, distance: u64, grid: Grid) -> Row {
+    let left = distance
+    let row = from
+    if grid.limit is .None { return Row { line: from.line - std.num.min(distance, from.line), part: 0 } }
+    loop {
+        if left <= row.part { return Row { line: row.line, part: row.part - left } }
+        if row.line == 0 { return Row { line: 0, part: 0 } }
+        left -= row.part + 1
+        row = Row { line: row.line - 1, part: row_count(text, lines, row.line - 1, grid) - 1 }
+    }
+}
+
+priv fn last_row(text: str, lines: Lines, grid: Grid) -> Row {
+    let line = lines.count() - 1
+    Row { line, part: row_count(text, lines, line, grid) - 1 }
+}
+
+priv fn is_above(row: Row, other: Row) -> bool { row.line < other.line || (row.line == other.line && row.part < other.part) }
+
+priv fn column_in_row(text: str, lines: Lines, byte: u64, grid: Grid) -> u64 {
+    let row = row_of(text, lines, byte, grid)
+    let line_start = lines.start(row.line)
+    let stretch = row_stretch(text, lines, row, grid)
+    let line: view str = text[line_start..written_end(text, lines, row.line)]
+    let reached = std.num.min(byte, line_start + line.len()) - line_start
+    column_at(line, reached, grid.tab_width) - column_at(line, stretch.start - line_start, grid.tab_width)
+}
+
+priv fn byte_in_row(text: str, lines: Lines, row: Row, column: f32, grid: Grid) -> u64 {
+    let line_start = lines.start(row.line)
+    let line_end = written_end(text, lines, row.line)
+    let stretch = row_stretch(text, lines, row, grid)
+    let line: view str = text[line_start..line_end]
+    let first_column = column_at(line, stretch.start - line_start, grid.tab_width)
+    let byte = line_start + byte_near_column(line, first_column.to_f32() + column, grid.tab_width)
+    if stretch.end < line_end && byte >= stretch.end { return place_before(text, stretch.end, .Character) }
+    std.num.clamp(byte, stretch.start, stretch.end)
+}
