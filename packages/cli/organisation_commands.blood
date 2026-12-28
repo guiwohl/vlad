@@ -1,0 +1,95 @@
+namespace cli
+
+priv fn organisation() -> contract.organisation.Snapshot needs { std.sys.Process, Reach } fails { Failure } {
+    start_core()?
+    let state = look_at(.Organisation)?
+    let .Organisation(snapshot) = state else { fail not_done("The core sent something else than spaces and tabs.") }
+    snapshot.clone()
+}
+
+priv fn change(command: contract.organisation.Command) -> contract.Answer needs { Reach } fails { Failure } {
+    ask_core(.Organisation(command.clone()), PATIENCE_OF_A_PERSON_NS)?
+}
+
+pub fn run_space(action: cli.SpaceAction) -> Answer needs { std.sys.Process, Reach } fails { Failure } {
+    let seen = organisation()?
+    match action {
+        .List => spaces_answer(seen)
+        .Add { name, directory } => add_space(seen, name, directory)?
+        .Rename { space, name } => {
+            let found = space_named(seen, space)?
+            let _ = change(.Rename { item: .Space(found.space), name: name.clone() })?
+            told("Renamed ${found.name} to $name.")
+        }
+        .Remove { space, end_tabs } => {
+            let found = space_named(seen, space)?
+            let running_tabs: contract.organisation.RunningTabs = if end_tabs { .End } else { .KeepAndRefuse }
+            let occupied = seen.tabs.count { tab => tab.place.space == found.space } > 0
+            let hint = if occupied && !end_tabs { " To close them too, add --end-tabs." } else { "" }
+            let _ = change(.Delete { item: .Space(found.space), running_tabs }) catch { failure => fail advised(failure, hint) }
+            told("Removed ${found.name}.")
+        }
+    }
+}
+
+priv fn add_space(seen: contract.organisation.Snapshot, name: str, directory: Option<str>) -> Answer needs { Reach } fails { Failure } {
+    let working_directory = full_path(directory ?? ".")?
+    let answer = change(.CreateSpace { name: name.clone(), directory: working_directory, place: after_the_last_item(seen) })?
+    let .SpaceCreated(space) = answer else { fail not_done("The core did not say which space it created.") }
+    Answer {
+        for_people: "Created space ${space.number}, $name.",
+        for_programs: object([("space", json_number(space.number))]),
+    }
+}
+
+priv fn after_the_last_item(seen: contract.organisation.Snapshot) -> contract.organisation.ItemPlace {
+    let spaces = seen.spaces.count { space => space.place.parent.is_none() }
+    let folders = seen.folders.count { folder => folder.place.parent.is_none() }
+    contract.organisation.ItemPlace { parent: .None, index: (spaces + folders).to_u32() }
+}
+
+pub fn run_tab(action: cli.TabAction) -> Answer needs { std.sys.Process, Reach } fails { Failure } {
+    let seen = organisation()?
+    match action {
+        .List(space) => {
+            let within: Option<contract.SpaceId> = match space {
+                .Some(wanted) => .Some(space_named(seen, wanted)?.space)
+                .None => .None
+            }
+            tabs_answer(seen, within)
+        }
+        .Open { space, agent } => open_tab(seen, space, agent)?
+        .Close { tab, stop_work } => {
+            let found = tab_named(seen, tab)?
+            let ongoing_work: contract.organisation.OngoingWork = if stop_work { .End } else { .KeepAndRefuse }
+            let hint = if is_ongoing(found.status) && !stop_work { " To close it anyway, add --stop-work." } else { "" }
+            let _ = change(.CloseTab { tab: found.tab, ongoing_work }) catch { failure => fail advised(failure, hint) }
+            told("Closed tab ${found.tab.number}.")
+        }
+        .Send { tab, text, no_enter } => {
+            let found = tab_named(seen, tab)?
+            let typed = if no_enter { text.clone() } else { "$text\r" }
+            let input: contract.terminal.Command = .Input(std.bytes.of_str(typed))
+            let _ = ask_core(.Terminal { terminal: found.terminal, command: input }, PATIENCE_OF_A_PERSON_NS)?
+            told("Sent to tab ${found.tab.number}.")
+        }
+    }
+}
+
+priv fn is_ongoing(status: contract.agent.Status) -> bool { status == .Working || status == .Waiting }
+
+priv fn advised(failure: Failure, advice: str) -> Failure {
+    Failure { kind: failure.kind, explanation: "${failure.explanation}$advice" }
+}
+
+priv fn open_tab(seen: contract.organisation.Snapshot, space: str, agent: Option<str>) -> Answer needs { Reach } fails { Failure } {
+    let program = program_asked(agent)?
+    let found = space_named(seen, space)?
+    let tabs = seen.tabs.count { tab => tab.place.space == found.space }
+    let answer = change(.CreateTab { place: .{ space: found.space, index: tabs.to_u32() }, program })?
+    let .TabCreated { tab, terminal } = answer else { fail not_done("The core did not say which tab it opened.") }
+    Answer {
+        for_people: "Opened tab ${tab.number} in ${found.name}.",
+        for_programs: object([("tab", json_number(tab.number)), ("terminal", json_number(terminal.number))]),
+    }
+}

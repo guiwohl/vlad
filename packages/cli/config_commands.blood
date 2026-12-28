@@ -1,0 +1,124 @@
+namespace cli
+
+pub fn run_config(action: cli.ConfigAction) -> Answer
+    needs { Reach, std.sys.Fs, std.sys.Process } fails { Failure } {
+    match action {
+        .List(section) => list_answer(views_of_section(current_views()?, section)?)
+        .Get(key) => single_answer(current_view(key)?)
+        .Set { key, value } => set_setting(key, value)?
+        .Reset(key) => reset_setting(key)?
+        .Path => told(settings_path()?)
+        .Edit => edit_settings()?
+    }
+}
+
+priv fn settings_path() -> str needs { std.sys.Env } fails { Failure } {
+    let locations = core.edges.Locations.from_environment() catch { problem => fail not_done(problem.message()) }
+    locations.settings()
+}
+
+priv fn current_views() -> Vec<SettingView> needs { Reach, std.sys.Fs } fails { Failure } {
+    try {
+        let state = look_at(.Settings)?
+        let .Settings(snapshot) = state else { fail not_done("The core sent something else than settings.") }
+        views_from_core(snapshot)
+    } catch {
+        failure => {
+            if failure.kind != .CoreUnreachable { fail failure.clone() }
+            views_from_file(file_text(settings_path()?)?)
+        }
+    }
+}
+
+priv fn current_view(key: str) -> SettingView needs { Reach, std.sys.Fs } fails { Failure } {
+    let _ = known_setting(key)?
+    for view in current_views()? {
+        if view.key == key { return view.clone() }
+    }
+    fail not_done("The core does not know $key; stop it and start it again.")
+}
+
+priv fn set_setting(key: str, text: str) -> Answer needs { Reach, std.sys.Fs } fails { Failure } {
+    let setting = known_setting(key)?
+    let value = setting.parse(text) catch { problem => fail wrong_usage(problem.message()) }
+    let wire = core.settings.shown_value(value)
+    let request: contract.settings.Command = .Set { key: .{ name: key.clone() }, value: wire.clone() }
+    apply(request, .Set { key: key.clone(), value: value.clone() })?
+    told("$key is now ${value_text(wire)}.")
+}
+
+priv fn reset_setting(key: str) -> Answer needs { Reach, std.sys.Fs } fails { Failure } {
+    let setting = known_setting(key)?
+    apply(.Reset { key: .{ name: key.clone() } }, .Reset { key: key.clone() })?
+    told("$key is back to ${value_text(core.settings.shown_value(setting.kind.default_value()))}.")
+}
+
+priv fn apply(request: contract.settings.Command, change: core.settings.Change) needs { Reach, std.sys.Fs } fails { Failure } {
+    try {
+        let _ = ask_core(.Settings(request.clone()), PATIENCE_OF_A_PERSON_NS)?
+    } catch {
+        failure => {
+            if failure.kind != .CoreUnreachable { fail failure.clone() }
+            change_file(settings_path()?, change)?
+        }
+    }
+}
+
+pub fn change_file(path: str, change: core.settings.Change) needs { std.sys.Fs } fails { Failure } {
+    try {
+        make_parent(path)?
+        let _ = core.settings.rewrite(path, change)?
+    } catch {
+        settings.ChangeError.UnknownSetting { key } => fail not_done(settings.ChangeError.UnknownSetting { key }.message())
+        settings.ChangeError.Refused { problem } => fail not_done(settings.ChangeError.Refused { problem }.message())
+        settings.ChangeError.Unreadable { line, reason } => fail not_done(settings.ChangeError.Unreadable { line, reason }.message())
+        settings.ChangeError.Unwritable { key, reason } => fail not_done(settings.ChangeError.Unwritable { key, reason }.message())
+        std.sys.IoError { kind, .. } => fail not_done("$path could not be written: ${kind.message()}.")
+        std.Malformed { .. } => fail not_done("$path is not text; correct it first.")
+    }
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try { core.settings.read_file(path)? } catch {
+        std.sys.IoError { kind, .. } => fail not_done("$path cannot be read: ${kind.message()}.")
+        std.Malformed { .. } => fail not_done("$path is not text; correct it first.")
+    }
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) catch { std.NotFound {} => return }
+    std.sys.Fs.make_dir_all(folder)?
+}
+
+priv fn edit_settings() -> Answer needs { Reach, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let path = settings_path()?
+    let editor = std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? ""
+    if editor.is_empty() { fail not_done("Set VISUAL or EDITOR to your editor, or open $path yourself.") }
+    try {
+        make_parent(path)?
+        if !std.sys.Fs.exists(path)? { std.sys.write_text(path, "")? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail not_done("$path could not be created: ${kind.message()}.")
+    }
+    run_attached("$editor \"$1\"", [path.clone()])?
+    let problems = [problem.message.clone() for problem in settings.Settings.resolve(file_text(path)?).problems]
+    if problems.is_empty() { return told("The settings file is fine.") }
+    fail not_done(std.text.join(problems, "\n"))
+}
+
+priv fn run_attached(script: str, arguments: [str]) needs { std.sys.Process } fails { Failure } {
+    let shell = std.sys.command("sh")
+    let words: Vec<str> = ["-c", script.clone(), "sh"]
+    for argument in arguments { words.push(argument.clone()) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    try {
+        let child = std.sys.spawn_io(std.sys.Command { args: words, ..shell }, options)?
+        let ending = std.sys.IoChild.wait(move child)?
+        if ending != .Code(0) { fail not_done("The editor did not end well.") }
+    } catch {
+        std.sys.IoError { kind, .. } => fail not_done("The editor could not be started: ${kind.message()}.")
+        Failure { kind, explanation } => fail Failure { kind, explanation }
+    }
+}
