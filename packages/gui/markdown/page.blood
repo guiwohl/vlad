@@ -36,25 +36,35 @@ pub struct Page {
     priv composition: Option<Composition>
     priv slash: Option<Slash>
     priv recent: Vec<Dish>
-    priv outline: Option<Vec<markdown.OutlineEntry>>
+    priv headings: Vec<markdown.HeadingPlace>
+    priv outline: OutlinePanel
+    priv picked_heading: Option<PickedHeading>
+    priv reading: Reading
     priv matches: Vec<markdown.Range>
     priv match_shown: Option<u64>
     priv line_mark: LineMark
     priv selected_by: SelectedBy
 }
 
+@derive(Copy)
+priv struct PickedHeading { priv block: u64, priv anchor: Option<Anchor> }
+
+@derive(Copy, Eq, Show)
+pub enum OutlinePanel { Closed, Open }
+
 @derive(Copy, Eq)
 priv enum SelectedBy { Pointer, Keys }
 
 pub fn Page.open(move text: str, look: Look, theme: gui.theme.Theme, view: View) -> Page {
-    let document = markdown.parse(move text)
+    let document = markdown.open(move text, READING_PART)
+    let headings = document.headings()
     let column = look.column(look.widest)
     let arrangement = Arrangement.of(document, look, column.width)
     Page {
         document, arrangement, sheet: Sheet.blank(look, theme), view, size: ui.Size { w: 0.0, h: 0.0 }, column,
         selection: markdown.Selection.caret(0), leaning: .Forward, goal: .None, press: .None, pointer: .None, attention: .Settled,
         caret_use: .Untouched, focus: .Elsewhere, folds: [], has_folded: false, across: Map.new(), composition: .None, slash: .None, recent: [],
-        outline: .None, matches: [], match_shown: .None, line_mark: LineMark { source: 0, line: 1 }, selected_by: .Keys,
+        headings, outline: .Closed, picked_heading: .None, reading: .Waiting, matches: [], match_shown: .None, line_mark: LineMark { source: 0, line: 1 }, selected_by: .Keys,
     }
 }
 
@@ -90,34 +100,21 @@ pub fn Page.select(mut page: Page, selection: markdown.Selection) {
 }
 
 pub fn Page.follow(mut page: Page, replacements: [markdown.Replacement], selection: markdown.Selection) fails { markdown.InvalidRange } {
-    let definitions = holds_definition(page.document)
-    if page.sheet.caret is .Some(revealed) && block_holding(page.document, revealed) is .Some(block) { page.arrangement.forget(block) }
+    if page.sheet.caret is .Some(revealed) && page.document.block_at(revealed) is .Some(block) { page.arrangement.forget(block) }
     page.sheet.caret = .None
     for i in 0..replacements.len() {
         let replacement = replacements[replacements.len() - 1 - i]
         page.carry(replacement)
         let change = page.document.replace(replacement)?
-        page.arrangement.follow(page.document, change, page.sheet.look, page.column.width)
-        page.arrangement.forget(change.first + change.inserted)
+        page.take(change)
     }
-    if definitions || holds_definition(page.document) { page.arrangement.forget_all() }
     page.selection = selection
     page.goal = .None
     page.leaning = .Forward
     page.matches = []
     page.match_shown = .None
     page.fold_again()
-    if page.outline is .Some(_) { page.outline = .Some(page.document.outline()) }
     page.follow_slash()
-}
-
-priv const DEFINITIONS_LOOKED_AT: u64 = 256
-
-priv fn holds_definition(document: markdown.Document) -> bool {
-    let blocks = document.blocks()
-    let last = blocks.len()
-    for i in last - std.num.min(last, DEFINITIONS_LOOKED_AT)..last { if blocks[i].content is .Definition { .. } { return true } }
-    false
 }
 
 priv fn Page.carry(mut page: Page, replacement: markdown.Replacement) {
@@ -160,6 +157,7 @@ pub fn Page.arrange(mut page: Page, size: ui.Size) -> Vec<Request> needs { Ruler
         page.column = column
         page.arrangement.forget_all()
     }
+    page.read_enough()
     page.move_reveal()
     page.settle()
     if page.attention != .Settled {
@@ -167,8 +165,11 @@ pub fn Page.arrange(mut page: Page, size: ui.Size) -> Vec<Request> needs { Ruler
         page.settle()
         page.attention = .Settled
     }
+    if page.picked_heading is .Some(picked) && picked.anchor is .None { page.picked_heading = .Some(PickedHeading { block: picked.block, anchor: .Some(page.arrangement.anchor) }) }
     page.move_line_mark()
-    page.pictures_wanted()
+    let requests = page.pictures_wanted()
+    requests.append_move(page.reading_wanted())
+    requests
 }
 
 priv const DIAGRAM_VIEW_SHARE: f32 = 0.66
@@ -179,7 +180,7 @@ priv fn Page.move_reveal(mut page: Page) {
     if wanted == page.sheet.caret { return }
     for caret in [page.sheet.caret, wanted] {
         let .Some(source) = caret else { continue }
-        if block_holding(page.document, source) is .Some(block) { page.arrangement.forget(block) }
+        if page.document.block_at(source) is .Some(block) { page.arrangement.forget(block) }
     }
     page.sheet.caret = wanted
 }
@@ -222,7 +223,7 @@ priv fn Page.lay_around(mut page: Page) -> Progress needs { Ruler } {
 
 fn Page.lay(mut page: Page, block: u64) needs { Ruler } {
     if page.arrangement.drawing(block) is .Some(_) { return }
-    let drawing = page.sheet.lay(page.document, page.document.blocks()[block], page.column)
+    let drawing = page.sheet.lay(page.document, page.document.block(block), page.column)
     page.arrangement.keep(block, drawing)
 }
 
@@ -240,7 +241,7 @@ priv fn Page.pictures_wanted(mut page: Page) -> Vec<Request> {
 
 priv fn Page.move_line_mark(mut page: Page) {
     if page.arrangement.slots.is_empty() || page.sheet.look.line_numbers == .Hidden { return }
-    let target = page.document.blocks()[page.arrangement.anchor.block].range.start
+    let target = page.document.range(page.arrangement.anchor.block).start
     let mark = page.line_mark
     let text = page.document.source()
     page.line_mark = if target >= mark.source {
