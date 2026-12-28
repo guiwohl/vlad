@@ -1,0 +1,79 @@
+namespace settings
+
+@derive(Copy, Eq, Show)
+pub enum ProblemCause {
+    Unreadable,
+    UnknownSetting,
+    BadValue,
+    ShortcutConflict,
+}
+
+pub struct Problem {
+    pub line: u64
+    pub key: Option<str>
+    pub cause: ProblemCause
+    pub message: str
+}
+
+pub struct Settings {
+    priv values: Map<str, Value>
+    pub problems: Vec<Problem>
+}
+
+pub fn Settings.value(settings: Settings, key: str) -> Option<Value> {
+    settings.values.lookup(key)
+}
+
+pub fn Settings.resolve(text: str) -> Settings {
+    let parsed = try toml.parse(text)
+    match parsed {
+        .Ok(document) => layered(text, document),
+        .Err(error) => unreadable(error),
+    }
+}
+
+priv fn defaults(catalogued: Vec<Setting>) -> Map<str, Value> {
+    let values: Map<str, Value> = Map.new()
+    for setting in catalogued {
+        values.insert(setting.key(), setting.kind.default_value())
+    }
+    values
+}
+
+priv fn unreadable(error: toml.Error) -> Settings {
+    let message = "the settings file cannot be read: ${error.msg}."
+    let problem = Problem { line: error.line, key: .None, cause: .Unreadable, message }
+    Settings { values: defaults(catalogue()), problems: [problem] }
+}
+
+priv fn layered(text: str, document: toml.Value) -> Settings {
+    let catalogued = catalogue()
+    let values = defaults(catalogued)
+    let problems: Vec<Problem> = []
+    let written_on: Map<str, u64> = Map.new()
+    let positions = positions_of(text)
+    for assignment in assignments_of(document, catalogued) {
+        let line = line_of(positions, assignment.path)
+        let key = std.text.join(assignment.path, ".")
+        let .Some(setting) = setting_at(catalogued, assignment.path) else {
+            problems.push(unknown(line, key))
+            continue
+        }
+        match try setting.accept(assignment.raw) {
+            .Ok(value) => {
+                written_on.insert(key.clone(), line)
+                values.insert(key.clone(), value.clone())
+            },
+            .Err(refused) => problems.push(Problem { line, key: .Some(key.clone()), cause: .BadValue, message: refused.message() }),
+        }
+    }
+    for conflict in shortcut_conflicts(catalogued, values, written_on) {
+        problems.push(conflict.clone())
+    }
+    Settings { values, problems }
+}
+
+priv fn unknown(line: u64, key: str) -> Problem {
+    let message = "${key}: there is no such setting; check its spelling against the settings reference."
+    Problem { line, key: .Some(key.clone()), cause: .UnknownSetting, message }
+}
