@@ -4,14 +4,19 @@ priv const FILLED_CHUNK: u64 = 16384
 priv const LARGEST_CHUNK: u64 = 32768
 priv const SMALLEST_CHUNK: u64 = 4096
 
-priv struct Chunk { priv bytes: std.bytes.Bytes, priv line_breaks: u64 }
+priv struct Chunk {
+    priv bytes: std.bytes.Bytes
+    priv line_breaks: u64
+    priv start: u64
+    priv breaks_before: u64
+}
 
 @derive(Copy) priv struct Place { priv chunk: u64, priv inside: u64 }
 
 priv fn chunk_of(bytes: [u8]) -> Chunk {
     let owned = std.bytes.Bytes.with_capacity(bytes.len())
     owned.push_bytes(bytes)
-    Chunk { bytes: owned, line_breaks: std.bytes.count_byte(bytes, '\n') }
+    Chunk { bytes: owned, line_breaks: std.bytes.count_byte(bytes, '\n'), start: 0, breaks_before: 0 }
 }
 
 priv fn chunks_of(bytes: [u8]) -> Vec<Chunk> {
@@ -22,29 +27,49 @@ priv fn chunks_of(bytes: [u8]) -> Vec<Chunk> {
         chunks.push(chunk_of(bytes[start..end]))
         start = end
     }
+    index_from(mut chunks, 0)
     chunks
+}
+
+priv fn index_from(mut chunks: Vec<Chunk>, first: u64) {
+    for index in first..chunks.len() {
+        if index == 0 {
+            chunks[index].start = 0
+            chunks[index].breaks_before = 0
+            continue
+        }
+        chunks[index].start = chunks[index - 1].start + chunks[index - 1].bytes.len()
+        chunks[index].breaks_before = chunks[index - 1].breaks_before + chunks[index - 1].line_breaks
+    }
+}
+
+priv fn last_chunk_where(chunks: [Chunk], precedes: |u64| -> bool) -> u64 {
+    let low: u64 = 0
+    let high = chunks.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if precedes(middle) { low = middle } else { high = middle }
+    }
+    low
 }
 
 priv fn starts_character(byte: u8) -> bool { byte & 0xC0 != 0x80 }
 
 priv fn place_of(chunks: [Chunk], byte: u64) -> Place {
-    let before: u64 = 0
-    for index in 0..chunks.len() {
-        let length = chunks[index].bytes.len()
-        if byte < before + length { return Place { chunk: index, inside: byte - before } }
-        before += length
-    }
     if chunks.len() == 0 { return Place { chunk: 0, inside: 0 } }
-    let last = chunks.len() - 1
-    Place { chunk: last, inside: chunks[last].bytes.len() }
+    let chunk = last_chunk_where(chunks, |index| chunks[index].start <= byte)
+    Place { chunk, inside: std.num.min(byte - chunks[chunk].start, chunks[chunk].bytes.len()) }
 }
 
 priv fn replace_in_chunks(mut chunks: Vec<Chunk>, start: u64, end: u64, inserted: [u8]) -> u64 {
     let first = place_of(chunks, start)
-    if fits_in_chunk(chunks, first, end - start, inserted.len()) {
-        return replace_in_one_chunk(mut chunks, first, end - start, inserted)
+    let removed_breaks = if fits_in_chunk(chunks, first, end - start, inserted.len()) {
+        replace_in_one_chunk(mut chunks, first, end - start, inserted)
+    } else {
+        replace_across_chunks(mut chunks, first, place_of(chunks, end), inserted)
     }
-    replace_across_chunks(mut chunks, first, place_of(chunks, end), inserted)
+    index_from(mut chunks, first.chunk - std.num.min(first.chunk, 1))
+    removed_breaks
 }
 
 priv fn fits_in_chunk(chunks: [Chunk], place: Place, removed: u64, added: u64) -> bool {
