@@ -3,11 +3,40 @@ namespace gui.terminal
 @derive(Copy, Eq, Show)
 enum Press { Ordinary, OnLink }
 
+@derive(Copy, Eq, Show)
+pub enum LinkStanding { Unasked, Asked, There, Missing }
+
+@derive(Eq, Show)
+priv struct PointedLink { link: ui.terminal.HoverLink, standing: LinkStanding }
+
 priv struct Piece { start_column: u64, end_column: u64, text: str }
 
 pub fn Screen.link_under_pointer(screen: Screen) -> bool { screen.pane.hover is .Some(_) }
 
+pub fn Screen.link_to_look_at(mut screen: Screen) -> Option<ui.terminal.LinkTarget> {
+    let .Some(pointed) = screen.pointed else { return .None }
+    if pointed.standing != .Unasked { return .None }
+    let target = pointed.link.target.clone()
+    screen.pointed = .Some(PointedLink { link: pointed.link.clone(), standing: .Asked })
+    .Some(target)
+}
+
+pub fn Screen.settle_link(mut screen: Screen, target: ui.terminal.LinkTarget, standing: LinkStanding) {
+    let .Some(pointed) = screen.pointed else { return }
+    if pointed.link.target != target { return }
+    screen.point_at(pointed.link.clone(), standing)
+}
+
+priv fn Screen.point_at(mut screen: Screen, link: ui.terminal.HoverLink, standing: LinkStanding) {
+    screen.pointed = .Some(PointedLink { link: link.clone(), standing })
+    let shown: Option<ui.terminal.HoverLink> = if standing == .There { .Some(link.clone()) } else { .None }
+    if screen.pane.hover == shown { return }
+    screen.pane.hover = shown
+    screen.pane.dirty = true
+}
+
 pub fn Screen.forget_link(mut screen: Screen) {
+    screen.pointed = .None
     if screen.pane.hover is .None { return }
     screen.pane.hover = .None
     screen.pane.dirty = true
@@ -20,9 +49,9 @@ fn Screen.follow_link(mut screen: Screen, input: ui.terminal.PaneInput, now: std
     if !mods.ctrl { return false }
     screen.pane.handle_input(.PointerMove { col, row, x_pt, y_pt, mods }, now.ns, mut actions)
     screen.point_at_link(col, row, mods)
-    let .Some(link) = screen.pane.hover else { return false }
+    let .Some(pointed) = screen.pointed else { return false }
     screen.press = .OnLink
-    actions.push(.OpenLink(link.target.clone()))
+    actions.push(.OpenLink(pointed.link.target.clone()))
     true
 }
 
@@ -31,9 +60,13 @@ fn Screen.point_at_link(mut screen: Screen, column: u64, row: u64, held: vt.KeyM
         screen.forget_link()
         return
     }
-    if screen.pane.hover is .Some(_) { return }
-    screen.pane.hover = bare_path_at(screen.pane, column, row)
-    if screen.pane.hover is .Some(_) { screen.pane.dirty = true }
+    let found: Option<ui.terminal.HoverLink> = if screen.pane.hover is .Some(link) { .Some(link.clone()) } else { bare_path_at(screen.pane, column, row) }
+    let .Some(link) = found else {
+        screen.forget_link()
+        return
+    }
+    let known: Option<LinkStanding> = if screen.pointed is .Some(before) && before.link == link { .Some(before.standing) } else { .None }
+    screen.point_at(link, known ?? .Unasked)
 }
 
 priv fn bare_path_at(pane: ui.terminal.PaneState, column: u64, row: u64) -> Option<ui.terminal.HoverLink> {

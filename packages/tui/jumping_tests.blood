@@ -1,0 +1,180 @@
+namespace tui
+
+priv fn coded(codes: [(u64, str)]) -> contract.State {
+    let known: Vec<contract.jumping.TabCode> = [contract.jumping.TabCode { tab: tab_id(number), code: code.clone() } for (number, code) in codes]
+    .Jumping(contract.jumping.Snapshot { codes: known, guidance: .Offered })
+}
+
+priv fn stage_with_codes() -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.sample()?
+    stage.holds(coded([(20u64, "a"), (21u64, "b"), (22u64, "s"), (23u64, "qn")]))?
+    stage.replays(20, "first program")?
+    stage
+}
+
+priv fn typed_in_all(stage: Stage) -> str {
+    let typed = ""
+    for message in stage.told {
+        if message is .Command { command: .Terminal { command: .Input(bytes), .. }, .. } { typed.push(std.text.from_utf8_lossy(bytes)) }
+    }
+    typed
+}
+
+priv fn crowd(count: u64) -> contract.organisation.Snapshot {
+    let organisation = tui.agents.sample_organisation()
+    organisation.tabs = [tui.agents.sample_tab(100 + index, 10, index.to_u32(), .Idle) for index in 0..count]
+    organisation
+}
+
+test "the prefix alone reaches no program, and twice it is typed once" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.press(["="])?
+        assert typed_in_all(stage) == ""
+        stage.press(["="])?
+        assert typed_in_all(stage) == "="
+        stage.press(["X"])?
+        assert typed_in_all(stage) == "=x"
+    }
+}
+
+test "a letter shows its session in the next frame, and types nothing" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.press(["=", "S"])?
+        assert stage.state.current_tab() is .Some(tab) && tab.tab == tab_id(22)
+        assert stage.screen().contains("[1 tab 22")
+        stage.press(["=", "Q", "N"])?
+        assert stage.state.current_tab() is .Some(tab) && tab.tab == tab_id(23)
+        assert typed_in_all(stage) == ""
+        assert stage.asked_to(.CountJump)
+    }
+}
+
+test "a pasted text with the prefix arrives whole" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.send(.Pasted("a=b"))?
+        assert stage.asked(.Terminal { terminal: terminal_id(20), command: .Paste("a=b") })
+    }
+}
+
+test "the prefix is an ordinary character in a field, a search and the list" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.send(.Pressed(tui.keys.press_named("Ctrl+Space")))?
+        stage.press(["R", "="])?
+        assert stage.state.panel is .Drafting(draft) && draft.fields[0].entry.text == "tab 20="
+        stage.press(["Escape"])?
+        stage.state.act(.SearchHistory)
+        stage.press(["=", "="])?
+        assert stage.state.pane is .Some(pane) && pane.search is .Some(search) && search.needle.text == "=="
+        stage.press(["Escape"])?
+        stage.state.act(.GoToList)
+        stage.press(["="])?
+        assert !stage.state.waiting.is_on()
+    }
+}
+
+test "leaving the window, a click and a paste end the waiting" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        let click = Pointer { act: .Pressed, button: 0, column: 60, row: 10, modifiers: 0 }
+        for ending in [Message.FocusMoved(.Elsewhere), .Pointed(click), .Pasted("x")] {
+            stage.press(["="])?
+            assert stage.state.waiting.is_on()
+            stage.send(ending.clone())?
+            assert !stage.state.waiting.is_on()
+        }
+    }
+}
+
+test "tab goes back and forth, and space goes to who waits and then to who finished" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        let shown: Vec<u64> = []
+        for keys in [["=", "S"], ["=", "Tab"], ["=", "Tab"], ["=", "Space"], ["=", "Space"]] {
+            stage.press(keys)?
+            if stage.state.current_tab() is .Some(tab) { shown.push(tab.tab.number) }
+        }
+        assert shown == [22, 20, 22, 21, 22]
+    }
+}
+
+test "search finds a session by its name and shows it" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.press(["=", "/", "2", "3"])?
+        assert stage.screen().contains("tab 23") && stage.screen().contains("notes")
+        stage.press(["Enter"])?
+        assert stage.state.current_tab() is .Some(tab) && tab.tab == tab_id(23)
+        assert stage.state.panel == .Closed && typed_in_all(stage) == ""
+    }
+}
+
+test "the letters stand where the marks were, also of folded and hidden sessions" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.happens(.Organisation(.FoldChanged { item: .Space(contract.SpaceId { number: 11 }), fold: .Collapsed }))?
+        assert !stage.screen().contains("tab 22")
+        stage.press(["="])?
+        let letters = stage.screen()
+        for line in ["a tab 20", "b tab 21", "s tab 22", "qn tab 23", "Waiting for you"] { assert letters.contains(line) }
+        assert letters.contains("Space next agent that needs you")
+        stage.press(["Q"])?
+        assert stage.screen().contains("qn tab 23")
+        stage.press(["Escape"])?
+        assert !stage.screen().contains("tab 22")
+        stage.state.sidebar = .Hidden
+        stage.press(["="])?
+        assert stage.screen().contains("s tab 22")
+    }
+}
+
+test "a hundred sessions are all seen by their letter and all reached" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with(crowd(100), 120, 30)?
+        let codes = agents_codes(100)
+        stage.holds(coded([(100 + index, codes[index].clone()) for index in 0..100]))?
+        stage.replays(100, "first program")?
+        stage.press(["="])?
+        let letters = stage.screen()
+        for code in codes { assert letters.contains("$code tab") }
+        stage.press(["Escape"])?
+        for index in 0..100 {
+            stage.press(["="])?
+            stage.press([std.text.ascii_upper_str(codes[index][at..at + 1].clone()) for at in 0..codes[index].len()])?
+            assert stage.state.current_tab() is .Some(tab) && tab.tab == tab_id(100 + index)
+        }
+    }
+}
+
+priv fn agents_codes(count: u64) -> Vec<str> {
+    let codes: Vec<str> = [letter.clone() for letter in "a b c d e f g h i j k l m n o p r s t u v y".split(" ")]
+    for first in ["q", "w", "x", "z"] {
+        for second in "a b c d e f g h i j k l m n o p q r s t u v w x y z".split(" ") { codes.push("$first$second") }
+    }
+    codes.truncate(count)
+    codes
+}
+
+test "a person chooses the letter of a session in its menu" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.state.act(.GoToList)
+        stage.press(["Space", "L"])?
+        assert stage.state.panel is .Drafting(draft) && draft.fields[0].entry.text == "a"
+        stage.press(["Backspace", "P", "Enter"])?
+        assert stage.asked_to(.ChooseCode { tab: tab_id(20), code: "p" })
+    }
+}
+
+test "an empty setting turns the prefix into an ordinary key" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        let off = contract.settings.Setting { key: contract.settings.Key { name: "keys.jump" }, value: .Text(""), source: .Chosen }
+        stage.holds(.Settings(contract.settings.Snapshot { settings: [off], problems: [] }))?
+        stage.press(["=", "S"])?
+        assert typed_in_all(stage) == "=s"
+    }
+}

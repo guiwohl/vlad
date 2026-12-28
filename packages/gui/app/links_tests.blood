@@ -81,6 +81,9 @@ test "a file link of a program opens in Vlad at its line" {
     provide { client.ByteStream.Memory } {
         let stage = Stage.showing("\u{1b}]8;;file://desk/work/vlad/my%20notes.txt#L30\u{1b}\\notes\u{1b}]8;;\u{1b}\\")?
         stage.clicks_at(2, HELD)?
+        assert !stage.asked(.OpenPath(path("/work/vlad/my notes.txt")))
+        assert stage.asked(.LookAtPath { path: path("/work/vlad/my notes.txt"), machine: .Some("desk") })
+        stage.answer(.Done(.Nothing))?
         assert stage.asked(.OpenPath(path("/work/vlad/my notes.txt")))
         assert !stage.effects.any { effect => effect is .OpenAddress(_) }
     }
@@ -132,5 +135,71 @@ test "a file opened from a line of output shows that line" {
         stage.exchange()?
         stage.answer(.Done(.DocumentOpened(PLAN)))?
         assert stage.caret() == 19 * 5
+    }
+}
+
+test "a path is underlined once the core has seen it, and one that is missing never is" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("see docs/a.md now")?
+        stage.points_at(6, HELD)?
+        assert stage.underlined() == .None
+        assert stage.asked(.LookAtPath { path: path("/work/vlad/docs/a.md"), machine: .None })
+        stage.answer(.Done(.Nothing))?
+        assert stage.underlined() == .Some((4, 13))
+        let asked_once = stage.told.len()
+        stage.points_at(7, HELD)?
+        assert stage.underlined() == .Some((4, 13)) && stage.told.len() == asked_once
+        stage.points_at(1, HELD)?
+        stage.points_at(6, HELD)?
+        stage.answer(.Refused(contract.Refusal { kind: .Missing, explanation: "not there" }))?
+        assert stage.underlined() == .None && stage.state.notice is .None
+    }
+}
+
+test "a file of another machine is not opened and the reason is told" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("\u{1b}]8;;file://server/etc/hosts\u{1b}\\hosts\u{1b}]8;;\u{1b}\\")?
+        stage.clicks_at(2, HELD)?
+        stage.answer(.Refused(contract.Refusal { kind: .Invalid, explanation: "on another machine" }))?
+        assert !stage.asked(.OpenPath(path("/etc/hosts")))
+        assert stage.state.notice is .Some(notice) && notice.text == "on another machine"
+    }
+}
+
+priv const CTRL_HELD: u32 = 1
+
+@tag("processes")
+test "the pointer becomes a hand over a link while Ctrl is held, without moving it" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_links")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let words = "\u{1b}[2J\u{1b}[H${std.text.repeat("read https://example.org/guide and docs/window.md today\r\n", 30)}"
+            room.says(core, .Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: .OutputProduced {
+                offset: contract.terminal.OutputOffset { bytes: 19 }, bytes: std.bytes.of_str(words),
+            } } })?
+            let .Some(place) = room.shell.scene.rect_of(terminal_id()) else { assert false }
+            let a = ((place.x + room.shell.state.look().cell.cell_w * 9.0) * 16.0).to_i32()
+            let b = ((place.y + place.h / 2.0) * 16.0).to_i32()
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a, b, t_ns: now().ns })
+            room.turn(core)?
+            assert room.shell.terminal_pointer == .Some(.Text)
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: CTRL_HELD, a: 0, b: 0, t_ns: now().ns })
+            room.turn(core)?
+            assert room.shell.terminal_pointer == .Some(.Pointer)
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 0, a: 0, b: 0, t_ns: now().ns })
+            room.turn(core)?
+            assert room.shell.terminal_pointer == .Some(.Text)
+        }
     }
 }

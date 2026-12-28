@@ -1,0 +1,54 @@
+namespace tui
+
+priv const RECORDING: str = "cat > typed.txt; echo rec$((1+1))orded\r"
+
+priv const PASTED: str = "\u{1b}[200~a=b\u{1b}[201~"
+
+priv fn typed_in(trial: Trial) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("${trial.folder}/typed.txt")? }
+
+priv fn Person.jumps(mut person: Person, code: str, title: str) -> u64 needs { Trying } fails { std.sys.IoError, TrialError } {
+    let started = std.sys.Clock.now()
+    person.types("=$code")?
+    person.sees(title)?
+    std.sys.Clock.now() - started
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a person jumps by letter in a real terminal, and the program hears only what was meant for it" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_jump")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = built_in(folder.path(), "cli.main")?
+        defer stop(trial)
+        assert vlad(trial, ["space", "add", "web"])?
+        for _ in 0..2 { assert vlad(trial, ["tab", "open", "web"])? }
+
+        let person = sit_down(trial, "exec ${trial.program} tui")?
+        defer Person.leaves(move person)
+        let _ = person.jumps("t", "[1 Terminal")?
+        person.types(RECORDING)?
+        person.sees("cat > typed.txt")?
+        person.types("=")?
+        person.sees("t Terminal")?
+        person.types("=")?
+        person.types(PASTED)?
+        person.sees("=a=b")?
+        let slowest: u64 = 0
+        for _ in 0..10 {
+            slowest = std.num.max(slowest, person.jumps("e", "[2 Terminal")?)
+            slowest = std.num.max(slowest, person.jumps("t", "[1 Terminal")?)
+        }
+        std.sys.Stdio.eprintln("the slowest of 20 jumps took ${slowest / 1_000} microseconds from the keys to the screen")
+        person.types("\r\u{4}")?
+        person.sees("rec2orded")?
+        assert typed_in(trial)? == "=a=b\n"
+
+        assert vlad(trial, ["core", "stop", "--stop-working-agents"])?
+        let returned = sit_down(trial, "exec ${trial.program} tui")?
+        defer Person.leaves(move returned)
+        returned.sees("Terminal")?
+        let _ = returned.jumps("e", "[2 Terminal")?
+        let _ = returned.jumps("t", "[1 Terminal")?
+    }
+}

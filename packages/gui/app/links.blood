@@ -2,32 +2,54 @@ namespace gui.app
 
 priv const FILE_ADDRESS: str = "file://"
 
+@derive(Eq, Show)
+struct NamedFile { path: str, line: Option<u64>, machine: Option<str> }
+
+fn State.look_at_link(mut state: State) {
+    let .Some(target) = state.screen.link_to_look_at() else { return }
+    let .Some(file) = state.file_named_by(target) else {
+        state.screen.settle_link(target, if target is .Url(address) && opens_outside(address) { .There } else { .Missing })
+        return
+    }
+    state.ask(file.question(), .LinkLookedAt { target })
+}
+
 fn State.open_link(mut state: State, target: ui.terminal.LinkTarget) {
+    let .Some(file) = state.file_named_by(target) else {
+        if target is .Url(address) { state.open_address(address) }
+        return
+    }
+    if file.machine is .None { state.open_at_line(file.path, file.line) } else { state.ask(file.question(), .FileToOpen { path: file.path.clone(), line: file.line }) }
+}
+
+fn State.open_at_line(mut state: State, path: str, line: Option<u64>) {
+    state.ask(.OpenPath(contract.Path { text: path.clone() }), .OpenPath { line })
+}
+
+priv fn NamedFile.question(file: NamedFile) -> contract.Command {
+    .LookAtPath { path: contract.Path { text: file.path.clone() }, machine: file.machine.clone() }
+}
+
+priv fn State.file_named_by(state: State, target: ui.terminal.LinkTarget) -> Option<NamedFile> {
     match target {
-        .Url(address) => if address.lower().starts_with(FILE_ADDRESS) { state.open_file_address(address) } else { state.open_address(address) }
-        .File { path, line, .. } => state.open_at_line(path, line)
+        .Url(address) => if address.lower().starts_with(FILE_ADDRESS) { file_at(address) } else { .None }
+        .File { path, line, .. } => .Some(NamedFile { path: state.full_path(path), line, machine: .None })
     }
 }
 
-priv fn State.open_file_address(mut state: State, address: str) {
+priv fn file_at(address: str) -> Option<NamedFile> {
     let mark: Option<u64> = try address.rfind("#")
-    let end = mark ?? address.len()
     let line = if mark is .Some(at) { line_named(address[at + 1..]) } else { Option<u64>.None }
-    let path = ui.terminal.strip_file_uri_cwd(address[..end].clone())
-    if path.is_empty() {
-        state.tell("$address does not name a file.")
-        return
-    }
-    state.open_at_line(path, line)
+    let path = ui.terminal.strip_file_uri_cwd(address[..mark ?? address.len()].clone())
+    if !path.starts_with("/") { return .None }
+    let after_scheme = address[FILE_ADDRESS.len()..].clone()
+    let machine = after_scheme[..std.bytes.find_byte(after_scheme, 0, after_scheme.len(), '/')].clone()
+    .Some(NamedFile { path: std.path.normalize_in(.Posix, path), line, machine: if machine.is_empty() { .None } else { .Some(machine) } })
 }
 
 priv fn line_named(fragment: str) -> Option<u64> {
     let digits: view str = fragment.strip_prefix("L") ?? fragment
     try std.text.parse_u64(digits)
-}
-
-priv fn State.open_at_line(mut state: State, path: str, line: Option<u64>) {
-    state.ask(.OpenPath(contract.Path { text: state.full_path(path) }), .OpenPath { line })
 }
 
 priv fn State.full_path(state: State, path: str) -> str {

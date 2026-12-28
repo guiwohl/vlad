@@ -33,6 +33,24 @@ has the focus, Vim is asked before the shortcuts it shares, such as Ctrl+W.
 The sidebar takes the keyboard when it is used and gives it back with Escape. While a shortcut is being
 recorded on the settings page, every key belongs to the recorder.
 
+## Breadcrumb and sidebar
+
+The top of the window says where the person is, and the last part is the strong one: space and tab over a terminal;
+space, folders and file in the editor. Folders in the middle give way first when the window is narrow.
+
+| In the breadcrumb | |
+|---|---|
+| Press a part, or `keys.breadcrumb` | Lists what stands beside it: spaces, tabs, open files, or the content of a folder |
+| Up, Down, Home, End, Enter | Walk the list and pick. Escape gives the keyboard back |
+| Left, Right | Go to the list of the part before or after |
+| Middle press on a tab or an open file | Closes it, through the same question as its shortcut |
+
+Tabs are put in order in the tree of the sidebar: by dragging, or with Alt and the arrows.
+
+A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the
+movement ends. The sidebar warns in words as well as in colour. The core gives a new space the colour least in use, so
+the first seven differ, and nothing changes it afterwards but the person.
+
 ## Panels
 
 The last file, the usage and the settings float over the window. Each grows out of what opened it and returns there:
@@ -95,7 +113,8 @@ off. It can never read it. A web or mail address opens outside, in a terminal as
 While Ctrl is held, the link under the pointer is underlined and a click opens it, also in a program that uses the
 mouse. A named link, a plain address, a `file://` address and a path count as links. A path opens in Vlad, at its
 line when the output gives one. A path that is not full starts from the folder the program told, else from the folder
-of the space. The machine named in a `file://` address is not compared with this one. A path without a line number
+of the space. Before a path is underlined the core is asked whether it exists (`LookAtPath`). A `file://` address that names
+another machine than that of the core is refused. A path without a line number
 that is broken over two rows is not found.
 
 ## Starting

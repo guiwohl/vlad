@@ -32,6 +32,9 @@ The prefix is `=`, as in tmux, and it waits without a time limit.
   when the other 22 are taken.
 - The letter of a closed session is free again, the longest unused first.
 - A person can choose the letter in the menu of the session; if it is taken the two exchange.
+- There are 126 codes. A session beyond them has none until one is chosen for it; the search still finds it.
+- The core tells the codes as a subject of their own, `jumping`, and keeps them in `organisation.json` with those
+  given back and the number of jumps made. A file from before has none, so its sessions get theirs in the order of the list.
 
 ## Look
 

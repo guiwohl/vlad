@@ -1,7 +1,5 @@
 namespace gui.sidebar
 
-priv const SELECTION_STRENGTH: f32 = 0.6
-
 priv const GUIDE_LEFT: f32 = (gui.tokens.ICON_SMALL - gui.tokens.BORDER_WIDTH) / 2.0
 
 fn tree_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32, look: gui.parts.Look) {
@@ -18,11 +16,11 @@ fn tree_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32
         v.stack("tree", ui.Box { h: .Fixed(row_top(rows.len(), look.theme.measure)) }) { mut v =>
             v.describe(0, "Spaces")
             let chosen = rows.find_index { row => leads(row, contents) }
-            v.col("selection", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0), style: v.style(ui.Style { opacity: SELECTION_STRENGTH }) }) { mut v =>
-                gui.parts.travelling_selection(mut v, "band", chosen.map { move at => gui.parts.Band.from_row(at, look.theme.measure.row()) }, .Active, look)
+            v.col("selection", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0) }) { mut v =>
+                gui.parts.travelling_selection(mut v, "band", chosen.map { move at => gui.parts.Band.from_row(at, look.theme.measure.row()) }, .Open, look)
             }
             let cursor_node = cursor.map { move at => rows[at].node() }
-            v.col("rows", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0) }) { mut v => moving_rows(mut v, organisation, cursor_node, tree, state, contents, width, look) }
+            v.col("rows", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0), style: v.style(ui.Style { snap_children: true }) }) { mut v => moving_rows(mut v, organisation, cursor_node, tree, state, contents, width, look) }
             landing_mark(mut v, state, organisation, rows, look)
         }
         let listening = if state.surface is .Nothing { TreeListening.Everything } else { TreeListening.PointerOnly }
@@ -33,7 +31,7 @@ fn tree_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32
 priv fn moving_rows(mut v: ui.View<Event>, organisation: contract.organisation.Snapshot, cursor: Option<presenting.spaces.Node>, tree: ui.Id, state: State, contents: Contents, width: f32, look: gui.parts.Look) {
     let rows = presenting.spaces.rows_with_folded(organisation)
     let lines: Vec<TreeLine> = []
-    for row in rows { lines.push(TreeLine { depth: row.depth, unfolded: unfolded_share(mut v, row) }) }
+    for row in rows { lines.push(TreeLine { depth: row.depth, unfolded: if contents.letters is .Some(_) { fold_goal(row) } else { unfolded_share(mut v, row) } }) }
     let heights = heights_shown(lines, look.theme.measure.row())
     for i in 0..rows.len() {
         if heights[i] <= 0.0 { continue }
@@ -45,9 +43,11 @@ priv fn moving_rows(mut v: ui.View<Event>, organisation: contract.organisation.S
 }
 
 priv fn unfolded_share(mut v: ui.View<Event>, row: presenting.spaces.Row) -> f32 {
-    let .Some(fold) = row.fold() else { return 0.0 }
-    gui.motion.travel(mut v, "${row_key(row.node())} unfolded", if fold == .Expanded { 1.0 } else { 0.0 }, .Move)
+    if row.fold() is .None { return 0.0 }
+    gui.motion.travel(mut v, "${row_key(row.node())} unfolded", fold_goal(row), .Move)
 }
+
+priv fn fold_goal(row: presenting.spaces.Row) -> f32 { if row.fold() == .Some(.Expanded) { 1.0 } else { 0.0 } }
 
 priv fn landing_mark(mut v: ui.View<Event>, state: State, organisation: contract.organisation.Snapshot, rows: Vec<presenting.spaces.Row>, look: gui.parts.Look) {
     let .Carrying { node, at } = state.grip else { return }
@@ -84,10 +84,17 @@ priv fn row_key(node: presenting.spaces.Node) -> str {
 
 fn leads(row: presenting.spaces.Row, contents: Contents) -> bool {
     match row.subject {
-        .Folder { .. } => false,
+        .Folder { folder, .. } => folder.fold == .Collapsed && hides_what_is_in_use(folder.folder, contents),
         .Space { space, .. } => contents.selected_space == .Some(space.space) && (contents.selected_tab.is_none() || space.fold == .Collapsed),
         .Tab(tab) => contents.selected_tab == .Some(tab.tab),
     }
+}
+
+priv fn hides_what_is_in_use(folder: contract.FolderId, contents: Contents) -> bool {
+    let .Some(organisation) = contents.organisation else { return false }
+    let .Some(chosen) = contents.selected_space else { return false }
+    let .Some(space) = presenting.spaces.space_of(organisation, chosen) else { return false }
+    presenting.spaces.encloses(organisation, .Folder(folder), space.place.parent)
 }
 
 priv fn is_selected(row: presenting.spaces.Row, contents: Contents) -> bool {
@@ -108,8 +115,9 @@ priv fn row_style(row: presenting.spaces.Row, focus_owner: Option<ui.Id>, state:
         pad: ui.Insets.xy(CONTENT_MARGIN - LIST_MARGIN, 0.0),
         opacity: if carried { gui.theme.DISABLED_OPACITY } else { 1.0 },
     }, .Touch, look.motion)
-    let .Some(owner) = focus_owner else { return base }
-    ui.Style { border_w: gui.tokens.LINE_STRONG, border: .Some(ui.Color.clear()), pressed_border: .Some(look.theme.accent.ink()), focus_for: owner, ..base }
+    let still = ui.Style { fade_enter: false, fade_exit: false, border_w: gui.tokens.LINE_STRONG, border: .Some(ui.Color.clear()), ..base }
+    let .Some(owner) = focus_owner else { return still }
+    ui.Style { pressed_border: .Some(look.theme.accent.ink()), focus_for: owner, ..still }
 }
 
 priv fn tree_row(mut v: ui.View<Event>, row: presenting.spaces.Row, unfolded: f32, focus_owner: Option<ui.Id>, state: State, contents: Contents, width: f32, look: gui.parts.Look) {
@@ -122,15 +130,15 @@ priv fn tree_row(mut v: ui.View<Event>, row: presenting.spaces.Row, unfolded: f3
             match row.subject {
                 .Folder { folder, attention } => {
                     fold_mark(mut v, unfolded, look)
-                    icons.show(mut v, "icon", folder_icon(folder), gui.tokens.ICON_MEDIUM, icons.Brush { ink: space_ink(folder.colour, look.theme).ink() })
-                    holder_name(mut v, row, state, totals_shown(attention, folder.fold), room, look)
+                    icons.show(mut v, "icon", folder_icon(folder, unfolded), gui.tokens.ICON_MEDIUM, icons.Brush { ink: space_ink(folder.colour, look.theme).ink() })
+                    holder_name(mut v, row, state, totals_shown(attention, unfolded), room, look)
                 }
                 .Space { space, attention } => {
                     fold_mark(mut v, unfolded, look)
                     space_mark(mut v, "icon", space.name, space.icon, space.colour, gui.tokens.ICON_MEDIUM, look.theme)
-                    holder_name(mut v, row, state, totals_shown(attention, space.fold), room, look)
+                    holder_name(mut v, row, state, totals_shown(attention, unfolded), room, look)
                 }
-                .Tab(tab) => tab_part(mut v, row, tab, state, room, look),
+                .Tab(tab) => tab_part(mut v, row, tab, state, letter_of(contents.letters ?? [], tab.tab), room, look),
             }
             if is_hovered(row, state) { more_mark(mut v, look) }
         }
@@ -143,13 +151,15 @@ priv fn guide(mut v: ui.View<Event>, level: u64, look: gui.parts.Look) {
     }
 }
 
-priv fn folder_icon(folder: contract.organisation.Folder) -> icons.Name {
+priv const CLOSED: f32 = 0.02
+
+priv fn folder_icon(folder: contract.organisation.Folder, unfolded: f32) -> icons.Name {
     if icons.SpaceIcon.from_slug(folder.icon.name) is .Some(chosen) { if chosen != .Folder { return .Space(chosen) } }
-    if folder.fold == .Expanded { .File(.OpenFolder) } else { .File(.Folder) }
+    if unfolded > CLOSED { .File(.OpenFolder) } else { .File(.Folder) }
 }
 
-priv fn totals_shown(attention: presenting.spaces.Attention, fold: contract.organisation.Fold) -> presenting.spaces.Attention {
-    if fold == .Collapsed { attention } else { presenting.spaces.Attention {} }
+priv fn totals_shown(attention: presenting.spaces.Attention, unfolded: f32) -> presenting.spaces.Attention {
+    if unfolded <= CLOSED { attention } else { presenting.spaces.Attention {} }
 }
 
 priv fn description(row: presenting.spaces.Row) -> str {
@@ -210,10 +220,14 @@ priv fn is_hovered(row: presenting.spaces.Row, state: State) -> bool { state.hov
 
 priv const END_MARK: f32 = gui.tokens.ICON_MEDIUM + gui.tokens.SPACE_TIGHT
 
-priv fn tab_part(mut v: ui.View<Event>, row: presenting.spaces.Row, tab: contract.organisation.Tab, state: State, room: f32, look: gui.parts.Look) {
+priv fn tab_part(mut v: ui.View<Event>, row: presenting.spaces.Row, tab: contract.organisation.Tab, state: State, letter: Option<presenting.jumping.Letter>, room: f32, look: gui.parts.Look) {
     let calls = tab.status == .Waiting || tab.status == .Finished
-    v.spacer("no fold", .Fixed(gui.tokens.ICON_SMALL), .Hug)
-    icons.show(mut v, "icon", program_icon(tab.program), gui.tokens.ICON_MEDIUM, icons.Brush { ink: look.theme.quiet_text.ink() })
+    if letter is .Some(known) {
+        code_mark(mut v, known, look)
+    } else {
+        v.spacer("no fold", .Fixed(gui.tokens.ICON_SMALL), .Hug)
+        icons.show(mut v, "icon", program_icon(tab.program), gui.tokens.ICON_MEDIUM, icons.Brush { ink: program_ink(tab.program, look.theme).ink() })
+    }
     let has_mark = is_hovered(row, state) || tab.status != .Idle
     name_or_field(mut v, row, state, room - if has_mark { END_MARK } else { 0.0 }, if calls { .Label } else { .Body }, look)
     if !is_hovered(row, state) { status_mark(mut v, tab, look) }
