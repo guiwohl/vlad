@@ -92,9 +92,14 @@ pointer or a gesture the other way, and a second flick the same way adds to it. 
 a short smooth step. "Scroll inertia" turns the glide off, reduced motion turns both off.
 
 The Wayland host tells neither the touchpad from the wheel nor the lifting of the fingers. A first turn
-of whole notches is taken for a wheel, and 30 ms of silence for the release. The terminal moves by whole
-lines, because its pane can not be drawn part of a line further. A program that takes the mouse is told
-at most one notch a frame.
+of whole notches is taken for a wheel, and 30 ms of silence for the release.
+
+The scrollback of a terminal moves by pixels too. The pane of Blood draws whole rows, so between two rows
+a second pane draws the same page and the row above it, moved by the remainder and cut at the edges of
+the grid (`gui/terminal/between_rows.blood`). The first pane then draws no text, only the scrollbar, so
+the text is drawn once. After 90 ms of rest the page settles on the nearest whole row, but never while a
+button is held, so a selection stays under the pointer. While the history is searched it moves by whole rows. A program that
+takes the mouse or uses the whole screen gets notches: one that takes the mouse at most one a frame.
 
 ## Questions
 
