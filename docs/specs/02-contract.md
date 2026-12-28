@@ -47,12 +47,11 @@ core's event, so typing never waits for a round trip.
   that reconnects asks for its old one. If it receives another, it must not resend unanswered commands
   blindly.
 - What a command changes reaches subscribers before its reply. Later consequences come after it.
-- Subscribing again to the same subject asks for a fresh snapshot. An acknowledgement covers
-  everything up to its revision.
+- Subscribing again to the same subject asks for a fresh snapshot.
 - Subscribing to a subject that does not exist is answered with its absence, and the client stops
   following it.
 - A notice tells every client something no subject carries: dropped input, a lost or older holder, an
-  unreadable settings file. The lasting ones are also told to whoever connects later.
+  unreadable settings file. A client that is not reading keeps one of each. The lasting ones are also told to whoever connects later.
 - All ranges in one edit refer to the text before it, sorted and apart. Insertions at one place keep
   their order.
 - An index is the place after the moved item was lifted out. Folders and spaces share one numbering.
