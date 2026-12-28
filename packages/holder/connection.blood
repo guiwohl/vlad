@@ -1,0 +1,121 @@
+namespace holder
+
+priv const UNSENT_REQUEST_BYTES: u64 = 16_777_216
+priv const RETRY_NS: u64 = 10_000_000
+priv const MILLISECOND_NS: u64 = 1_000_000
+
+pub linear struct Connection {
+    priv socket: std.os.Fd
+    priv incoming: FrameQueue
+    priv outgoing: SendQueue
+}
+
+@derive(Copy, Eq, Show) pub enum ConnectionError {
+    Unreachable
+    OtherVersion { version: u32 }
+    NotAHolder
+    Disconnected
+    MalformedEvent
+    RequestTooLarge
+    TooManyUnsentRequests
+}
+
+pub fn Connection.open(residence: Residence, patience_ns: u64) -> Connection
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    let deadline = std.sys.Clock.now() + patience_ns
+    let connection = Connection {
+        socket: reach(residence.socket_path(), deadline)?,
+        incoming: FrameQueue.new(),
+        outgoing: SendQueue.new(),
+    }
+    greet(mut connection, deadline) catch {
+        error => {
+            connection.close()
+            fail error
+        },
+    }
+    connection
+}
+
+pub fn Connection.descriptor(connection: Connection) -> std.os.BorrowedFd { connection.socket.borrow() }
+
+pub fn Connection.has_unsent(connection: Connection) -> bool { !connection.outgoing.is_empty() }
+
+pub fn Connection.send(mut connection: Connection, request: Request) needs { std.sys.Net } fails { ConnectionError } {
+    if connection.outgoing.waiting() > UNSENT_REQUEST_BYTES { fail .TooManyUnsentRequests }
+    connection.outgoing.push_request(request) catch { FrameTooLarge {} => fail .RequestTooLarge }
+    connection.flush()?
+}
+
+pub fn Connection.flush(mut connection: Connection) needs { std.sys.Net } fails { ConnectionError } {
+    if send_waiting(connection.socket, mut connection.outgoing) == .Gone { fail .Disconnected }
+}
+
+pub fn Connection.receive(mut connection: Connection, patience_ns: u64) -> Option<Event>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    let deadline = std.sys.Clock.now() + patience_ns
+    loop {
+        let waiting = connection.incoming.next_frame() catch { Malformed {} => fail .MalformedEvent }
+        if waiting is .Some(frame) {
+            let event = decode_event(frame) catch { Malformed {} => fail .MalformedEvent }
+            return .Some(event)
+        }
+        if !exchange(mut connection, deadline)? { return .None }
+    }
+}
+
+pub fn Connection.close(move connection: Connection) needs { std.sys.Net } {
+    let Connection { socket, .. } = move connection
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn reach(path: str, deadline: u64) -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { ConnectionError } {
+    loop {
+        let reached = try std.os.unix_connect_nonblocking(path)
+        match move reached {
+            .Ok(socket) => return move socket,
+            .Err(_) => if std.sys.Clock.now() >= deadline { fail .Unreachable },
+        }
+        std.sys.Clock.sleep(std.time.nanos(RETRY_NS))
+    }
+}
+
+priv fn greet(mut connection: Connection, deadline: u64)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    connection.outgoing.push_greeting()
+    connection.flush()?
+    loop {
+        if connection.incoming.take_exactly(GREETING_BYTES) is .Some(greeting) {
+            let .Some(version) = decode_greeting(greeting) else { fail .NotAHolder }
+            if version != PROTOCOL_VERSION { fail .OtherVersion(version) }
+            return
+        }
+        if !exchange(mut connection, deadline)? { fail .Unreachable }
+    }
+}
+
+priv fn exchange(mut connection: Connection, deadline: u64) -> bool
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    if !wait_for_socket(connection, deadline)? { return false }
+    connection.flush()?
+    if receive_from(connection.socket, mut connection.incoming, RECEIVE_BYTES) == .Gone { fail .Disconnected }
+    true
+}
+
+priv fn wait_for_socket(connection: Connection, deadline: u64) -> bool
+    needs { std.os.Libc, std.sys.Clock } fails { ConnectionError } {
+    let wanted = if connection.has_unsent() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+    loop {
+        let left_ns = deadline.saturating_sub(std.sys.Clock.now())
+        let left = std.num.min((left_ns + MILLISECOND_NS - 1) / MILLISECOND_NS, 1_000_000).to_i32()
+        let watched = std.os.poll_batch_fd(connection.socket.borrow(), wanted)
+        let ready = std.os.Libc.poll(mut watched, std.ffi.CNfds.from_u64(1), left) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail .Disconnected
+            },
+        }
+        if ready > 0 { return true }
+        if left_ns == 0 { return false }
+    }
+}

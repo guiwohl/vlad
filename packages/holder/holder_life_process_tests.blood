@@ -1,0 +1,201 @@
+namespace holder
+
+const OTHER: TerminalId = TerminalId { number: 12 }
+
+priv fn awaits_closed(mut core: Connection, terminal: TerminalId) -> bool
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    while core.receive(WHILE_TESTING)? is .Some(event) {
+        if event == .Closed(terminal) { return true }
+    }
+    false
+}
+
+priv fn answer_to(residence: Residence, first_words: [u8]) -> Option<u32>
+    needs { std.os.Libc, std.sys.Net } fails { std.os.Errno, std.sys.IoError } {
+    let socket = std.os.unix_connect(residence.socket_path())?
+    defer std.os.close_quiet(move socket)
+    let _ = std.sys.Net.send(socket, first_words)?
+    let answer = std.bytes.Bytes.new()
+    loop {
+        let count = answer.read_from_fd(socket, 64) ?? 0
+        if count == 0 { break }
+    }
+    decode_greeting(answer.view_of())
+}
+
+@tag("processes")
+test "a second holder of the same instance steps aside" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        assert launch(trial.residence, Limits {})? == .AlreadyRunning
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        assert listing(mut core)?.is_empty()
+    }
+}
+
+@tag("processes")
+test "the socket a killed holder left behind is recovered" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let killed = begin_trial(folder, Limits {})?
+        end_and_collect(killed.holder, 9)?
+        assert std.sys.Fs.exists(killed.residence.socket_path())?
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        assert listing(mut core)?.is_empty()
+    }
+}
+
+@tag("processes")
+test "only the user can reach the socket and its folder" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        assert std.sys.Fs.lstat(trial.residence.directory())?.mode & 0o777 == 0o700
+        assert std.sys.Fs.lstat(trial.residence.socket_path())?.mode & 0o777 == 0o600
+    }
+}
+
+@tag("processes")
+test "a new core takes the place of the old one and a stranger does not" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let old = Connection.open(trial.residence, WHILE_TESTING)?
+        defer old.close()
+        assert answer_to(trial.residence, "GET / HTTP/1.1")? is .None
+        assert listing(mut old)?.is_empty()
+        let new = Connection.open(trial.residence, WHILE_TESTING)?
+        defer new.close()
+        assert (try old.receive(WHILE_TESTING)) == .Err(.Disconnected)
+        assert listing(mut new)?.is_empty()
+    }
+}
+
+@tag("processes")
+test "a core of another version is told the version spoken here and displaces nobody" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let greeting = std.bytes.Bytes.new()
+        push_greeting(mut greeting, PROTOCOL_VERSION + 1)
+        assert answer_to(trial.residence, greeting)? == .Some(PROTOCOL_VERSION)
+        assert listing(mut core)?.is_empty()
+    }
+}
+
+@tag("processes")
+@timeout(ms: 30000)
+test "a core that stops reading does not stop a program" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits { retained_bytes: 1_048_576, stall_patience_ns: MOMENT })?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let proof = folder.join("finished")?
+        let _ = std.sys.Process.run(std.sys.Command { args: [proof.clone()], ..std.sys.command("mkfifo") })?
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let _ = opened(mut core, AGENT, shell("head -c 8000000 /dev/zero; echo finished > $proof"))?
+        assert std.sys.Fs.read_text(proof)? == "finished\n"
+        let lost: u64 = 0
+        let received: u64 = 0
+        while core.receive(WHILE_TESTING)? is .Some(event) {
+            match event {
+                .OutputLost { from, until, .. } => lost += until - from,
+                .Output { bytes, .. } => received += bytes.len(),
+                .Ended { status, .. } => {
+                    assert status == .Exited(0)
+                    break
+                },
+                _ => {},
+            }
+        }
+        assert lost > 0
+        assert lost + received == 8_000_000
+    }
+}
+
+@tag("processes")
+test "a program that ignores the farewell is ended by force" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits { close_patience_ns: MOMENT })?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let heard = opened(mut core, AGENT, shell("trap '' HUP; echo deaf; while true; do sleep 1; done"))?
+        listen_until(mut core, mut heard, "deaf")?
+        core.send(.Close(AGENT))?
+        assert awaits_closed(mut core, AGENT)?
+        assert listing(mut core)?.is_empty()
+    }
+}
+
+@tag("processes")
+test "requests that cannot be met are refused with the reason" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        core.send(.Input { terminal: OTHER, bytes: [65] })?
+        assert next_refusal(mut core)? == .Some(.UnknownTerminal)
+        core.send(.Open { terminal: OTHER, command: Command { program: "/no/such/program", ..shell("") } })?
+        assert next_refusal(mut core)? == .Some(.SystemFailure("No such file or directory"))
+        let heard = opened(mut core, AGENT, shell("exit 3"))?
+        listen_until(mut core, mut heard, "never said")?
+        assert heard.ended == .Some(.Exited(3))
+        core.send(.Input { terminal: AGENT, bytes: [65] })?
+        assert next_refusal(mut core)? == .Some(.ProgramEnded)
+        core.send(.Open { terminal: AGENT, command: shell("") })?
+        assert next_refusal(mut core)? == .Some(.AlreadyOpen)
+    }
+}
+
+@tag("processes")
+test "a program sees the size it was given and each later one" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let heard = opened(mut core, AGENT, shell("stty size; read line; stty size"))?
+        listen_until(mut core, mut heard, "24 80\r\n")?
+        core.send(.Resize { terminal: AGENT, size: Size { rows: 50, columns: 132 } })?
+        core.send(.Input { terminal: AGENT, bytes: [10] })?
+        listen_until(mut core, mut heard, "50 132\r\n")?
+        assert heard.text.view_of().ends_with("50 132\r\n")
+    }
+}
+
+@tag("processes")
+test "a holder nobody needs leaves and takes its socket with it" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits { vacancy_patience_ns: MOMENT })?
+        wait_for_exit(trial.holder)?
+        assert !std.sys.Fs.exists(trial.residence.socket_path())?
+    }
+}

@@ -1,0 +1,165 @@
+namespace holder
+
+priv const MAX_TERMINALS: u64 = 256
+priv const LAST_WORDS_BYTES: u64 = 1_048_576
+
+priv fn obey(mut keeper: Keeper, request: Request, now: u64) needs { HolderHost } {
+    match request {
+        .List => keeper.seat.outgoing.push_event(.Terminals(keeper.roster.summaries())),
+        .Open { terminal, command } => reply(mut keeper.seat, terminal, try open_terminal(mut keeper, terminal, command)),
+        .Input { terminal, bytes } => reply(mut keeper.seat, terminal, try type_into(mut keeper, terminal, bytes)),
+        .Resize { terminal, size } => reply(mut keeper.seat, terminal, try resize_terminal(mut keeper, terminal, size)),
+        .Signal { terminal, signal } => reply(mut keeper.seat, terminal, try signal_terminal(mut keeper, terminal, signal)),
+        .Close(terminal) => reply(mut keeper.seat, terminal, try close_terminal(mut keeper, terminal, now)),
+        .Attach { terminal, offset } => reply(mut keeper.seat, terminal, try attach_terminal(mut keeper, terminal, offset)),
+    }
+}
+
+priv fn reply(mut seat: CoreSeat, terminal: TerminalId, outcome: Result<Option<Event>, Refusal>) {
+    match outcome {
+        .Ok(.Some(event)) => seat.outgoing.push_event(event),
+        .Ok(.None) => {},
+        .Err(refusal) => seat.outgoing.push_event(.Refused { terminal, refusal: refusal.clone() }),
+    }
+}
+
+priv fn open_terminal(mut keeper: Keeper, terminal: TerminalId, command: Command) -> Option<Event>
+    needs { HolderHost } fails { Refusal } {
+    if keeper.roster.contains(terminal) { fail .AlreadyOpen }
+    if keeper.roster.len() == MAX_TERMINALS { fail .TooManyTerminals }
+    let program = start_program(terminal, command) catch { error => fail refusal_of(error) }
+    let descriptor = program.exit_watch.borrow().raw_fd()
+    std.sys.Poll.register(mut keeper.poller, descriptor, token_of(.Exit, descriptor), readable()) catch {
+        error => {
+            bury(move program)
+            fail refusal_of(error)
+        },
+    }
+    let process = program.pty.process_id().raw()
+    keeper.programs.push_linear(move program)
+    keeper.roster.admit(terminal, process)
+    .Some(.Opened { terminal, process })
+}
+
+priv fn type_into(mut keeper: Keeper, terminal: TerminalId, bytes: [u8]) -> Option<Event>
+    needs { HolderHost } fails { Refusal } {
+    let at = running_position(keeper, terminal)?
+    queue_input(mut keeper.programs[at], bytes)?
+    write_input(mut keeper.programs[at])?
+    .None
+}
+
+priv fn resize_terminal(mut keeper: Keeper, terminal: TerminalId, size: Size) -> Option<Event>
+    needs { HolderHost } fails { Refusal } {
+    let at = running_position(keeper, terminal)?
+    resize_program(keeper.programs[at], size)?
+    .None
+}
+
+priv fn signal_terminal(mut keeper: Keeper, terminal: TerminalId, signal: Signal) -> Option<Event>
+    needs { HolderHost } fails { Refusal } {
+    let at = running_position(keeper, terminal)?
+    signal_program(mut keeper.programs[at], signal)?
+    .None
+}
+
+priv fn attach_terminal(mut keeper: Keeper, terminal: TerminalId, offset: u64) -> Option<Event> fails { Refusal } {
+    keeper.roster.attach(terminal, offset)?
+    .Some(.Attached { terminal, offset })
+}
+
+priv fn close_terminal(mut keeper: Keeper, terminal: TerminalId, now: u64) -> Option<Event>
+    needs { HolderHost } fails { Refusal } {
+    let .Some(at) = program_position(keeper, terminal) else {
+        if !keeper.roster.contains(terminal) { fail .UnknownTerminal }
+        keeper.roster.discard(terminal)
+        return .Some(.Closed(terminal))
+    }
+    if keeper.programs[at].farewell == .NotAsked {
+        keeper.programs[at].farewell = .Asked(now + keeper.limits.close_patience_ns)
+        ask_to_end(mut keeper.programs[at], .Hangup)
+    }
+    .None
+}
+
+priv fn enforce_farewells(mut keeper: Keeper, now: u64) needs { HolderHost } {
+    for at in 0..keeper.programs.len_linear() {
+        if keeper.programs[at].farewell is .Asked(kill_at) && now >= kill_at {
+            keeper.programs[at].farewell = .Forced
+            ask_to_end(mut keeper.programs[at], .Kill)
+        }
+    }
+}
+
+priv fn ask_to_end(mut program: Program, signal: Signal) needs { pty.PtySys, std.os.Libc } {
+    signal_program(mut program, signal) catch {
+        refusal => log_failure("signal a closing program", "$refusal"),
+    }
+}
+
+priv fn running_position(keeper: Keeper, terminal: TerminalId) -> u64 fails { Refusal } {
+    if program_position(keeper, terminal) is .Some(at) { return at }
+    if keeper.roster.contains(terminal) { fail .ProgramEnded }
+    fail .UnknownTerminal
+}
+
+priv fn program_position(keeper: Keeper, terminal: TerminalId) -> Option<u64> {
+    for at in 0..keeper.programs.len_linear() {
+        if keeper.programs[at].terminal == terminal { return .Some(at) }
+    }
+    .None
+}
+
+priv fn gather_output(mut keeper: Keeper, descriptor: i32) needs { HolderHost } {
+    let pace = keeper.limits.pace(keeper.seat.waiting_since, std.sys.Clock.now())
+    for at in 0..keeper.programs.len_linear() {
+        if output_descriptor(keeper.programs[at].pty) != descriptor { continue }
+        if (try write_input(mut keeper.programs[at])).is_err() { return }
+        for _ in 0..READS_PER_TURN {
+            if !keeper.roster.accepts_output(keeper.programs[at].terminal, pace) { return }
+            if gather_piece(mut keeper.programs[at], mut keeper.roster, mut keeper.scratch) != .Took { return }
+        }
+        return
+    }
+}
+
+priv fn gather_piece(mut program: Program, mut roster: Roster, mut scratch: std.bytes.Bytes) -> Reading
+    needs { pty.PtySys, std.os.Libc } {
+    scratch.clear()
+    let reading = read_output(mut program, mut scratch)
+    roster.record(program.terminal, scratch.view_of())
+    reading
+}
+
+priv fn finish_program(mut keeper: Keeper, descriptor: i32) needs { HolderHost } fails { std.sys.IoError } {
+    for at in 0..keeper.programs.len_linear() {
+        if keeper.programs[at].exit_watch.borrow().raw_fd() != descriptor { continue }
+        let .Some(status) = ended_status(mut keeper.programs[at]) else { return }
+        gather_last_words(mut keeper.programs[at], mut keeper.roster, mut keeper.scratch)
+        std.sys.Poll.deregister(mut keeper.poller, descriptor)?
+        std.sys.Poll.deregister(mut keeper.poller, output_descriptor(keeper.programs[at].pty))?
+        let program = keeper.programs.swap_remove(at) catch { std.NotFound {} => return }
+        let terminal = program.terminal
+        let farewell = program.farewell
+        bury(move program)
+        settle_end(mut keeper, terminal, farewell, status)
+        return
+    }
+}
+
+priv fn gather_last_words(mut program: Program, mut roster: Roster, mut scratch: std.bytes.Bytes)
+    needs { pty.PtySys, std.os.Libc } {
+    let gathered: u64 = 0
+    while gathered < LAST_WORDS_BYTES && gather_piece(mut program, mut roster, mut scratch) == .Took {
+        gathered += scratch.len()
+    }
+}
+
+priv fn settle_end(mut keeper: Keeper, terminal: TerminalId, farewell: Farewell, status: EndStatus) {
+    if farewell == .NotAsked {
+        keeper.roster.conclude(terminal, status)
+        return
+    }
+    keeper.roster.discard(terminal)
+    if keeper.seat.socket.is_some() { keeper.seat.outgoing.push_event(.Closed(terminal)) }
+}

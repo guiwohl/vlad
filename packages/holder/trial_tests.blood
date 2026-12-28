@@ -1,0 +1,89 @@
+namespace holder
+
+const WHILE_TESTING: u64 = 20_000_000_000
+const MOMENT: u64 = 200_000_000
+const AGENT: TerminalId = TerminalId { number: 11 }
+const LAST_NUMBER: u64 = 100_000
+
+priv extern service TrialSys {
+    fn end_process(process: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn collect(process: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+}
+
+priv struct Trial { residence: Residence, holder: i32 }
+
+priv fn begin_trial(folder: std.r#test.TempDir, limits: Limits) -> Trial
+    needs { HolderHost } fails { ResidenceError, LaunchFailure } {
+    let residence = Residence.under(folder.path(), "trial-${std.os.current_pid()}")?
+    let .Started(process) = launch(residence, limits)? else { fail LaunchFailure { reason: "another holder is here" } }
+    Trial { residence, holder: process.to_i32() }
+}
+
+priv fn end_and_collect(process: i32, signal: i32) needs { TrialSys } fails { std.os.Errno } {
+    let _ = TrialSys.end_process(process, signal)?
+    wait_for_exit(process)?
+}
+
+priv fn wait_for_exit(process: i32) needs { TrialSys } fails { std.os.Errno } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = TrialSys.collect(process, mut status, 0)?
+}
+
+priv fn shell(script: str) -> Command {
+    Command {
+        program: "/bin/sh",
+        arguments: ["-c", script.clone()],
+        directory: "/",
+        environment: [EnvironmentVariable { name: "PATH", value: "/usr/bin:/bin" }],
+        size: Size { rows: 24, columns: 80 },
+    }
+}
+
+priv struct Heard { from: u64, text: std.bytes.Bytes, ended: Option<EndStatus> }
+
+priv fn listen_until(mut core: Connection, mut heard: Heard, sign: str)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    let deadline = std.sys.Clock.now() + WHILE_TESTING
+    while std.sys.Clock.now() < deadline && heard.ended.is_none() {
+        let .Some(event) = core.receive(WHILE_TESTING)? else { return }
+        match event {
+            .Output { offset, bytes, .. } => {
+                assert offset == heard.from + heard.text.len()
+                heard.text.push_bytes(bytes)
+                let tail = heard.text.len().saturating_sub(bytes.len() + sign.len())
+                if heard.text.view_of().find(tail, heard.text.len(), sign) < heard.text.len() { return }
+            },
+            .Ended { status, .. } => heard.ended = .Some(status),
+            _ => {},
+        }
+    }
+}
+
+priv fn attach_from(mut core: Connection, terminal: TerminalId, offset: u64) -> Heard
+    needs { std.sys.Net } fails { ConnectionError } {
+    core.send(.Attach { terminal, offset })?
+    Heard { from: offset, text: std.bytes.Bytes.new(), ended: .None }
+}
+
+priv fn listing(mut core: Connection) -> Vec<TerminalSummary>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    core.send(.List)?
+    while core.receive(WHILE_TESTING)? is .Some(event) {
+        if event is .Terminals(summaries) { return summaries.clone() }
+    }
+    []
+}
+
+priv fn opened(mut core: Connection, terminal: TerminalId, move command: Command) -> Heard
+    needs { std.sys.Net } fails { ConnectionError } {
+    core.send(.Open { terminal, command })?
+    attach_from(mut core, terminal, 0)?
+}
+
+priv fn next_refusal(mut core: Connection) -> Option<Refusal>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    while core.receive(WHILE_TESTING)? is .Some(event) {
+        if event is .Refused { refusal, .. } { return .Some(refusal.clone()) }
+    }
+    .None
+}
