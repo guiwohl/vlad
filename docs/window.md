@@ -49,6 +49,17 @@ It stays drawn, unseen, until the movement ends: rows removed earlier would fade
 
 After something the person did, moving frames follow the display for 0.7 s. Otherwise they come every 16 ms.
 
+## Becoming new
+
+A window whose core speaks a later contract executes the installed program in its own place. `SavedPlace` goes along as
+words after `--return`: view, size, sidebar, space, tab, lines scrolled back, file, first line and caret. Words that a
+version does not know are skipped. Text needs no word: the core holds it, saved or not.
+
+The last picture stays while this happens. When the new program is not installed yet, or cannot be executed, the
+window says so in one sentence and tries again every 2 s.
+
+A lost core is spoken of only after a second. What is typed in the meantime is kept and sent when it returns.
+
 ## Questions
 
 Every question about deleting, closing or ending something follows one rule, kept by the shell (`question.blood`):

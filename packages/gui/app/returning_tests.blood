@@ -1,0 +1,70 @@
+namespace gui.app
+
+priv fn place_in_plan() -> SavedPlace {
+    SavedPlace {
+        view: .Editor, sidebar: .Hidden, size: ui.Size { w: 1000.0, h: 700.0 }, space: .Some(WORK), tab: .Some(id(2)), lines_back: 7,
+        file: .Some(path("/work/vlad/a=b plan.txt")), first_line: 3, caret: 5,
+    }
+}
+
+test "a place is the same after it was written as words" {
+    assert SavedPlace.read(place_in_plan().words()) == place_in_plan()
+    assert SavedPlace.read(SavedPlace {}.words()) == SavedPlace {}
+}
+
+test "words of another version and impossible sizes do not stop the window from opening" {
+    let place = SavedPlace.read(["view=editor", "colour=red", "width=3", "tab=x", "nothing"])
+    assert place == SavedPlace { view: .Editor, size: ui.Size { w: SMALLEST_WINDOW.w, h: FIRST_SIZE.h } }
+}
+
+test "a window that returns shows its tab as far back as it was read" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.empty()
+        stage.state.return_to(SavedPlace { tab: .Some(id(2)), lines_back: 2, sidebar: .Hidden })
+        stage.opens_with(two_tabs())?
+        assert stage.state.current_tab_id() == .Some(id(2)) && stage.state.sidebar_shown == .Hidden
+        let lines = std.text.join(["line $number" for number in 0..60], "\r\n")
+        stage.replays(2, lines)?
+        assert stage.state.screen.lines_back() == 2
+        assert stage.state.saved_place(FIRST_SIZE) == SavedPlace { space: .Some(WORK), tab: .Some(id(2)), lines_back: 2, sidebar: .Hidden }
+    }
+}
+
+test "a file returns with its caret and its place" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.state.document = .None
+        stage.state.return_to(SavedPlace { view: .Editor, file: .Some(path("/work/vlad/plan.txt")), caret: 5 })
+        stage.state.return_to_tab()
+        stage.send(.TimePassed)?
+        stage.holds(PLAN, "one\ntwo\nthree\n", .Saved)?
+        assert stage.state.document == .Some(PLAN) && stage.state.view == .Editor
+        assert stage.caret() == 5
+    }
+}
+
+test "a short loss of the core is not spoken of, a longer one is" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        client.MemoryCore.cut()
+        stage.exchange()?
+        assert !stage.state.has_hint()
+        stage.clock += 1_100
+        stage.send(.TimePassed)?
+        assert stage.state.has_hint() || stage.state.connection.status() == .Connected
+    }
+}
+
+test "a window older than its core keeps its picture while it renews and then says what is missing" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        client.MemoryCore.cut()
+        stage.exchange()?
+        stage.clock += 60_000
+        stage.exchange()?
+        stage.core_says(.Greeting { version: contract.Version { major: contract.CURRENT.major + 1, minor: 0 }, client: contract.ClientId { number: 8 } })?
+        assert stage.state.is_renewing() && describe_situation(stage.state) is .None
+        stage.send(.RenewalFailed("It is not there."))?
+        assert describe_situation(stage.state) == .Some(.Outdated("It is not there."))
+    }
+}
