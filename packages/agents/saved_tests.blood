@@ -1,0 +1,76 @@
+namespace agents
+
+priv fn entry(id: u64, parent: Option<u64>) -> SavedEntry {
+    SavedEntry { id, parent, name: "Work", icon: "folder", colour: .Blue, fold: .Expanded, space: .None }
+}
+
+priv fn space_entry(id: u64, tabs: Vec<u64>) -> SavedEntry {
+    let seated = [SavedTab { id: tab, name: .None, program: .Shell } for tab in tabs]
+    let space = SavedSpace { directory: "/work", tabs: move seated }
+    SavedEntry { id, parent: .None, name: "Site", icon: "terminal", colour: .Blue, fold: .Expanded, space: .Some(move space) }
+}
+
+priv fn saved(last_id: u64, move entries: Vec<SavedEntry>) -> SavedOrganisation {
+    SavedOrganisation { version: SAVED_VERSION, last_id, entries }
+}
+
+priv fn reason(data: SavedOrganisation) -> Option<Corruption> {
+    let outcome = try Organisation.restore(data)
+    match outcome {
+        .Ok(_) => .None
+        .Err(corruption) => .Some(corruption)
+    }
+}
+
+test "what was saved is restored as it was, through text" {
+    let original = sample()?
+    let text = std.json.encode(original.to_saved())
+    let restored = Organisation.restore(std.json.decode<SavedOrganisation>(text)?)?
+    assert shape(restored) == shape(original)
+    assert restored.to_saved() == original.to_saved()
+}
+
+test "a restored organisation never issues an id twice" {
+    let restored = Organisation.restore(sample()?.to_saved())?
+    let facts = facts_of(restored, shell_tab(API, 0))?
+    assert facts == [.TabOpened { tab: TabId { number: 8 }, space: API }]
+}
+
+test "data of another version is refused" {
+    let data = SavedOrganisation { version: SAVED_VERSION + 1, last_id: 0, entries: [] }
+    assert reason(data) == .Some(.UnsupportedVersion(SAVED_VERSION + 1))
+}
+
+test "an id used twice is refused" {
+    assert reason(saved(2, [entry(1, .None), space_entry(2, [1])])) == .Some(.RepeatedId(1))
+}
+
+test "an id that was never issued is refused" {
+    assert reason(saved(1, [entry(2, .None)])) == .Some(.UnissuedId(2))
+}
+
+test "a parent that does not come before its content is refused" {
+    let data = saved(2, [entry(1, .Some(2)), entry(2, .Some(1))])
+    assert reason(data) == .Some(.MissingFolder { entry: 1, folder: 2 })
+}
+
+test "a space used as a folder is refused" {
+    let data = saved(2, [space_entry(1, []), entry(2, .Some(1))])
+    assert reason(data) == .Some(.MissingFolder { entry: 2, folder: 1 })
+}
+
+test "a blank name is refused on restore" {
+    let data = saved(1, [SavedEntry { name: " ", ..entry(1, .None) }])
+    assert reason(data) == .Some(.BlankText(1))
+}
+
+test "names, folds and programs of tabs survive saving through text" {
+    let named = done(sample()?, .RenameTab { tab: FIRST, name: .Some(Name.from("Server")?) })?
+    let folded = done(named, .SetFold { node: .Folder(WORK), fold: .Collapsed })?
+    let other = done(folded, .OpenTab { space: API, index: 0, program: .Other(Name.from("aider")?) })?
+    let text = std.json.encode(other.to_saved())
+    let restored = Organisation.restore(std.json.decode<SavedOrganisation>(text)?)?
+    assert restored.tab(FIRST) == other.tab(FIRST)
+    assert restored.tab(TabId { number: 8 }) == other.tab(TabId { number: 8 })
+    assert restored.to_saved() == other.to_saved()
+}

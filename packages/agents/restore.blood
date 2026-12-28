@@ -1,0 +1,94 @@
+namespace agents
+
+@derive(Copy, Eq, Show) pub enum Corruption {
+    UnsupportedVersion(u64)
+    RepeatedId(u64)
+    UnissuedId(u64)
+    MissingFolder { entry: u64, folder: u64 }
+    BlankText(u64)
+}
+
+pub fn Organisation.restore(saved: SavedOrganisation) -> Organisation fails { Corruption } {
+    if saved.version != SAVED_VERSION { fail Corruption.UnsupportedVersion(saved.version) }
+    let organisation = Organisation { last_id: saved.last_id, entries: [] }
+    let seen: Set<u64> = []
+    for entry in saved.entries {
+        claim_ids(entry, saved.last_id, mut seen)?
+        append_restored(mut organisation, entry)?
+    }
+    organisation
+}
+
+priv fn claim_ids(entry: SavedEntry, last_id: u64, mut seen: Set<u64>) fails { Corruption } {
+    claim_id(entry.id, last_id, mut seen)?
+    match entry.space {
+        .Some(space) => {
+            for tab in space.tabs { claim_id(tab.id, last_id, mut seen)? }
+        }
+        .None => {}
+    }
+}
+
+priv fn claim_id(id: u64, last_id: u64, mut seen: Set<u64>) fails { Corruption } {
+    if id == 0 || id > last_id { fail Corruption.UnissuedId(id) }
+    if !seen.insert(id) { fail Corruption.RepeatedId(id) }
+}
+
+priv fn append_restored(mut organisation: Organisation, saved: SavedEntry) fails { Corruption } {
+    let folder = saved.parent.map { move number => FolderId { number } }
+    let .Some(index) = child_count(organisation.entries, folder) else {
+        fail Corruption.MissingFolder { entry: saved.id, folder: saved.parent ?? 0 }
+    }
+    let restored = restored_entry(saved)?
+    put(mut organisation, Place { folder, index }, [move restored])
+}
+
+priv fn restored_entry(saved: SavedEntry) -> Entry fails { Corruption } {
+    let profile = Profile {
+        name: restored_name(saved.name, saved.id)?,
+        icon: restored_name(saved.icon, saved.id)?,
+        colour: saved.colour,
+    }
+    match saved.space {
+        .None => .Folder(Folder { id: FolderId { number: saved.id }, profile, fold: saved.fold, entries: [] })
+        .Some(space) => {
+            let tabs: Vec<Tab> = []
+            for tab in space.tabs { tabs.push(restored_tab(tab)?) }
+            let directory = restored_directory(space.directory, saved.id)?
+            .Space(Space { id: SpaceId { number: saved.id }, profile, directory, fold: saved.fold, tabs })
+        }
+    }
+}
+
+priv fn restored_tab(saved: SavedTab) -> Tab fails { Corruption } {
+    let name: Option<Name> = match saved.name {
+        .Some(given) => .Some(restored_name(given, saved.id)?)
+        .None => .None
+    }
+    Tab { id: TabId { number: saved.id }, name, program: restored_program(saved.program, saved.id)? }
+}
+
+priv fn restored_program(saved: SavedProgram, id: u64) -> LaunchProgram fails { Corruption } {
+    match saved {
+        .Shell => .Shell
+        .Claude => .Claude
+        .Codex => .Codex
+        .OpenCode => .OpenCode
+        .Other(name) => .Other(restored_name(name, id)?)
+    }
+}
+priv fn restored_name(text: str, id: u64) -> Name fails { Corruption } {
+    let outcome = try Name.from(text)
+    match move outcome {
+        .Ok(name) => name
+        .Err(_) => fail Corruption.BlankText(id)
+    }
+}
+
+priv fn restored_directory(path: str, id: u64) -> Directory fails { Corruption } {
+    let outcome = try Directory.from(path)
+    match move outcome {
+        .Ok(directory) => directory
+        .Err(_) => fail Corruption.BlankText(id)
+    }
+}
