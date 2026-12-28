@@ -6,6 +6,19 @@ priv fn Stage.with_vim(text: str) -> Stage needs { client.ByteStream, client.Mem
     stage
 }
 
+priv fn Stage.marks_and_edits(stage: Stage) -> Vec<str> {
+    let marks: Vec<str> = []
+    for action in stage.acts(NOTES) {
+        match action {
+            .BeginUndoStep => marks.push("begin")
+            .Edit { .. } => marks.push("edit")
+            .FinishUndoStep => marks.push("finish")
+            _ => ()
+        }
+    }
+    marks
+}
+
 priv fn Stage.mode(stage: Stage) -> str {
     let .Some(page) = stage.state.editor.page else { return "" }
     if page.key_status() is .Some(status) { status.mode } else { "" }
@@ -25,8 +38,34 @@ test "one Vim command is one change for the core" {
     provide { client.ByteStream.Memory } {
         let stage = Stage.with_vim("a\nb\nc\nd")?
         stage.types("3dd")?
+        for _ in 0..3 { stage.answer(.Done(.Nothing))? }
         assert stage.text() == "d"
-        assert stage.acts(NOTES).len() == 1
+        assert stage.marks_and_edits() == ["begin", "edit", "finish"]
+    }
+}
+
+test "everything typed in one Vim insertion is one step to undo" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("")?
+        stage.types("iab")?
+        stage.send(.TextUsed(.Keyed(gui.text.Keystroke { key: .Escape, mods: ui.Mods {} })))?
+        for _ in 0..6 { stage.answer(.Done(.Nothing))? }
+        let marks = stage.marks_and_edits()
+        assert marks[0] == "begin"
+        assert marks[marks.len() - 1] == "finish"
+        assert !marks[1..marks.len() - 1].any({ mark => mark != "edit" })
+        assert marks.contains("edit")
+    }
+}
+
+test "leaving a file in the middle of a Vim insertion ends its step" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_vim("")?
+        stage.types("ia")?
+        stage.send(.DocumentChosen(PLAN))?
+        for _ in 0..6 { stage.answer(.Done(.Nothing))? }
+        let marks = stage.marks_and_edits()
+        assert marks[marks.len() - 1] == "finish"
     }
 }
 
