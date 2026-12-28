@@ -81,7 +81,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `editor.font` | Font | `monospace` | the name of a font family | The font of source code. |
 | `editor.font_size` | Text size | `13` | a whole number from 6 to 72 | The size of editor text, in points. |
 | `editor.line_numbers` | Line numbers | `absolute` | one of off, absolute, relative | How lines are numbered. |
-| `editor.wrap` | Line wrap | `off` | one of off, window, column | Where long lines of source code wrap. |
+| `editor.wrap` | Line wrap | `prose` | one of off, prose, window, column | Where long lines wrap. Prose is the source of a Markdown file; code keeps its lines whole. |
 | `editor.wrap_column` | Wrap column | `100` | a whole number from 40 to 200 | The column long lines wrap at when wrapping at a column. |
 | `editor.tab_width` | Tab width | `4` | a whole number from 1 to 16 | How many columns a tab takes. |
 | `editor.indentation` | Indentation | `spaces` | one of spaces, tabs | What the Tab key inserts in a new file. Existing files keep their own. |
