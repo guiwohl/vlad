@@ -1,7 +1,5 @@
 namespace client
 
-@derive(Copy, Eq, Show) pub struct NotEditable {}
-
 @derive(Eq, Show) pub enum Body {
     Text { text: WorkingText }
     Image { bytes: Vec<u8> }
@@ -50,25 +48,25 @@ pub fn Document.is_settled(document: Document) -> bool {
 
 pub fn Document.edit(
     mut document: Document, replacements: [contract.document.Replacement],
-) fails { NotEditable, UnusableEdit } {
-    let text = document.working_copy()?
-    require_usable(text.shown, replacements)?
+) fails { UnusableEdit } {
+    require_usable(document.editable_text()?, replacements)?
     let effective = [replacement.clone() for replacement in replacements if has_effect(replacement)]
     if effective.is_empty() { return }
-    change_shown(mut text, effective, .Some(document.us), document.us)
-    document.body = .Text(text)
+    let us = document.us
+    update_text(mut document) { mut text => change_shown(mut text, effective, .Some(us), us) }
     document.outbox.waiting.push(.Edit(effective))
 }
 
 pub fn Document.select(
     mut document: Document, selections: [contract.document.Selection],
-) fails { NotEditable, UnusableEdit } {
-    let text = document.working_copy()?
-    require_selections(text.shown, selections)?
-    if text.own.view_of() == selections { return }
-    text.own = selections.to_vec()
-    document.body = .Text(text)
-    document.report = .Due
+) fails { UnusableEdit } {
+    require_selections(document.editable_text()?, selections)?
+    let moved = false
+    update_text(mut document) { mut text =>
+        moved = text.own.view_of() != selections
+        text.own = selections.to_vec()
+    }
+    if moved { document.report = .Due }
 }
 
 pub fn Document.ask(mut document: Document, action: contract.document.Action) {
@@ -94,10 +92,20 @@ pub fn Document.departed(mut document: Document, request: contract.RequestId, ba
     document.outbox.departed = .Some(Departure { act, request, base, landing: .Unanswered })
 }
 
-priv fn Document.working_copy(document: Document) -> WorkingText fails { NotEditable } {
+priv fn Document.editable_text(document: Document) -> view str fails { UnusableEdit } {
     match document.body {
-        .Text(text) => text.clone()
-        .Image(_) | .Binary(_) | .TooLarge(_) => fail NotEditable {}
+        .Text(text) => text.shown
+        .Image(_) | .Binary(_) | .TooLarge(_) => fail UnusableEdit.NotText
+    }
+}
+
+priv fn update_text(mut document: Document, change: (mut WorkingText) -> ()) {
+    match move std.mem.replace(mut document.body, .Binary(0)) {
+        .Text(text) => {
+            change(mut text)
+            document.body = .Text(text)
+        }
+        other => { document.body = other }
     }
 }
 
