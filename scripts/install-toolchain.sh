@@ -53,6 +53,7 @@ mkdir -p "$wgpu_root/bin"
 cat >"$wgpu_root/bin/wgpu-cc" <<'WRAPPER'
 #!/bin/sh
 prefix="$HOME/.local/wgpu-native"
+[ "$1" != -v ] || exec clang "$@"
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
 WRAPPER
 chmod +x "$wgpu_root/bin/wgpu-cc"
