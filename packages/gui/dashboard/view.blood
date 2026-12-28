@@ -1,19 +1,31 @@
 namespace gui.dashboard
 
-priv const ROOM_FOR_LEAVING: f32 = 48.0
+priv const ROOM_FOR_LEAVING: f32 = 40.0
+
+priv const WORKING_DOT: f32 = 6.0
 
 pub fn dashboard(mut v: ui.View<Event>, key: str, state: State, size: ui.Size, telling: gui.motion.Telling, look: gui.parts.Look) {
-    let sheet = arrangement(size, facts_of(mut v, state, look), state.page, look.theme.measure)
+    let sheet = arrangement(size, facts_of(state), state.page, look.theme.measure)
     v.stack(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
-        header(mut v, state, sheet, look)
-        if state.stories is .None && state.awaiting == .Nothing { unanswered(mut v, sheet, look) } else {
+        dividers(mut v, sheet, size, look)
+        header(mut v, state, sheet, size, look)
+        if state.stories is .None && state.awaiting == .Nothing { unanswered(mut v, look) } else {
             for cell in sheet.cells { place(mut v, state, cell, telling, look) }
         }
         shortcuts(mut v)
     }
 }
 
-fn Block.key(block: Block) -> str { if block is .Provider(position) { "provider $position" } else { "$block" } }
+fn Block.key(block: Block) -> str { "$block" }
+
+priv fn dividers(mut v: ui.View<Event>, sheet: Arrangement, size: ui.Size, look: gui.parts.Look) {
+    v.stack("dividers", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.decorative()
+        for divider in sheet.dividers {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(divider.x, divider.y, divider.width, gui.tokens.BORDER_WIDTH), fill: look.theme.hairline().ink() })
+        }
+    }
+}
 
 priv fn place(mut v: ui.View<Event>, state: State, cell: Cell, telling: gui.motion.Telling, look: gui.parts.Look) {
     let size = ui.Size { w: cell.at.w, h: cell.at.h }
@@ -26,37 +38,35 @@ priv fn place(mut v: ui.View<Event>, state: State, cell: Cell, telling: gui.moti
 
 priv fn contents(mut v: ui.View<Event>, state: State, block: Block, size: ui.Size, telling: gui.motion.Telling, look: gui.parts.Look) {
     let .Some(stories) = state.stories else { return shape(mut v, size, telling.at(4), look) }
-    if stories.is_reading && !stories.has_use() && !(block is .Provider(_) || block is .PastWeeks) { return shape(mut v, size, telling.at(4), look) }
+    if stories.is_reading && !stories.has_use() && !(block is .Headlines || block is .Rulers || block is .Charts || block is .PastWeeks) { return shape(mut v, size, telling.at(4), look) }
     let story = stories.spans[state.span.position()].clone()
     match block {
-        .Provider { position } => provider_part(mut v, state, stories, position, size, telling, look),
-        .LastHour => burning_part(mut v, state, stories.burning, size, telling.at(1), look),
-        .PastWeeks => past_weeks_part(mut v, stories.year, size, telling.at(1), look),
-        .Totals => totals_part(mut v, state, story, size.w, telling.at(2), look),
+        .Headlines => headlines_part(mut v, stories, size, look),
+        .Rulers => rulers_part(mut v, state, stories, size, telling, look),
+        .Charts => charts_part(mut v, state, stories, size, telling.at(1), look),
+        .Burning => burning_part(mut v, state, stories, size, telling.at(1), look),
+        .Toolbar => toolbar_part(mut v, state, story, size, telling.at(2), look),
         .Projects => projects_part(mut v, state, story, size, telling.at(3), look),
         .Days => bars_part(mut v, state, stories, size, telling.at(3), look),
-        .Models => models_part(mut v, story, size, telling.at(4), look),
         .Sessions => sessions_part(mut v, state, story, size, look),
+        .Models => models_part(mut v, state, story, size, telling.at(4), look),
+        .Machines => machines_part(mut v, story, size, telling.at(4), look),
         .Year => year_part(mut v, state, stories.year, size, telling.at(4), look),
+        .Records => records_part(mut v, stories.year, size, look),
+        .PastWeeks => past_weeks_part(mut v, stories.year, size, telling.at(4), look),
         .Invitation => invitation(mut v, look),
     }
 }
 
 fn Stories.has_use(stories: Stories) -> bool { stories.spans[presenting.spending.Span.Everything.position()].total > 0 }
 
-priv fn facts_of(mut v: ui.View<Event>, state: State, look: gui.parts.Look) -> Facts {
+priv fn facts_of(state: State) -> Facts {
     let .Some(stories) = state.stories else { return EXPECTED }
-    let measure = look.theme.measure
     let facts = Facts {
-        providers: stories.limits.len(), headline_width: 0.0, advice_width: 0.0, other_limits: 0,
-        burning: stories.burning.lines.len(), past_owners: past_owners(stories.year), has_use: stories.has_use() || stories.is_reading,
+        headlines: stories.weeks.len(), rulers: stories.limits.len(), charts: stories.weeks.len(),
+        burning: std.num.min(stories.burning.lines.len(), MOST_BURNING), past_owners: past_owners(stories.year), has_use: stories.has_use() || stories.is_reading,
         sessions: 0, model_rows: 0,
     }
-    for week in stories.weeks {
-        facts.headline_width = std.num.max(facts.headline_width, v.measure_text(week.headline, measure.font(.Title)))
-        facts.advice_width = std.num.max(facts.advice_width, v.measure_text(advice_of(week), measure.font(.Body)))
-    }
-    for limits in stories.limits { facts.other_limits = std.num.max(facts.other_limits, other_lines(limits)) }
     for story in stories.spans {
         facts.sessions = std.num.max(facts.sessions, story.sessions.len())
         facts.model_rows = std.num.max(facts.model_rows, story.model_rows())
@@ -64,7 +74,7 @@ priv fn facts_of(mut v: ui.View<Event>, state: State, look: gui.parts.Look) -> F
     facts
 }
 
-priv const EXPECTED: Facts = Facts { providers: 2, headline_width: 0.0, advice_width: 0.0, other_limits: 1, burning: 3, past_owners: 0, has_use: true, sessions: 3, model_rows: 6 }
+priv const EXPECTED: Facts = Facts { headlines: 1, rulers: 1, charts: 1, burning: 1, past_owners: 1, has_use: true, sessions: 3, model_rows: 6 }
 
 priv fn shortcuts(mut v: ui.View<Event>) {
     let digits: [ui.KeyIn; 4] = [.Char('1'), .Char('2'), .Char('3'), .Char('4')]
@@ -77,43 +87,57 @@ priv fn shortcuts(mut v: ui.View<Event>) {
 
 priv const PAGES: [Page; 2] = [.Limits, .Spending]
 
-priv fn header(mut v: ui.View<Event>, state: State, sheet: Arrangement, look: gui.parts.Look) {
+priv const AGE_FROM: f32 = 760.0
+
+priv fn header(mut v: ui.View<Event>, state: State, sheet: Arrangement, size: ui.Size, look: gui.parts.Look) {
     let measure = look.theme.measure
-    v.row("header", ui.Box { h: .Fixed(header_height(measure)), align: .Center, gap: gui.tokens.SPACE_MEDIUM, pad: ui.Insets { left: sheet.gutter, right: ROOM_FOR_LEAVING } }) { mut v =>
-        gui.parts.words(mut v, "title", "Usage", .Title, look.theme.text, measure)
+    v.row("header", ui.Box { h: .Fixed(header_height(measure) - 1.0), align: .Center, gap: gui.tokens.SPACE_LARGE, pad: ui.Insets { left: SIDE, right: ROOM_FOR_LEAVING } }) { mut v =>
+        strong(mut v, "title", "Agent Usage", SECTION, look.theme.text, look)
         if sheet.pages == .Apart {
             gui.parts.choice(mut v, "page", ["Limits", "Spending"], if state.page == .Limits { 0 } else { 1 }, look, { at => .PagePicked(PAGES[at]) })
-        } else {
-            gui.parts.words(mut v, "agents", state.agents_words(), .Body, look.theme.quiet_text, measure)
+        } else if state.working_agents() > 0 {
+            v.row("agents", ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(WORKING_DOT), h: .Fixed(WORKING_DOT), style: v.style(ui.Style { bg: .Some(look.theme.waiting.ink()), corners: .Capsule }) })
+                gui.parts.words(mut v, "words", state.agents_words(), .Body, look.theme.quiet_text, measure)
+            }
         }
         v.space()
-        gui.parts.words(mut v, "age", state.age_words(), .Caption, look.theme.quiet_text, measure)
-        v.row("tools", ui.Box { w: .Hug }) { mut v =>
-            let (label, icon): (str, icons.Name) = if state.naming == .Shown { ("Hide names (H)", .View(.Hide)) } else { ("Show names (H)", .View(.Show)) }
-            gui.parts.icon_button(mut v, "names", label, icon, .End, look, .NamesTurned)
-            gui.parts.icon_button(mut v, "refresh", "Look again (R)", .Action(.Refresh), .End, look, .RefreshAsked)
+        v.row("tools", ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+            header_button(mut v, "names", if state.naming == .Shown { "Hide names" } else { "Show names" }, .NamesTurned, look) { mut _ => }
+            if size.w >= measure.scaled(AGE_FROM) { gui.parts.words(mut v, "age", state.age_words(), .Caption, look.theme.quiet_text, measure) }
+            header_button(mut v, "refresh", "R", .RefreshAsked, look) { mut v =>
+                icons.show(mut v, "icon", .Action(.Refresh), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+            }
         }
     }
 }
 
-priv fn State.agents_words(state: State) -> str {
-    let .Some(contents) = state.contents else { return "" }
-    match contents.working_agents {
-        0 => "No agent working",
-        1 => "1 agent working",
-        _ => "${contents.working_agents} agents working",
+priv fn header_button(mut v: ui.View<Event>, key: str, label: str, message: Event, look: gui.parts.Look, mark: |mut ui.View<Event>| -> ()) {
+    let measure = look.theme.measure
+    let owner = v.scope_id().child(key)
+    let ground: Option<ui.Color> = if v.is_hovered(owner) { .Some(look.theme.track_ink()) } else { .None }
+    let style = v.style(ui.Style { bg: ground, radius: gui.tokens.RADIUS_SMALL, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, gui.tokens.SPACE_HAIR), focus_for: owner })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(measure.control()), align: .Center, gap: gui.tokens.SPACE_HAIR, style }) { mut v =>
+        v.on_click(message)
+        v.describe_click_label(if message == .RefreshAsked { "Look again" } else { label })
+        mark(mut v)
+        gui.parts.words(mut v, "label", label, .Caption, if v.is_hovered(owner) { look.theme.text } else { look.theme.quiet_text }, measure)
     }
 }
 
+priv fn State.working_agents(state: State) -> u64 { if state.contents is .Some(contents) { contents.working_agents } else { 0 } }
+
+priv fn State.agents_words(state: State) -> str { if state.working_agents() == 1 { "1 agent working" } else { "${state.working_agents()} agents working" } }
+
 priv fn State.age_words(state: State) -> str {
-    let .Some(stories) = state.stories else { return "" }
-    if stories.is_reading { return "Still reading the past" }
-    for limits in stories.limits { if limits.reading is .Known { age, .. } { return "Limits read $age" } }
+    let .Some(stories) = state.stories else { return "reading…" }
+    if stories.is_reading { return "reading the past…" }
+    for limits in stories.limits { if limits.reading is .Known { age, .. } { return "updated $age" } }
     ""
 }
 
-priv fn unanswered(mut v: ui.View<Event>, sheet: Arrangement, look: gui.parts.Look) {
-    v.col("unanswered", ui.Box { pad: ui.Insets { left: sheet.gutter, top: header_height(look.theme.measure), right: sheet.gutter } }) { mut v =>
+priv fn unanswered(mut v: ui.View<Event>, look: gui.parts.Look) {
+    v.col("unanswered", ui.Box { pad: ui.Insets { left: SIDE, top: header_height(look.theme.measure) + gui.tokens.SPACE_LARGE, right: SIDE } }) { mut v =>
         gui.parts.empty_state(mut v, "words", .Meter(.Usage), "The usage could not be read", "Close this panel and open it again to try once more.", look) { mut _ => }
     }
 }
@@ -124,29 +148,34 @@ priv fn invitation(mut v: ui.View<Event>, look: gui.parts.Look) {
 
 priv const SHAPE_OF_A_HEADING: f32 = 0.42
 
+priv const TALL_ENOUGH_FOR_A_HEADING: f32 = 60.0
+
 priv fn shape(mut v: ui.View<Event>, size: ui.Size, telling: gui.motion.Telling, look: gui.parts.Look) {
     let shown = v.style(ui.Style { opacity: ui.clamp01(telling.tell(mut v, "waiting", 1.0)) })
-    let heading = look.theme.measure.line(.Heading)
-    v.col("waiting", ui.Box { gap: gui.tokens.SPACE_SMALL, style: shown }) { mut v =>
+    let heading = if size.h > TALL_ENOUGH_FOR_A_HEADING { title_height(look.theme.measure) + gui.tokens.SPACE_SMALL } else { 0.0 }
+    v.col("waiting", ui.Box { style: shown }) { mut v =>
         v.describe(0, "Reading past usage")
         let ink = v.style(ui.Style { bg: .Some(look.theme.hover_ink()), radius: gui.tokens.RADIUS_SMALL })
-        v.col("heading", ui.Box { w: .Fixed(size.w * SHAPE_OF_A_HEADING), h: .Fixed(heading), style: ink }) { mut _ => }
-        v.col("body", ui.Box { w: .Fixed(size.w), h: .Fixed(std.num.max<f32>(size.h - heading - gui.tokens.SPACE_SMALL, 0.0)), style: ink }) { mut _ => }
+        if heading > 0.0 {
+            v.col("heading", ui.Box { w: .Fixed(size.w * SHAPE_OF_A_HEADING), h: .Fixed(heading - gui.tokens.SPACE_SMALL), style: ink }) { mut _ => }
+            v.spacer("gap", .Fill, .Fixed(gui.tokens.SPACE_SMALL))
+        }
+        v.col("body", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h - heading), style: ink }) { mut _ => }
     }
 }
 
-fn section(mut v: ui.View<Event>, key: str, title: str, width: f32, look: gui.parts.Look, body: |mut ui.View<Event>| -> ()) {
-    v.col(key, ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
-        gui.parts.words_in(mut v, "title", title, .Heading, look.theme.text, width, look.theme.measure)
+fn section(mut v: ui.View<Event>, key: str, title: str, look: gui.parts.Look, body: |mut ui.View<Event>| -> ()) {
+    v.col(key, ui.Box { gap: TITLE_GAP }) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed(title_height(look.theme.measure)), align: .Center }) { mut v => strong(mut v, "title", title, SECTION, look.theme.text, look) }
         v.describe_heading()
         body(mut v)
     }
 }
 
 fn others_line(mut v: ui.View<Event>, others: presenting.spending.Others, look: gui.parts.Look, figures: |mut ui.View<Event>| -> ()) {
-    v.row("others", ui.Box { h: .Fixed(line_height(look.theme.measure)), align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
-        v.spacer("no mark", .Fixed(gui.tokens.SPACE_SMALL), .Fixed(gui.tokens.SPACE_SMALL))
-        gui.parts.words(mut v, "name", others.words(), .Body, look.theme.quiet_text, look.theme.measure)
+    v.row("others", ui.Box { h: .Fixed(line_height(look.theme.measure)), align: .Center }) { mut v =>
+        v.spacer("no mark", .Fixed(2.0 * gui.tokens.SPACE_SMALL), .Fixed(gui.tokens.SPACE_SMALL))
+        gui.parts.words(mut v, "name", "${others.count} more", .Body, dim(look.theme), look.theme.measure)
         v.space()
         figures(mut v)
     }
