@@ -1,6 +1,6 @@
 namespace usage
 
-@derive(Copy, Eq, Ord, Hash, Show) pub struct Day { pub days_since_unix_epoch: u32 }
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack) pub struct Day { pub days_since_unix_epoch: u32 }
 
 @derive(Eq, Show) pub struct DailyUsage {
     pub day: Day
@@ -11,82 +11,47 @@ namespace usage
 
 @derive(Copy, Eq, Show) pub struct UtcOffset { pub minutes: i32 }
 
-@derive(Eq, Ord, Hash) priv struct Tally {
+@derive(Eq, Ord, Hash, bind.Pack) struct Tally {
     day: Day
     provider: Provider
     model: str
 }
 
-priv struct Counted {
+@derive(bind.Pack) struct Total {
     tally: Tally
     tokens: TokenCounts
 }
 
-priv struct Feed {
-    unfinished_line: std.bytes.Bytes
-    model: Option<str>
-}
-
 pub struct History {
     priv offset: UtcOffset
-    priv totals: Map<Tally, TokenCounts>
-    priv messages: Map<str, Counted>
+    priv totals: Vec<Total>
+    priv total_of: Map<Tally, u64>
+    priv messages: Map<u64, Counted>
     priv feeds: Map<str, Feed>
+    priv newest: Moment
+    priv forget_above: u64
     priv damaged: u64
 }
-
-priv const UNNAMED_MODEL: str = "unknown"
 
 priv const SECONDS_PER_DAY: i64 = 86_400
 
 pub fn History.starting(offset: UtcOffset) -> History {
-    History { offset, totals: [], messages: [], feeds: [], damaged: 0 }
-}
-
-pub fn History.absorb(mut history: History, provider: Provider, source: str, appended: [u8]) {
-    let feed = history.feeds.remove(source) ?? Feed { unfinished_line: std.bytes.Bytes.new(), model: .None }
-    feed.unfinished_line.push_bytes(appended)
-    let read: u64 = 0
-    let length = feed.unfinished_line.len()
-    while std.bytes.find_byte(feed.unfinished_line, read, length, '\n') < length {
-        let start = read
-        let end = std.bytes.next_line(feed.unfinished_line, mut read)
-        if start == end { continue }
-        match history_entry(provider, feed.unfinished_line.view_of()[start..end]) {
-            .Message(message) => history.count(provider, message.model ?? feed.model ?? UNNAMED_MODEL, message),
-            .ModelChosen(model) => feed.model = .Some(model.clone()),
-            .Unrelated => {},
-            .Damaged => history.damaged += 1,
-        }
+    History {
+        offset,
+        totals: [],
+        total_of: [],
+        messages: [],
+        feeds: [],
+        newest: Moment { unix_seconds: 0 },
+        forget_above: FEWEST_MESSAGES_WORTH_FORGETTING,
+        damaged: 0,
     }
-    feed.unfinished_line.consume(read)
-    history.feeds.insert(source.clone(), feed)
-}
-
-priv fn History.count(mut history: History, provider: Provider, model: str, message: CountedMessage) {
-    let counted = history.messages.remove(message.identity) ?? Counted {
-        tally: Tally { day: history.day_of(message.sent_at), provider, model: model.clone() },
-        tokens: no_tokens(),
-    }
-    let largest = counted.tokens.largest_of(message.tokens)
-    if largest == no_tokens() { return }
-    if largest != counted.tokens {
-        let total = history.totals.remove(counted.tally) ?? no_tokens()
-        history.totals.insert(counted.tally.clone(), total.plus(largest.beyond(counted.tokens)))
-    }
-    history.messages.insert(message.identity.clone(), Counted { tally: counted.tally.clone(), tokens: largest })
-}
-
-priv fn History.day_of(history: History, moment: Moment) -> Day {
-    let local_seconds = moment.unix_seconds.to_i64() + history.offset.minutes.to_i64() * 60
-    Day { days_since_unix_epoch: (std.num.max(local_seconds, 0) / SECONDS_PER_DAY).to_u32() }
 }
 
 pub fn History.daily(history: History) -> Vec<DailyUsage> {
     let rows: Vec<DailyUsage> = []
-    for tally in history.totals.keys_view() {
-        let tokens = history.totals.lookup(tally) ?? no_tokens()
-        rows.push(DailyUsage { day: tally.day, provider: tally.provider, model: tally.model.clone(), tokens })
+    for total in history.totals {
+        rows.push(DailyUsage { day: total.tally.day, provider: total.tally.provider, model: total.tally.model.clone(), tokens: total.tokens })
     }
     rows.sort_by { left, right => left.day.cmp(right.day).then(left.provider.cmp(right.provider)).then(left.model.cmp(right.model)) }
     rows
@@ -94,4 +59,22 @@ pub fn History.daily(history: History) -> Vec<DailyUsage> {
 
 pub fn History.damaged_lines(history: History) -> u64 {
     history.damaged
+}
+
+fn History.day_of(history: History, moment: Moment) -> Day {
+    let local_seconds = moment.unix_seconds.to_i64() + history.offset.minutes.to_i64() * 60
+    Day { days_since_unix_epoch: (std.num.max(local_seconds, 0) / SECONDS_PER_DAY).to_u32() }
+}
+
+fn History.add_to_total(mut history: History, tally_index: u64, more: TokenCounts) {
+    history.totals[tally_index].tokens = history.totals[tally_index].tokens.plus(more)
+}
+
+fn History.total_index(mut history: History, day: Day, provider: Provider, model: str) -> u64 {
+    let tally = Tally { day, provider, model: model.clone() }
+    if history.total_of.lookup(tally) is .Some(index) { return index }
+    let index = history.totals.len()
+    history.total_of.insert(tally.clone(), index)
+    history.totals.push(Total { tally, tokens: no_tokens() })
+    index
 }

@@ -1,0 +1,51 @@
+namespace usage
+
+priv const LONGEST_LINE_BYTES: u64 = 33_554_432
+
+pub fn History.absorb(mut history: History, provider: Provider, source: str, appended: [u8]) {
+    let feed = history.feeds.remove(source) ?? Feed.unread()
+    feed.position += appended.len()
+    let at = history.finish_unfinished_line(mut feed, provider, appended)
+    while std.bytes.find_byte(appended, at, appended.len(), '\n') < appended.len() {
+        let end = std.bytes.find_byte(appended, at, appended.len(), '\n')
+        history.read_line(mut feed, provider, appended[at..end])
+        at = end + 1
+    }
+    history.keep_unfinished_line(mut feed, appended[at..appended.len()])
+    history.feeds.insert(source.clone(), feed)
+    history.forget_when_grown()
+}
+
+priv fn History.finish_unfinished_line(mut history: History, mut feed: Feed, provider: Provider, appended: [u8]) -> u64 {
+    if feed.unfinished_line.is_empty() && !feed.discarding_overlong_line { return 0 }
+    let end = std.bytes.find_byte(appended, 0, appended.len(), '\n')
+    if end == appended.len() { return 0 }
+    if feed.discarding_overlong_line {
+        feed.discarding_overlong_line = false
+    } else {
+        feed.unfinished_line.append_copy(appended[0..end].to_vec())
+        let line = std.mem.take(mut feed.unfinished_line)
+        history.read_line(mut feed, provider, line)
+    }
+    end + 1
+}
+
+priv fn History.keep_unfinished_line(mut history: History, mut feed: Feed, rest: [u8]) {
+    if feed.discarding_overlong_line { return }
+    if feed.unfinished_line.len() + rest.len() <= LONGEST_LINE_BYTES {
+        feed.unfinished_line.append_copy(rest.to_vec())
+        return
+    }
+    feed.unfinished_line = []
+    feed.discarding_overlong_line = true
+    history.damaged += 1
+}
+
+priv fn History.read_line(mut history: History, mut feed: Feed, provider: Provider, line: [u8]) {
+    match history_entry(provider, line) {
+        .Message(message) => history.count(mut feed, provider, message),
+        .ModelChosen(model) => feed.model = .Some(model.clone()),
+        .Unrelated => {},
+        .Damaged => history.damaged += 1,
+    }
+}

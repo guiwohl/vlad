@@ -1,16 +1,44 @@
 namespace usage
 
-fn claude_entry(line: std.json.Cursor) -> HistoryEntry fails { std.json.Bad } {
-    if !(line.opt_str("type")? is .Some(kind) && kind == "assistant") { return .Unrelated }
-    let .Some(message) = line.opt_field("message")? else { return .Unrelated }
-    let .Some(usage) = message.opt_field("usage")? else { return .Unrelated }
-    let .Some(identity) = message.opt_str("id")? else { return .Damaged }
-    let .Some(sent_at) = moment_of(line.opt_str("timestamp")? ?? "") else { return .Damaged }
-    let tokens = TokenCounts {
+fn claude_entry(text: [u8]) -> HistoryEntry fails { std.json.Bad } {
+    let kind: Option<std.json.Cursor> = .None
+    let timestamp: Option<std.json.Cursor> = .None
+    let message: Option<std.json.Cursor> = .None
+    let line = std.json.Cursor.new(text)
+    while line.next_field()? is .Some(field) {
+        if field.key_raw == b"type" { kind = .Some(field.value) }
+        if field.key_raw == b"timestamp" { timestamp = .Some(field.value) }
+        if field.key_raw == b"message" { message = .Some(field.value) }
+    }
+    if !line.at_end() { return .Damaged }
+    let .Some(found) = kind else { return .Unrelated }
+    if found.as_str_raw()? != b"assistant" { return .Unrelated }
+    let .Some(body) = message else { return .Unrelated }
+    assistant_entry(body, timestamp)?
+}
+
+priv fn assistant_entry(body: std.json.Cursor, timestamp: Option<std.json.Cursor>) -> HistoryEntry fails { std.json.Bad } {
+    let identity: Option<std.json.Cursor> = .None
+    let model: Option<str> = .None
+    let usage: Option<std.json.Cursor> = .None
+    let message = body
+    while message.next_field()? is .Some(field) {
+        if field.key_raw == b"id" { identity = .Some(field.value) }
+        if field.key_raw == b"model" { model = .Some(field.value.as_str()?) }
+        if field.key_raw == b"usage" { usage = .Some(field.value) }
+    }
+    let .Some(figures) = usage else { return .Unrelated }
+    let .Some(named) = identity else { return .Damaged }
+    let .Some(written) = timestamp else { return .Damaged }
+    let .Some(sent_at) = moment_of(written.as_str()?) else { return .Damaged }
+    .Message(CountedMessage { identity: std.hash.xxh64(named.as_str_raw()?, 0), model, sent_at, tokens: claude_tokens(figures)? })
+}
+
+priv fn claude_tokens(usage: std.json.Cursor) -> TokenCounts fails { std.json.Bad } {
+    TokenCounts {
         input: usage.opt_u64("input_tokens")? ?? 0,
         output: usage.opt_u64("output_tokens")? ?? 0,
         cache_read: usage.opt_u64("cache_read_input_tokens")? ?? 0,
         cache_write: usage.opt_u64("cache_creation_input_tokens")? ?? 0,
     }
-    .Message(CountedMessage { identity, model: message.opt_str("model")?, sent_at, tokens })
 }
