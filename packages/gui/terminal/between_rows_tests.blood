@@ -20,6 +20,14 @@ priv fn written(look: Look) -> Screen {
     screen
 }
 
+priv const PICTURE_AND_CURSOR: str = "\u{1b}[6A\u{1b}_Ga=T,q=2,C=1,f=24,s=1,v=1,c=5,r=2;/wD/\u{1b}\\\u{1b}[10C"
+
+priv fn Screen.select_words(mut screen: Screen) {
+    let row = screen.pane.term.scrollback_len() + 4
+    screen.pane.term.set_selection(vt.Selection { anchor: vt.AbsPoint { abs_row: row, col: 3 }, focus: vt.AbsPoint { abs_row: row + 1, col: 12 }, kind: .Char })
+    screen.pane.snap_dirty = true
+}
+
 priv fn photographed(points: [f32]) -> (image.Image, Look, vt.GridSize) needs { ui.WindowHost } fails { gui.pictures.RenderError } {
     let grid = vt.GridSize { rows: 9, cols: 40 }
     let looks: Vec<Look> = []
@@ -27,8 +35,11 @@ priv fn photographed(points: [f32]) -> (image.Image, Look, vt.GridSize) needs { 
         let look = look_in(window)
         looks.push(look)
         let screen = written(look)
+        let _ = screen.show_output(std.bytes.of_str(PICTURE_AND_CURSOR).view_of(), at(5))
+        screen.select_words()
         for part in points { screen.slide(part, vt.KeyMods.none(), at(10)) }
         screen.pane.flush_snapshot()
+        screen.pane.sync_gpu_media(mut window)
         screen.prepare_between_rows(look)
         screen
     }, { screen, mut v => show(mut v, screen) })?
@@ -52,13 +63,21 @@ priv fn same_when_moved(picture: image.Image, whole: image.Image, down: u64, loo
     true
 }
 
+priv fn holds_magenta(picture: image.Image) -> bool {
+    for i in 0..picture.pixels.len() / 4 {
+        if picture.pixels[i * 4] > 240 && picture.pixels[i * 4 + 1] < 15 && picture.pixels[i * 4 + 2] > 240 { return true }
+    }
+    false
+}
+
 @tag("processes")
-test "between two rows the older one is drawn above, in the very pixels it has at rest" {
+test "between two rows the older one is drawn above, and text, selection, cursor and picture are the very pixels they are at rest" {
     provide { ui.WindowHost, std.sys.SystemFs } {
         let (at_rest, look, grid) = photographed([])?
         let row = look.cell.cell_h
         let (one_back, _, _) = photographed([row])?
         let (between, _, _) = photographed([5.0])?
+        assert holds_magenta(one_back) && holds_magenta(between)
         assert !same_when_moved(between, at_rest, 0, look, grid)
         assert same_when_moved(between, one_back, ((row - 5.0) * 2.0).to_u64(), look, grid)
     }
@@ -74,10 +93,15 @@ test "new output leaves what is read where it is" {
     let read = screen.pane.term.row_text(0)
     let _ = screen.show_output(std.bytes.of_str("more\r\nand more\r\n").view_of(), at(20))
     assert screen.pane.term.row_text(0) == read && screen.offset() == 7.0
+    assert screen.press_at(8.0 + 7.0 + 18.0 * 2.0 + 1.0, at(30)) == 8.0 + 18.0 * 2.0 + 1.0 && screen.offset() == 7.0
     screen.settle(at(100))
     screen.settle(at(200))
     assert screen.offset() == 0.0 && screen.pane.term.row_text(0) == read && screen.settles_at() is .None
     screen.slide(7.0, vt.KeyMods.none(), at(300))
     screen.place(ui.Size { w: 300.0, h: 150.0 }, at(310))
     assert screen.offset() == 0.0
+    screen.slide(18.0 * 4.0 + 7.0, vt.KeyMods.none(), at(400))
+    let lines_back = screen.lines_back()
+    assert screen.press_at(8.0 + 3.0, at(410)) == 8.0 + 3.0
+    assert screen.offset() == 0.0 && screen.lines_back() == lines_back + 1
 }
