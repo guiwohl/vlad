@@ -1,0 +1,174 @@
+namespace core.edges
+
+priv const A_SHORT_WAIT_NS: u64 = 500_000_000
+
+priv const A_LARGE_PASTE_BYTES: u64 = 65_536
+
+priv const MORE_THAN_THE_HOLDER_IS_OWED: u64 = 300
+
+priv const LONGER_THAN_REACHING_AGAIN_TAKES: u64 = 11
+
+priv const CHOSEN_SIZE: contract.terminal.Size = contract.terminal.Size { columns: 100, rows: 30 }
+
+priv fn terminals_file(trial: Trial) -> str { "${trial.folder}/state/vlad/trial/terminals.json" }
+
+priv fn cut_the_connection_to(trial: Trial) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let another_core = std.sys.Unix.connect(holder_socket(trial))?
+    defer std.sys.Net.close_quiet(move another_core)
+    let greeting = std.bytes.Bytes.new()
+    holder.push_greeting(mut greeting, holder.PROTOCOL_VERSION)
+    std.sys.Net.send(another_core, greeting.view_of())?
+    let_it_age(1)
+}
+
+priv fn holder_process(trial: Trial) -> u64 needs { std.sys.Unix, std.sys.Net } fails { TrialError, std.sys.IoError } {
+    let socket = std.sys.Unix.connect(holder_socket(trial))?
+    let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
+    std.sys.Net.close_quiet(move socket)
+    let .Some(found) = peer else { fail .TooLate("the holder's identity") }
+    let .Some(process) = found.pid() else { fail .TooLate("the holder's process") }
+    process.to_u64()
+}
+
+priv fn await_forgotten(trial: Trial, terminal: contract.TerminalId)
+    needs { std.sys.Fs, std.sys.Clock } fails { TrialError, std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while std.sys.Fs.read_text(terminals_file(trial))?.contains("\"terminal\":${terminal.number}") {
+        if std.sys.Clock.now() > deadline { fail .TooLate("a closed terminal to be forgotten") }
+        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
+    }
+}
+
+priv fn close_tab(terminal: contract.TerminalId) -> contract.Command {
+    .Organisation(.CloseTab { tab: contract.TabId { number: terminal.number }, ongoing_work: .End })
+}
+
+priv fn slowest_answer_within(moments: u64, mut call: Call) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let slowest: u64 = 0
+    let until = std.sys.Clock.now() + moments * 1_000_000_000
+    while std.sys.Clock.now() < until {
+        let asked_at = std.sys.Clock.now()
+        let _ = ask_core(mut call, rename_first("Shop"))?
+        slowest = std.num.max(slowest, std.sys.Clock.now() - asked_at)
+    }
+    slowest
+}
+
+priv fn notice_after_typing_too_much(mut call: Call, terminal: contract.TerminalId) -> contract.Notice
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    for _ in 0..MORE_THAN_THE_HOLDER_IS_OWED {
+        type_text(mut call, terminal, std.text.repeat("x", A_LARGE_PASTE_BYTES))?
+        loop {
+            match next_heard(mut call)? {
+                .Notice(notice) => return notice.clone()
+                .Reply { .. } => break
+                _ => {}
+            }
+        }
+    }
+    fail .TooLate("a notice")
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "programs outlive a cut connection to their holder and go on in the same tab" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let terminal = open_shell(mut call)?
+        let seen = look_at(mut call, terminal)?
+        type_text(mut call, terminal, "answer=42; echo ready $$answer\n")?
+        watch_until(mut call, mut seen, "ready 42")?
+        let_it_age(6)
+        cut_the_connection_to(trial)?
+        let_it_age(1)
+        type_text(mut call, terminal, "echo still $$answer\n")?
+        watch_until(mut call, mut seen, "still 42")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "more input than a busy holder takes is dropped, and its programs go on" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let terminal = open_shell(mut call)?
+        let busy = holder_process(trial)?
+        let_it_age(1)
+        std.sys.Process.kill(busy, 19)?
+        defer { let _ = try std.sys.Process.kill(busy, 18) }
+        assert notice_after_typing_too_much(mut call, terminal)? == .InputDropped(terminal)
+        let_it_age(LONGER_THAN_REACHING_AGAIN_TAKES)
+        assert ask_core(mut call, .Terminal { terminal, command: .Restart })? is .Refused(contract.Refusal { kind: .Occupied, .. })
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a holder that never answers keeps no client waiting, and its closed tabs are forgotten" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let opener = call_core(trial)?
+        defer hang_up(move opener)
+        let terminal = open_shell(mut call)?
+        assert ask_core(mut call, .Terminal { terminal, command: .Attach(CHOSEN_SIZE) })? == .Done(.Nothing)
+        await_file(terminals_file(trial))?
+        let silent = holder_process(trial)?
+        cut_the_connection_to(trial)?
+        std.sys.Process.kill(silent, 19)?
+        let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+        say(mut opener, .Command { request: contract.RequestId { number: 1 }, command: .Organisation(.CreateTab { place, program: .Shell }) })?
+        assert slowest_answer_within(4, mut call)? < A_SHORT_WAIT_NS
+        assert next_heard(mut opener)? is .Reply { outcome: .Refused(_), .. }
+        assert next_heard(mut opener)? == .Notice(.HolderLost)
+        let _ = ask_core(mut call, close_tab(terminal))?
+        await_forgotten(trial, terminal)?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "closing a tab that ended with its holder leaves nothing of it" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let terminal = open_shell(mut call)?
+        let _ = look_at(mut call, terminal)?
+        assert ask_core(mut call, .Terminal { terminal, command: .Attach(CHOSEN_SIZE) })? == .Done(.Nothing)
+        await_file(terminals_file(trial))?
+        let_it_age(6)
+        end_holder(trial)
+        until_lost_and_ended(mut call)?
+        await_listener(holder_socket(trial))?
+        let_it_age(1)
+        let _ = ask_core(mut call, close_tab(terminal))?
+        await_forgotten(trial, terminal)?
+    }
+}

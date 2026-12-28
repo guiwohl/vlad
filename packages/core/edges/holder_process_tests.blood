@@ -19,14 +19,6 @@ priv fn until_lost_and_ended(mut call: Call) needs { std.sys.Net, std.sys.Clock 
     }
 }
 
-priv fn await_removal(path: str) needs { std.sys.Fs, std.sys.Clock } fails { TrialError, std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + SOON_NS
-    while std.sys.Fs.exists(path)? {
-        if std.sys.Clock.now() > deadline { fail .TooLate("the removal of $path") }
-        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
-    }
-}
-
 priv fn await_listener(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { TrialError } {
     let deadline = std.sys.Clock.now() + SOON_NS
     while !someone_listens(path) {
@@ -59,6 +51,7 @@ test "a lost holder is told, its tabs end, and they can be started again in a ne
         let seen = look_at(mut call, terminal)?
         type_text(mut call, terminal, "echo typed $$((40+2))\n")?
         watch_until(mut call, mut seen, "typed 42")?
+        assert !text_of(mut seen).contains("could not be started")
     }
 }
 
@@ -80,7 +73,7 @@ test "a core whose program was replaced by an update still starts its holder" {
         std.sys.Fs.remove(trial.program)?
         std.sys.write_text(trial.program, "another version")?
         end_holder(trial)
-        until_notice(mut call, .HolderLost)?
+        let_it_age(1)
         let terminal = open_shell(mut call)?
         let seen = look_at(mut call, terminal)?
         type_text(mut call, terminal, "echo typed $$((40+2))\n")?
@@ -110,6 +103,24 @@ test "a pasted picture is a private file whose path is typed, gone once the tab 
         watch_until(mut call, mut seen, "pictures/${terminal.number}-1.png")?
         let close: contract.Command = .Organisation(.CloseTab { tab: contract.TabId { number: terminal.number }, ongoing_work: .End })
         let _ = ask_core(mut call, close)?
-        await_removal(picture)?
+        await_absence(picture)?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "stopping the core leaves no holder behind" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let _ = open_shell(mut call)?
+        assert ask_core(mut call, .StopCore(.StopAnyway))? == .Done(.Nothing)
+        await_absence(holder_socket(trial))?
     }
 }

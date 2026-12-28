@@ -1,0 +1,60 @@
+namespace core.edges
+
+priv const FEW_FILES: u64 = 48
+
+priv const A_CROWD: u64 = 60
+
+priv const TICKS_IN_A_SECOND: u64 = 100
+
+priv fn serve_with_few_files(trial: Trial) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    let words: Vec<str> = ["-c", "ulimit -n $FEW_FILES; exec \"$$0\" serve", trial.program.clone()]
+    let shell = std.sys.Command { args: words, env: .Some(trial.environment.clone()), ..std.sys.command("/bin/sh") }
+    std.sys.spawn_io(shell, options)?
+}
+
+priv fn ticks_spent_by(process: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let status = std.sys.Fs.read_text("/proc/$process/stat")?
+    let fields = status.split(") ")[1].split(" ")
+    (std.text.parse_u64(fields[11]) ?? 0) + (std.text.parse_u64(fields[12]) ?? 0)
+}
+
+priv fn ticks_spent_in(seconds: u64, process: u32) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let before = ticks_spent_by(process)?
+    let_it_age(seconds)
+    ticks_spent_by(process)? - before
+}
+
+priv fn join(mut crowd: Vec<std.os.Fd>, socket: str) needs { std.sys.Unix } {
+    let reached = try std.sys.Unix.connect(socket)
+    if move reached is .Ok(visitor) { crowd.push_linear(move visitor) }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a core that can take no more clients rests, keeps serving, and takes the next one once there is room" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let child = serve_with_few_files(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let first = call_core(trial)?
+        defer hang_up(move first)
+        assert ask_core(mut first, create_space("Site"))? is .Done(_)
+        let crowd = Vec.new_linear<std.os.Fd>()
+        for _ in 0..A_CROWD { join(mut crowd, "${trial.folder}/vlad/trial/core.sock") }
+        let spent: Option<u64> = try ticks_spent_in(2, child.pid())
+        let answered: Option<contract.Outcome> = try ask_core(mut first, rename_first("Shop"))
+        for visitor in move crowd { std.sys.Net.close_quiet(move visitor) }
+        assert (spent ?? 2 * TICKS_IN_A_SECOND) < TICKS_IN_A_SECOND / 2
+        assert answered == .Some(.Done(.Nothing))
+        let next = call_core(trial)?
+        hang_up(move next)
+        assert std.sys.Fs.read_text("${trial.folder}/state/vlad/trial/core.log")?.split("no more clients could be taken").len() == 2
+    }
+}

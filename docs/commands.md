@@ -23,7 +23,7 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad config get\|set\|reset KEY` | One setting; a mistyped key is answered with the closest ones |
 | `vlad config path\|edit` | Where the settings file is; opens it in `VISUAL` or `EDITOR` |
 | `vlad docs settings [FILE]` | Writes the settings reference, `docs/settings.md` unless told otherwise |
-| `vlad agent report working\|waiting\|finished` | Called by hooks |
+| `vlad agent report working\|waiting\|finished [claude\|codex]` | Called by hooks; a named agent gives its conversation on standard input |
 | `vlad agent usage [--chain COMMAND]` | Called by Claude's status line |
 | `vlad agent hooks show\|install\|remove [claude\|codex]` | Connects the agents to vlad |
 | `vlad doctor` | Checks socket, versions, fonts and the graphics library |

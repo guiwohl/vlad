@@ -23,7 +23,9 @@ recent output of each one, and hands both to whichever core connects. It has no 
 so it almost never needs an update.
 
 - The first client starts the core; the core starts the holder. Each is a singleton guarded by a lock.
-- A restarted core lists the holder's terminals and rebuilds each screen from the kept output.
+- A restarted core lists the holder's terminals and rebuilds each screen from the kept output. So does a
+  core that lost its connection: only a program the holder no longer has is shown as ended.
+- Stopping the core ends its programs and tells the holder to leave once it holds nothing.
 - An update replaces the core while agents run. A holder with another protocol version keeps serving
   its terminals until they end.
 
