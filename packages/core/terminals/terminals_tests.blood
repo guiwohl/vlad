@@ -39,12 +39,15 @@ priv fn terminal_seen(mut process: Core) -> contract.terminal.Snapshot fails { s
     snapshot.clone()
 }
 
-priv fn restarted(organisation: agents.Organisation, survivors: core.terminals.Survivors, directory: Option<str>) -> (Core, Vec<Request>) {
+priv struct Left { found: Vec<core.terminals.Survivor>, older_holder: core.terminals.OlderHolder }
+
+priv fn restarted(organisation: agents.Organisation, survivors: Left, directory: Option<str>) -> (Core, Vec<Request>) {
     let process = Core.new(subjects_holding(organisation, ""), 200)
     let saved = core.terminals.SavedTerminals {
         terminals: [core.terminals.SavedTerminal { terminal: 2, directory: directory.clone(), sizes: [core.terminals.SavedSize { offset: 0, columns: 90, rows: 30 }] }],
     }
-    let requests = [request.clone() for request in process.begin(survivors, saved, 0) if request is .Terminal(_)]
+    let _ = process.begin(survivors.older_holder, saved)
+    let requests = [request.clone() for request in process.happened(.TerminalsFound(survivors.found.clone()), 0) if request is .Terminal(_)]
     (process, requests)
 }
 
@@ -54,11 +57,11 @@ priv fn conversation_of(organisation: agents.Organisation) -> str {
     if organisation.tab(agents.TabId { number: 2 }) is .Some(seated) { seated.conversation ?? "none" } else { "no tab" }
 }
 
-priv fn nobody_left() -> core.terminals.Survivors { core.terminals.Survivors { found: [], older_holder: .Absent } }
+priv fn nobody_left() -> Left { Left { found: [], older_holder: .Absent } }
 
-priv fn one_left(oldest: u64, written: u64) -> core.terminals.Survivors {
+priv fn one_left(oldest: u64, written: u64) -> Left {
     let survivor = core.terminals.Survivor { terminal: terminal(2), process: .Some(7), oldest, written }
-    core.terminals.Survivors { found: [survivor], older_holder: .Absent }
+    Left { found: [survivor], older_holder: .Absent }
 }
 
 test "everyone at a terminal hears what its program prints" {
@@ -126,7 +129,7 @@ test "an agent with nothing to resume is started afresh" {
 }
 
 test "a tab held by an older holder says so, and nothing disturbs it" {
-    let older = core.terminals.Survivors { found: [], older_holder: .StillServing }
+    let older = Left { found: [], older_holder: .StillServing }
     let (process, requests) = restarted(organisation_with_an_agent(), older, .None)
     assert requests.is_empty()
     let _ = greet(mut process, FIRST, .None)
@@ -137,8 +140,8 @@ test "a tab held by an older holder says so, and nothing disturbs it" {
 }
 
 test "a living program without a tab is given one" {
-    let organisation = core.organisation.adopt(organisation_with_an_agent(), [terminal(41)], "/")?
-    let (process, _) = restarted(organisation, nobody_left(), .None)
+    let stray = core.terminals.Survivor { terminal: terminal(41), process: .Some(8), oldest: 0, written: 0 }
+    let (process, _) = restarted(organisation_with_an_agent(), Left { found: [stray], older_holder: .Absent }, .None)
     let snapshot = organisation_of(mut process)
     assert [space.name.clone() for space in snapshot.spaces] == ["Site", "Recovered"]
     assert snapshot.tabs[1].terminal == terminal(41)
@@ -159,7 +162,7 @@ test "the sizes and the directory of a terminal are kept for the next core" {
 
 test "a terminal that lost its holder is shown as ended" {
     let process = two_at_a_terminal()
-    assert process.happened(.TerminalsLost, 0).is_empty()
+    assert process.happened(.TerminalsLost("no answer"), 0).is_empty()
     let messages = heard(mut process, FIRST)
     assert notices_in(messages) == [.HolderLost]
     assert terminal_events_in(messages) == [.Ended(.Signalled(1))]
@@ -183,7 +186,7 @@ test "a program that is not found again has ended, and everyone is told" {
 
 test "a program given up for lost is taken up again once it is found" {
     let process = two_at_a_terminal()
-    let _ = process.happened(.TerminalsLost, 0)
+    let _ = process.happened(.TerminalsLost("no answer"), 0)
     let _ = heard(mut process, FIRST)
     assert process.happened(.TerminalsFound(one_left(0, 0).found), 0) == [wish(.Follow(0))]
     assert terminal_events_in(heard(mut process, FIRST)) == [.Restarted]

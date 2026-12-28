@@ -1,0 +1,83 @@
+namespace core.terminals
+
+@derive(Copy, Eq) priv enum Meeting { Awaited, Met }
+
+pub fn State.await_holder(
+    mut state: State, terminals: [contract.TerminalId], older_holder: OlderHolder, move saved: SavedTerminals,
+) {
+    for terminal in saved.terminals {
+        if terminal.directory is .Some(directory) {
+            state.directories.insert(contract.TerminalId { number: terminal.terminal }, directory.clone())
+        }
+    }
+    for terminal in terminals { state.held.push(held_awaiting(terminal, sizes_of(saved, terminal), state.history_lines)) }
+    state.older_holder = older_holder
+    state.restored = saved
+    state.meeting = .Awaited
+}
+
+pub fn State.awaits_holder(state: State) -> bool { state.meeting == .Awaited }
+
+pub fn State.is_awaited(state: State, terminal: contract.TerminalId) -> bool {
+    let .Some(at) = state.place_of(terminal) else { return false }
+    state.held[at].condition == .Awaited
+}
+
+pub fn State.has_known(state: State, terminal: contract.TerminalId) -> bool {
+    state.place_of(terminal).is_some() || state.closed_meanwhile.contains(terminal)
+}
+
+pub fn State.explain_waiting(mut state: State, reason: str) -> core.Reaction {
+    let heard = unheard()
+    if state.meeting == .Met || state.told_why == .Some(reason.clone()) { return core.Reaction.none() }
+    state.told_why = .Some(reason.clone())
+    for held in mut state.held {
+        if held.condition == .Awaited {
+            say_in(mut held, mut heard, "The terminals cannot be reached yet: $reason\r\nvlad keeps trying.\r\n")
+        }
+    }
+    move heard.reaction
+}
+
+pub fn State.meet(mut state: State, survivor: Survivor) -> core.Reaction {
+    let known = held_since(survivor, sizes_of(state.restored, survivor.terminal), state.history_lines)
+    let followed = request_to(known, .Follow(survivor.oldest))
+    let sized = state.settle(move known)
+    let reaction = core.Reaction.asking(followed)
+    reaction.then(sized)
+    reaction
+}
+
+pub fn State.start_restored(mut state: State, terminal: contract.TerminalId) -> core.Reaction {
+    let settled = state.settle(held_from_start(terminal, state.history_lines))
+    core.Reaction { renewed: settled.renewed.clone(), ..core.Reaction.none() }
+}
+
+pub fn State.leave_out_of_reach(mut state: State, terminal: contract.TerminalId) -> core.Reaction {
+    let held = held_from_start(terminal, state.history_lines)
+    held.condition = .OutOfReach
+    let _ = held.screen.show(OUT_OF_REACH)
+    held.shown = OUT_OF_REACH.len()
+    state.settle(move held)
+}
+
+pub fn State.have_met(mut state: State) {
+    state.meeting = .Met
+    state.restored = SavedTerminals { terminals: [] }
+    state.told_why = .None
+    state.closed_meanwhile.clear()
+}
+
+priv fn State.settle(mut state: State, move settled: Held) -> core.Reaction {
+    let heard = unheard()
+    heard.reaction.renewed.push(.Terminal(settled.terminal))
+    let .Some(at) = state.place_of(settled.terminal) else {
+        state.held.push(move settled)
+        return move heard.reaction
+    }
+    settled.viewers = state.held[at].viewers.clone()
+    let leading = state.held[at].leading
+    state.held[at] = move settled
+    if leading is .Some(client) { lead(mut state.held[at], mut heard, client) }
+    move heard.reaction
+}

@@ -12,7 +12,7 @@ priv const REACHED_AGAIN_AFTER_NS: u64 = 5_000_000_000
     Connected
     Severed { until_ns: u64 }
     Reaching
-    Apart
+    Apart { until_ns: u64 }
 }
 
 @derive(Copy, Eq) priv enum Telling { Told, Declined, Severed }
@@ -35,14 +35,13 @@ priv linear struct HolderLink {
 }
 
 priv fn link_to_holder(locations: Locations, command: HolderCommand, surroundings: Surroundings) -> HolderLink
-    needs { HolderReach } fails { HolderFailure } {
+    fails { HolderFailure } {
     let residence = holder.Residence.under(run_root(locations), locations.instance) catch {
         error => fail HolderFailure { reason: "$error" }
     }
-    let connection = reach_or_start(residence, command)?
     HolderLink {
-        connection: .Some(move connection),
-        bond: .Connected,
+        connection: .None,
+        bond: .Severed(0),
         residence,
         locations: locations.clone(),
         command: command.clone(),
@@ -54,19 +53,7 @@ priv fn link_to_holder(locations: Locations, command: HolderCommand, surrounding
         complaints: [],
         backlog: .Empty,
         watched: .None,
-        reached_at_ns: std.sys.Clock.now(),
-    }
-}
-
-priv fn survivors_in(mut link: HolderLink) -> Vec<core.terminals.Survivor> needs { HolderReach } fails { HolderFailure } {
-    let taken = std.mem.replace(mut link.connection, .None)
-    match move taken {
-        .Some(connection) => {
-            let found = try survivors_on(mut connection)
-            keep(mut link, move connection)
-            found?
-        }
-        .None => fail HolderFailure { reason: "the holder is not connected." }
+        reached_at_ns: 0,
     }
 }
 
@@ -90,13 +77,13 @@ priv fn ask_holder(mut link: HolderLink, asked: core.terminals.Request) needs { 
 
 priv fn put_off(mut link: HolderLink, asked: core.terminals.Request) needs { std.sys.Clock } {
     match asked.action {
-        .Discard if link.bond == .Apart => link.happened.push(happened_to(asked.terminal, .Gone))
+        .Discard if link.bond is .Apart(_) => link.happened.push(happened_to(asked.terminal, .Gone))
         .Open(_) | .StartAgain(_) | .Discard => {
             link.waiting.push(asked.clone())
             if link.bond != .Reaching { link.bond = .Severed(std.sys.Clock.now()) }
         }
-        .Input(_) => if link.bond != .Apart { link.happened.push(happened_to(asked.terminal, .InputDropped)) }
-        .Follow(_) | .Resize(_) | .End => if link.bond != .Apart { link.waiting.push(asked.clone()) }
+        .Input(_) => link.happened.push(happened_to(asked.terminal, .InputDropped))
+        .Follow(_) | .Resize(_) | .End => if !(link.bond is .Apart(_)) { link.waiting.push(asked.clone()) }
     }
 }
 
@@ -172,7 +159,7 @@ priv fn lose_connection(mut link: HolderLink) needs { std.sys.Net } {
 }
 
 priv fn pursue_holder(mut link: HolderLink, wishes: std.sync.Channel<()>, reaches: std.sync.Channel<Reach>) needs { HolderReach } {
-    if link.bond is .Severed(until_ns) && std.sys.Clock.now() >= until_ns {
+    if reaches_again_at_ns(link) is .Some(until_ns) && std.sys.Clock.now() >= until_ns {
         link.bond = .Reaching
         link.reached_at_ns = std.sys.Clock.now()
         let _ = wishes.send(())
@@ -212,14 +199,14 @@ priv fn process_of(terminal: contract.TerminalId, found: [core.terminals.Survivo
 priv fn starts_a_program(asked: core.terminals.Request) -> bool { asked.action is .Open(_) || asked.action is .StartAgain(_) }
 
 priv fn part_from_holder(mut link: HolderLink, reason: str) {
-    link.bond = .Apart
+    link.bond = .Apart(link.reached_at_ns + REACHED_AGAIN_AFTER_NS)
     link.complaints.push(reason.clone())
     for terminal in std.mem.take(mut link.opening) { link.happened.push(happened_to(terminal, .OpeningFailed(reason.clone()))) }
     for asked in std.mem.take(mut link.waiting) {
         if starts_a_program(asked) { link.happened.push(happened_to(asked.terminal, .OpeningFailed(reason.clone()))) }
         if asked.action == .Discard { link.happened.push(happened_to(asked.terminal, .Gone)) }
     }
-    link.happened.push(.TerminalsLost)
+    link.happened.push(.TerminalsLost(reason.clone()))
 }
 
 priv fn catch_up_with_holder(mut link: HolderLink) needs { HolderReach } {
@@ -293,7 +280,12 @@ priv fn watch_holder(mut link: HolderLink, mut poller: std.sys.Poller, token: st
 
 priv fn has_more_from_holder(link: HolderLink) -> bool { link.backlog == .MoreWaiting || !link.happened.is_empty() }
 
-priv fn reaches_again_at_ns(link: HolderLink) -> Option<u64> { if link.bond is .Severed(until_ns) { .Some(until_ns) } else { .None } }
+priv fn reaches_again_at_ns(link: HolderLink) -> Option<u64> {
+    match link.bond {
+        .Severed(until_ns) | .Apart(until_ns) => .Some(until_ns)
+        .Connected | .Reaching => .None
+    }
+}
 
 priv fn owes_holder(link: HolderLink) -> bool {
     if link.connection is .Some(connection) { connection.has_unsent() } else { false }

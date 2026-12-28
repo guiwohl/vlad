@@ -1,0 +1,100 @@
+namespace core
+
+priv const NO_ANSWER: str = "the holder does not answer."
+
+priv fn survivor(number: u64) -> core.terminals.Survivor {
+    core.terminals.Survivor { terminal: terminal(number), process: .Some(7), oldest: 0, written: 0 }
+}
+
+priv fn waiting_for_its_holder(organisation: agents.Organisation) -> Core {
+    let process = Core.new(subjects_holding(organisation, ""), 200)
+    let _ = process.begin(.Absent, core.terminals.SavedTerminals { terminals: [] })
+    let _ = greet(mut process, FIRST, .None)
+    process
+}
+
+priv fn two_agents() -> agents.Organisation {
+    let process = with_a_space()
+    let _ = agent_opened(mut process, 2, .Claude)
+    let _ = agent_opened(mut process, 3, .Codex)
+    process.subjects.organisation.organisation.clone()
+}
+
+priv fn opened_in(requests: [Request]) -> Vec<contract.TerminalId> {
+    let opened: Vec<contract.TerminalId> = []
+    for request in requests {
+        if request is .Terminal(asked) && asked.action is .Open(_) { opened.push(asked.terminal) }
+    }
+    opened
+}
+
+test "a core that has not reached its holder shows its tabs, and says that a program cannot be typed in yet" {
+    let process = waiting_for_its_holder(organisation_with_an_agent())
+    assert organisation_of(mut process).tabs.len() == 1 && terminal_seen(mut process)?.life == .Running
+    assert ask(mut process, FIRST, 1, at_terminal(.Input([97])), 0).is_empty()
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Failed)
+}
+
+test "a terminal says once why it waits, and nobody is told that programs were lost" {
+    let process = waiting_for_its_holder(organisation_with_an_agent())
+    let _ = say(mut process, FIRST, .Subscribe(.Terminal(terminal(2))), 0)
+    let _ = heard(mut process, FIRST)
+    let _ = process.happened(.TerminalsLost(NO_ANSWER), 0)
+    let told = heard(mut process, FIRST)
+    assert terminal_events_in(told.clone()).len() == 1 && notices_in(told).is_empty()
+    assert std.text.from_utf8_lossy(terminal_seen(mut process)?.replay).contains(NO_ANSWER)
+    let _ = process.happened(.TerminalsLost(NO_ANSWER), 0)
+    assert heard(mut process, FIRST).is_empty()
+    let _ = process.happened(.TerminalsFound([]), 0)
+    assert !std.text.from_utf8_lossy(terminal_seen(mut process)?.replay).contains(NO_ANSWER)
+}
+
+test "restored agents start once, in the order of their tabs, however often their holder failed to answer" {
+    let organisation = two_agents()
+    let process = waiting_for_its_holder(organisation)
+    let order = process.subjects.organisation.terminals()
+    for _ in 0..3 { assert process.happened(.TerminalsLost(NO_ANSWER), 0).is_empty() }
+    assert order.len() == 2 && opened_in(process.happened(.TerminalsFound([]), 9)) == order
+    assert opened_in(process.happened(.TerminalsFound([]), 9)).is_empty()
+    let _ = process.happened(.TerminalsLost(NO_ANSWER), 9)
+    assert opened_in(process.happened(.TerminalsFound([survivor(2), survivor(3)]), 9)).is_empty()
+}
+
+test "only the agents a late holder does not have are started" {
+    let process = waiting_for_its_holder(two_agents())
+    let requests = process.happened(.TerminalsFound([survivor(2)]), 0)
+    assert opened_in(requests) == [terminal(3)]
+    assert requests.contains(wish(.Follow(0)))
+}
+
+priv fn asked_once_reached(mut process: Core, move survivors: Vec<core.terminals.Survivor>) -> Vec<Request> {
+    let requests = process.happened(.TerminalsFound(survivors), 0)
+    requests.append_move(process.happened(occurred(2, .Opened { process: 9 }), 0))
+    requests
+}
+
+test "a size chosen while the holder was awaited reaches the program, found or started" {
+    let possible: Vec<Vec<core.terminals.Survivor>> = [[survivor(2)], []]
+    for survivors in possible {
+        let process = waiting_for_its_holder(organisation_with_an_agent())
+        let _ = ask(mut process, FIRST, 1, at_terminal(.Attach(WIDE)), 0)
+        assert asked_once_reached(mut process, survivors.clone()).contains(wish(.Resize(WIDE)))
+        assert terminal_seen(mut process)?.size == WIDE
+    }
+}
+
+test "a tab closed while the holder was awaited does not come back" {
+    let process = waiting_for_its_holder(organisation_with_an_agent())
+    let _ = organise(mut process, 1, .CloseTab { tab: tab(2), ongoing_work: .End })
+    let _ = process.happened(occurred(2, .Gone), 0)
+    let requests = process.happened(.TerminalsFound([survivor(2)]), 0)
+    assert requests.contains(wish(.Discard)) && organisation_of(mut process).tabs.is_empty()
+}
+
+test "a new tab never takes the number of a program that may still run" {
+    let organisation = core.organisation.with_room_above(organisation_with_an_agent(), [7])?
+    let process = waiting_for_its_holder(organisation)
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    let created = opened_in(organise(mut process, 1, .CreateTab { place, program: .Shell }))
+    assert created.len() == 1 && created[0].number > 8
+}
