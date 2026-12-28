@@ -206,20 +206,41 @@ test "a file opened from a terminal appears over the agents and goes away again"
     }
 }
 
-test "an ended program starts again in its place" {
+test "an ended program starts again in its own tab" {
     provide { client.ByteStream.Memory } {
         let stage = Stage.with_tabs([tab(1, 0, .Agent(.Claude), .Idle)])?
         stage.replays(1, "bye")?
         stage.send(.ProgramRestarted)?
-        assert !stage.told.any({ message => message is .Command { command: .Organisation(.CreateTab { .. }), .. } })
+        let restart: contract.Command = .Terminal { terminal: terminal_of(1), command: .Restart }
+        assert !stage.asked(restart)
         let ended: contract.Event = .Terminal { terminal: terminal_of(1), event: .Ended(.Exited(0)) }
         stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: ended })?
         stage.send(.ProgramRestarted)?
-        let place = contract.organisation.TabPlace { space: WORK, index: 0 }
-        assert stage.asked(organised(.CreateTab { place, program: .Agent(.Claude) }))
-        stage.happens(.TabCreated(tab(2, 0, .Agent(.Claude), .Idle)))?
-        stage.answer(.Done(.TabCreated { tab: id(2), terminal: terminal_of(2) }))?
-        assert stage.asked(organised(.CloseTab { tab: id(1), ongoing_work: .End }))
+        assert stage.asked(restart)
+        assert stage.state.ending() is .Some(_)
+        stage.core_says(.Event { revision: contract.Revision { number: 3 }, event: .Terminal { terminal: terminal_of(1), event: .Restarted } })?
+        assert stage.state.ending() is .None
+        assert stage.state.current_tab_id() == .Some(id(1))
+    }
+}
+
+test "what the core has to tell is shown in the window" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.core_says(.Notice(.SettingsUnreadable("Line 3 has no value.")))?
+        let .Some(notice) = stage.state.notice else { assert false }
+        assert notice.text.contains("Line 3 has no value.")
+    }
+}
+
+test "a file the core no longer has leaves the window" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        let document = contract.DocumentId { number: 5 }
+        stage.happens(.PathOpened(.Document(document)))?
+        stage.core_says(.Absent(.Document(document)))?
+        assert stage.state.document is .None
+        assert stage.state.panel == .Closed
     }
 }
 

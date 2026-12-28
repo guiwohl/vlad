@@ -6,6 +6,9 @@ priv const BUILD_CLAIM: str = "/tmp/vlad-window-trial-build"
 
 priv const ENTER: i32 = 13
 
+@derive(Eq, Show)
+priv enum TrialError { TooLate }
+
 priv struct Trial { folder: str, program: str, environment: Vec<str>, shell: Shell, step: u64 }
 
 priv fn built_program(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -46,12 +49,12 @@ priv fn end_holder(folder: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, s
     }
 }
 
-priv fn Trial.until(mut trial: Trial, reached: |Shell| -> bool) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } {
+priv fn Trial.until(mut trial: Trial, reached: |Shell| -> bool) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } fails { TrialError } {
     let deadline = now().ns + SOON
     let program = trial.program.clone()
     let environment = trial.environment.clone()
     while !reached(trial.shell) {
-        assert now().ns < deadline
+        if now().ns > deadline { fail TrialError.TooLate }
         take_turn(mut trial.shell) { => if run_vlad(program, environment, ["core", "start"]) { client.CoreStart.Started } else { client.CoreStart.Failed("The trial core did not start.") } }
     }
 }
@@ -74,8 +77,8 @@ priv fn Trial.strikes(mut trial: Trial, key: i32, held: u32) needs { ui.WindowHo
     trial.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: held, a: key, b: 0, t_ns: now().ns })
 }
 
-priv fn Trial.clicks(mut trial: Trial, id: ui.Id) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } {
-    trial.until { shell => shell.scene.rect_of(id) is .Some(_) }
+priv fn Trial.clicks(mut trial: Trial, id: ui.Id) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } fails { TrialError } {
+    trial.until { shell => shell.scene.rect_of(id) is .Some(_) }?
     let .Some(place) = trial.shell.scene.rect_of(id) else { assert false }
     for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] {
         trial.shell.take_event(ui.engine.HostEvent { kind, mods: 0, a: ((place.x + place.w / 2.0) * 16.0).to_i32(), b: ((place.y + place.h / 2.0) * 16.0).to_i32(), t_ns: now().ns })
@@ -96,62 +99,65 @@ priv fn page_holds(shell: Shell, text: str) -> bool {
 priv fn offered(action: str) -> ui.Id { terminal_id().child("situation").child("actions").child(action) }
 
 priv fn Trial.work(mut trial: Trial)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, client.ByteStream, Desktop } fails { std.sys.IoError, std.Malformed, gui.pictures.RenderError }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, client.ByteStream, Desktop } fails { TrialError, std.sys.IoError, std.Malformed, gui.pictures.RenderError }
 {
     let notes = "${trial.folder}/notes.md"
-    trial.until { shell => describe_situation(shell.state) == .Some(.NoSpace) }
+    trial.until { shell => describe_situation(shell.state) == .Some(.NoSpace) }?
     trial.photograph("first-start")?
 
-    trial.clicks(offered("space"))
-    trial.until { shell => shell.state.keyboard == .Sidebar && shell.field_to_focus is .None }
+    trial.clicks(offered("space"))?
+    trial.until { shell => shell.state.keyboard == .Sidebar && shell.field_to_focus is .None }?
     trial.types("garden")
     trial.photograph("new-space")?
     trial.strikes(ENTER, 0)
-    trial.until { shell => describe_situation(shell.state) == .Some(.NoTab("garden")) }
+    trial.until { shell => describe_situation(shell.state) == .Some(.NoTab("garden")) }?
 
-    trial.clicks(offered("terminal"))
-    trial.until { shell => shell.state.terminal_is_open() }
+    trial.clicks(offered("terminal"))?
+    trial.until { shell => shell.state.terminal_is_open() }?
     trial.types("echo grown-$((40 + 2))")
     trial.strikes(ENTER, 0)
-    trial.until { shell => screen_shows(shell, "grown-42") }
+    trial.until { shell => screen_shows(shell, "grown-42") }?
     trial.photograph("program-in-terminal")?
 
     trial.strikes('q', CONTROL)
     trial.strikes('p', CONTROL)
-    trial.until { shell => shell.scene.focused() == gui.code.query_id(palette_id()) }
+    trial.until { shell => shell.scene.focused() == gui.code.query_id(palette_id()) }?
     trial.types("notes")
-    trial.until { shell => shell.scene.rect_of(palette_id().child("chosen")) is .Some(_) }
+    trial.until { shell => shell.scene.rect_of(palette_id().child("chosen")) is .Some(_) }?
     trial.photograph("find-a-file")?
     trial.strikes(ENTER, 0)
-    trial.until { shell => page_holds(shell, "# Garden") && shell.scene.focused() == shell.state.rendered_id() }
+    trial.until { shell => page_holds(shell, "# Garden") && shell.scene.focused() == shell.state.rendered_id() }?
     trial.photograph("markdown-page")?
 
     trial.strikes(63275, CONTROL)
     trial.types("Water the beans.")
-    trial.until { shell => page_holds(shell, "Water the beans.") }
+    trial.until { shell => page_holds(shell, "Water the beans.") }?
     trial.strikes('s', CONTROL)
     let saved_by = now().ns + SOON
     while !std.sys.Fs.read_text(notes)?.contains("Water the beans.") {
-        assert now().ns < saved_by
+        if now().ns > saved_by { fail TrialError.TooLate }
         take_turn(mut trial.shell) { => client.CoreStart.Started }
     }
     trial.photograph("edited-and-saved")?
 
     trial.strikes('q', CONTROL)
-    trial.until { shell => shell.state.terminal_is_open() && !shell.scene.wants_frame() }
+    trial.until { shell => shell.state.terminal_is_open() && !shell.scene.wants_frame() }?
     trial.types("tail -n 1 notes.md")
     trial.strikes(ENTER, 0)
-    trial.until { shell => screen_shows(shell, "Water the beans.") }
+    trial.until { shell => screen_shows(shell, "Water the beans.") }?
     trial.strikes('e', CONTROL)
-    trial.until { shell => shell.scene.focused() == shell.state.rendered_id() }
+    trial.until { shell => shell.scene.focused() == shell.state.rendered_id() }?
     trial.photograph("last-file-over-the-terminal")?
 
     trial.strikes('e', CONTROL)
-    trial.until { shell => shell.state.terminal_is_open() }
+    trial.until { shell => shell.state.terminal_is_open() }?
     trial.types("exit")
     trial.strikes(ENTER, 0)
-    trial.until { shell => shell.state.ending() is .Some(_) }
+    trial.until { shell => shell.state.ending() is .Some(_) }?
     trial.photograph("program-ended")?
+    trial.clicks(ui.key("window").child("views").child("agents").child("place").child("ending").child("restart"))?
+    trial.until { shell => shell.state.ending() is .None && screen_shows(shell, "$") }?
+    trial.photograph("program-started-again")?
 }
 
 @tag("processes")
