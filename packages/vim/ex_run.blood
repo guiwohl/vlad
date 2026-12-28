@@ -1,0 +1,79 @@
+namespace vim
+
+priv fn run_ex(mut vim: Vim, mut work: Work, content: str) fails { Rejection } {
+    let command = parse_ex(vim, work.buffer, content)?
+    let path: Option<str> = if command.rest.trim_view().is_empty() { .None } else { .Some(command.rest.trim()) }
+    match command.name {
+        "" => go_to_range_end(mut vim, work, command),
+        "w" | "write" => { work.requests.push(.Save { path }) }
+        "q" | "quit" => { work.requests.push(.Quit(command.forced)) }
+        "wq" | "x" | "xit" => { work.requests.push(.SaveAndQuit) }
+        "e" | "edit" => { work.requests.push(.Open { path, unsaved: command.forced }) }
+        "noh" | "nohl" | "nohlsearch" => { work.requests.push(.ClearSearchHighlight) }
+        "se" | "set" => set_options(mut vim, command.rest)?,
+        "s" | "substitute" => substitute(mut vim, mut work, command)?,
+        "d" | "delete" => delete_lines(mut vim, mut work, command),
+        "y" | "yank" => apply_operator(mut vim, mut work, .Yank, ex_range(vim, work.buffer, command.lines), .None),
+        _ => fail Rejection.UnknownCommand { text: content.clone() },
+    }
+}
+
+priv fn delete_lines(mut vim: Vim, mut work: Work, command: ExCommand) {
+    let range = ex_range(vim, work.buffer, command.lines)
+    apply_operator(mut vim, mut work, .Delete, range, .None)
+    vim.head = work.buffer.on_character(work.buffer.first_non_blank(vim.head))
+}
+
+priv fn ex_lines(vim: Vim, buffer: Buffer, lines: Option<Lines>) -> Lines {
+    let here = buffer.line_number(vim.head)
+    lines ?? Lines { first: here, last: here }
+}
+
+priv fn ex_range(vim: Vim, buffer: Buffer, lines: Option<Lines>) -> Range {
+    let chosen = ex_lines(vim, buffer, lines)
+    let start = buffer.line_offset(chosen.first)
+    Range { start, end: buffer.line_end(buffer.line_offset(chosen.last)), shape: .Linewise }
+}
+
+priv fn go_to_range_end(mut vim: Vim, work: Work, command: ExCommand) {
+    let .Some(lines) = command.lines else { return }
+    let line = work.buffer.line_offset(std.num.min(lines.last, work.buffer.last_line()))
+    let column = vim.memory.column ?? work.buffer.column(vim.head)
+    vim.head = work.buffer.on_character(work.buffer.at_column(line, column))
+}
+
+priv fn set_options(mut vim: Vim, assignments: str) fails { Rejection } {
+    for assignment in words_of(assignments) {
+        set_option(mut vim.memory.options, assignment)?
+    }
+}
+
+priv fn set_option(mut options: Options, assignment: str) fails { Rejection } {
+    match assignment {
+        "ignorecase" | "ic" => { options.ignore_case = .IgnoreCase }
+        "noignorecase" | "noic" => { options.ignore_case = .MatchCase }
+        "smartcase" | "scs" => { options.smart_case = .On }
+        "nosmartcase" | "noscs" => { options.smart_case = .Off }
+        "wrapscan" | "ws" => { options.wrap_scan = .Wraps }
+        "nowrapscan" | "nows" => { options.wrap_scan = .Stops }
+        "expandtab" | "et" => { options.expand_tab = .Spaces }
+        "noexpandtab" | "noet" => { options.expand_tab = .Tabs }
+        _ => set_number(mut options, assignment)?,
+    }
+}
+
+priv fn set_number(mut options: Options, assignment: str) fails { Rejection } {
+    let parts = assignment.split("=")
+    if parts.len() != 2 { fail Rejection.UnsupportedOption { name: assignment.clone() } }
+    let value = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => fail Rejection.UnsupportedOption { name: assignment.clone() },
+        std.Overflow { .. } => fail Rejection.UnsupportedOption { name: assignment.clone() },
+    }
+    if value == 0 || value > 1000 { fail Rejection.UnsupportedOption { name: assignment.clone() } }
+    match parts[0] {
+        "shiftwidth" | "sw" => { options.shift_width = value }
+        "tabstop" | "ts" => { options.tab_stop = value }
+        "textwidth" | "tw" => { options.text_width = value }
+        _ => fail Rejection.UnsupportedOption { name: assignment.clone() },
+    }
+}

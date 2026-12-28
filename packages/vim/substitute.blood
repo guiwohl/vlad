@@ -1,0 +1,126 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Occurrences { FirstPerLine, AllInLine }
+
+priv struct Substitution { priv pattern: str, priv replacement: str, priv occurrences: Occurrences, priv case: Option<Case> }
+
+priv fn parse_substitution(rest: str) -> Option<Substitution> {
+    if rest.is_empty() { return .None }
+    let delimiter = std.text.scalar_at(rest, 0)
+    if std.text.is_alphanumeric(as_char(delimiter)) || delimiter == ' ' || delimiter == '\\' { return .None }
+    let parts: Vec<str> = []
+    let part = ""
+    let escaped = false
+    let start = std.text.from_scalar(delimiter).len()
+    let tail: view str = rest[start..]
+    for scalar in tail.chars() {
+        if escaped {
+            if scalar != delimiter { part.push_scalar('\\') }
+            part.push_char(scalar)
+            escaped = false
+        } else if scalar == '\\' {
+            escaped = true
+        } else if scalar == delimiter && parts.len() < 2 {
+            parts.push(std.mem.replace(mut part, ""))
+        } else {
+            part.push_char(scalar)
+        }
+    }
+    if escaped { part.push_scalar('\\') }
+    parts.push(part.clone())
+    let pattern = parts[0].clone()
+    let replacement = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let occurrences = Occurrences.FirstPerLine
+    let case: Option<Case> = .None
+    if parts.len() > 2 {
+        for flag in parts[2].chars() {
+            match flag {
+                'g' => { occurrences = .AllInLine }
+                'i' => { case = .Some(.Folded) }
+                'I' => { case = .Some(.Exact) }
+                _ => return .None,
+            }
+        }
+    }
+    .Some(Substitution { pattern, replacement, occurrences, case })
+}
+
+priv fn expanded(template: str, matched: str) -> str {
+    let written = ""
+    let escaped = false
+    for scalar in template.chars() {
+        if escaped {
+            match scalar {
+                'r' | 'n' => { written.push("\n") }
+                't' => { written.push("\t") }
+                _ => { written.push_char(scalar) }
+            }
+            escaped = false
+        } else if scalar == '\\' {
+            escaped = true
+        } else if scalar == '&' {
+            written.push(matched)
+        } else {
+            written.push_char(scalar)
+        }
+    }
+    written
+}
+
+priv fn substitute(mut vim: Vim, mut work: Work, command: ExCommand) fails { Rejection } {
+    let .Some(substitution) = parse_substitution(command.rest) else {
+        fail Rejection.UnknownCommand { text: command.rest.clone() }
+    }
+    let pattern = if !substitution.pattern.is_empty() {
+        substitution.pattern.clone()
+    } else {
+        let .Some(searched) = vim.memory.search.clone() else { fail Rejection.NoPreviousSearch }
+        searched.pattern.clone()
+    }
+    let searched = Searched { pattern, direction: .Forward, smart: .On }
+    let case = substitution.case ?? case_for(vim.memory.options, searched)
+    let .Some(compiled) = compile_pattern(searched.pattern, case) else {
+        fail Rejection.InvalidPattern { pattern: searched.pattern.clone() }
+    }
+    vim.memory.search = .Some(searched.clone())
+    let lines = ex_lines(vim, work.buffer, command.lines)
+    let replacements: Vec<documents.Replacement> = []
+    let line = work.buffer.line_offset(lines.first)
+    for _ in lines.first..=lines.last {
+        substitute_line(work.buffer, compiled, substitution, line, mut replacements)
+        let .Some(next) = work.buffer.next_line(line) else { break }
+        line = next
+    }
+    if replacements.is_empty() { fail Rejection.PatternNotFound { pattern: searched.pattern.clone() } }
+    let changed_tail = replacements[replacements.len() - 1].start
+    let growth: u64 = 0
+    let shrink: u64 = 0
+    for index in 0..replacements.len() - 1 {
+        growth += replacements[index].text.len()
+        shrink += replacements[index].end - replacements[index].start
+    }
+    change_all(mut vim, mut work, move replacements)
+    let last = std.num.min(changed_tail + growth - shrink, work.buffer.end())
+    vim.head = work.buffer.on_character(work.buffer.first_non_blank(last))
+}
+
+priv fn substitute_line(
+    buffer: Buffer,
+    pattern: Pattern,
+    substitution: Substitution,
+    line: u64,
+    mut replacements: Vec<documents.Replacement>,
+) {
+    let consumed = line
+    for found in matches_in_line(buffer, pattern, line) {
+        if found.start < consumed { continue }
+        let text = expanded(substitution.replacement, buffer.slice(found.start, found.end))
+        replacements.push(documents.Replacement {
+            start: found.start,
+            end: found.end,
+            text: in_buffer(buffer, text),
+        })
+        consumed = std.num.max(found.end, found.start + 1)
+        if substitution.occurrences == .FirstPerLine { break }
+    }
+}

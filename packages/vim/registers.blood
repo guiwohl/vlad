@@ -1,0 +1,63 @@
+namespace vim
+
+priv struct Register { priv content: str, priv shape: Shape }
+
+@derive(Copy, Eq) priv enum Taken { Yanked, Deleted }
+
+priv fn store(mut vim: Vim, mut work: Work, chosen: Option<u32>, move register: Register, taken: Taken) {
+    let name = chosen ?? '"'
+    if name == '_' { return }
+    if name == '+' || name == '*' {
+        work.requests.push(.SetClipboard { content: register.content.clone() })
+        vim.registers.insert('+', register.clone())
+    } else if name >= 'A' && name <= 'Z' {
+        append_to(mut vim.registers, name - 'A' + 'a', register)
+    } else if name != '"' {
+        vim.registers.insert(name, register.clone())
+    } else if taken == .Yanked {
+        vim.registers.insert('0', register.clone())
+    } else if register.shape == .Linewise || register.content.contains("\n") {
+        push_numbered(mut vim.registers, register.clone())
+    } else {
+        vim.registers.insert('-', register.clone())
+    }
+    vim.registers.insert('"', move register)
+}
+
+priv fn append_to(mut registers: Map<u32, Register>, name: u32, register: Register) {
+    let .Some(held) = registers.get_view(name) else {
+        registers.insert(name, register.clone())
+        return
+    }
+    let linewise = held.shape == .Linewise || register.shape == .Linewise
+    let break_between = if linewise && !held.content.ends_with("\n") { "\n" } else { "" }
+    let content = "${held.content}${break_between}${register.content}"
+    let shape: Shape = if linewise { Shape.Linewise } else { Shape.Charwise }
+    registers.insert(name, Register { content, shape })
+}
+
+priv fn push_numbered(mut registers: Map<u32, Register>, move register: Register) {
+    for back in 0..8u32 {
+        let older = '9' - back
+        if registers.get_cloned(older - 1) is .Some(moved) { registers.insert(older, moved.clone()) }
+    }
+    registers.insert('1', move register)
+}
+
+priv fn register_named(vim: Vim, chosen: Option<u32>) -> Option<Register> fails { Rejection } {
+    let name = chosen ?? '"'
+    let held = if name == '*' {
+        vim.registers.get_cloned('+')
+    } else if name >= 'A' && name <= 'Z' {
+        vim.registers.get_cloned(name - 'A' + 'a')
+    } else if name == '/' {
+        match vim.memory.search {
+            .Some(searched) => Option.Some(Register { content: searched.pattern.clone(), shape: .Charwise }),
+            .None => Option.None,
+        }
+    } else {
+        vim.registers.get_cloned(name)
+    }
+    if held.is_none() { fail Rejection.EmptyRegister { name: std.text.from_scalar(name) } }
+    held
+}
