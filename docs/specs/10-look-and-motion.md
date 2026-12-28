@@ -44,7 +44,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - Selection is one shape that travels, not two rows that blink.
 - Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
 - Reduced motion turns all of it into a fade of 90 ms.
-- Nothing is drawn while nothing moves. A frame of a movement costs less than 4 ms on this machine.
+- Nothing is drawn while nothing moves. A mark that turns without end is drawn 30 times a second, and 10 times while the window has no focus. A frame of a movement costs less than 4 ms on this machine.
 
 ## Agents
 
