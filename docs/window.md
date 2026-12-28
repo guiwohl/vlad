@@ -53,8 +53,9 @@ Escape returns the keyboard and the focus to where they were.
 Tabs are put in order in the tree of the sidebar: by dragging, or with Alt and the arrows.
 
 A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the
-movement ends. The sidebar warns in words as well as in colour. The core gives a new space the colour least in use, so
-the first seven differ, and nothing changes it afterwards but the person.
+movement ends. The sidebar warns in words as well as in colour. Each space is known by
+its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. Only folders have an icon
+and a colour to choose.
 
 ## Panels
 

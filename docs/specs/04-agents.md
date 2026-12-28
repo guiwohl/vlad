@@ -2,8 +2,8 @@
 
 ## Organisation
 
-Spaces hold tabs; folders hold spaces and nest. A tab is one terminal. Spaces have a name, an icon, a
-colour and a working directory. Everything can be reordered by dragging and by keyboard.
+Spaces hold tabs; folders hold spaces and nest. A tab is one terminal. Spaces have a name and a
+working directory, and their name decides their avatar. Folders have a name, an icon and a colour. Everything can be reordered by dragging and by keyboard.
 Closing the window ends nothing; closing a tab asks first when a program is still working.
 
 ## Status
