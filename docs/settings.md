@@ -175,3 +175,4 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.change_view` | Change view | `Ctrl+Shift+M` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Cycles between live preview, source and split. |
 | `keys.outline` | Outline | `Ctrl+Shift+O` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Shows or hides the outline. |
 | `keys.prefix` | Prefix key | `Ctrl+Space` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the terminal app | Reaches the shortcuts a terminal cannot deliver: press it, then the shortcut. |
+| `keys.jump` | Jump key | `=` | text of at most 1 bytes | In a terminal, shows the letter of every session: press it, then the letter. Twice types it once. Empty turns it off. |
