@@ -1,8 +1,6 @@
 namespace gui.markdown
 
-pub fn Page.scroll(page: Page) -> f32 { page.arrangement.scroll() }
-
-pub fn Page.screen_top(page: Page, block: u64) -> f32 { page.top_room() + page.arrangement.top_of(block) - page.arrangement.scroll() }
+pub fn Page.screen_top(page: Page, block: u64) -> f32 { page.top_room() + page.arrangement.distance(page.arrangement.anchor.block, block) - page.arrangement.anchor.offset }
 
 pub fn Page.top_room(_page: Page) -> f32 { gui.tokens.SPACE_WIDE }
 
@@ -20,7 +18,7 @@ priv fn Page.blank_box(page: Page, blank: Blank) -> ui.Rect {
     let bottom = if blank.after is .Some(block) {
         page.screen_top(block) + (if page.arrangement.slots[block].shown == .Shown { page.arrangement.slots[block].height } else { 0.0 })
     } else {
-        page.top_room() - page.arrangement.scroll()
+        page.top_room() - page.arrangement.anchor.offset
     }
     let size = page.sheet.look.size
     ui.Rect.new(page.column.left, bottom + blank.gap + (blank.height - size * CARET_HEIGHT) / 2.0, gui.tokens.CARET_WIDTH, size * CARET_HEIGHT)
@@ -30,7 +28,7 @@ pub fn Page.across_of(page: Page, block: u64) -> f32 { page.across.get_cloned(bl
 
 pub fn Page.source_at(page: Page, x: f32, y: f32) -> u64 {
     if page.arrangement.slots.is_empty() { return 0 }
-    let block = page.arrangement.block_at(y - page.top_room() + page.arrangement.scroll())
+    let block = page.arrangement.locate(y - page.top_room()).block
     let .Some(drawing) = page.arrangement.drawing(block) else { return page.document.blocks()[block].range.start }
     let across = x + page.across_of(block)
     let .Some(row) = drawing.row_at(across, y - page.screen_top(block)) else { return page.document.blocks()[block].range.start }
@@ -57,20 +55,29 @@ fn Page.bring_caret_into_view(mut page: Page) needs { Ruler } {
     let block = block_holding(page.document, page.selection.head) ?? 0
     if block < page.arrangement.slots.len() { page.lay(block) }
     let .Some(place) = page.caret_box() else { return }
+    page.bring_across(block, place.x)
     let line = page.sheet.look.size * page.sheet.look.line
-    let scroll = page.arrangement.scroll()
     if page.attention == .Centre {
-        if place.y < line || place.bottom() > page.size.h - line { page.scroll_page(scroll + place.y - page.size.h / 2.0) }
+        if place.y < line || place.bottom() > page.size.h - line { page.scroll_by(place.y - page.size.h / 2.0) }
         return
     }
-    if place.y < line { return page.scroll_page(scroll + place.y - line) }
-    if place.bottom() > page.size.h - line { page.scroll_page(scroll + place.bottom() + line - page.size.h) }
+    if place.y < line { return page.scroll_by(place.y - line) }
+    if place.bottom() > page.size.h - line { page.scroll_by(place.bottom() + line - page.size.h) }
 }
 
-pub fn Page.scroll_page(mut page: Page, y: f32) {
-    let content = page.arrangement.height()
-    let spare = if page.is_editable() && content > page.view_height() { page.size.h * OVERSCROLL } else { 0.0 }
-    page.arrangement.scroll_to(y, page.view_height() - spare)
+priv fn Page.bring_across(mut page: Page, block: u64, x: f32) {
+    let right = page.column.left + page.column.width
+    let across = page.across_of(block)
+    let margin = page.sheet.look.size * 2.0
+    if x > right - gui.tokens.CARET_WIDTH { page.across.insert(block, across + x - right + margin) }
+    else if x < page.column.left && across > 0.0 { page.across.insert(block, std.num.max(across + x - page.column.left - margin, 0.0)) }
+}
+
+pub fn Page.scroll_by(mut page: Page, down: f32) {
+    let view = page.view_height()
+    let is_long = page.arrangement.room_below(page.arrangement.first_line(), view + 1.0) > view
+    let spare = if page.is_editable() && is_long { page.size.h * OVERSCROLL } else { 0.0 }
+    page.arrangement.move_by(down, view - spare)
 }
 
 priv const OVERSCROLL: f32 = 0.4
@@ -96,8 +103,10 @@ pub fn Page.boxes_over(page: Page, range: markdown.Range) -> Vec<ui.Rect> {
             let left = row.x_of(std.num.max(range.start, row.start()))
             let right = if range.end > row.end() { row.right() } else { row.x_of(range.end) }
             let width = if row.start() == row.end() { EMPTY_ROW_WIDTH } else { right - left }
-            if width <= 0.0 { continue }
-            boxes.push(ui.Rect.new(left - page.across_of(laid.block), top + row.baseline - row.size * CARET_RISE, width, row.size * CARET_HEIGHT))
+            let start = std.num.max(left - page.across_of(laid.block), page.column.left)
+            let end = std.num.min(left - page.across_of(laid.block) + width, page.column.left + page.column.width + EMPTY_ROW_WIDTH)
+            if end <= start { continue }
+            boxes.push(ui.Rect.new(start, top + row.baseline - row.size * CARET_RISE, end - start, row.size * CARET_HEIGHT))
         }
     }
     boxes

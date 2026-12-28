@@ -21,6 +21,13 @@ pub enum Specimen {
     Empty
     Pictures
     Unreadable
+    WideTable
+    Split
+    HoveredCode
+    HoveredHeading
+    Composing
+    PictureAtEdge
+    TableAtEdge
 }
 
 pub fn Specimen.name(specimen: Specimen) -> str {
@@ -44,6 +51,13 @@ pub fn Specimen.name(specimen: Specimen) -> str {
         .Empty => "empty"
         .Pictures => "pictures"
         .Unreadable => "unreadable"
+        .WideTable => "wide-table"
+        .Split => "split"
+        .HoveredCode => "hovered-code"
+        .HoveredHeading => "hovered-heading"
+        .Composing => "composing"
+        .PictureAtEdge => "picture-at-edge"
+        .TableAtEdge => "table-at-edge"
     }
 }
 
@@ -120,38 +134,60 @@ flowchart LR
 
 priv const PICTURES: str = "Before the picture.\n\n![A small ground](ground)\n\nAn icon ![dot](dot) in a line.\n\n![A lost view](lost)\n\n![Still coming](slow)\n"
 
+priv const WIDE_TABLE: str = "A table wider than the page scrolls sideways.\n\n| Country | Capital city | Official language | Currency in use | Inhabitants |\n| - | - | - | - | -: |\n| Portugal | Lisbon | Portuguese | Euro | 10400000 |\n| Uruguay | Montevideo | Spanish | Uruguayan peso | 3400000 |\n\nThe text after it stays in place.\n"
+
 priv const UNREADABLE: str = "$$$$\n\\frac{a\n$$$$\n\n```mermaid\nflowchart LR\n  A[Start --> \n```\n\n<div>kept as written</div>\n"
 
 pub fn render(theme: gui.theme.Theme, specimen: Specimen) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
-    let size = if specimen == .ProseNarrow || specimen == .BlocksNarrow { NARROW } else { WIDE }
+    let size = if specimen == .ProseNarrow || specimen == .BlocksNarrow || specimen == .WideTable || specimen == .TableAtEdge { NARROW } else { WIDE }
     gui.pictures.render(
         size,
         theme,
         { mut window => arranged(mut window, theme, specimen, size) },
-        { page, mut v => gui.markdown.draw(page, mut v) { move _message => gui.pictures.Silent.Nothing } },
+        { page, mut v => draw_specimen(page, mut v, specimen, size) },
     )?
 }
 
+priv fn draw_specimen(page: gui.markdown.Page, mut v: ui.View<gui.pictures.Silent>, specimen: Specimen, size: ui.Size) {
+    if specimen != .Split { return gui.markdown.draw(page, mut v) { move _message => gui.pictures.Silent.Nothing } }
+    let text = page.source().to_owned()
+    let lines: Vec<str> = text.split("\n")
+    gui.markdown.draw_beside(page, mut v, size, { move _message => gui.pictures.Silent.Nothing }) { mut v =>
+        v.col("lines", ui.Box { pad: ui.Insets.all(gui.tokens.SPACE_WIDE) }) { mut v =>
+            for i in 0..std.num.min(lines.len(), SOURCE_LINES) { gui.parts.words(mut v, "line $i", lines[i], .Code, page.theme().text) }
+        }
+    }
+}
+
+priv const SOURCE_LINES: u64 = 24
+
 priv fn source_of(specimen: Specimen) -> str {
     match specimen {
-        .Prose | .ProseNarrow | .CaretInWords | .CaretInHeading | .Selected | .Outline | .Matches | .Folded => PROSE.clone()
-        .Blocks | .BlocksNarrow | .BlocksReading | .CaretInTable | .CaretInCode | .CaretInFormula => BLOCKS.clone()
+        .Prose | .ProseNarrow | .CaretInWords | .CaretInHeading | .Selected | .Outline | .Matches | .Folded | .Split | .HoveredHeading | .Composing => PROSE.clone()
+        .Blocks | .BlocksNarrow | .BlocksReading | .CaretInTable | .CaretInCode | .CaretInFormula | .HoveredCode => BLOCKS.clone()
         .BlockMenu => "# Plan\n\nA line above the menu.\n\n"
         .Empty => ""
         .CaretOnRule => "Above the rule.\n\n---\n\nBelow the rule.\n"
         .Pictures => PICTURES.clone()
         .Unreadable => UNREADABLE.clone()
+        .WideTable => WIDE_TABLE.clone()
+        .PictureAtEdge => "${PICTURES[21..]}\n$PROSE"
+        .TableAtEdge => "${WIDE_TABLE[45..]}\n$PROSE"
     }
 }
 
 priv fn arranged(mut window: ui.Window, theme: gui.theme.Theme, specimen: Specimen, size: ui.Size) -> gui.markdown.Page needs { ui.WindowHost } {
-    let view: gui.markdown.View = if specimen == .BlocksReading { .Reading } else { .Live }
+    let view: gui.markdown.View = match specimen {
+        .BlocksReading => .Reading
+        .Split => .Split
+        _ => .Live
+    }
     let page = gui.markdown.Page.open(source_of(specimen), gui.markdown.Look {}, theme, view)
-    if specimen == .Pictures { supply(mut page, mut window) }
-    let _ = page.fit(window, size)
+    if specimen == .Pictures || specimen == .PictureAtEdge { supply(mut page, mut window) }
+    let _ = page.fit(window, view.page_room(size))
     let _ = page.update(.Focused)
     stage(mut page, specimen)
-    let _ = page.fit(window, size)
+    let _ = page.fit(window, view.page_room(size))
     page
 }
 
@@ -183,16 +219,18 @@ priv fn stage(mut page: gui.markdown.Page, specimen: Specimen) {
         .CaretInCode => place(mut page, "answer")
         .CaretInFormula => place(mut page, "b^2 - 4ac")
         .Selected => {
-            let at = found(page, "strong words")
+            place(mut page, "strong words")
+            let at = page.selection().head
             let _ = page.update(.Pressed { x: 0.0, y: 0.0, clicks: 1, reach: .Place })
             let _ = page.update(.Released)
             page.select(markdown.Selection { anchor: at, head: at + 12 })
         }
         .BlockMenu => {
             let end = page.source().len()
-            let typed = markdown.Replacement { range: markdown.Range { start: end, end }, text: "/" }
             place_at(mut page, end)
-            let _ = page.follow([typed], markdown.Selection.caret(end + 1)) catch { markdown.InvalidRange { .. } => {} }
+            let slash = markdown.Replacement { range: markdown.Range { start: end, end }, text: "/" }
+            let answered = try page.follow([slash], markdown.Selection.caret(end + 1))
+            assert answered.is_ok()
         }
         .Outline => {
             place(mut page, "Nested ring")
@@ -206,7 +244,21 @@ priv fn stage(mut page: gui.markdown.Page, specimen: Specimen) {
         .Folded => {
             let _ = page.update(.Folded(found(page, "## Lists")))
         }
-        .Prose | .ProseNarrow | .Blocks | .BlocksNarrow | .BlocksReading | .Empty | .Pictures | .Unreadable => {}
+        .HoveredCode => {
+            let _ = page.update(.Hovered { x: 400.0, y: 330.0 })
+        }
+        .HoveredHeading => {
+            let _ = page.update(.Hovered { x: 200.0, y: 210.0 })
+        }
+        .Composing => {
+            place(mut page, "First bullet")
+            let _ = page.update(.Composing { text: "nihon", caret: 5 })
+        }
+        .PictureAtEdge | .TableAtEdge => {
+            let _ = page.update(.Scrolled { across: 0.0, down: 60.0 })
+        }
+        .Split => page.show_source(found(page, "## Lists"))
+        .WideTable | .Prose | .ProseNarrow | .Blocks | .BlocksNarrow | .BlocksReading | .Empty | .Pictures | .Unreadable => {}
     }
 }
 
