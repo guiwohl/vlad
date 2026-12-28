@@ -28,9 +28,15 @@ priv fn returned(process: Core) -> Core fails { std.json.Bad, agents.Corruption,
     again
 }
 
+priv fn brought_back(mut process: Core, past: Option<str>) -> Vec<Request> {
+    let asked = process.happened(.TerminalsFound([]), 0)
+    if !asked.any({ request => request is .Errand(.Pasts(.Recall(_))) }) { return asked }
+    process.happened(.Pasts(.Recalled { terminal: terminal(2), past: past.clone() }), 0)
+}
+
 priv fn typed_after_returning(process: Core) -> Option<str> fails { std.json.Bad, agents.Corruption, std.NotFound } {
     let again = returned(process)?
-    let _ = again.happened(.TerminalsFound([]), 0)
+    let _ = brought_back(mut again, .None)
     let _ = again.happened(occurred(2, .Opened { process: 9 }), 0)
     let _ = prints(mut again, 0, "$ ", 10)
     typed_in(again.time_passed(10_000))
@@ -62,7 +68,7 @@ test "a shell comes back in the folder it was in" {
     let _ = process.happened(shell_seen(), 0)
     let again = returned(process)?
     let folders: Vec<str> = []
-    for request in again.happened(.TerminalsFound([]), 0) {
+    for request in brought_back(mut again, .None) {
         if request is .Terminal(asked) && asked.action is .Open(launch) { folders.push(launch.directory.clone()) }
     }
     assert folders == ["/work/deep"] && typed_after_returning(process)?.is_none()
@@ -74,6 +80,34 @@ test "the command of any other program is written, and left to the person to run
     assert typed_after_returning(process)? == .Some("vim 'it'\\''s here.md'")
     let _ = process.happened(guest_seen(["vim", "a\rrm -r b"], .None), 0)
     assert typed_after_returning(process)?.is_none()
+}
+
+test "a word the shell would expand is written so that it does not" {
+    let process = a_shell_tab()
+    let written: Vec<(Vec<str>, str)> = [
+        (["=ls", "x"], "'=ls' x"), (["%1"], "'%1'"), (["ls", "~root", "=cat"], "ls '~root' '=cat'"), (["ls", "$$HOME", "*"], "ls '$$HOME' '*'"),
+    ]
+    for (words, line) in written {
+        let _ = process.happened(guest_seen(words.clone(), .None), 0)
+        assert typed_after_returning(process)? == .Some(line.clone())
+    }
+}
+
+test "a command that may hold a secret is saved by its name alone" {
+    let secretive: Vec<Vec<str>> = [
+        ["mysql", "-phunter2"], ["mysql", "-p", "hunter2"], ["psql", "--password", "hunter2"], ["psql", "--password=hunter2"],
+        ["gh", "--with-Token", "hunter2"], ["curl", "x?api_key=hunter2"], ["env", "NAME=hunter2", "serve"],
+        ["curl", "https://me:hunter2@example.org"], ["curl", "-H", "Authorization: hunter2"],
+    ]
+    for words in secretive {
+        let process = a_shell_tab()
+        let _ = process.happened(guest_seen(words.clone(), .None), 0)
+        assert !(process.subjects.terminals.unsaved() ?? "hunter2").contains("hunter2")
+        assert typed_after_returning(process)? == .Some(words[0].clone())
+    }
+    let process = a_shell_tab()
+    let _ = process.happened(guest_seen(["make", "-j8", "site"], .None), 0)
+    assert typed_after_returning(process)? == .Some("make -j8 site")
 }
 
 test "a conversation told by a hook is the one of the agent in that shell" {
@@ -115,9 +149,66 @@ test "nothing is typed for a person who has begun to type" {
     let _ = process.happened(guest_seen(["claude"], .Some(TOLD)), 0)
     let again = returned(process)?
     let _ = greet(mut again, FIRST, .None)
-    let _ = again.happened(.TerminalsFound([]), 0)
+    let _ = brought_back(mut again, .None)
     let _ = again.happened(occurred(2, .Opened { process: 9 }), 0)
     let _ = prints(mut again, 0, "$ ", 10)
     let _ = ask(mut again, FIRST, 1, at_terminal(.Input([97])), 20)
     assert typed_in(again.time_passed(10_000)).is_none()
+}
+
+priv fn pasts_in(requests: Vec<Request>) -> Vec<str> {
+    let pasts: Vec<str> = []
+    for request in requests {
+        if request is .Errand(.Pasts(.Keep { past, .. })) { pasts.push(past.clone()) }
+    }
+    pasts
+}
+
+test "the output of a shell is kept soon, seldom while it goes on, and at the end" {
+    let process = a_shell_tab()
+    let _ = prints(mut process, 0, "one", 0)
+    assert pasts_in(process.time_passed(core.terminals.PAST_KEPT_AFTER_MS - 1)).is_empty()
+    let kept = pasts_in(process.time_passed(core.terminals.PAST_KEPT_AFTER_MS))
+    assert kept.len() == 1 && kept[0].contains("one")
+    let _ = prints(mut process, 3, "two", 2_000)
+    assert pasts_in(process.time_passed(4_000)).is_empty()
+    assert process.unsaved().any({ errand => errand is .Pasts(.Keep { .. }) })
+    assert pasts_in(process.time_passed(core.terminals.PAST_KEPT_AFTER_MS + core.terminals.PAST_KEPT_EVERY_MS))[0].contains("onetwo")
+}
+
+test "what a full screen program shows is not part of the past, and an agent keeps its own" {
+    let process = a_shell_tab()
+    let _ = prints(mut process, 0, "before\x1b[?1049hinside", 0)
+    let kept = pasts_in(process.time_passed(2_000))
+    assert kept[0].contains("before") && !kept[0].contains("inside")
+    let _ = process.happened(guest_seen(["claude"], .Some(TOLD)), 2_000)
+    let _ = prints(mut process, 26, "thinking", 20_000)
+    assert pasts_in(process.time_passed(40_000)).is_empty()
+}
+
+test "a shell that comes back shows its former output above, marked as earlier" {
+    let process = a_shell_tab()
+    let _ = prints(mut process, 0, "$ make\r\nbuilt\r\n$ ", 0)
+    let past = pasts_in(process.time_passed(2_000))[0].clone()
+    let _ = process.happened(shell_seen(), 2_000)
+    let again = returned(process)?
+    let _ = greet(mut again, FIRST, .None)
+    let _ = brought_back(mut again, .Some(past))
+    let _ = again.happened(occurred(2, .Opened { process: 9 }), 0)
+    let _ = prints(mut again, 0, "fresh", 10)
+    let shown = std.text.from_utf8_lossy(terminal_seen(mut again)?.replay)
+    let (built, earlier, fresh) = (shown.find("built")?, shown.find("was here earlier")?, shown.find("fresh")?)
+    assert built < earlier && earlier < fresh
+}
+
+test "tabs come back a few at a time, the ones that are looked at first" {
+    let process = with_a_space()
+    for request in 2..7 { let _ = agent_opened(mut process, request, .Codex) }
+    let order = process.subjects.organisation.terminals()
+    let again = waiting_for_its_holder(process.subjects.organisation.organisation.clone())
+    let _ = ask(mut again, FIRST, 1, .Terminal { terminal: order[4], command: .Attach(WIDE) }, 0)
+    assert opened_in(again.happened(.TerminalsFound([]), 0)) == [order[4], order[0], order[1]]
+    assert (again.next_deadline() ?? 0) <= BETWEEN_RETURNS_MS && opened_in(again.time_passed(BETWEEN_RETURNS_MS - 1)).is_empty()
+    assert opened_in(again.time_passed(BETWEEN_RETURNS_MS)) == [order[2], order[3]]
+    assert opened_in(again.time_passed(BETWEEN_RETURNS_MS * 3)).is_empty()
 }

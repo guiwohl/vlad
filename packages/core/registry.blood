@@ -19,6 +19,7 @@ namespace core
     Meters { errand: core.meters.Errand }
     Usage { errand: core.usage.Errand }
     Pictures { errand: core.pictures.Errand }
+    Pasts { errand: core.pasts.Errand }
 }
 
 @derive(Eq, Show) pub enum Happening {
@@ -35,6 +36,7 @@ namespace core
     Meters { happening: core.meters.Happening }
     Usage { happening: core.usage.Happening }
     Pictures { happening: core.pictures.Happening }
+    Pasts { happening: core.pasts.Happening }
     Nothing
 }
 
@@ -42,7 +44,7 @@ pub const LANES: u64 = 10
 
 pub fn Errand.lane(errand: Errand) -> u64 {
     match errand {
-        .Store { .. } => 0
+        .Store { .. } | .Pasts { .. } => 0
         .Settings { .. } => 1
         .Documents { .. } => 2
         .Observing { .. } => 3
@@ -65,6 +67,7 @@ pub struct Subjects {
     pub projects: core.projects.State
     pub meters: core.meters.State
     pub usage: core.usage.State
+    pub returning: ReturnQueue
     pub audience: core.hub.Audience
 }
 
@@ -130,6 +133,7 @@ pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u
             reaction
         }
         .Pictures(picture) => picture_happened(mut subjects, picture, now_ms)
+        .Pasts(past) => subjects.past_happened(past, now_ms)
         .Nothing => Reaction.none()
     }
 }
@@ -178,6 +182,7 @@ pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
     let earliest = sooner(subjects.organisation.next_deadline(), subjects.settings.next_deadline())
     for deadline in [
         subjects.terminals.next_deadline(),
+        subjects.returning.deadline(),
         subjects.documents.next_deadline(),
         subjects.projects.next_deadline(),
         subjects.meters.next_deadline(),
@@ -189,6 +194,7 @@ pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
 pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     let reaction = subjects.organisation.time_passed(now_ms)
     reaction.then(subjects.terminals.time_passed(now_ms))
+    reaction.then(subjects.go_on_returning(now_ms))
     reaction.then(subjects.settings.time_passed(now_ms))
     reaction.then(subjects.documents.time_passed(core.documents.Preferences.chosen(subjects.settings), now_ms))
     reaction.then(subjects.projects.time_passed(now_ms))
@@ -198,10 +204,11 @@ pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     reaction
 }
 
-pub fn Subjects.unsaved(subjects: Subjects) -> Vec<Errand> {
+pub fn Subjects.unsaved(mut subjects: Subjects) -> Vec<Errand> {
     let errands: Vec<Errand> = [.Documents(keeping.clone()) for keeping in subjects.documents.unsaved()]
     if subjects.organisation.unsaved() is .Some(text) { errands.push(.Store { record: .Organisation, text }) }
     if subjects.terminals.unsaved() is .Some(text) { errands.push(.Store { record: .Terminals, text }) }
+    errands.append_move(subjects.terminals.unsaved_pasts())
     errands
 }
 
@@ -240,6 +247,7 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
             .Usage(done)
         }
         .Pictures(change) => .Pictures(core.pictures.run(change, locations))
+        .Pasts(work) => .Pasts(core.pasts.run(work, locations))
         .FindForeground { terminal, process } => match core.edges.look_at_foreground(process) {
             .Some(sighting) => .Terminal(core.terminals.Happening { terminal, occurrence: .Seen(sighting) })
             .None => .Nothing

@@ -1,0 +1,74 @@
+namespace core.terminals
+
+pub const PAST_KEPT_AFTER_MS: u64 = 1_200
+
+pub const PAST_KEPT_EVERY_MS: u64 = 10_000
+
+priv const PAST_LINES: u64 = 1_000
+
+priv const PAST_LIMIT_BYTES: u64 = 262_144
+
+priv const EARLIER: str = "\x1b7\x1b[r\x1b8\x1b[?7h\x1b[0m\r\n\x1b[J\x1b[2mWhat is above was here earlier.\x1b[0m\r\n"
+
+pub struct Past { priv due_ms: Option<u64>, priv kept_ms: Option<u64>, priv is_kept_by_agent: bool }
+
+pub fn Past.unkept() -> Past { Past { due_ms: .None, kept_ms: .None, is_kept_by_agent: false } }
+
+priv fn outdate_past(mut held: Held, now_ms: u64) {
+    if held.past.due_ms.is_some() { return }
+    let soon_ms = now_ms + PAST_KEPT_AFTER_MS
+    held.past.due_ms = .Some(if held.past.kept_ms is .Some(kept) { std.num.max(soon_ms, kept + PAST_KEPT_EVERY_MS) } else { soon_ms })
+}
+
+priv fn keep_past(mut held: Held, now_ms: u64) -> Option<core.Request> {
+    if held.past.due_ms? > now_ms { return .None }
+    held.past.due_ms = .None
+    if held.past.is_kept_by_agent { return .None }
+    held.past.kept_ms = .Some(now_ms)
+    .Some(.Errand(.Pasts(.Keep { terminal: held.terminal, past: held.screen.past() })))
+}
+
+pub fn State.unsaved_pasts(mut state: State) -> Vec<core.Errand> {
+    let errands: Vec<core.Errand> = []
+    for held in mut state.held {
+        if held.past.due_ms.is_none() || held.past.is_kept_by_agent { continue }
+        errands.push(.Pasts(.Keep { terminal: held.terminal, past: held.screen.past() }))
+    }
+    errands
+}
+
+pub fn State.leave_past_to(mut state: State, terminal: contract.TerminalId, program: agents.Program) {
+    let .Some(at) = state.place_of(terminal) else { return }
+    state.held[at].past.is_kept_by_agent = match program {
+        .Claude | .Codex | .OpenCode => true
+        .Shell | .Unknown => false
+    }
+}
+
+priv fn held_after(terminal: contract.TerminalId, past: Option<str>, size: contract.terminal.Size, history_lines: u64) -> Held {
+    let held = held_from_start(terminal, history_lines)
+    held.sizes = [SizeSince { offset: 0, size }]
+    held.screen = Screen.blank(size, history_lines)
+    if past is .Some(earlier) {
+        let _ = held.screen.show(std.bytes.of_str("$earlier$EARLIER"))
+        held.shown = 1
+    }
+    held
+}
+
+priv fn Screen.past(mut screen: Screen) -> str {
+    let shown = screen.emulator.modes.screen
+    screen.emulator.modes.screen = .Primary
+    let past = bounded_past(screen.emulator)
+    screen.emulator.modes.screen = shown
+    past
+}
+
+priv fn bounded_past(emulator: vt.Terminal) -> str {
+    let lines = PAST_LINES
+    loop {
+        let past = emulator.format_vt(lines)
+        if past.len() <= PAST_LIMIT_BYTES || lines == 0 { return past }
+        lines /= 2
+    }
+}
