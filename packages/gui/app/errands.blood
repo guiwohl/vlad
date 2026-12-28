@@ -1,17 +1,18 @@
 namespace gui.app
 
-pub struct Helpers { pub clipboard_reader: str, pub notifier: str }
+pub struct Helpers { pub clipboard_reader: str, pub notifier: str, pub font_lister: str = "fc-list" }
 
 fn Helpers.installed() -> Helpers { Helpers { clipboard_reader: "wl-paste", notifier: "notify-send" } }
 
 @derive(Eq, Show)
-enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews } }
+enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews }, ListFonts }
 
 @derive(Copy, Eq, Show)
 priv enum Purpose {
     ListKinds { target: PictureTarget }
     ReadPicture { target: PictureTarget, format: contract.ImageFormat }
     AwaitOpening { tab: contract.TabId }
+    ListFonts
 }
 
 priv linear struct Errand { purpose: Purpose, child: std.sys.IoChild, heard: std.bytes.Bytes, given_up_at: Option<std.time.Instant> }
@@ -37,6 +38,7 @@ fn Errands.begin(mut errands: Errands, order: Order, now: std.time.Instant) -> O
     match order {
         .ReadPicture(target) => errands.start(.ListKinds(target), ["--list-types"], now)
         .Announce(news) => errands.start(.AwaitOpening(news.tab), words_of(news), now)
+        .ListFonts => errands.start(.ListFonts, gui.fonts.LISTING_WORDS.to_vec(), now)
     }
 }
 
@@ -89,7 +91,11 @@ fn words_of(news: AgentNews) -> Vec<str> {
 }
 
 priv fn Errands.start(mut errands: Errands, purpose: Purpose, words: Vec<str>, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio } {
-    let program = if purpose is .AwaitOpening(_) { errands.helpers.notifier.clone() } else { errands.helpers.clipboard_reader.clone() }
+    let program = match purpose {
+        .AwaitOpening(_) => errands.helpers.notifier.clone()
+        .ListFonts => errands.helpers.font_lister.clone()
+        .ListKinds(_) | .ReadPicture { .. } => errands.helpers.clipboard_reader.clone()
+    }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let started = try std.sys.spawn_io(std.sys.Command { args: words.clone(), ..std.sys.command(program) }, options)
     match move started {
@@ -107,6 +113,7 @@ priv fn not_started(purpose: Purpose, program: str, error: std.sys.IoError) -> O
         .ListKinds(target) | .ReadPicture { target, .. } => .Some(.PictureFound {
             target, finding: if error.kind is .NotFound { .NoReader } else { .Unreadable(error.kind.message()) },
         })
+        .ListFonts => .Some(.SettingsUsed(.FontsListed([])))
         .AwaitOpening(_) => {
             std.sys.Stdio.eprintln("Vlad could not start $program: $error")
             .None
@@ -137,6 +144,7 @@ priv fn Errands.conclude(mut errands: Errands, move errand: Errand, progress: Pr
     }
     match purpose {
         .AwaitOpening(tab) => if heard.view_of() == std.bytes.of_str("$OPENED\n").view_of() { .Some(.NewsOpened(tab)) } else { .None }
+        .ListFonts => .Some(.SettingsUsed(.FontsListed(if progress == .Ended { gui.fonts.families_in(std.text.from_utf8_lossy(heard.view_of())) } else { [] })))
         .ListKinds(target) => {
             if refusal_of(progress) is .Some(finding) { return .Some(.PictureFound { target, finding }) }
             let format = picture_among(std.text.from_utf8_lossy(heard.view_of()))

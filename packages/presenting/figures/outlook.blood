@@ -17,25 +17,33 @@ priv const FEWEST_PARTS_TO_FORETELL: u64 = 10
 
 priv const WHOLE: u64 = 10_000
 
-fn course_of(limit: contract.usage.WindowUsage, seen_at: contract.Timestamp) -> Option<Course> {
+fn course_of(limit: contract.usage.WindowUsage, seen_at: contract.Timestamp, rest: Rest) -> Option<Course> {
     let .Some(reset) = limit.resets_at else { return .None }
-    let length = window_length(limit.window)
-    let remaining = std.num.min(reset.unix_milliseconds.saturating_sub(seen_at.unix_milliseconds), length)
-    .Some(Course { length, elapsed: length - remaining, reset })
+    let start = contract.Timestamp { unix_milliseconds: reset.unix_milliseconds.saturating_sub(window_length(limit.window)) }
+    let counted = rest_within(limit.window, rest)
+    let length = std.num.max<u64>(counted.active_between(start, reset), 1)
+    .Some(Course { length, elapsed: std.num.min(counted.active_between(start, seen_at), length), reset })
 }
 
-fn even_pace(limit: contract.usage.WindowUsage, now: contract.Timestamp) -> Option<f32> {
-    let .Some(course) = course_of(limit, now) else { return .None }
-    if course.elapsed >= course.length { return .None }
+priv fn rest_within(window: contract.usage.Window, rest: Rest) -> Rest {
+    match window {
+        .Week | .WeekOfModel { .. } => rest,
+        .Session | .Spanning { .. } => Rest.never(rest.offset_minutes),
+    }
+}
+
+fn even_pace(limit: contract.usage.WindowUsage, now: contract.Timestamp, rest: Rest) -> Option<f32> {
+    let .Some(course) = course_of(limit, now, rest) else { return .None }
+    if course.reset.unix_milliseconds <= now.unix_milliseconds { return .None }
     .Some(course.elapsed.to_f32() / course.length.to_f32())
 }
 
-fn heading(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp) -> Option<f32> {
-    match outlook(limit, measured_at, now) {
+fn heading(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp, rest: Rest) -> Option<f32> {
+    match outlook(limit, measured_at, now, rest) {
         .Lasts { .. } | .RunsOut { .. } => {}
         _ => return .None,
     }
-    let .Some(course) = course_of(limit, measured_at) else { return .None }
+    let .Some(course) = course_of(limit, measured_at, rest) else { return .None }
     .Some(heading_points(limit, course).to_f32() / WHOLE.to_f32())
 }
 
@@ -45,14 +53,15 @@ priv fn heading_points(limit: contract.usage.WindowUsage, course: Course) -> u64
 
 priv fn foretelling_time(course: Course) -> u64 { std.num.max(std.num.max(course.elapsed, course.length / FEWEST_PARTS_TO_FORETELL), 1) }
 
-fn outlook(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp) -> Outlook {
+fn outlook(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp, rest: Rest) -> Outlook {
     let used = limit.used.basis_points.to_u64()
-    let .Some(course) = course_of(limit, measured_at) else { return if used >= WHOLE { .Exhausted { back_in_milliseconds: .None } } else { .Untold } }
+    let .Some(course) = course_of(limit, measured_at, rest) else { return if used >= WHOLE { .Exhausted { back_in_milliseconds: .None } } else { .Untold } }
     if course.reset.unix_milliseconds <= now.unix_milliseconds { return .Reset }
     if used >= WHOLE { return .Exhausted { back_in_milliseconds: .Some(course.reset.unix_milliseconds - now.unix_milliseconds) } }
     let points = heading_points(limit, course)
     if points > WHOLE {
-        let spent_at = measured_at.unix_milliseconds + foretelling_time(course) * (WHOLE - used) / used
+        let work_left = foretelling_time(course) * (WHOLE - used) / used
+        let spent_at = rest_within(limit.window, rest).after_active(measured_at, work_left).unix_milliseconds
         return .RunsOut {
             left_milliseconds: spent_at.saturating_sub(now.unix_milliseconds),
             early_milliseconds: course.reset.unix_milliseconds.saturating_sub(spent_at),

@@ -1,0 +1,95 @@
+namespace core
+
+priv const RED_BY_FILE: str = "\x1b_Ga=T,U=1,i=5,c=2,r=1,f=24,s=1,v=1,t=f,S=3,O=0,q=2;L3RtcC9kb3Q=\x1b\\"
+
+priv const ASKED_BY_FILE: str = "\x1b_Gi=31,s=1,v=1,a=q,t=f,f=24;L3RtcC9kb3Q=\x1b\\"
+
+priv fn fetches(requests: [Request]) -> Vec<core.terminals.Transfer> {
+    let transfers: Vec<core.terminals.Transfer> = []
+    for request in requests {
+        if request is .Errand(.Pictures(.Fetch { transfer, .. })) { transfers.push(transfer.clone()) }
+    }
+    transfers
+}
+
+priv fn fetched(mut process: Core, transfer: core.terminals.Transfer, contents: core.terminals.Fetched) -> Vec<Request> {
+    process.happened(.Pictures(.Fetched { terminal: terminal(2), transfer: transfer.id, fetched: contents.clone() }), 0)
+}
+
+priv fn typed_answers(requests: [Request]) -> str {
+    let answers = ""
+    for request in requests {
+        if request is .Terminal(asked) && asked.action is .Input(bytes) { answers.push(std.text.from_utf8_lossy(bytes)) }
+    }
+    answers
+}
+
+priv fn output_in(messages: Vec<contract.CoreMessage>) -> str {
+    let output = ""
+    for event in terminal_events_in(messages) {
+        if event is .OutputProduced { bytes, .. } { output.push(std.text.from_utf8_lossy(bytes)) }
+    }
+    output
+}
+
+test "a picture in a file reaches the clients as bytes, before what the program wrote after it" {
+    let process = two_at_a_terminal()
+    let asked = fetches(prints(mut process, 0, "before${RED_BY_FILE}after", 0))
+    assert asked.len() == 1 && asked[0].request.path == "/tmp/dot" && asked[0].request.size == 3
+    assert output_in(heard(mut process, FIRST)) == "before$RED_BY_FILE"
+    assert prints(mut process, 200, " and later", 0).is_empty()
+    assert output_in(heard(mut process, FIRST)) == ""
+    let _ = fetched(mut process, asked[0], .Read([255, 0, 0]))
+    let direct = "\x1b_Ga=T,U=1,i=5,c=2,r=1,f=24,s=1,v=1,q=2,m=0;/wAA\x1b\\"
+    assert output_in(heard(mut process, FIRST)) == "${direct}after and later"
+    assert std.text.from_utf8_lossy(terminal_seen(mut process)?.replay).contains("i=5")
+}
+
+test "a program that asks whether files can be read is answered in the order it asked, and clients see nothing" {
+    let process = two_at_a_terminal()
+    let asked = prints(mut process, 0, "$ASKED_BY_FILE\x1b[c", 0)
+    assert typed_answers(asked) == ""
+    let answers = fetched(mut process, fetches(asked)[0], .Read([255, 0, 0]))
+    assert typed_answers(answers) == "\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"
+    assert output_in(heard(mut process, FIRST)) == "$ASKED_BY_FILE\x1b[c"
+}
+
+test "a file that cannot be read is told to the program" {
+    let process = two_at_a_terminal()
+    let asked = fetches(prints(mut process, 0, ASKED_BY_FILE, 0))
+    assert typed_answers(fetched(mut process, asked[0], .Unreadable(.NotFound))).starts_with("\x1b_Gi=31;ENOENT")
+}
+
+test "a program that ends while its picture is fetched has ended once the picture is there" {
+    let process = two_at_a_terminal()
+    let asked = fetches(prints(mut process, 0, RED_BY_FILE, 0))
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 0)
+    assert terminal_seen(mut process)?.life == .Running
+    let _ = fetched(mut process, asked[0], .Read([255, 0, 0]))
+    assert terminal_seen(mut process)?.life == .Ended(.Exited(0))
+}
+
+test "a picture that arrives after the program was started again is let go of" {
+    let process = two_at_a_terminal()
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 0)
+    let asked = fetches(prints(mut process, 0, "${RED_BY_FILE}old", 0))
+    let _ = ask(mut process, FIRST, 3, at_terminal(.Restart), 100)
+    let _ = heard(mut process, FIRST)
+    assert fetched(mut process, asked[0], .Read([255, 0, 0])).is_empty()
+    assert output_in(heard(mut process, FIRST)) == ""
+}
+
+test "a reconnected core reads on after the picture, and nothing twice" {
+    let process = two_at_a_terminal()
+    let asked = fetches(prints(mut process, 0, "${RED_BY_FILE}after", 0))
+    let _ = heard(mut process, FIRST)
+    assert process.happened(.TerminalsFound(one_left(0, RED_BY_FILE.len() + 5).found), 0) == [wish(.Follow(RED_BY_FILE.len()))]
+    assert fetched(mut process, asked[0], .Read([255, 0, 0])).is_empty()
+    let _ = prints(mut process, RED_BY_FILE.len(), "after", 0)
+    assert output_in(heard(mut process, FIRST)) == "after"
+}
+
+test "files named in output from before a restart are not read again" {
+    let (process, _) = restarted(organisation_with_an_agent(), one_left(0, RED_BY_FILE.len()), .None)
+    assert prints(mut process, 0, RED_BY_FILE, 0).is_empty()
+}

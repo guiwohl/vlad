@@ -32,6 +32,7 @@ priv struct Held {
     leading: Option<contract.ClientId>
     look_at_ms: Option<u64>
     dropped_input_told_ms: Option<u64>
+    postponed: Vec<Occurrence>
 }
 
 priv fn held_from_start(terminal: contract.TerminalId, history_lines: u64) -> Held {
@@ -48,6 +49,7 @@ priv fn held_from_start(terminal: contract.TerminalId, history_lines: u64) -> He
         leading: .None,
         look_at_ms: .None,
         dropped_input_told_ms: .None,
+        postponed: [],
     }
 }
 
@@ -94,29 +96,48 @@ priv fn write_down(mut held: Held, mut heard: Heard, offset: u64, output: [u8], 
     while from < output.len() {
         let until = next_boundary(held, offset + from, offset + output.len()) - offset
         let is_news = !is_catching_up(held)
-        let news = held.screen.show(output[from..until])
-        heard.reaction.events.push(event_of(held, .OutputProduced {
-            offset: contract.terminal.OutputOffset { bytes: held.shown }, bytes: output[from..until].to_vec(),
-        }))
-        held.shown += until - from
+        let hearing = if is_news { held.screen.hear(output[from..until]) } else { read_again(mut held, output[from..until]) }
+        until = from + hearing.shown
+        tell_output(mut held, mut heard, output[from..until])
         held.heard_until = offset + until
         apply_size_at(mut held, mut heard, offset + until)
-        if is_news { pass_on(held, mut heard, news) }
+        if is_news { pass_on(held, mut heard, hearing.news) }
         from = until
+        if hearing.transfer is .Some(transfer) {
+            heard.reaction.requests.push(.Errand(.Pictures(.Fetch { terminal: held.terminal, transfer: transfer.clone() })))
+            held.postponed.push(.OutputProduced { offset: offset + from, bytes: output[from..].to_vec() })
+            break
+        }
     }
+    if held.screen.take_outdated_replay() { heard.reaction.renewed.push(.Terminal(held.terminal)) }
     if is_catching_up(held) { return }
     if held.look_at_ms.is_none() { held.look_at_ms = .Some(now_ms + LOOKED_AT_AFTER_MS) }
 }
 
 priv fn say_in(mut held: Held, mut heard: Heard, text: str) {
     let _ = held.screen.show(std.bytes.of_str(text))
+    tell_output(mut held, mut heard, std.bytes.of_str(text))
+}
+
+priv fn read_again(mut held: Held, output: [u8]) -> Hearing {
+    Hearing { news: held.screen.show(output), shown: output.len(), transfer: .None }
+}
+
+priv fn tell_output(mut held: Held, mut heard: Heard, output: [u8]) {
+    if output.is_empty() { return }
     heard.reaction.events.push(event_of(held, .OutputProduced {
-        offset: contract.terminal.OutputOffset { bytes: held.shown }, bytes: std.bytes.of_str(text),
+        offset: contract.terminal.OutputOffset { bytes: held.shown }, bytes: output.to_vec(),
     }))
-    held.shown += text.len()
+    held.shown += output.len()
+}
+
+priv fn stop_postponing(mut held: Held) {
+    held.screen.give_up_transfer()
+    held.postponed.clear()
 }
 
 priv fn start_afresh(mut held: Held, mut heard: Heard) {
+    stop_postponing(mut held)
     say_in(mut held, mut heard, BLANK_SCREEN)
     if held.condition != .Live { heard.reaction.events.push(event_of(held, .Restarted)) }
     held.condition = .Live
@@ -154,7 +175,8 @@ priv fn apply_size_at(mut held: Held, mut heard: Heard, offset: u64) {
     }
     let taken = size ?? held.screen.size()
     if taken == held.screen.size() { return }
-    held.screen.resize(taken)
+    let news = held.screen.resize(taken)
+    if !is_catching_up(held) { answer(held, mut heard, news) }
     heard.reaction.events.push(event_of(held, .Resized(taken)))
 }
 
@@ -181,7 +203,7 @@ priv fn take_size(mut held: Held, mut heard: Heard, size: contract.terminal.Size
         let _ = held.sizes.try_remove(0)
     }
     if !is_catching_up(held) { apply_size_at(mut held, mut heard, since) }
-    if held.condition == .Live { heard.reaction.requests.push(request_to(held, .Resize(size))) }
+    if held.condition == .Live { heard.reaction.requests.push(resizing(held)) }
 }
 
 priv fn event_of(held: Held, move event: contract.terminal.Event) -> contract.Event {

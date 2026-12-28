@@ -1,0 +1,102 @@
+namespace gui.app
+
+priv const PLAIN_KEYS: [contract.settings.Setting; 0] = []
+
+priv fn Stage.over_agents(preferred: [contract.settings.Setting]) -> Stage
+    needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
+{
+    let stage = Stage.with_files(preferred)?
+    stage.holds(NOTES, "one two", .Saved)?
+    stage.send(.Pressed(.SwitchView))?
+    stage.send(.Pressed(.LastFile))?
+    stage
+}
+
+priv fn Stage.strikes(mut stage: Stage, key: ui.KeyIn) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.send(.TextUsed(.Keyed(gui.text.Keystroke { key, mods: ui.Mods {} })))?
+}
+
+test "a minimised file keeps its words, its cursor and its place, and comes back without being asked for" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.over_agents(PLAIN_KEYS)?
+        stage.send(.TextUsed(.Typed("zero ")))?
+        let caret = stage.caret()
+        assert caret == 5
+        stage.send(.Dismissed)?
+        assert stage.state.keyboard_reach() != .Editor && stage.state.open_file() is .None
+        stage.told.clear()
+        stage.send(.Pressed(.LastFile))?
+        assert stage.state.open_file() == .Some(NOTES)
+        assert stage.state.editor.page is .Some(_)
+        assert stage.text() == "zero one two" && stage.caret() == caret
+        assert !stage.told.contains(.Subscribe(.Document(NOTES)))
+        assert stage.effects.contains(.FocusOn(stage.state.writing_id()))
+    }
+}
+
+test "the key of the last file puts it over the settings and not under them" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.over_agents(PLAIN_KEYS)?
+        stage.send(.Pressed(.TurnPage(.Settings)))?
+        assert stage.state.open_file() is .None
+        stage.send(.Pressed(.LastFile))?
+        assert stage.state.page is .None && stage.state.open_file() == .Some(NOTES)
+    }
+}
+
+test "with Vim keys Escape first leaves what is being done and then the file" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.over_agents([setting("editor.vim", .Switch(true))])?
+        stage.types("i")?
+        stage.strikes(.Escape)?
+        assert stage.state.open_file() == .Some(NOTES)
+        stage.strikes(.Escape)?
+        assert stage.state.open_file() is .None
+    }
+}
+
+test "with Vim keys Escape never leaves the editor" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([setting("editor.vim", .Switch(true))])?
+        stage.holds(NOTES, "one", .Saved)?
+        stage.strikes(.Escape)?
+        assert stage.state.view == .Editor && stage.state.shows_document()
+    }
+}
+
+test "Escape on a page closes its block menu first and then the file" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.reads([], "")?
+        stage.send(.Pressed(.SwitchView))?
+        stage.send(.Pressed(.LastFile))?
+        stage.send(.RenderedUsed(.Typed("/")))?
+        stage.send(.RenderedUsed(.Keyed { key: .Escape, mods: ui.Mods {} }))?
+        assert stage.state.panel == .LastFile
+        stage.send(.RenderedUsed(.Keyed { key: .Escape, mods: ui.Mods {} }))?
+        assert stage.state.panel == .Closed
+    }
+}
+
+test "a page in the panel is set smaller and without line numbers, and whole again in the editor" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.reads([], "# One")?
+        let preferred = stage.state.preferences.editing.prose.look
+        assert stage.state.paper() == .Whole && Paper.Whole.look(preferred) == preferred
+        stage.send(.Pressed(.SwitchView))?
+        stage.send(.Pressed(.LastFile))?
+        let small = stage.state.paper().look(preferred)
+        assert small.line_numbers == .Hidden && small.heading_growth < 1.0 && small.size == preferred.size
+    }
+}
+
+test "a button tells the key that does the same" {
+    let shortcuts = Preferences.standard().shortcuts
+    assert shortcuts.named("Minimise", .LastFile) == "Minimise (Ctrl+E)"
+    assert shortcuts.named("Open larger", .SwitchView) == "Open larger (Ctrl+Q)"
+}
+
+test "the folder of a file is told from its project" {
+    assert folder_shown("/work/vlad/README.md", "/work/vlad") == "vlad"
+    assert folder_shown("/work/vlad/packages/gui/draw.blood", "/work/vlad") == "vlad/packages/gui"
+    assert folder_shown("/work/vladimir/a.txt", "/work/vlad") == "/work/vladimir"
+}

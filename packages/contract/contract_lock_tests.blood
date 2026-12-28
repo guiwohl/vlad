@@ -8,12 +8,44 @@ priv const RECORD_REQUEST: str = "VLAD_RECORD_CONTRACT"
     Unchanged
     ChangedWithVersion
     ChangedWithoutVersion
+    BreaksInstalledVersions
 }
 
 priv fn verdict_on(recorded: str, current: str) -> Verdict {
     if recorded == current { return .Unchanged }
     if version_line(recorded) == version_line(current) { return .ChangedWithoutVersion }
+    if major_of(recorded) == major_of(current) && !only_adds(recorded, current) { return .BreaksInstalledVersions }
     .ChangedWithVersion
+}
+
+priv fn major_of(description: str) -> str { version_line(description).split(".").get_cloned(0) ?? "" }
+
+priv fn only_adds(recorded: str, current: str) -> bool {
+    let now = definitions(current)
+    let before = definitions(recorded)
+    for name in before.keys() {
+        let .Some(kept) = now.get_cloned(name) else { return false }
+        let variants = before.get_cloned(name) ?? []
+        if kept.len() < variants.len() || kept.view_of()[..variants.len()] != variants.view_of() { return false }
+    }
+    true
+}
+
+priv fn definitions(description: str) -> Map<str, Vec<str>> {
+    let found: Map<str, Vec<str>> = Map.new()
+    if description.lines().len() < 2 { return found }
+    let name = ""
+    for line in description.lines().view_of()[2..] {
+        if line.starts_with(" ") {
+            let variants = found.remove(name) ?? []
+            variants.push(line.clone())
+            found.insert(name.clone(), variants)
+        } else {
+            name = line.clone()
+            found.insert(name.clone(), [])
+        }
+    }
+    found
 }
 
 priv fn version_line(description: str) -> str {
@@ -42,8 +74,23 @@ test "a changed contract with the same version is refused" {
     assert verdict_on("version 1.0\n\nold", "version 1.0\n\nnew") == .ChangedWithoutVersion
 }
 
-test "a changed contract with another version may be recorded" {
-    assert verdict_on("version 1.0\n\nold", "version 1.1\n\nnew") == .ChangedWithVersion
+priv const RECORDED: str = "version 1.0\n\nBox { a: u64 }\nKind\n    First\n    Second { a: u64 }\n"
+
+test "a later minor version may add a message and a kind at the end" {
+    let current = "version 1.1\n\nBox { a: u64 }\nCrate { b: u64 }\nKind\n    First\n    Second { a: u64 }\n    Third\n"
+    assert verdict_on(RECORDED, current) == .ChangedWithVersion
+}
+
+test "a later minor version may not change what an installed one reads" {
+    let wider = "version 1.1\n\nBox { a: u64, b: u64 }\nKind\n    First\n    Second { a: u64 }\n"
+    let reordered = "version 1.1\n\nBox { a: u64 }\nKind\n    Second { a: u64 }\n    First\n"
+    let between = "version 1.1\n\nBox { a: u64 }\nKind\n    First\n    Third\n    Second { a: u64 }\n"
+    let without = "version 1.1\n\nKind\n    First\n    Second { a: u64 }\n"
+    for current in [wider, reordered, between, without] { assert verdict_on(RECORDED, current) == .BreaksInstalledVersions }
+}
+
+test "another major version may change everything" {
+    assert verdict_on(RECORDED, "version 2.0\n\nBox { b: u64 }\n") == .ChangedWithVersion
 }
 
 test "the description names the messages and what they carry" {

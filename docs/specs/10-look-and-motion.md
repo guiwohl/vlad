@@ -60,10 +60,17 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 | Panel | Size | Comes from |
 |---|---|---|
 | Last file | at most 800 wide, 64 from the top and the bottom, centred over the terminal, which stays readable around it | its row in Open files, or the breadcrumb |
-| Usage | 920 by 640 at most | the limit in the sidebar |
+| Usage | at most 1280 wide and 93 % of the height, sections scroll when it is smaller | the limit in the sidebar |
 | Settings | 960 by 680 at most | the button of the sidebar |
 
 Escape, the same shortcut and a click outside all return a panel to where it came from.
+
+## Questions
+
+Every question about deleting, closing or ending something appears with the answer that goes ahead already focused,
+visibly. Enter goes ahead, Escape cancels, Tab and the arrows reach the other answers. The key that brought the
+question up does not answer it: a held key counts only after its release. The answer keeps the look of a destructive
+action. With three answers, for unsaved text, the focused one saves. How it is kept: [the window](../window.md#questions).
 
 ## Proof
 

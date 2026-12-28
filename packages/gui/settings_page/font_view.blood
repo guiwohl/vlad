@@ -1,0 +1,94 @@
+namespace gui.settings_page
+
+fn font_field(mut v: ui.View<Event>, page: Page, line: Line) {
+    let key = line.setting.key()
+    let look = page.look
+    gui.parts.text_field(mut v, "text", line.setting.title, typed_text(page.state, line), .Fixed(look.theme.measure.scaled(gui.tokens.FIELD_WIDTH)), field_state(page.state, line), look, { move text => .Typed { key: key.clone(), text } })
+    let is_open = page.state.fonts is .Some(list) && list.key == key
+    let is_pointed_at = v.hover_within(v.scope_id().child("text"))
+    v.on_input { move event => field_answer(event, key, is_open, is_pointed_at) }
+}
+
+priv fn field_answer(event: ui.InputEvent, key: str, is_open: bool, is_pointed_at: bool) -> ui.Reply<Event> {
+    let place = FontPlace { right: event.rect.x + event.rect.w, top: event.rect.y, bottom: event.rect.y + event.rect.h }
+    match event.kind {
+        .Focus => if is_pointed_at { .Send(.FontsOpened { key: key.clone(), place }) } else { .Pass },
+        .Blur => .Send(.TypingFinished),
+        .Key { key: pressed, .. } => {
+            if !is_open { return if pressed == .Down { .Send(.FontsOpened { key: key.clone(), place }) } else { .Pass } }
+            match pressed {
+                .Down => .Send(.FontStepped(.Down)),
+                .Up => .Send(.FontStepped(.Up)),
+                .Enter => .Send(.FontTaken),
+                _ => .Pass,
+            }
+        }
+        _ => .Pass,
+    }
+}
+
+fn font_list(mut v: ui.View<Event>, state: State, look: gui.parts.Look) {
+    let .Some(list) = state.fonts else { return }
+    let fonts = state.fonts_offered(list.key)
+    let shown = list.visible(fonts)
+    let row = look.theme.measure.control()
+    let height = std.num.max<u64>(shown.len(), 1).to_f32() * row + 2.0 * (gui.tokens.SPACE_TIGHT + gui.tokens.BORDER_WIDTH)
+    let place = ui.Insets { left: ui.nonneg_f32(list.place.right - FONT_LIST_WIDTH), top: list.top(height, v.vp().h) }
+    v.col("fonts", ui.Box { w: .Hug, h: .Hug, pad: place }) { mut v =>
+        let ground = gui.tokens.floating(ui.Style { overlay: true, bg: .Some(look.theme.raised.ink()), border: .Some(look.theme.border.ink()), border_w: gui.tokens.BORDER_WIDTH, radius: gui.tokens.RADIUS_MEDIUM, pad: ui.Insets.all(gui.tokens.SPACE_TIGHT) })
+        v.stack("panel", ui.Box { w: .Fixed(FONT_LIST_WIDTH), h: .Fixed(height), style: v.style(ground) }) { mut v =>
+            v.describe(0, "Fonts, ${fonts.len()}")
+            v.col("rows", ui.Box {}) { mut v =>
+                if shown.is_empty() { empty_row(mut v, if state.families.is_none() { "Reading the fonts…" } else { "No font matches" }, row, look) }
+                for i in 0..shown.len() { font_row(mut v, i, shown[i], list, state.samples.slot(shown[i]), row, look) }
+            }
+            if fonts.len() > FONT_ROWS { way_through(mut v, list, fonts.len(), look) }
+        }
+        let key = list.key.clone()
+        let first = list.first
+        v.on_input { move event => list_reply(event, key, shown, first, row) }
+    }
+}
+
+priv fn list_reply(event: ui.InputEvent, key: str, shown: Vec<str>, first: u64, height: f32) -> ui.Reply<Event> {
+    let row = row_under(event.y - gui.tokens.SPACE_TIGHT, height, shown.len())
+    match event.kind {
+        .Down { button, .. } => {
+            let .Some(at) = row else { return .Take }
+            if button == .Left { .Send(.FontPicked { key: key.clone(), name: shown[at].clone() }) } else { .Take }
+        }
+        .Leave => .Send(.FontListLeft),
+        .Blur => .Send(.TypingFinished),
+        .Move => if row is .Some(at) { .Send(.FontPointed(first + at)) } else { .Pass },
+        .Wheel { dy, .. } => if dy == 0.0 { .Take } else { .Send(.FontsScrolled(if dy > 0.0 { .Down } else { .Up })) },
+        _ => .Pass,
+    }
+}
+
+priv fn empty_row(mut v: ui.View<Event>, words: str, height: f32, look: gui.parts.Look) {
+    v.row("empty", ui.Box { h: .Fixed(height), align: .Center, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
+        gui.parts.words(mut v, "words", words, .Body, look.theme.quiet_text, look.theme.measure)
+    }
+}
+
+priv fn font_row(mut v: ui.View<Event>, at: u64, name: str, list: FontList, slot: Option<u8>, height: f32, look: gui.parts.Look) {
+    let ground = if list.row == list.first + at { look.theme.press_ink() } else { ui.Color.clear() }
+    let style = v.style(ui.Style { bg: .Some(ground), radius: gui.tokens.RADIUS_SMALL })
+    v.row_ix(at, ui.Box { h: .Fixed(height), align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0), style }) { mut v =>
+        let own = look.theme.measure.font(.Body)
+        let font = if slot is .Some(face) { ui.Font { face, explicit_face: true, ..own } } else { own }
+        v.text("name", name, v.style(ui.Style { font, color: .Some(look.theme.text.ink()) }))
+        v.space()
+        if name == list.chosen { icons.show(mut v, "chosen", .Action(.Confirm), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.accent.ink() }) }
+    }
+}
+
+priv fn way_through(mut v: ui.View<Event>, list: FontList, count: u64, look: gui.parts.Look) {
+    let track = look.theme.measure.control() * FONT_ROWS.to_f32()
+    let length = std.num.max<f32>(track * FONT_ROWS.to_f32() / count.to_f32(), gui.tokens.SPACE_WIDE)
+    let top = (track - length) * list.first.to_f32() / (count - FONT_ROWS).to_f32()
+    v.row("way", ui.Box { justify: .End, pad: ui.Insets { top } }) { mut v =>
+        v.decorative()
+        v.rect("thumb", ui.Box { w: .Fixed(gui.tokens.BAR_HEIGHT), h: .Fixed(length), style: v.style(ui.Style { corners: .Capsule, bg: .Some(look.theme.track_ink()) }) })
+    }
+}

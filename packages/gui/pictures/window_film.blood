@@ -1,0 +1,86 @@
+namespace gui.pictures.window_sheet
+
+@derive(Copy, Eq, Show)
+pub enum Passing { LastFileOpens, LastFileReturns, LastFileTurns, SettingsOpens, UsageOpens, ToEditor, ToAgents, Asking, Noticing, Finding, Quietly }
+
+pub fn Passing.name(passing: Passing) -> str {
+    match passing {
+        .LastFileOpens => "last-file-opens"
+        .LastFileReturns => "last-file-returns"
+        .LastFileTurns => "last-file-turns"
+        .SettingsOpens => "settings-opens"
+        .UsageOpens => "usage-opens"
+        .ToEditor => "to-editor"
+        .ToAgents => "to-agents"
+        .Asking => "asking"
+        .Noticing => "noticing"
+        .Finding => "finding"
+        .Quietly => "quietly"
+    }
+}
+
+priv const FILM: gui.pictures.Film = gui.pictures.Film { frames: 12, step_milliseconds: 25, columns: 3 }
+
+priv fn Passing.begins_at(passing: Passing) -> Moment {
+    match passing {
+        .Finding | .ToAgents => .Page
+        .SettingsOpens => .Settings
+        _ => .LastPage
+    }
+}
+
+priv fn Passing.set_out(passing: Passing, mut stage: Stage) {
+    match passing {
+        .LastFileReturns | .ToAgents | .Finding => ()
+        _ => {
+            stage.send(.Dismissed)
+            stage.send(.PageLeft)
+        }
+    }
+}
+
+priv fn Passing.act(passing: Passing, mut stage: Stage, frame: u64) {
+    if frame == 5 && passing == .LastFileTurns { stage.send(.Pressed(.LastFile)) }
+    if frame != 0 { return }
+    match passing {
+        .LastFileOpens | .LastFileReturns | .LastFileTurns | .Quietly => stage.send(.Pressed(.LastFile))
+        .SettingsOpens => stage.send(.Pressed(.TurnPage(.Settings)))
+        .UsageOpens => stage.send(.Pressed(.TurnPage(.Usage)))
+        .ToEditor | .ToAgents => stage.send(.Pressed(.SwitchView))
+        .Asking => { stage.state.panel = .Closing(contract.TabId { number: 2 }) }
+        .Noticing => stage.send(.CoreChanged(.Noticed(.HolderLost)))
+        .Finding => stage.send(.Pressed(.FindFile))
+    }
+}
+
+priv const REST: u64 = 900_000_000
+
+pub fn film(passing: Passing, theme: gui.theme.Theme) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
+    let window = ui.Window.open(WINDOW.w, WINDOW.h, "film", if theme.appearance == .Dark { .Dark } else { .Light }, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !window.is_open() { fail gui.pictures.RenderError.NoGraphics }
+    defer window.close()
+    gui.pictures.load_picture_fonts(mut window)?
+    let stage = staged(passing.begins_at(), theme, window)
+    if passing == .Quietly { stage.state.preferences.motion = .Reduced }
+    passing.set_out(mut stage)
+    let scene = ui.Scene.new<gui.app.Message>(WINDOW.w, WINDOW.h)
+    scene.prefer(stage.state.preferences.motion.preference())
+    for early in 0..3 { stage.show(mut scene, mut window, FILM.moment(0) - REST + early * REST / 3) }
+    stage.state.look_for_origins(scene)
+    let shots: Vec<image.Image> = []
+    for frame in 0..FILM.frames {
+        passing.act(mut stage, frame)
+        stage.show(mut scene, mut window, FILM.moment(frame))
+        shots.push(gui.pictures.photograph(window)?)
+    }
+    gui.pictures.side_by_side(shots, FILM.columns)
+}
+
+priv fn Stage.show(mut stage: Stage, mut scene: ui.Scene<gui.app.Message>, mut window: ui.Window, moment: u64) needs { ui.WindowHost } {
+    scene.input_with(mut stage.state, .Tick { now_ns: moment }, { state, mut v => gui.app.draw(state, mut v) }, { mut _, move _, move commands => commands })
+    stage.state.fit_rendered(window)
+    scene.invalidate()
+    let kind = scene.step_host_with(stage.state, mut window) { state, mut v => gui.app.draw(state, mut v) }
+    let _ = window.present_offscreen(mut scene, kind, false)
+    stage.state.place_shown(scene)
+}

@@ -1,16 +1,22 @@
 namespace gui.app
 
-pub fn terminal_id() -> ui.Id { ui.key("window").child("views").child("agents").child("place").child("terminal") }
+pub fn terminal_id() -> ui.Id { view_id(.Agents).child("place").child("terminal") }
+
+fn view_id(view: View) -> ui.Id { ui.key("window").child("views").child(view.key()) }
+
+priv fn View.key(view: View) -> str { if view == .Agents { "agents" } else { "editor" } }
 
 pub fn draw(state: State, mut v: ui.View<Message>) {
     let ground = v.style(ui.Style { bg: .Some(state.theme.surface.ink()), focus_for: ui.key("window") })
     v.stack("window", ui.Box { h: .Fill, style: ground }) { mut v =>
         show_views(state, mut v)
         show_trail_list(state, mut v)
-        show_hint(state, mut v)
-        show_panel(state, mut v)
-        show_over_page(state, mut v)
         show_over_sidebar(state, mut v)
+        show_page_panels(state, mut v)
+        show_over_page(state, mut v)
+        show_last_file(state, mut v)
+        show_panel(state, mut v)
+        show_hint(state, mut v)
     }
 }
 
@@ -21,20 +27,30 @@ priv const SLIDE: motion.Token = motion.Token {
 priv fn show_views(state: State, mut v: ui.View<Message>) {
     let width = v.vp().w
     let clip = v.style(ui.Style { clip_children: true })
-    let editor_share = v.spring("editor share", if state.view == .Editor { 1.0 } else { 0.0 }, SLIDE)
-    v.row("views", ui.Box { h: .Fill, style: clip }) { mut v =>
-        if editor_share < 1.0 {
-            v.row("agents", ui.Box { w: .Fixed(width * (1.0 - editor_share)), h: .Fill, justify: .End, style: clip }) { mut v =>
-                show_agents(state, mut v, width)
-            }
-        }
-        if editor_share > 0.0 {
-            v.row("editor", ui.Box { w: .Fixed(width * editor_share), h: .Fill, style: clip }) { mut v =>
-                show_editor(state, mut v, width)
-            }
+    let goal: f32 = if state.view == .Editor { 1.0 } else { 0.0 }
+    let editor_share = gui.motion.travel(mut v, "editor share", goal, .Arrive)
+    let leaving: View = if state.view == .Editor { .Agents } else { .Editor }
+    v.stack("views", ui.Box { h: .Fill, style: clip }) { mut v =>
+        for view in [leaving, state.view] {
+            let passage = passage_of(view, editor_share)
+            if view == state.view || editor_share != goal { show_view(state, mut v, view, passage, width) }
         }
     }
 }
+
+priv fn show_view(state: State, mut v: ui.View<Message>, view: View, passage: Passage, width: f32) {
+    let faded = ui.Style { opacity: if view == state.view && passage.opacity <= 0.0 { UNSEEN_BUT_THERE } else { passage.opacity }, group_opacity: true }
+    let quiet = gui.motion.moving(ui.Style {}, .Touch, state.preferences.motion)
+    let style = v.style(if state.preferences.motion == .Full { faded } else { quiet })
+    v.row(view.key(), ui.Box { w: .Fixed(width + passage.shift), h: .Fill, justify: .End, style }) { mut v =>
+        match view {
+            .Agents => show_agents(state, mut v, width)
+            .Editor => show_editor(state, mut v, width)
+        }
+    }
+}
+
+priv const UNSEEN_BUT_THERE: f32 = 0.001
 
 fn show_beside_sidebar(state: State, mut v: ui.View<Message>, width: f32, sidebar: |mut ui.View<Message>| -> (), place: |mut ui.View<Message>, f32| -> ()) {
     let share = gui.motion.travel(mut v, "sidebar share", if state.sidebar_shown == .Visible { 1.0 } else { 0.0 }, .Move)
@@ -42,7 +58,7 @@ fn show_beside_sidebar(state: State, mut v: ui.View<Message>, width: f32, sideba
     let is_left = state.preferences.sidebar.side == .Left
     if is_left && share > 0.0 { show_side(state, mut v, sidebar_width, sidebar) }
     v.col("place", ui.Box { w: .Fixed(width - sidebar_width), h: .Fill }) { mut v =>
-        if state.page is .Some(page) { show_page(state, mut v, page, width - sidebar_width) } else { place(mut v, width - sidebar_width) }
+        place(mut v, width - sidebar_width)
     }
     if !is_left && share > 0.0 { show_side(state, mut v, sidebar_width, sidebar) }
 }
@@ -118,10 +134,24 @@ priv fn ending_words(ending: contract.terminal.Ending) -> str {
     }
 }
 
+priv const NOTICE_RISE: f32 = 8.0
+
 priv fn show_hint(state: State, mut v: ui.View<Message>) {
+    if !state.has_hint() { return }
+    let arriving = gui.motion.moving(ui.Style { overlay: true, blocks_input: false, enter_dy: NOTICE_RISE }, .Arrive, state.preferences.motion)
+    v.col("hint", ui.Box { h: .Fill, style: v.style(arriving) }) { mut v => show_hint_words(state, mut v) }
+}
+
+priv fn State.has_hint(state: State) -> bool { state.notice is .Some(_) || state.is_reconnecting() }
+
+priv fn State.is_reconnecting(state: State) -> bool {
+    state.organisation() is .Some(_) && state.connection.status() is .Waiting { .. } | .Greeting(_)
+}
+
+priv fn show_hint_words(state: State, mut v: ui.View<Message>) {
     if state.notice is .Some(notice) {
         gui.agents.show_pill(mut v, state.theme, .Action(.Information), .Still, notice.text)
-    } else if state.organisation() is .Some(_) && state.connection.status() is .Waiting { .. } | .Greeting(_) {
+    } else {
         let movement = gui.tokens.working_movement(state.preferences.motion)
         gui.agents.show_pill(mut v, state.theme, .Agent(.Working), movement, "Reconnecting. Your programs keep running.")
     }

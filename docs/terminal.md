@@ -19,6 +19,10 @@ The prefix pressed twice reaches the program.
 | `C` `F` | Copies the selection of a terminal; searches its history |
 | `D` | Leaves; programs and agents keep running |
 
+A question before something is deleted, closed or ended has that answer in focus: Enter goes ahead, Escape
+cancels, Tab and the arrows reach the others. For unsaved text the one in focus saves. The key that opened the
+question does not answer it while it is held.
+
 In a file the shortcuts of the settings work directly, among them Ctrl+S, Ctrl+F, Ctrl+H, Ctrl+/, Alt+Up and, in
 Markdown, Ctrl+B. Many terminals cannot tell some of them apart, such as Ctrl+I from Tab, Ctrl+H from Backspace or
 Ctrl+Enter from Enter: use the prefix there.

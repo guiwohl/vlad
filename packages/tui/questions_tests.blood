@@ -1,0 +1,132 @@
+namespace tui
+
+priv const BEFORE_A_KEY_IS_LET_GO_MS: u64 = 40
+
+priv fn Stage.presses_after(mut stage: Stage, milliseconds: u64, names: [str]) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.clock += milliseconds
+    stage.press(names)?
+}
+
+priv fn Stage.answers_the_question(opening: [str]) -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.sample()?
+    stage.press(opening)?
+    assert stage.state.panel is .Asking(_)
+    stage.told.clear()
+    stage
+}
+
+priv fn Stage.asks_about_unsaved_text() -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.reading(80, 24)?
+    stage.answer_everything()?
+    stage.state.act(.CloseFile)
+    stage.exchange()?
+    stage.answer(refused(.UnsavedText, "This file has unsaved changes."))?
+    assert stage.state.panel is .Asking(_)
+    stage.told.clear()
+    stage
+}
+
+priv fn is_asked_nothing(stage: Stage) -> bool { !stage.told.any({ message => message is .Command { .. } }) }
+
+test "Enter closes a tab at work, Escape keeps it, and the arrows and Tab reach the other answer" {
+    provide { client.ByteStream.Memory } {
+        let closing = contract.organisation.Command.CloseTab { tab: tab_id(20), ongoing_work: .End }
+        let sure = Stage.answers_the_question(["Ctrl+Space", "W"])?
+        sure.press(["Enter"])?
+        assert sure.asked_to(closing)
+        for keys in ["Escape", "Tab Enter", "Down Enter", "Up Enter", "Shift+Tab Enter"] {
+            let unsure = Stage.answers_the_question(["Ctrl+Space", "W"])?
+            unsure.press(keys.split(" "))?
+            assert unsure.state.panel == .Closed && is_asked_nothing(unsure)
+        }
+    }
+}
+
+test "Enter deletes a space, and the Enter that chose it in the menu does not answer while it is held" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.state.focus = .List
+        stage.state.cursor = .Some(.Space(contract.SpaceId { number: 10 }))
+        stage.press(["Space", "Up", "Enter"])?
+        assert stage.state.panel is .Asking(_)
+        stage.told.clear()
+        for _ in 0..30 { stage.presses_after(BEFORE_A_KEY_IS_LET_GO_MS, ["Enter"])? }
+        assert stage.state.panel is .Asking(_) && is_asked_nothing(stage)
+        stage.presses_after(1_000, ["Enter"])?
+        assert stage.asked_to(.Delete { item: .Space(contract.SpaceId { number: 10 }), running_tabs: .End })
+    }
+}
+
+test "the first repeat of a held key comes late and still does not answer" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.state.focus = .List
+        stage.state.cursor = .Some(.Space(contract.SpaceId { number: 10 }))
+        stage.press(["Space", "Up", "Enter"])?
+        stage.presses_after(660, ["Enter"])?
+        assert stage.state.panel is .Asking(_)
+        stage.presses_after(BEFORE_A_KEY_IS_LET_GO_MS, ["Escape"])?
+        assert stage.state.panel == .Closed
+    }
+}
+
+test "Enter moves a file to the trash" {
+    provide { client.ByteStream.Memory } {
+        let path = contract.Path { text: "/site/read.md" }
+        let stage = Stage.reading(80, 24)?
+        stage.state.carry_out_file_request(.AskToTrash(path.clone()))
+        stage.press(["Enter"])?
+        assert stage.asked(.Tree { space: contract.SpaceId { number: 10 }, command: .Trash { path } })
+    }
+}
+
+test "Enter saves unsaved text and closes, and closing without it takes a step" {
+    provide { client.ByteStream.Memory } {
+        let saved = Stage.asks_about_unsaved_text()?
+        saved.press(["Enter"])?
+        assert saved.told.any({ message => message is .Command { command: .Document(.Act { action: .Save, .. }), .. } })
+        saved.answer_everything()?
+        assert saved.told.any({ message => message is .Command { command: .Document(.Act { action: .Close { unsaved_text: .KeepAndRefuse }, .. }), .. } })
+        let kept = Stage.asks_about_unsaved_text()?
+        kept.press(["Escape"])?
+        assert kept.state.panel == .Closed && is_asked_nothing(kept)
+        let discarded = Stage.asks_about_unsaved_text()?
+        discarded.press(["Down", "Enter"])?
+        assert discarded.told.any({ message => message is .Command { command: .Document(.Act { action: .Close { unsaved_text: .Discard }, .. }), .. } })
+    }
+}
+
+test "the answer that ends something looks dangerous and is the one in focus" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.answers_the_question(["Ctrl+Space", "W"])?
+        let grid = terminal.new_grid(80, 24)
+        stage.state.draw(mut grid)
+        assert tui.drawing.picture(grid).contains("> Close tab")
+        let focused: u64 = 0
+        for row in 0..24 {
+            for column in 0..80 {
+                if terminal.cell_text(grid, column, row) != ">" { continue }
+                focused += 1
+                let style = terminal.cell_style(grid, column, row)
+                assert style.fg == tui.drawing.Ink.Danger.style().fg && style.attr.bits & terminal.ATTR_REVERSE.bits != 0
+            }
+        }
+        assert focused == 1
+    }
+}
+
+test "where the terminal tells of repeats and releases, only a new press answers, however soon" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.sample()?
+        stage.state.focus = .List
+        stage.state.cursor = .Some(.Space(contract.SpaceId { number: 10 }))
+        stage.press(["Space", "Up", "Enter"])?
+        let enter = tui.keys.press_named("Enter")
+        stage.clock += 5_000
+        stage.send(.Repeated(enter.clone()))?
+        assert stage.state.panel is .Asking(_)
+        stage.send(.Released(enter))?
+        stage.press(["Enter"])?
+        assert stage.asked_to(.Delete { item: .Space(contract.SpaceId { number: 10 }), running_tabs: .End })
+    }
+}

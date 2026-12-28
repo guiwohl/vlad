@@ -1,0 +1,83 @@
+namespace core.pictures
+
+pub const FETCHED_LIMIT_BYTES: u64 = 11_534_336
+
+priv const LONGEST_PATH: u64 = 4_096
+
+priv const TEMPORARY_MARK: str = "tty-graphics-protocol"
+
+priv const SHARED_MEMORY: str = "/dev/shm"
+
+priv const NEVER_READ: [str; 3] = ["/dev/", "/proc/", "/sys/"]
+
+priv fn temporary_folders() -> Vec<str> needs { std.sys.Env } {
+    let folders: Vec<str> = ["/tmp", "/var/tmp", SHARED_MEMORY]
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(chosen) && chosen.starts_with("/") && chosen != "/" {
+        folders.push(chosen.strip_suffix("/") ?? chosen)
+    }
+    folders
+}
+
+priv fn fetch(request: vt.KittyTransferRequest, temporary: [str]) -> core.terminals.Fetched needs { std.sys.Fs } {
+    try { .Read(contents(request, temporary)?) } catch { error => .Unreadable(error) }
+}
+
+priv fn contents(request: vt.KittyTransferRequest, temporary: [str]) -> Vec<u8> needs { std.sys.Fs } fails { vt.KittyTransferError } {
+    match request.medium {
+        .Direct => fail .Unsupported
+        .File => {
+            if !is_plain(request.path) { fail .InvalidPath }
+            for folder in NEVER_READ { if request.path.starts_with(folder) { fail .AccessDenied } }
+            read_part(request.path, request)?
+        }
+        .TempFile => {
+            if !is_plain(request.path) || !request.path.contains(TEMPORARY_MARK) { fail .InvalidPath }
+            if !temporary.any({ folder => request.path.starts_with("$folder/") }) { fail .AccessDenied }
+            read_and_remove(request.path, request)?
+        }
+        .SharedMem => {
+            let name = request.path.strip_prefix("/") ?? request.path
+            if name.contains("/") || !is_plain("/$name") { fail .InvalidPath }
+            read_and_remove("$SHARED_MEMORY/$name", request)?
+        }
+    }
+}
+
+priv fn is_plain(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > LONGEST_PATH || path.ends_with("/") { return false }
+    for part in path.split("/") { if part == "." || part == ".." { return false } }
+    std.bytes.find_byte_opt(std.bytes.of_str(path), 0) is .None
+}
+
+priv fn read_and_remove(path: str, request: vt.KittyTransferRequest) -> Vec<u8> needs { std.sys.Fs } fails { vt.KittyTransferError } {
+    let bytes = read_part(path, request)?
+    if !request.is_query { std.sys.Fs.remove(path) catch { error => fail meaning(error) } }
+    bytes
+}
+
+priv fn read_part(path: str, request: vt.KittyTransferRequest) -> Vec<u8> needs { std.sys.Fs } fails { vt.KittyTransferError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { error => fail meaning(error) }
+    let read = try part_of(file, request)
+    std.sys.Fs.close_quiet(move file)
+    read?
+}
+
+priv fn part_of(file: std.os.Fd, request: vt.KittyTransferRequest) -> Vec<u8> needs { std.sys.Fs } fails { vt.KittyTransferError } {
+    let found = std.sys.Fs.stat_fd(file) catch { error => fail meaning(error) }
+    if !(found.kind is .File) { fail .AccessDenied }
+    if request.offset > found.len { fail .InvalidOffset }
+    let rest = found.len - request.offset
+    if request.size > rest { fail .InvalidOffset }
+    let wanted = if request.size > 0 { request.size } else { rest }
+    if wanted > std.num.min(FETCHED_LIMIT_BYTES, request.max_bytes) { fail .TooLarge }
+    std.sys.Fs.read_exact_at(file, request.offset, wanted) catch { error => fail meaning(error) }
+}
+
+priv fn meaning(error: std.sys.IoError) -> vt.KittyTransferError {
+    match error.kind {
+        .NotFound | .NotDir => .NotFound
+        .Denied | .NotPermitted | .IsDir => .AccessDenied
+        .Invalid => .InvalidPath
+        _ => .IoFailed
+    }
+}
