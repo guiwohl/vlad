@@ -1,0 +1,90 @@
+namespace project
+
+priv fn refusal_of_rename(path: str, name: str) -> Option<FileRefusal>
+    needs { std.sys.Fs } fails { PathRefused, std.sys.IoError } {
+    try {
+        let _ = rename_entry(Directory.open("/project")?, RelativePath.parse(path)?, name)?
+        .None
+    } catch {
+        FileRefused { reason, .. } => .Some(reason),
+        _ => ?,
+    }
+}
+
+test "renaming keeps the entry in its folder" {
+    provide { std.sys.MemFs } {
+        write_project_file("docs/a.md", "text")?
+        let renamed = rename_entry(Directory.open("/project")?, RelativePath.parse("docs/a.md")?, "b.md")?
+        assert renamed.text() == "docs/b.md"
+        assert std.sys.Fs.read_text("/project/docs/b.md")? == "text"
+        assert !std.sys.Fs.exists("/project/docs/a.md")?
+    }
+}
+
+test "renaming never replaces another entry" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "a")?
+        write_project_file("b.md", "b")?
+        assert refusal_of_rename("a.md", "b.md")? == .Some(.AlreadyExists)
+        assert std.sys.Fs.read_text("/project/b.md")? == "b"
+    }
+}
+
+test "a new name cannot move the entry elsewhere" {
+    provide { std.sys.MemFs } {
+        write_project_file("docs/a.md", "a")?
+        let refused = try { let _ = refusal_of_rename("docs/a.md", "../a.md")?; false } catch {
+            PathRefused { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert std.sys.Fs.exists("/project/docs/a.md")?
+    }
+}
+
+test "moving keeps the name" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "text")?
+        std.sys.Fs.make_dir_all("/project/docs")?
+        let moved = move_entry(Directory.open("/project")?, RelativePath.parse("a.md")?, RelativePath.parse("docs")?)?
+        assert moved.text() == "docs/a.md"
+        assert std.sys.Fs.read_text("/project/docs/a.md")? == "text"
+    }
+}
+
+test "moving a link moves the link, not what it points to" {
+    provide { std.sys.MemFs } {
+        write_project_file("target.md", "text")?
+        std.sys.Fs.make_dir_all("/project/docs")?
+        std.sys.Fs.symlink("/project/target.md", "/project/link.md")?
+        let _ = move_entry(Directory.open("/project")?, RelativePath.parse("link.md")?, RelativePath.parse("docs")?)?
+        assert std.sys.Fs.read_link("/project/docs/link.md")? == "/project/target.md"
+        assert std.sys.Fs.exists("/project/target.md")?
+    }
+}
+
+test "the directory itself is neither renamed nor moved" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        let refused = try { let _ = refusal_of_rename("", "other")?; false } catch {
+            PathRefused { reason: .TheDirectoryItself, .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+test "creating a folder that exists is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project")?
+        let directory = Directory.open("/project")?
+        let path = RelativePath.parse("docs")?
+        create_folder(directory, path)?
+        assert std.sys.Fs.lstat("/project/docs")?.kind is .Dir
+        let refused = try { create_folder(directory, path)?; false } catch {
+            FileRefused { reason: .AlreadyExists, .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}

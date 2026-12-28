@@ -2,6 +2,13 @@ namespace project
 
 @derive(Eq, Show) pub struct GitUnreadable { pub reason: str }
 
+@derive(Eq, Show) pub struct CommitName { pub hash: str }
+
+@derive(Eq, Show) pub enum Head {
+    Branch { name: str }
+    Detached { commit: CommitName }
+}
+
 pub struct Repository { priv location: git.Repo }
 
 pub fn Repository.around(directory: Directory) -> Option<Repository>
@@ -12,11 +19,43 @@ pub fn Repository.around(directory: Directory) -> Option<Repository>
     } catch {
         git.Error.NotARepo => .None,
         std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
-        error => fail GitUnreadable { reason: "$error" },
+        error => fail unreadable(error),
     }
 }
 
+pub fn Repository.head(repository: Repository) -> Head
+    needs { std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    try {
+        if git.refs.head_branch(repository.location)? is .Some(name) { return .Branch { name } }
+        .Detached { commit: CommitName { hash: git.refs.resolve_ref(repository.location, "HEAD")?.to_hex() } }
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+        error => fail unreadable(error),
+    }
+}
+
+pub fn Repository.last_commit(repository: Repository) -> Option<CommitName>
+    needs { std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    try {
+        let .Some(commit) = git.refs.resolve_head(repository.location)? else { return .None }
+        .Some(CommitName { hash: commit.to_hex() })
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+        error => fail unreadable(error),
+    }
+}
+
+priv fn unreadable(error: git.Error) -> GitUnreadable { GitUnreadable { reason: "$error" } }
+
 priv fn project_folder_of(repository: Repository) -> str {
     let prefix: view str = repository.location.prefix
-    if prefix.is_empty() { "" } else { prefix[..prefix.len() - 1] }
+    if prefix.is_empty() { "" } else { prefix[..prefix.len() - 1].clone() }
+}
+
+priv fn path_in_project(project_folder: str, path: str) -> Option<RelativePath> {
+    let start: u64 = if project_folder.is_empty() { 0 } else { project_folder.len() + 1 }
+    if start > 0 && !path.starts_with("$project_folder/") { return .None }
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    if end <= start { return .None }
+    .Some(RelativePath { text: path[start..end].clone() })
 }

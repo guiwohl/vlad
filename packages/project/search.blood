@@ -1,0 +1,127 @@
+namespace project
+
+pub const MOST_INDEXED_FILES: u64 = 400_000
+
+priv const SETTLED_AFTER_NANOSECONDS: i64 = 2_000_000_000
+
+@derive(Eq, Show) pub enum IndexGap {
+    UnreadableFolder { folder: RelativePath }
+    MoreFilesThanIndexed
+}
+
+pub struct FileIndex {
+    priv listings: Map<str, KeptListing>
+    priv paths: Vec<str>
+    priv gaps: Vec<IndexGap>
+    priv matcher: fuzzy.Matcher
+}
+
+priv struct KeptListing { priv stamp: FolderStamp, priv entries: Vec<std.sys.DirEntry> }
+
+@derive(Copy, Eq) priv struct FolderStamp {
+    priv inode: u64
+    priv modified: i64
+    priv changed: i64
+    priv certainty: StampCertainty
+}
+
+@derive(Copy, Eq) priv enum StampCertainty {
+    Settled
+    MayStillChangeUnseen
+}
+
+pub fn FileIndex.new() -> FileIndex {
+    FileIndex { listings: Map.new(), paths: [], gaps: [], matcher: fuzzy.Matcher.new(.Smart) }
+}
+
+pub fn FileIndex.gaps(index: FileIndex) -> [IndexGap] { index.gaps }
+
+pub fn FileIndex.file_count(index: FileIndex) -> u64 { index.paths.len() }
+
+pub fn FileIndex.find(mut index: FileIndex, query: str, limit: u32) -> Vec<RelativePath> {
+    if limit == 0 { return [] }
+    let ranked = index.matcher.rank_lines(query, index.paths, limit.to_u64(), .Fuzzy)
+    [RelativePath { text: index.paths[found.index].clone() } for found in ranked]
+}
+
+pub fn FileIndex.refresh(mut index: FileIndex, directory: Directory)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let ignore = ignore_rules_around(directory)?
+    let scan = Scan { known: std.mem.replace(mut index.listings, Map.new()), listings: Map.new(), paths: [], gaps: [] }
+    scan_folder(mut scan, mut ignore, directory, RelativePath.directory_itself())?
+    index.listings = scan.listings
+    index.paths = scan.paths
+    index.gaps = scan.gaps
+}
+
+priv struct Scan {
+    priv known: Map<str, KeptListing>
+    priv listings: Map<str, KeptListing>
+    priv paths: Vec<str>
+    priv gaps: Vec<IndexGap>
+}
+
+priv fn scan_folder(mut scan: Scan, mut ignore: IgnoreRules, directory: Directory, folder: RelativePath)
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(listing) = current_listing(mut scan, directory, folder)? else { return }
+    let mark: Option<IgnoreMark> = if holds_ignore_file(listing.entries) { .Some(enter_folder(mut ignore, directory, folder)?) } else { .None }
+    for entry in listing.entries {
+        if entry.name == ".git" { continue }
+        let path = entry_path(folder, entry.name)
+        let kind = kind_from(entry.kind)
+        if attention_to(ignore, path, kind) is .Ignored { continue }
+        if kind is .Folder {
+            scan_folder(mut scan, mut ignore, directory, path)?
+        } else if is_openable(directory, path, kind) {
+            if scan.paths.len() == MOST_INDEXED_FILES {
+                note_too_many_files(mut scan)
+                break
+            }
+            scan.paths.push(path.text)
+        }
+    }
+    if mark is .Some(entered) { leave_folder(mut ignore, entered) }
+    scan.listings.insert(folder.text.clone(), listing)
+}
+
+priv fn note_too_many_files(mut scan: Scan) {
+    if !scan.gaps.contains(.MoreFilesThanIndexed) { scan.gaps.push(.MoreFilesThanIndexed) }
+}
+
+priv fn current_listing(mut scan: Scan, directory: Directory, folder: RelativePath) -> Option<KeptListing>
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let place = directory.absolute(folder)
+    try {
+        let stamp = stamp_of(std.sys.Fs.lstat(place)?, std.sys.Clock.wall())
+        if scan.known.remove(folder.text) is .Some(known) && known.stamp == stamp && stamp.certainty is .Settled {
+            return .Some(known)
+        }
+        .Some(KeptListing { stamp, entries: std.sys.Fs.list(place)? })
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } if !folder.is_directory_itself() => .None,
+        std.sys.IoError { kind: .Denied | .NotPermitted, .. } if !folder.is_directory_itself() => {
+            scan.gaps.push(.UnreadableFolder { folder: folder.clone() })
+            .None
+        },
+        _ => ?,
+    }
+}
+
+priv fn stamp_of(facts: std.sys.Stat, now: std.time.Timestamp) -> FolderStamp {
+    let latest = std.num.max(facts.modified.ns, facts.changed.ns)
+    let certainty: StampCertainty = if now.ns - latest > SETTLED_AFTER_NANOSECONDS { .Settled } else { .MayStillChangeUnseen }
+    FolderStamp { inode: facts.inode, modified: facts.modified.ns, changed: facts.changed.ns, certainty }
+}
+
+priv fn holds_ignore_file(entries: [std.sys.DirEntry]) -> bool {
+    for entry in entries {
+        if entry.name == ".gitignore" { return true }
+    }
+    false
+}
+
+priv fn is_openable(directory: Directory, path: RelativePath, kind: EntryKind) -> bool needs { std.sys.Fs } {
+    if !(kind is .Link) { return true }
+    let target = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(directory.absolute(path)))
+    target is .Ok(facts) && facts.kind is .File
+}

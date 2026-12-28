@@ -1,0 +1,63 @@
+namespace project
+
+priv fn trash_in_memory(path: str) 
+    needs { std.sys.Fs } fails { PathRefused, NoTrash, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ana")])?), std.sys.Clock.Fixed } {
+        trash_entry(Directory.open("/project")?, RelativePath.parse(path)?)?
+    }
+}
+
+test "a trashed file is kept with where it came from and when" {
+    provide { std.sys.MemFs } {
+        write_project_file("docs/a b.md", "text")?
+        trash_in_memory("docs/a b.md")?
+        let trash = "/home/ana/.local/share/Trash"
+        assert !std.sys.Fs.exists("/project/docs/a b.md")?
+        assert std.sys.Fs.read_text("$trash/files/a b.md")? == "text"
+        assert std.sys.Fs.read_text("$trash/info/a b.md.trashinfo")?
+            == "[Trash Info]\nPath=/project/docs/a%20b.md\nDeletionDate=1970-01-01T00:00:00\n"
+    }
+}
+
+test "files of the same name are all kept" {
+    provide { std.sys.MemFs } {
+        for text in ["first", "second", "third"] {
+            write_project_file("a.md", text)?
+            trash_in_memory("a.md")?
+        }
+        let files = "/home/ana/.local/share/Trash/files"
+        assert std.sys.Fs.read_text("$files/a.md")? == "first"
+        assert std.sys.Fs.read_text("$files/a.md.2")? == "second"
+        assert std.sys.Fs.read_text("$files/a.md.3")? == "third"
+    }
+}
+
+test "a folder is trashed with everything in it" {
+    provide { std.sys.MemFs } {
+        write_project_file("docs/guide/a.md", "text")?
+        trash_in_memory("docs")?
+        assert std.sys.Fs.read_text("/home/ana/.local/share/Trash/files/docs/guide/a.md")? == "text"
+    }
+}
+
+test "trashing a link keeps what it points to" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "text")?
+        std.sys.Fs.symlink("a.md", "/project/link")?
+        trash_in_memory("link")?
+        assert std.sys.Fs.read_text("/project/a.md")? == "text"
+        assert !std.sys.Fs.exists("/project/link")?
+    }
+}
+
+test "the directory itself is never trashed" {
+    provide { std.sys.MemFs } {
+        write_project_file("a.md", "text")?
+        let refused = try { trash_in_memory("")?; false } catch {
+            PathRefused { reason: .TheDirectoryItself, .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert std.sys.Fs.exists("/project/a.md")?
+    }
+}

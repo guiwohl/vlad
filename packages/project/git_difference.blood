@@ -1,0 +1,134 @@
+namespace project
+
+priv const CONTEXT_LINES: u64 = 3
+
+@derive(Copy, Eq, Show) pub enum LineKind {
+    Context
+    Added
+    Removed
+}
+
+@derive(Eq, Show) pub struct DifferenceLine { pub kind: LineKind, pub text: str }
+
+@derive(Eq, Show) pub struct Hunk { pub old_first_line: u32, pub new_first_line: u32, pub lines: Vec<DifferenceLine> }
+
+@derive(Eq, Show) pub enum Difference {
+    Text { hunks: Vec<Hunk> }
+    Binary
+    TooLarge { byte_count: u64 }
+}
+
+priv enum Side {
+    Readable { bytes: Vec<u8> }
+    Oversized { byte_count: u64 }
+}
+
+pub fn Repository.difference(repository: Repository, directory: Directory, path: RelativePath, area: ChangeArea) -> Difference
+    needs { std.sys.Fs } fails { PathRefused, GitUnreadable, std.sys.IoError } {
+    let tracked = path_in_repository(project_folder_of(repository), path)
+    match area {
+        .Staged => staged_difference(repository, tracked)?,
+        .Unstaged => difference_between(side_in_index(repository, tracked)?, side_on_disk(directory.place_of_entry(path)?)?),
+    }
+}
+
+pub fn difference_of(old: [u8], new: [u8]) -> Difference {
+    let compared = git.diff.diff_blobs(old, new, CONTEXT_LINES)
+    if compared.is_binary { return .Binary }
+    let old_lines = lines_of(old)
+    let new_lines = lines_of(new)
+    .Text { hunks: [hunk_from(hunk, old_lines, new_lines) for hunk in compared.hunks] }
+}
+
+priv fn hunk_from(hunk: diff.Hunk, old_lines: [str], new_lines: [str]) -> Hunk {
+    let lines: Vec<DifferenceLine> = []
+    for edit in hunk.edits {
+        match edit.op {
+            .Equal => push_lines(mut lines, .Context, new_lines[edit.b_start..edit.b_start + edit.b_len]),
+            .Delete => push_lines(mut lines, .Removed, old_lines[edit.a_start..edit.a_start + edit.a_len]),
+            .Insert => push_lines(mut lines, .Added, new_lines[edit.b_start..edit.b_start + edit.b_len]),
+        }
+    }
+    Hunk { old_first_line: hunk.a_start.to_u32(), new_first_line: hunk.b_start.to_u32(), lines }
+}
+
+priv fn push_lines(mut lines: Vec<DifferenceLine>, kind: LineKind, texts: [str]) {
+    for text in texts { lines.push(DifferenceLine { kind, text: text.clone() }) }
+}
+
+priv fn lines_of(bytes: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        lines.push(std.text.from_utf8_lossy(bytes[start..end]))
+        start = end + 1
+    }
+    lines
+}
+
+priv fn staged_difference(repository: Repository, tracked: str) -> Difference
+    needs { std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    let differences = staged_differences(repository)?
+    for rename in renames_among(differences) {
+        if rename.to == tracked { return .Text { hunks: [] } }
+    }
+    for difference in differences {
+        if difference.path == tracked {
+            return difference_between(
+                side_in_store(repository, difference.old_mode, difference.old_oid)?,
+                side_in_store(repository, difference.new_mode, difference.new_oid)?,
+            )
+        }
+    }
+    .Text { hunks: [] }
+}
+
+priv fn difference_between(old: Side, new: Side) -> Difference {
+    match (old, new) {
+        (.Oversized(byte_count), _) | (_, .Oversized(byte_count)) => .TooLarge { byte_count },
+        (.Readable(old_bytes), .Readable(new_bytes)) => difference_of(old_bytes, new_bytes),
+    }
+}
+
+priv fn side_in_index(repository: Repository, tracked: str) -> Side
+    needs { std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    let index = index_of(repository)?
+    for at in 0..index.len() {
+        let .Some(entry) = index.entry(at) else { continue }
+        if is_own_version(entry) && std.bytes.eq(entry.path(index), tracked) {
+            return side_in_store(repository, entry.mode, index.entry_oid(at))?
+        }
+    }
+    .Readable { bytes: [] }
+}
+
+priv fn is_own_version(entry: git.index.Entry) -> bool { (entry.stage == 0 && !entry.intent_to_add()) || entry.stage == 2 }
+
+priv fn side_in_store(repository: Repository, mode: u32, contents: Option<git.Oid>) -> Side
+    needs { std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    let .Some(object) = contents else { return .Readable { bytes: [] } }
+    if (mode & 0xF000) == git.index.MODE_GITLINK {
+        return .Readable { bytes: std.bytes.of_str("Subproject commit ${object.to_hex()}\n") }
+    }
+    try {
+        let store = git.object.Store.open(repository.location)?
+        let byte_count = store.read_header(object)?.size
+        if byte_count > LARGEST_FILE_BYTES { return .Oversized { byte_count } }
+        .Readable { bytes: store.read_blob(object)? }
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+        error => fail unreadable(error),
+    }
+}
+
+priv fn side_on_disk(place: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(place)? { return .Readable { bytes: [] } }
+    let facts = std.sys.Fs.lstat(place)?
+    match facts.kind {
+        .Symlink => .Readable { bytes: std.bytes.of_str(std.sys.Fs.read_link(place)?) },
+        .File if facts.len > LARGEST_FILE_BYTES => .Oversized { byte_count: facts.len },
+        .File => .Readable { bytes: std.sys.Fs.read_regular_bounded_nofollow(place, LARGEST_FILE_BYTES)?.into_vec() },
+        .Dir | .Other => .Readable { bytes: [] },
+    }
+}

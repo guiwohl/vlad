@@ -1,0 +1,132 @@
+namespace project
+
+@derive(Copy, Eq, Show) pub enum ChangeArea {
+    Staged
+    Unstaged
+}
+
+@derive(Eq, Show) pub enum GitChangeKind {
+    Added
+    Modified
+    Deleted
+    Renamed { from: RelativePath }
+    Untracked
+    Conflicted
+}
+
+@derive(Eq, Show) pub struct GitChange { pub path: RelativePath, pub area: ChangeArea, pub kind: GitChangeKind }
+
+priv struct Rename { priv from: str, priv to: str }
+
+pub fn Repository.changes(repository: Repository) -> Vec<GitChange>
+    needs { std.sys.Env, std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    let entries = try { git.status.status(repository.location, .{})? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+        error => fail unreadable(error),
+    }
+    let renames: Vec<Rename> = if may_hold_renames(entries) { renames_among(staged_differences(repository)?) } else { [] }
+    let personal = personal_rules()?
+    let project_folder = project_folder_of(repository)
+    let changes: Vec<GitChange> = []
+    for entry in entries {
+        if entry.worktree is .Untracked && is_ignored_at_any_level(personal, entry.path) { continue }
+        for change in changes_of(entry, renames, project_folder) { changes.push(change.clone()) }
+    }
+    changes
+}
+
+priv fn changes_of(entry: git.status.Entry, renames: [Rename], project_folder: str) -> Vec<GitChange> {
+    let .Some(path) = path_in_project(project_folder, entry.path) else { return [] }
+    if !(entry.conflict is .None) { return [GitChange { path, area: .Unstaged, kind: .Conflicted }] }
+    let changes: Vec<GitChange> = []
+    if staged_kind(entry, renames, project_folder) is .Some(kind) {
+        changes.push(GitChange { path: path.clone(), area: .Staged, kind: kind.clone() })
+    }
+    if unstaged_kind(entry.worktree) is .Some(kind) { changes.push(GitChange { path, area: .Unstaged, kind: kind.clone() }) }
+    changes
+}
+
+priv fn staged_kind(entry: git.status.Entry, renames: [Rename], project_folder: str) -> Option<GitChangeKind> {
+    match entry.index {
+        .Unchanged => .None,
+        .Modified | .TypeChanged => .Some(.Modified),
+        .Added => .Some(origin_of(entry.path, renames, project_folder)),
+        .Deleted => if left_for_the_project(entry.path, renames, project_folder) { .None } else { .Some(.Deleted) },
+    }
+}
+
+priv fn origin_of(path: str, renames: [Rename], project_folder: str) -> GitChangeKind {
+    for rename in renames {
+        if rename.to == path && path_in_project(project_folder, rename.from) is .Some(from) { return .Renamed { from: from.clone() } }
+    }
+    .Added
+}
+
+priv fn left_for_the_project(path: str, renames: [Rename], project_folder: str) -> bool {
+    for rename in renames {
+        if rename.from == path { return path_in_project(project_folder, rename.to) is .Some(_) }
+    }
+    false
+}
+
+priv fn unstaged_kind(state: git.status.WorktreeState) -> Option<GitChangeKind> {
+    match state {
+        .Unchanged | .Ignored => .None,
+        .Added => .Some(.Added),
+        .Modified | .TypeChanged => .Some(.Modified),
+        .Deleted => .Some(.Deleted),
+        .Untracked => .Some(.Untracked),
+    }
+}
+
+priv fn may_hold_renames(entries: [git.status.Entry]) -> bool {
+    let added = false
+    let deleted = false
+    for entry in entries {
+        if entry.index is .Added { added = true }
+        if entry.index is .Deleted { deleted = true }
+    }
+    added && deleted
+}
+
+priv fn renames_among(differences: [git.diff.FileDiff]) -> Vec<Rename> {
+    let sources: Map<str, Vec<str>> = Map.new()
+    for difference in differences {
+        if difference.kind is .Deleted && difference.old_oid is .Some(contents) {
+            sources.push_entry(contents.to_hex(), difference.path.clone())
+        }
+    }
+    let renames: Vec<Rename> = []
+    for difference in differences {
+        if !(difference.kind is .Added) { continue }
+        let .Some(contents) = difference.new_oid else { continue }
+        let .Some(candidates) = sources.remove(contents.to_hex()) else { continue }
+        renames.push(Rename { from: candidates[0].clone(), to: difference.path.clone() })
+        if candidates.len() > 1 { sources.insert(contents.to_hex(), candidates.slice(1, candidates.len())) }
+    }
+    renames
+}
+
+priv fn staged_differences(repository: Repository) -> Vec<git.diff.FileDiff>
+    needs { std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    let index = index_of(repository)?
+    try {
+        let store = git.object.Store.open(repository.location)?
+        let tree: Option<git.Oid> = match git.refs.resolve_head(repository.location)? {
+            .Some(commit) => .Some(store.peel_to_tree(commit)?),
+            .None => .None,
+        }
+        git.diff.diff_tree_to_index(mut store, tree, index, .{})?
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+        error => fail unreadable(error),
+    }
+}
+
+priv fn index_of(repository: Repository) -> git.index.Index
+    needs { std.sys.Fs } fails { GitUnreadable, std.sys.IoError } {
+    try { git.index.read_with(repository.location.git_dir, git.index.Options.all_with_oids())? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+        error => fail GitUnreadable { reason: "$error" },
+    }
+}
