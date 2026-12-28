@@ -9,7 +9,7 @@ A rule that matters is enforced by a machine. The rest is advice.
 | Domain code touches no file, clock, process or network | Blood capabilities (`caps: []`) |
 | Packages depend only as the architecture table says | `guard`, from `architecture.toml` |
 | No comments in code | `guard` |
-| No file over 400 lines, no unowned exception to any rule | `guard` |
+| No file over 400 lines, no unowned exception to any rule | `guard`; files a program writes and the skill taken from Blood are left as they come |
 | A setting without title, explanation, default and limits | the type of a catalogue entry |
 | A contract change without a version change | `guard`, against the recorded contract |
 | Compiler and lint warnings | `blood check`, `blood lint` |
