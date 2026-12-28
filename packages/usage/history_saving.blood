@@ -11,7 +11,13 @@ namespace usage
     offset_minutes: i32
     newest: Moment
     damaged: u64
+    folded_on: Day
+    models: Vec<str>
+    folders: Vec<str>
+    homes: Vec<SavedHome>
+    sessions: Vec<SavedSession>
     totals: Vec<Total>
+    read_before: Vec<DayTotal>
     messages: Vec<SavedMessage>
     sources: Vec<SavedSource>
 }
@@ -28,9 +34,15 @@ namespace usage
     feed: Feed
 }
 
+@derive(bind.Pack) priv struct SavedHome { folder: u32, home: str }
+
+@derive(bind.Pack) priv struct SavedSession { key: u64, session: Session }
+
 priv const MARK: str = "vladhist"
 
-priv const FORMAT_VERSION: u8 = 1
+priv const FORMAT_VERSION: u8 = 2
+
+priv const FIRST_FORMAT_VERSION: u8 = 1
 
 pub fn History.save(history: History) -> Vec<u8> {
     let body: Vec<u8> = []
@@ -41,6 +53,7 @@ pub fn History.save(history: History) -> Vec<u8> {
 pub fn History.restore(saved: [u8], offset: UtcOffset) -> History fails { UnusableSavedHistory } {
     let body = unsealed(saved, MARK, FORMAT_VERSION) catch {
         SealBroken.OtherMark => fail .NotSavedHistory
+        SealBroken.OtherVersion(FIRST_FORMAT_VERSION) => return restored_from_first_format(saved, offset)?
         SealBroken.OtherVersion { version } => fail .OtherVersion(version)
         SealBroken.Damaged => fail .Damaged
     }
@@ -57,10 +70,6 @@ priv fn unpacked_history(body: [u8]) -> SavedHistory fails { std.Malformed, bind
 }
 
 priv fn History.to_saved(history: History) -> SavedHistory {
-    let totals: Vec<Total> = []
-    for total in history.totals {
-        totals.push(Total { tally: total.tally.clone(), tokens: total.tokens })
-    }
     let messages: Vec<SavedMessage> = []
     let latest_of_sources = history.latest_of_each_source()
     for identity in history.messages.keys_view() {
@@ -73,17 +82,64 @@ priv fn History.to_saved(history: History) -> SavedHistory {
         let .Some(feed) = history.feeds.get_cloned(name) else { continue }
         sources.push(SavedSource { name: name.clone(), feed })
     }
-    SavedHistory { offset_minutes: history.offset.minutes, newest: history.newest, damaged: history.damaged, totals, messages, sources }
+    SavedHistory {
+        offset_minutes: history.offset.minutes,
+        newest: history.newest,
+        damaged: history.damaged,
+        folded_on: history.folded_on,
+        models: history.models.listed.clone(),
+        folders: history.folders.listed.clone(),
+        homes: history.saved_homes(),
+        sessions: history.saved_sessions(),
+        totals: history.totals.clone(),
+        read_before: history.read_before.clone(),
+        messages,
+        sources,
+    }
+}
+
+priv fn History.saved_homes(history: History) -> Vec<SavedHome> {
+    let homes: Vec<SavedHome> = []
+    for folder in history.homes.keys_view() {
+        if history.homes.get_cloned(folder) is .Some(home) { homes.push(SavedHome { folder, home }) }
+    }
+    homes
+}
+
+priv fn History.saved_sessions(history: History) -> Vec<SavedSession> {
+    let sessions: Vec<SavedSession> = []
+    for key in history.sessions.keys_view() {
+        if history.sessions.get_cloned(key) is .Some(session) { sessions.push(SavedSession { key, session }) }
+    }
+    sessions
+}
+
+priv fn SavedHistory.names_are_known(saved: SavedHistory) -> bool {
+    let models = saved.models.len()
+    let folders = saved.folders.len()
+    for total in saved.totals {
+        if total.tally.model.to_u64() >= models { return false }
+        if total.tally.folder is .Some(folder) && folder.to_u64() >= folders { return false }
+    }
+    for before in saved.read_before { if before.of.model.to_u64() >= models { return false } }
+    for held in saved.sessions { if held.session.folder is .Some(folder) && folder.to_u64() >= folders { return false } }
+    for source in saved.sources { if source.feed.folder is .Some(folder) && folder.to_u64() >= folders { return false } }
+    true
 }
 
 priv fn restored(move saved: SavedHistory, offset: UtcOffset) -> History fails { UnusableSavedHistory } {
+    if !saved.names_are_known() { fail .Damaged }
     let history = History.starting(offset)
     history.newest = saved.newest
     history.damaged = saved.damaged
-    for total in saved.totals {
-        history.total_of.insert(total.tally.clone(), history.totals.len())
-        history.totals.push(Total { tally: total.tally.clone(), tokens: total.tokens })
-    }
+    history.folded_on = saved.folded_on
+    history.models = Names.of(saved.models)
+    history.folders = Names.of(saved.folders)
+    history.read_before = saved.read_before.clone()
+    for home in saved.homes { history.homes.insert(home.folder, home.home.clone()) }
+    for held in saved.sessions { history.sessions.insert(held.key, held.session.clone()) }
+    for i in 0..saved.totals.len() { history.total_of.insert(saved.totals[i].tally, i) }
+    history.totals = saved.totals.clone()
     for message in saved.messages {
         if message.total_index >= history.totals.len() { fail .Damaged }
         history.messages.insert(message.identity, Counted { total_index: message.total_index, sent_at: message.sent_at, tokens: message.tokens })

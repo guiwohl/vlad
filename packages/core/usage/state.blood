@@ -3,14 +3,16 @@ namespace core.usage
 @derive(Copy, Eq, Show) pub enum Course { MoreToRead, CaughtUp }
 
 @derive(Eq) pub enum Errand {
-    Look { providers: Vec<usage.Provider> }
-    ReadSlice
+    Look { providers: Vec<usage.Provider>, depth: Depth }
+    ReadSlice { depth: Depth }
     HearClaude { asker: core.Asker, document: str }
 }
 
+@derive(Eq, Show) pub struct Accounts { pub spending: usage.Detail, pub courses: Vec<usage.LimitCourse> }
+
 @derive(Eq, Show) pub enum Happening {
-    Looked { restored: Vec<usage.DailyUsage>, claude: Option<usage.LimitReading>, codex: Option<usage.LimitReading>, course: Course }
-    SliceRead { updated: Vec<usage.DailyUsage>, course: Course }
+    Looked { restored: Vec<usage.DailyUsage>, claude: Option<usage.LimitReading>, codex: Option<usage.LimitReading>, course: Course, offset_minutes: i32, detail: Option<Accounts> }
+    SliceRead { updated: Vec<usage.DailyUsage>, course: Course, detail: Option<Accounts> }
     ClaudeHeard { asker: core.Asker, reading: Option<usage.LimitReading> }
     ClaudeMisheard { asker: core.Asker }
 }
@@ -21,15 +23,17 @@ namespace core.usage
 
 pub struct State {
     priv attention: Attention
+    priv depth: Depth
     priv stage: Stage
     priv claude: Option<usage.LimitReading>
     priv codex: Option<usage.LimitReading>
     priv history: Vec<contract.usage.DailyUsage>
     priv offset_minutes: i32
+    priv detail: Option<contract.usage.Detail>
 }
 
 pub fn State.unread() -> State {
-    State { attention: .Unfollowed, stage: .Unread, claude: .None, codex: .None, history: [], offset_minutes: 0 }
+    State { attention: .Unfollowed, depth: .Totals, stage: .Unread, claude: .None, codex: .None, history: [], offset_minutes: 0, detail: .None }
 }
 
 pub fn State.snapshot(state: State, providers: [usage.Provider]) -> contract.usage.Snapshot {
@@ -38,17 +42,24 @@ pub fn State.snapshot(state: State, providers: [usage.Provider]) -> contract.usa
 }
 
 pub fn State.detail(state: State) -> contract.usage.Detail {
+    if state.detail is .Some(told) { return told.clone() }
     contract.usage.Detail { progress: .Reading, offset_minutes: state.offset_minutes, projects: [], models: [], sessions: [], spending: [], last_hour: [], courses: [] }
 }
 
-pub fn State.attend(mut state: State, audience: core.hub.Audience) {
-    state.attention = if audience.follows(.Usage) { .Followed } else { .Unfollowed }
+pub fn State.attend(mut state: State, audience: core.hub.Audience, providers: [usage.Provider]) -> core.Reaction {
+    state.attention = if audience.follows(.Usage) || audience.follows(.UsageDetail) { .Followed } else { .Unfollowed }
+    let before = state.depth
+    state.depth = if audience.follows(.UsageDetail) { .Detail } else { .Totals }
+    if state.depth == .Totals { state.detail = .None }
+    if state.depth == .Detail && before == .Totals && state.stage is .Rested(_) { return look(mut state, providers) }
+    core.Reaction.none()
 }
 
 pub fn State.begin(mut state: State, providers: [usage.Provider]) -> core.Reaction { look(mut state, providers) }
 
 pub fn State.next_deadline(state: State, interval_ms: u64) -> Option<u64> {
     let .Rested(at_ms) = state.stage else { return .None }
+    if state.depth == .Detail && state.detail.is_none() { return .Some(at_ms) }
     if state.attention == .Followed { .Some(at_ms + interval_ms) } else { .None }
 }
 
@@ -67,14 +78,17 @@ pub fn State.refresh(mut state: State, providers: [usage.Provider], asker: core.
 pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
     let reaction = core.Reaction.none()
     match happening {
-        .Looked { restored, claude, codex, course } => {
+        .Looked { restored, claude, codex, course, offset_minutes, detail } => {
+            state.offset_minutes = offset_minutes
             learn_history(mut state, mut reaction, restored)
             if claude is .Some(reading) && state.claude.is_none() { learn_limits(mut state, mut reaction, .Claude, reading) }
             if codex is .Some(reading) && state.codex != codex { learn_limits(mut state, mut reaction, .Codex, reading) }
+            learn_detail(mut state, mut reaction, detail, course)
             proceed(mut state, mut reaction, course, now_ms)
         }
-        .SliceRead { updated, course } => {
+        .SliceRead { updated, course, detail } => {
             learn_history(mut state, mut reaction, updated)
+            learn_detail(mut state, mut reaction, detail, course)
             proceed(mut state, mut reaction, course, now_ms)
         }
         .ClaudeHeard { asker, reading } => {
@@ -86,19 +100,14 @@ pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> co
     reaction
 }
 
-pub fn State.unreadable(mut state: State, now_ms: u64) -> core.Reaction {
-    state.stage = .Rested(now_ms)
-    core.Reaction.none()
-}
-
 priv fn look(mut state: State, providers: [usage.Provider]) -> core.Reaction {
     state.stage = .Reading
-    core.Reaction.asking(.Errand(.Usage(.Look { providers: providers.to_vec() })))
+    core.Reaction.asking(.Errand(.Usage(.Look { providers: providers.to_vec(), depth: state.depth })))
 }
 
 priv fn proceed(mut state: State, mut reaction: core.Reaction, course: Course, now_ms: u64) {
     if course == .MoreToRead {
-        reaction.requests.push(.Errand(.Usage(.ReadSlice)))
+        reaction.requests.push(.Errand(.Usage(.ReadSlice(state.depth))))
         return
     }
     state.stage = .Rested(now_ms)
@@ -121,6 +130,15 @@ priv fn learn_history(mut state: State, mut reaction: core.Reaction, updated: [u
         state.history.push(row.clone())
     }
     reaction.events.push(.Usage(.HistoryUpdated(rows)))
+}
+
+priv fn learn_detail(mut state: State, mut reaction: core.Reaction, told: Option<Accounts>, course: Course) {
+    if state.depth == .Totals { return }
+    let .Some(accounts) = told else { return }
+    let shown = shown_detail(accounts, course)
+    if state.detail is .Some(held) && held == shown { return }
+    state.detail = .Some(shown.clone())
+    reaction.events.push(.UsageDetail(shown))
 }
 
 priv fn reading_of(state: State, provider: usage.Provider) -> contract.usage.Reading {
