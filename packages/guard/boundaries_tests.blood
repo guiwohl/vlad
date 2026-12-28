@@ -1,0 +1,98 @@
+namespace guard
+
+const TABLE: str = r#"
+[package.contract]
+domain = true
+may_depend_on = []
+
+[package.core]
+domain = false
+may_depend_on = ["contract"]
+"#
+
+fn workspace(contract_manifest: str, core_manifest: str) -> Repository {
+    let repository = single_file("architecture.toml", TABLE)
+    repository.add("packages/contract/package.blood", contract_manifest)
+    repository.add("packages/core/package.blood", core_manifest)
+    repository
+}
+
+const SEALED: str = r#"Package { name: "contract" caps: [] }"#
+const CORE: str = r#"Package {
+    name: "core"
+    deps: [
+        Dep { name: "contract" }
+        Dep { name: "toml", source: .Blood, caps: [.Fs] }
+    ]
+}"#
+
+fn refused(contract_manifest: str, core_manifest: str) -> Vec<str> {
+    described(boundary_findings(workspace(contract_manifest, core_manifest)))
+}
+
+test "dependencies the table allows are accepted" {
+    assert refused(SEALED, CORE).is_empty()
+}
+
+test "a package from elsewhere that shares a name with ours is accepted" {
+    let borrowed = r#"Package { name: "contract" caps: [] deps: [Dep { name: "core", source: .Blood }] }"#
+    assert refused(borrowed, CORE).is_empty()
+}
+
+test "a dependency the table does not allow is refused" {
+    let greedy = r#"Package {
+    name: "contract"
+    caps: []
+    deps: [Dep { name: "core" }]
+}"#
+    assert refused(greedy, CORE) == ["packages/contract/package.blood:4"]
+}
+
+test "a test dependency crosses the same boundary" {
+    let greedy = r#"Package { name: "contract" caps: [] test_deps: [Dep { name: "core" }] }"#
+    assert refused(greedy, CORE) == ["packages/contract/package.blood:1"]
+}
+
+test "a renamed path dependency is still seen" {
+    let disguised = r#"Package { name: "contract" caps: [] deps: [Dep { name: "x", source: .Path { path: "../core" } }] }"#
+    assert refused(disguised, CORE) == ["packages/contract/package.blood:1"]
+}
+
+test "a domain package without sealed capabilities is refused" {
+    assert refused(r#"Package { name: "contract" }"#, CORE) == ["packages/contract/package.blood:1"]
+    assert refused(r#"Package { name: "contract" caps: [.Fs] }"#, CORE) == ["packages/contract/package.blood:1"]
+}
+
+test "a package must be named after its folder" {
+    assert refused(SEALED, r#"Package { name: "kernel" }"#) == ["packages/core/package.blood:1"]
+}
+
+test "a package missing from the table is refused" {
+    let repository = workspace(SEALED, CORE)
+    repository.add("packages/extra/package.blood", r#"Package { name: "extra" }"#)
+    assert described(boundary_findings(repository)) == ["packages/extra/package.blood:1"]
+}
+
+test "a package folder without a manifest is refused" {
+    let repository = workspace(SEALED, CORE)
+    repository.add("packages/extra/a.blood", "namespace extra")
+    assert described(boundary_findings(repository)) == ["packages/extra/package.blood:1"]
+}
+
+test "a manifest nested inside a package is refused" {
+    let repository = workspace(SEALED, CORE)
+    repository.add("packages/contract/deep/package.blood", r#"Package { name: "deep" }"#)
+    assert described(boundary_findings(repository)) == ["packages/contract/deep/package.blood:1"]
+}
+
+test "packages listed in the table need not exist yet" {
+    assert boundary_findings(single_file("architecture.toml", TABLE)).is_empty()
+}
+
+test "a repository without the table is refused" {
+    assert described(boundary_findings(single_file("a.md", ""))) == ["architecture.toml:1"]
+}
+
+test "an unreadable table is refused where it breaks" {
+    assert described(boundary_findings(single_file("architecture.toml", "\n[package."))) == ["architecture.toml:2"]
+}
