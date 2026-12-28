@@ -13,7 +13,11 @@ pub struct Screen {
     priv recent: std.bytes.Bytes
     priv unpacked: u64
     priv size: contract.terminal.Size
+    priv look: Option<contract.terminal.Look>
+    priv cell_question: CellQuestion
     priv replayed_mid_picture: bool
+    priv transfers: u64
+    priv awaited: Option<Awaited>
 }
 
 @derive(Eq, Show) pub enum News {
@@ -26,11 +30,88 @@ pub struct Screen {
 pub fn Screen.blank(size: contract.terminal.Size, history_lines: u64) -> Screen {
     let grid = vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64())
     let config = vt.Config { size: grid, scrollback: .Lines(history_lines), color_scheme: .Dark }
-    Screen { emulator: vt.Terminal.with_config(config), recent: std.bytes.Bytes.new(), unpacked: 0, size, replayed_mid_picture: false }
+    Screen {
+        emulator: vt.Terminal.with_config(config),
+        recent: std.bytes.Bytes.new(),
+        unpacked: 0,
+        size,
+        look: .None,
+        cell_question: CellQuestion.unasked(),
+        replayed_mid_picture: false,
+        transfers: 0,
+        awaited: .None,
+    }
 }
 
 pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
-    screen.emulator.feed(output)
+    let news: Vec<News> = []
+    let from: u64 = 0
+    while from < output.len() {
+        let hearing = screen.hear(output[from..])
+        news.append_move(hearing.news.clone())
+        from += hearing.shown
+        let .Some(transfer) = hearing.transfer else { continue }
+        if screen.finish_transfer(transfer.id, .Unreadable(.Unsupported)) is .Some(completion) {
+            news.append_move(completion.news.clone())
+        }
+    }
+    news
+}
+
+pub fn Screen.hear(mut screen: Screen, output: [u8]) -> Hearing {
+    let news: Vec<News> = []
+    let from: u64 = 0
+    while from < output.len() {
+        let question = screen.cell_question.end_in(output, from)
+        let piece = screen.hear_piece(output[from..question ?? output.len()])
+        news.append_move(piece.news.clone())
+        from += piece.shown
+        if piece.transfer is .Some(transfer) {
+            screen.cell_question = CellQuestion.unasked()
+            return Hearing { news, shown: from, transfer: .Some(transfer.clone()) }
+        }
+        if question.is_some() && screen.cell() is .Some(cell) { news.push(cell_answer(cell)) }
+    }
+    Hearing { news, shown: from, transfer: .None }
+}
+
+pub fn Screen.awaits_transfer(screen: Screen) -> bool { screen.awaited is .Some(_) }
+
+pub fn Screen.finish_transfer(mut screen: Screen, id: TransferId, fetched: Fetched) -> Option<Completion> {
+    let awaited = std.mem.replace(mut screen.awaited, .None)?
+    if awaited.id != id {
+        screen.awaited = .Some(awaited)
+        return .None
+    }
+    let direct = if fetched is .Read(bytes) && awaited.purpose == .Showing { directly(awaited, bytes) } else { [] }
+    screen.emulator.complete_kitty_transfer(match fetched {
+        .Read(bytes) => .Ok(bytes.clone())
+        .Unreadable(error) => .Err(error)
+    })
+    .Some(Completion { news: screen.news(), shown_directly: direct })
+}
+
+pub fn Screen.give_up_transfer(mut screen: Screen) {
+    let .Some(awaited) = screen.awaited.clone() else { return }
+    let _ = screen.finish_transfer(awaited.id, .Unreadable(.Unsupported))
+}
+
+priv fn Screen.hear_piece(mut screen: Screen, output: [u8]) -> Hearing {
+    let step = screen.emulator.feed_until_kitty_transfer(output)
+    let transfer: Option<Transfer> = .None
+    if step.request is .Some(request) {
+        screen.transfers += 1
+        let id = TransferId { number: screen.transfers }
+        let read = screen.recent.view_of().to_vec()
+        read.append_move(output[..step.consumed].to_vec())
+        screen.awaited = .Some(awaited_transfer(id, read, request))
+        transfer = .Some(Transfer { id, request: request.clone() })
+    }
+    let news = screen.take_in(output[..step.consumed])
+    Hearing { news, shown: step.consumed, transfer }
+}
+
+priv fn Screen.take_in(mut screen: Screen, output: [u8]) -> Vec<News> {
     if is_between_sequences(screen.emulator) {
         screen.recent.clear()
     } else {
@@ -38,6 +119,10 @@ pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
         if screen.recent.len() > RECENT_LIMIT_BYTES { forget_finished(mut screen) }
     }
     pack_history(mut screen, output.len())
+    screen.news()
+}
+
+priv fn Screen.news(mut screen: Screen) -> Vec<News> {
     let events: Vec<vt.Event> = []
     screen.emulator.drain_events(mut events)
     let news: Vec<News> = []
@@ -47,15 +132,51 @@ pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
     news
 }
 
-pub fn Screen.resize(mut screen: Screen, size: contract.terminal.Size) {
+pub fn Screen.resize(mut screen: Screen, size: contract.terminal.Size) -> Vec<News> {
     screen.size = size
-    screen.emulator.resize(size.rows.to_u64(), size.columns.to_u64())
+    screen.emulator.resize_with_pixels(vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64()), screen.pixels())
+    screen.news()
 }
+
+pub fn Screen.wear(mut screen: Screen, look: contract.terminal.Look) -> Vec<News> {
+    if screen.look == .Some(look) { return [] }
+    screen.look = .Some(look)
+    let palette = screen.emulator.palette.clone()
+    let (normal, bright) = (look.normal, look.bright)
+    palette.base_ansi = [
+        paint(normal.black), paint(normal.red), paint(normal.green), paint(normal.yellow),
+        paint(normal.blue), paint(normal.magenta), paint(normal.cyan), paint(normal.white),
+        paint(bright.black), paint(bright.red), paint(bright.green), paint(bright.yellow),
+        paint(bright.blue), paint(bright.magenta), paint(bright.cyan), paint(bright.white),
+    ]
+    palette.base_fg = paint(look.text)
+    palette.base_bg = paint(look.background)
+    palette.base_cursor = paint(look.cursor)
+    screen.emulator.set_palette(palette)
+    screen.emulator.set_color_scheme(if look.shade == .Dark { .Dark } else { .Light })
+    let size = screen.size
+    screen.resize(size)
+}
+
+pub fn Screen.cell(screen: Screen) -> Option<contract.terminal.Cell> {
+    if screen.look is .Some(look) { .Some(look.cell) } else { .None }
+}
+
+priv fn Screen.pixels(screen: Screen) -> Option<vt.PixelSize> {
+    let cell = screen.cell()?
+    .Some(vt.PixelSize.new(
+        screen.size.columns.to_u32() * cell.width.to_u32(), screen.size.rows.to_u32() * cell.height.to_u32(),
+    ))
+}
+
+priv fn paint(colour: contract.terminal.Colour) -> vt.Rgb { vt.Rgb { r: colour.red, g: colour.green, b: colour.blue } }
 
 pub fn Screen.size(screen: Screen) -> contract.terminal.Size { screen.size }
 
-pub fn Screen.replay_misses_a_picture(screen: Screen) -> bool {
-    screen.replayed_mid_picture && !screen.emulator.kitty_has_pending()
+pub fn Screen.take_outdated_replay(mut screen: Screen) -> bool {
+    if !screen.replayed_mid_picture || screen.emulator.kitty_has_pending() { return false }
+    screen.replayed_mid_picture = false
+    true
 }
 
 pub fn Screen.title(screen: Screen) -> Option<str> {

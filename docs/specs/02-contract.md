@@ -1,7 +1,7 @@
 # Contract
 
 The contract is the only thing the core shares with its clients. It carries meaning, never pixels,
-colours or layout.
+colours or layout. One exception: a window tells how its terminals look, because programs ask.
 
 ## Shape
 
