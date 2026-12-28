@@ -1,0 +1,55 @@
+namespace core.documents
+
+priv fn close_file(mut state: State, at: u64, asker: core.Asker) -> core.Reaction {
+    state.files[at].seat.readers.retain { reader => reader != asker.client }
+    let reaction = core.Reaction.answering(asker, .Nothing)
+    if state.files[at].seat.readers.is_empty() { remove_file(mut state, at, mut reaction) }
+    reaction
+}
+
+priv fn close_text(
+    mut state: State, at: u64, asker: core.Asker, unsaved_text: contract.document.UnsavedText, preferences: Preferences,
+) -> core.Reaction fails { contract.Refusal } {
+    let is_last = !state.texts[at].seat.readers.any { reader => reader != asker.client }
+    let holds_unsaved = state.texts[at].document.has_unsaved_changes()
+    let reaction = core.Reaction.answering(asker, .Nothing)
+    if is_last && holds_unsaved && unsaved_text == .KeepAndRefuse {
+        if preferences.save_policy == .WhenAsked || state.texts[at].document.conflict() is .Some(_) {
+            fail core.refusal(.UnsavedText, "${state.texts[at].seat.place} has changes that are not saved.")
+        }
+        save_by_itself(mut state.texts[at], mut reaction, preferences)
+    }
+    leave_text(mut state.texts[at], asker.client)
+    if is_last && (!holds_unsaved || unsaved_text == .Discard) { remove_text(mut state, at, mut reaction) }
+    reaction
+}
+
+priv fn leave_text(mut text: EditedText, client: contract.ClientId) {
+    text.seat.readers.retain { reader => reader != client }
+    text.document.leave(author(client))
+}
+
+priv fn close_when_unused(mut state: State, document: contract.DocumentId, mut reaction: core.Reaction) {
+    let .Some(at) = text_at(state, document) else { return }
+    if !state.texts[at].seat.readers.is_empty() || state.texts[at].document.has_unsaved_changes() { return }
+    remove_text(mut state, at, mut reaction)
+}
+
+priv fn remove_text(mut state: State, at: u64, mut reaction: core.Reaction) {
+    let removed = state.texts.remove(at) catch { std.NotFound {} => return }
+    refuse_savers(mut removed, mut reaction, core.refusal(.Missing, "The document was closed."))
+    settle(mut removed, mut reaction)
+    announce_closed(mut removed.seat, mut reaction)
+    follow_places(mut state, mut reaction)
+}
+
+priv fn remove_file(mut state: State, at: u64, mut reaction: core.Reaction) {
+    let removed = state.files.remove(at) catch { std.NotFound {} => return }
+    announce_closed(mut removed.seat, mut reaction)
+    follow_places(mut state, mut reaction)
+}
+
+priv fn announce_closed(mut seat: Seat, mut reaction: core.Reaction) {
+    tell(mut seat, mut reaction, .Closed)
+    reaction.events.push(.Organisation(.DocumentClosed(seat.id)))
+}

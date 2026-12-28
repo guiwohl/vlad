@@ -1,0 +1,63 @@
+namespace core.documents
+
+priv const HEADER: str = "vlad-unsaved-1\n"
+
+priv const LONGEST_PLACE_BYTES: u64 = 8_192
+
+pub struct Recoveries { pub recovered: Vec<Recovered>, pub damaged: Vec<str> }
+
+pub fn find_recoveries(folder: str) -> Recoveries needs { std.sys.Fs } fails { std.sys.IoError } {
+    let recoveries = Recoveries { recovered: [], damaged: [] }
+    if !std.sys.Fs.exists(folder)? { return recoveries }
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.ends_with(".unsaved") { continue }
+        let kept_at = "$folder/${entry.name}"
+        let read = try recovered_from(std.sys.Fs.read(kept_at)?)
+        match move read {
+            .Ok(recovered) => if recovered.document.has_unsaved_changes() {
+                recoveries.recovered.push(move recovered)
+            } else {
+                std.sys.Fs.remove(kept_at)?
+            }
+            .Err(_) => {
+                std.sys.Fs.rename(kept_at, "$kept_at.damaged")?
+                recoveries.damaged.push("$kept_at.damaged")
+            }
+        }
+    }
+    recoveries
+}
+
+priv fn keep_recovery(folder: str, place: str, record: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("$HEADER$place\0")
+    bytes.push_bytes(record)
+    std.sys.Fs.write(recovery_place(folder, place), bytes.into_vec())?
+}
+
+priv fn forget_recovery(folder: str, place: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept_at = recovery_place(folder, place)
+    if std.sys.Fs.exists(kept_at)? { std.sys.Fs.remove(kept_at)? }
+}
+
+priv fn recovery_place(folder: str, place: str) -> str {
+    let digest = std.hash.blake3(place)
+    let name: Vec<u8> = []
+    for at in 0..16 { name.push_hex(digest[at].to_u64(), 2, .Lower) }
+    "$folder/${name.to_str() ?? ""}.unsaved"
+}
+
+priv fn recovered_from(bytes: [u8]) -> Recovered needs { std.sys.Fs } fails { documents.DamagedRecord } {
+    if bytes.len() < HEADER.len() || !std.bytes.eq(bytes[..HEADER.len()], HEADER) { fail documents.DamagedRecord {} }
+    let longest = std.num.min(bytes.len(), LONGEST_PLACE_BYTES)
+    let place_ends = std.bytes.find_byte(bytes, HEADER.len(), longest, 0)
+    if place_ends == longest { fail documents.DamagedRecord {} }
+    let place = bytes[HEADER.len()..place_ends].to_vec().to_str() catch { std.Malformed { .. } => fail documents.DamagedRecord {} }
+    let record = documents.RecoveryRecord.from_bytes(bytes[place_ends + 1..])?
+    if found_at(place) is .Contents(.Text { text, encoding, version, .. }) {
+        let document = documents.Document.recover(record, .Some(file_text(text, encoding)))
+        return Recovered { place, document: move document, encoding, on_disk: version }
+    }
+    Recovered { place, document: documents.Document.recover(record, .None), encoding: .Utf8, on_disk: .Missing }
+}

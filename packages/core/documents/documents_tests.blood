@@ -1,0 +1,145 @@
+namespace core
+
+test "two people typing in one file end with the same text, each edit with its author" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        assert open_note(mut process, SECOND, NOTE) == document
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        assert do_to(mut process, SECOND, acting(document, insertion(0, 3, " z")), 0) == .Some(.Nothing)
+        assert text_of(process, document) == "a one z\n"
+        let authors: Vec<contract.document.Cause> = []
+        for event in document_events(heard(mut process.served, FIRST)) {
+            if event is .Edited { cause, .. } { authors.push(cause) }
+        }
+        let request = contract.RequestId { number: 4 }
+        assert authors.len() == 1 && authors[0] is .Client { client, request: asked } && asked == request && client.number == 102
+    }
+}
+
+test "text is kept apart from the disk until it is saved" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        assert std.sys.Fs.read_text(NOTE)? == "one\n" && standing_of(process, document) == .Some(.Unsaved)
+        let _ = do_to(mut process, FIRST, acting(document, .Save), 0)
+        assert std.sys.Fs.read_text(NOTE)? == "a one\n" && standing_of(process, document) == .Some(.Saved)
+    }
+}
+
+test "saving ends the file with a newline and trims lines when asked to" {
+    provide { std.sys.MemFs } {
+        let process = desk("[editor]\ntrim_trailing_whitespace = true\n", "one  \ntwo\t")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        let _ = do_to(mut process, FIRST, acting(document, .Save), 0)
+        assert std.sys.Fs.read_text(NOTE)? == "a one\ntwo\n" && text_of(process, document) == "a one\ntwo\n"
+    }
+}
+
+test "saving never writes over a version nobody has seen" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        std.sys.write_text(NOTE, "theirs\n")?
+        assert refused(mut process, acting(document, .Save), 0) == .Some(.Stale)
+        assert std.sys.Fs.read_text(NOTE)? == "theirs\n" && text_of(process, document) == "a one\n"
+        assert standing_of(process, document) == .Some(.Conflicted("theirs\n"))
+    }
+}
+
+test "a file changed by another program is read again when nothing is unsaved" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        written_elsewhere(mut process, "one two\n")?
+        assert text_of(process, document) == "one two\n" && standing_of(process, document) == .Some(.Saved)
+        let events = document_events(heard(mut process.served, FIRST))
+        assert events.len() == 1 && events[0] is .Edited { cause: .Disk, .. }
+    }
+}
+
+test "the person chooses between the edited text and the one on the disk" {
+    provide { std.sys.MemFs } {
+        for resolution in [contract.document.Resolution.KeepEdited, contract.document.Resolution.TakeDisk] {
+            let process = desk("", "one\n")?
+            let document = open_note(mut process, FIRST, NOTE)
+            let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+            written_elsewhere(mut process, "theirs\n")?
+            assert standing_of(process, document) == .Some(.Conflicted("theirs\n"))
+            let _ = do_to(mut process, FIRST, acting(document, .ResolveConflict(resolution)), 0)
+            let _ = do_to(mut process, FIRST, acting(document, .Save), 0)
+            let kept = if resolution == .TakeDisk { "theirs\n" } else { "a one\n" }
+            assert text_of(process, document) == kept && std.sys.Fs.read_text(NOTE)? == kept
+        }
+    }
+}
+
+test "an edit still lands in the right place after the disk version is taken" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        written_elsewhere(mut process, "theirs\n")?
+        let _ = do_to(mut process, FIRST, acting(document, .ResolveConflict(.TakeDisk)), 0)
+        assert do_to(mut process, FIRST, acting(document, insertion(3, 0, "x ")), 0) == .Some(.Nothing)
+        assert text_of(process, document) == "x theirs\n"
+    }
+}
+
+test "a pause ends an undo step" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a")), 0)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(1, 1, "b")), 100)
+        wait_until(mut process, 100 + core.documents.UNDO_STEP_ENDS_AFTER_MS)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(2, 2, "c")), 1_200)
+        let _ = do_to(mut process, FIRST, acting(document, .Undo), 1_300)
+        assert text_of(process, document) == "ab"
+        let _ = do_to(mut process, FIRST, acting(document, .Undo), 1_300)
+        assert text_of(process, document) == "" && standing_of(process, document) == .Some(.Saved)
+    }
+}
+
+test "each client has its own selections and sees those of the others" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "one two\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = open_note(mut process, SECOND, NOTE)
+        let chosen: Vec<contract.document.Selection> = [
+            contract.document.Selection { anchor_byte: 0, head_byte: 3 }, contract.document.Selection { anchor_byte: 4, head_byte: 7 },
+        ]
+        let _ = do_to(mut process, FIRST, acting(document, .MoveSelections { base: contract.Revision { number: 0 }, selections: chosen.clone() }), 0)
+        let events = document_events(heard(mut process.served, SECOND))
+        assert events.len() == 1 && events[0] is .SelectionsMoved(moved) && moved.selections == chosen && moved.client.number == 101
+    }
+}
+
+test "a pause saves by itself when the person asked for that" {
+    provide { std.sys.MemFs } {
+        let process = desk("[editor]\nsave_policy = \"after_delay\"\nsave_delay = \"500ms\"\n", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(1, 0, "b ")), 300)
+        wait_until(mut process, 600)
+        assert std.sys.Fs.read_text(NOTE)? == "one\n"
+        wait_until(mut process, 800)
+        assert std.sys.Fs.read_text(NOTE)? == "b a one\n" && standing_of(process, document) == .Some(.Saved)
+    }
+}
+
+test "text is saved when nobody looks at it any more and the person asked for that" {
+    provide { std.sys.MemFs } {
+        let process = desk("[editor]\nsave_policy = \"on_focus_loss\"\n", "one\n")?
+        let document = open_note(mut process, FIRST, NOTE)
+        wait_until(mut process, 0)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+        wait_until(mut process, 5)
+        assert std.sys.Fs.read_text(NOTE)? == "one\n"
+        carry_out(mut process, say(mut process.served, FIRST, .Unsubscribe(.Document(document)), 10), 10)
+        assert std.sys.Fs.read_text(NOTE)? == "a one\n"
+    }
+}

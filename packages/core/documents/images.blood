@@ -1,0 +1,81 @@
+namespace core.documents
+
+priv const MOST_PASTED_NAMES: u64 = 10_000
+
+priv fn read_image(place: str, reference: str) -> contract.Answer needs { std.sys.Fs } fails { contract.Refusal } {
+    if reference.contains("://") || reference.starts_with("data:") {
+        fail core.refusal(.Invalid, "Only pictures kept in files are read.")
+    }
+    let found = image_place(place, reference)
+    let refused = core.refusal(.Invalid, "$reference is not a picture that can be shown.")
+    match found_at(found) {
+        .Contents(.Image { bytes, .. }) => .ImageRead(bytes.clone())
+        .Contents(.Text { text, .. }) => {
+            if !found.ends_with(".svg") { fail refused }
+            .ImageRead(std.bytes.of_str(text))
+        }
+        .Contents(.TooLarge(byte_count)) => fail core.refusal(.Invalid, "$reference has $byte_count bytes, which is too large.")
+        .Contents(.Binary(_)) | .Folder => fail refused
+        .Nothing => fail core.refusal(.Missing, "$reference does not exist.")
+        .Unreadable(refusal) => fail refusal.clone()
+    }
+}
+
+priv fn image_place(place: str, reference: str) -> str {
+    let bare = reference[..std.bytes.find_byte(reference, 0, reference.len(), '#')]
+    let decoded = ""
+    std.url.decode_segment(bare, mut decoded) catch { std.Malformed { .. } => { decoded = reference.clone() } }
+    std.path.normalize(std.path.join_in(.Posix, folder_of(place), decoded))
+}
+
+priv fn folder_of(place: str) -> str { std.path.parent_in(.Posix, place) ?? "/" }
+
+priv fn save_image(place: str, picture_folder: str, bytes: [u8], format: contract.ImageFormat) -> contract.Answer
+    needs { std.sys.Fs } fails { contract.Refusal } {
+    let folder = std.path.normalize(std.path.join_in(.Posix, folder_of(place), picture_folder))
+    let stem = without_extension(std.path.file_name_in(.Posix, place) ?? "picture")
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let directory = project.Directory.open(folder)?
+        for number in 1..MOST_PASTED_NAMES {
+            let name = "$stem-$number.${extension_of(format)}"
+            if is_created(directory, project.RelativePath.parse(name)?, bytes)? {
+                return .ImageSaved(contract.Path { text: std.path.relative_in(.Posix, folder_of(place), "$folder/$name") })
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail core.refused_by_system(std.sys.io(kind, path))
+        project.PathRefused { path, reason } => fail core.refused_path(path, reason)
+        project.FileRefused { path, reason } => fail core.refused_file(path.text(), reason)
+    }
+    fail core.refusal(.Failed, "$folder already holds too many pictures of this file.")
+}
+
+priv fn is_created(directory: project.Directory, path: project.RelativePath, bytes: [u8]) -> bool
+    needs { std.sys.Fs } fails { project.PathRefused, project.FileRefused, std.sys.IoError } {
+    try {
+        let _ = project.create_file(directory, path, bytes)?
+        true
+    } catch {
+        project.FileRefused { reason: .AlreadyExists, .. } => false
+        _ => ?
+    }
+}
+
+priv fn without_extension(name: str) -> str {
+    match std.bytes.rfind_byte(name, '.') {
+        .Some(dot) if dot > 0 => name[..dot].clone()
+        _ => name.clone()
+    }
+}
+
+priv fn extension_of(format: contract.ImageFormat) -> str {
+    match format {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Gif => "gif"
+        .WebP => "webp"
+        .Bmp => "bmp"
+        .Svg => "svg"
+    }
+}

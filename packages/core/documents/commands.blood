@@ -1,0 +1,62 @@
+namespace core.documents
+
+pub fn State.obey(
+    mut state: State, command: contract.document.Command, asker: core.Asker, preferences: Preferences, now_ms: u64,
+) -> core.Reaction {
+    let outcome = match command {
+        .Open(path) => return state.open(path, asker, .ShowFile)
+        .Act { document, action } => try state.act(document, action, asker, preferences, now_ms)
+    }
+    let reaction = match move outcome {
+        .Ok(done) => done
+        .Err(refusal) => core.Reaction.refusing(asker, refusal)
+    }
+    follow_places(mut state, mut reaction)
+    reaction
+}
+
+pub fn State.open(mut state: State, path: contract.Path, asker: core.Asker, wish: Wish) -> core.Reaction {
+    if !path.text.starts_with("/") {
+        return core.Reaction.refusing(asker, core.refusal(.Invalid, "\"${path.text}\" is not a full path."))
+    }
+    let opening = Opening { asker, wish }
+    if show_open(mut state, opening, path.text) is .Some(shown) { return shown }
+    core.Reaction.asking(.Errand(.Documents(.Read { opening, path: path.text.clone() })))
+}
+
+priv fn State.act(
+    mut state: State, document: contract.DocumentId, action: contract.document.Action,
+    asker: core.Asker, preferences: Preferences, now_ms: u64,
+) -> core.Reaction fails { contract.Refusal } {
+    let .Some(at) = text_at(state, document) else {
+        let .Some(shown) = file_at(state, document) else { fail core.refusal(.Missing, "The document is no longer open.") }
+        if action is .Close { .. } { return close_file(mut state, shown, asker) }
+        fail core.refusal(.Invalid, "${state.files[shown].seat.place} is not text that can be edited.")
+    }
+    if !(action is .Close { .. }) { join(mut state.texts[at].seat, asker.client) }
+    match action {
+        .Edit { base, replacements } => edit_text(mut state.texts[at], base, replacements, asker, preferences, now_ms)?
+        .MoveSelections { base, selections } => move_selections(mut state.texts[at], base, selections, asker)?
+        .Undo => {
+            let undone = state.texts[at].document.undo(author(asker.client))
+            replayed(mut state.texts[at], undone, asker, preferences, now_ms)
+        }
+        .Redo => {
+            let redone = state.texts[at].document.redo(author(asker.client))
+            replayed(mut state.texts[at], redone, asker, preferences, now_ms)
+        }
+        .Save => save_when_asked(mut state.texts[at], asker, preferences)?
+        .Close(unsaved_text) => close_text(mut state, at, asker, unsaved_text, preferences)?
+        .ResolveConflict(resolution) => resolve(mut state.texts[at], resolution, asker, preferences, now_ms)?
+        .PasteImage { bytes, format } => {
+            let place = state.texts[at].seat.place.clone()
+            core.Reaction.asking(.Errand(.Documents(.SaveImage {
+                asker, place, folder: preferences.picture_folder.clone(), bytes: bytes.clone(), format,
+            })))
+        }
+        .ReadImage(reference) => {
+            let place = state.texts[at].seat.place.clone()
+            core.Reaction.asking(.Errand(.Documents(.ReadImage { asker, place, reference: reference.clone() })))
+        }
+    }
+}

@@ -1,0 +1,109 @@
+namespace core.edges
+
+priv fn open_in(mut call: Call, path: str) -> contract.DocumentId
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let answer = ask_core(mut call, .Document(.Open(contract.Path { text: path.clone() })))?
+    let .Done(.DocumentOpened(document)) = answer else { fail .Severed("an open document") }
+    say(mut call, .Subscribe(.Document(document)))?
+    let _ = text_seen(mut call)?
+    document
+}
+
+priv fn text_seen(mut call: Call) -> contract.document.EditableText
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    loop {
+        if next_heard(mut call)? is .Snapshot { state: .Document { snapshot, .. }, .. } && snapshot.content is .Text(text) { return text.clone() }
+    }
+}
+
+priv fn event_seen(mut call: Call) -> contract.document.Event
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    loop {
+        if next_heard(mut call)? is .Event { event: .Document { event, .. }, .. } { return event.clone() }
+    }
+}
+
+priv fn typing(document: contract.DocumentId, base: u64, start_byte: u64, text: str) -> contract.Command {
+    let range = contract.document.Range { start_byte, byte_count: 0 }
+    let replacements: Vec<contract.document.Replacement> = [contract.document.Replacement { range, text: text.clone() }]
+    .Document(.Act { document, action: .Edit { base: contract.Revision { number: base }, replacements } })
+}
+
+priv fn text_now(mut call: Call, document: contract.DocumentId) -> contract.document.EditableText
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    say(mut call, .Unsubscribe(.Document(document)))?
+    say(mut call, .Subscribe(.Document(document)))?
+    text_seen(mut call)?
+}
+
+@timeout(ms: 180_000)
+@tag("processes")
+test "two clients typing in one file over real sockets see the same text" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-typing")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        std.sys.write_text("${folder.path()}/note.md", "one\n")?
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let first = call_core(trial)?
+        defer hang_up(move first)
+        let second = call_core(trial)?
+        defer hang_up(move second)
+        let document = open_in(mut first, "${folder.path()}/note.md")?
+        let _ = open_in(mut second, "${folder.path()}/note.md")?
+        assert ask_core(mut first, typing(document, 0, 0, "a "))? == .Done(.Nothing)
+        assert ask_core(mut second, typing(document, 0, 3, " z"))? == .Done(.Nothing)
+        let seen = text_now(mut first, document)?
+        assert seen.text == "a one z\n" && text_now(mut second, document)?.text == seen.text
+    }
+}
+
+@timeout(ms: 180_000)
+@tag("processes")
+test "a file changed by another program reaches whoever has it open" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-elsewhere")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let note = "${folder.path()}/note.md"
+        std.sys.write_text(note, "one\n")?
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let document = open_in(mut call, note)?
+        std.sys.write_text(note, "one two\n")?
+        assert event_seen(mut call)? is .Edited { cause: .Disk, .. }
+        assert text_now(mut call, document)? == contract.document.EditableText { text: "one two\n", standing: .Saved, selections: [] }
+    }
+}
+
+@timeout(ms: 180_000)
+@tag("processes")
+test "text that was not saved returns after the core is killed" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-unsaved")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let note = "${folder.path()}/note.md"
+        std.sys.write_text(note, "one\n")?
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let document = open_in(mut call, note)?
+        assert ask_core(mut call, typing(document, 0, 0, "a "))? == .Done(.Nothing)
+        std.sys.Clock.sleep(std.time.millis(1_000))
+        let _ = end_with(9, mut server)?
+        std.sys.write_text(note, "theirs\n")?
+        let again = serve_in(trial)?
+        defer std.sys.IoChild.abort(move again)
+        let returned = call_core(trial)?
+        defer hang_up(move returned)
+        let open = organisation_seen(mut returned)?.documents
+        assert open.len() == 1
+        assert text_now(mut returned, open[0].document)?.standing == .Conflicted("theirs\n")
+        assert text_now(mut returned, open[0].document)?.text == "a one\n"
+    }
+}
