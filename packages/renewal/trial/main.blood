@@ -1,0 +1,46 @@
+namespace renewal.trial
+
+priv const SET_DESCRIPTOR_FLAGS: i32 = 2
+
+priv const PATIENCE: u64 = 20_000
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { std.sys.ProcSys, std.os.Libc } { wait_to_be_renewed() }
+}
+
+priv fn wait_to_be_renewed() -> u8 needs { renewal.ExecutingHost, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let arguments = std.os.args()
+    std.sys.Stdio.eprintln("${std.sys.Process.pid()} ${arguments.len()} ${descriptors()}")
+    if !arguments.is_empty() { return 0 }
+    renewal.renew_from_disk([]) catch { problem => std.sys.Stdio.eprintln("$problem") }
+    std.sys.write_text("${std.sys.Process.self_path() ?? ""}.ready", "") catch { std.sys.IoError { .. } => return 4 }
+    for _ in 0..PATIENCE {
+        let found = try renewal.look_on_disk()
+        if found is .Ok(.AnotherProgram(program)) {
+            std.sys.Clock.sleep(std.time.millis(50))
+            let kept = std.sys.Fs.open("/dev/full", .Read) catch { std.sys.IoError { .. } => return 2 }
+            let let_go = std.sys.Fs.open("/dev/zero", .Read) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Fs.close_quiet(move kept)
+                    return 2
+                }
+            }
+            let _ = std.os.Libc.fcntl(let_go.borrow().raw_fd(), SET_DESCRIPTOR_FLAGS, 0) catch { std.os.Errno { .. } => 5 }
+            renewal.execute_in_place(program, ["again"], [kept.borrow().raw_fd()]) catch { problem => std.sys.Stdio.eprintln("$problem") }
+            std.sys.Fs.close_quiet(move kept)
+            std.sys.Fs.close_quiet(move let_go)
+            return 1
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    3
+}
+
+priv fn descriptors() -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("/proc/self/fd") ?? [] {
+        let target = std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? ""
+        if target.starts_with("/dev/") { names.push(target.clone()) }
+    }
+    std.text.join(names, ",")
+}
