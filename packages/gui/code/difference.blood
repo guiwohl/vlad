@@ -1,0 +1,155 @@
+namespace gui.code
+
+pub struct DifferenceRow {
+    pub kind: Option<contract.git.LineKind>
+    pub old_number: Option<u64>
+    pub new_number: Option<u64>
+    pub text: str
+    pub spans: Vec<syntax.Span>
+}
+
+pub struct DifferencePage { priv rows: Vec<DifferenceRow>, priv binary: bool, priv rolling: Rolling, priv across: f32, priv cell: gui.text.Cell }
+
+@derive(Copy, Eq, Show)
+pub enum DifferenceMessage { Rolled { across: f32, down: f32 }, Keyed(gui.text.Keystroke) }
+
+pub fn difference_rows(path: contract.Path, difference: contract.git.Difference) -> Vec<DifferenceRow> {
+    let .Text { hunks } = difference else { return [] }
+    let language = gui.text.Language.of(name_of(path.text))
+    let rows: Vec<DifferenceRow> = []
+    for hunk in hunks {
+        let old_number = hunk.old_first_line.to_u64()
+        let new_number = hunk.new_first_line.to_u64()
+        let old_scanner = gui.text.Scanner.of(language)
+        let new_scanner = gui.text.Scanner.of(language)
+        rows.push(DifferenceRow { kind: .None, old_number: .None, new_number: .None, text: "From line $new_number", spans: [] })
+        for line in hunk.lines {
+            let spans: Vec<syntax.Span> = []
+            if line.kind != .Added { old_scanner.scan(line.text, mut spans) }
+            if line.kind != .Removed {
+                spans.clear()
+                new_scanner.scan(line.text, mut spans)
+            }
+            rows.push(DifferenceRow {
+                kind: .Some(line.kind),
+                old_number: if line.kind == .Added { .None } else { .Some(old_number) },
+                new_number: if line.kind == .Removed { .None } else { .Some(new_number) },
+                text: line.text.clone(), spans,
+            })
+            if line.kind != .Added { old_number += 1 }
+            if line.kind != .Removed { new_number += 1 }
+        }
+    }
+    rows
+}
+
+pub fn DifferencePage.of(path: contract.Path, difference: contract.git.Difference, cell: gui.text.Cell) -> DifferencePage {
+    DifferencePage { rows: difference_rows(path, difference), binary: difference is .Binary, rolling: Rolling.of(cell.height), across: 0.0, cell }
+}
+
+pub fn DifferencePage.resize(mut page: DifferencePage, size: ui.Size) { page.rolling.resize(size, page.rows.len()) }
+
+pub fn DifferencePage.update(mut page: DifferencePage, message: DifferenceMessage) {
+    let count = page.rows.len()
+    match message {
+        .Rolled { across, down } => {
+            page.rolling.roll(down, count)
+            page.across = std.num.max(page.across + across, 0.0)
+        }
+        .Keyed(keystroke) => match keystroke.key {
+            .Down => page.rolling.roll(page.cell.height, count)
+            .Up => page.rolling.roll(-page.cell.height, count)
+            .PageDown | .Space => page.rolling.roll(page.rolling.height - page.cell.height, count)
+            .PageUp => page.rolling.roll(page.cell.height - page.rolling.height, count)
+            .Home => page.rolling.roll(-page.rolling.offset, count)
+            .End => page.rolling.roll(count.to_f32() * page.cell.height, count)
+            _ => {}
+        }
+    }
+}
+
+priv const NUMBER_COLUMNS: f32 = 5.0
+
+pub fn show_difference(mut v: ui.View<DifferenceMessage>, key: str, page: Option<DifferencePage>, theme: gui.theme.Theme) {
+    v.col(key, ui.Box { h: .Fill }) { mut v =>
+        let .Some(shown) = page else {
+            show_empty(mut v, .Action(.Compare), "Comparing", "The difference appears here in a moment.", theme)
+            return
+        }
+        if shown.binary {
+            show_empty(mut v, .File(.Binary), "Nothing to compare line by line", "This file is not text. Git still tracks that it changed.", theme)
+            return
+        }
+        if shown.rows.is_empty() {
+            show_empty(mut v, .Action(.Confirm), "No difference", "This file is the same on both sides.", theme)
+            return
+        }
+        v.col("rows", ui.Box { h: .Fill }) { mut v =>
+            let window = shown.rolling.window(shown.rows.len())
+            v.list("list", ui.Box { h: .Fill }, window) { mut v =>
+                for index in window.first..window.end { show_difference_row(mut v, shown, index, theme) }
+            }
+        }
+        v.on_input { move event => difference_answer(move event) }
+    }
+}
+
+priv fn difference_answer(move event: ui.InputEvent) -> ui.Reply<DifferenceMessage> {
+    match event.kind {
+        .Down { .. } => .Take
+        .Wheel { dx, dy, .. } => .Send(.Rolled { across: dx, down: dy })
+        .Key { key, .. } => match key {
+            .Down | .Up | .PageDown | .PageUp | .Home | .End | .Space => .Send(.Keyed(gui.text.Keystroke { key, mods: event.mods }))
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+priv fn show_difference_row(mut v: ui.View<DifferenceMessage>, page: DifferencePage, index: u64, theme: gui.theme.Theme) {
+    let row = page.rows[index]
+    let (ground, sign, word, ink) = match row.kind {
+        .None => (Option.Some(theme.raised), "", "", theme.quiet_text)
+        .Some(.Context) => (Option<gui.theme.Rgb>.None, "", "", theme.quiet_text)
+        .Some(.Added) => (Option.Some(theme.surface.mix(theme.code.added, TINT)), "+", "Added: ", theme.code.added)
+        .Some(.Removed) => (Option.Some(theme.surface.mix(theme.code.removed, TINT)), "−", "Removed: ", theme.code.removed)
+    }
+    let style = v.style(ui.Style { bg: if ground is .Some(color) { .Some(color.ink()) } else { .None }, clip_children: true })
+    let height = page.cell.height
+    let number_width = NUMBER_COLUMNS * page.cell.width
+    let text_left = number_width * 2.0 + page.cell.width * 3.0
+    v.row_ix(index, ui.Box { h: .Fixed(height), style }) { mut v =>
+        v.stack("numbers", ui.Box { w: .Fixed(text_left), h: .Fill }) { mut v =>
+            if row.kind is .None {
+                paint_word(mut v, row.text, gui.tokens.SPACE_LARGE, theme.quiet_text, gui.tokens.TextRole.Caption.font(), .Start, height)
+            } else {
+                paint_number(mut v, row.old_number, number_width, theme, height)
+                paint_number(mut v, row.new_number, number_width * 2.0, theme, height)
+                paint_word(mut v, sign, number_width * 2.0 + page.cell.width, ink, gui.tokens.TextRole.Code.font(), .Start, height)
+            }
+        }
+        let clipped = v.style(ui.Style { clip_children: true })
+        v.stack("words", ui.Box { h: .Fill, style: clipped }) { mut v =>
+            if row.kind is .Some(_) {
+                gui.text.paint_code(mut v, row.text, row.spans, ui.Rect { x: 0.0, y: 0.0, w: WIDEST_LINE, h: height }, page.across, page.cell, theme)
+            }
+        }
+    }
+    v.describe(0, "$word${row.text}")
+}
+
+priv const TINT: f32 = 0.14
+
+priv const WIDEST_LINE: f32 = 4000.0
+
+priv fn paint_number(mut v: ui.View<DifferenceMessage>, number: Option<u64>, right: f32, theme: gui.theme.Theme, height: f32) {
+    let .Some(shown) = number else { return }
+    let words = "$shown"
+    let font = ui.Font { align: .Right, ..gui.tokens.TextRole.Code.font() }
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect { x: 0.0, y: 0.0, w: right, h: height }, color: theme.quiet_text.ink(), font })
+}
+
+priv fn paint_word(mut v: ui.View<DifferenceMessage>, words: str, x: f32, color: gui.theme.Rgb, font: ui.Font, pin: ui.Pin, height: f32) {
+    if words.is_empty() { return }
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect { x, y: 0.0, w: WIDEST_LINE, h: height }, color: color.ink(), font, pin_x: pin })
+}

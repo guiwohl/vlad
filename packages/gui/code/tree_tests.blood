@@ -1,0 +1,151 @@
+namespace gui.code
+
+priv fn path(text: str) -> contract.Path { contract.Path { text: text.clone() } }
+
+priv fn entry(name: str, kind: contract.tree.EntryKind) -> contract.tree.Entry {
+    contract.tree.Entry { name: name.clone(), kind, visibility: if name.starts_with(".") { .Hidden } else { .Shown }, git_attention: .Considered }
+}
+
+priv fn folder(at: str, entries: [contract.tree.Entry]) -> contract.tree.ExpandedFolder {
+    contract.tree.ExpandedFolder { folder: path(at), entries: entries.to_vec() }
+}
+
+priv fn files() -> contract.tree.Snapshot {
+    contract.tree.Snapshot {
+        root: path("/work"),
+        expanded: [
+            folder("/work", [entry("docs", .Folder), entry("src", .Folder), entry(".env", .File), entry("readme.md", .File)]),
+            folder("/work/src", [entry("main.rs", .File), entry("list.rs", .File)]),
+        ],
+    }
+}
+
+priv fn names(tree: Tree) -> Vec<str> { [row.name.clone() for row in tree.rows(files())] }
+
+priv fn opened() -> Tree {
+    let tree = Tree.new()
+    tree.resize(ui.Size { w: 260.0, h: 280.0 }, files())
+    tree
+}
+
+priv fn keyed(mut tree: Tree, key: ui.KeyIn) -> Vec<TreeRequest> { tree.update(files(), .Keyed(gui.text.Keystroke { key, mods: ui.Mods {} })) }
+
+test "an expanded folder shows its entries under it, one level deeper" {
+    let tree = opened()
+    assert names(tree) == ["docs", "src", "main.rs", "list.rs", ".env", "readme.md"]
+    assert [row.depth for row in tree.rows(files())] == [0, 0, 1, 1, 0, 0]
+}
+
+test "hidden files can be left out" {
+    let tree = opened()
+    tree.list_hidden(.LeftOut)
+    assert !names(tree).contains(".env")
+}
+
+test "the right arrow opens a closed folder and then goes into it" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/docs"))
+    assert keyed(mut tree, .Right) == [.Ask(.Expand { folder: path("/work/docs") })]
+    tree.reveal(files(), path("/work/src"))
+    assert keyed(mut tree, .Right).is_empty()
+    assert tree.current == .Some(path("/work/src/main.rs"))
+}
+
+test "the left arrow goes to the folder and then closes it" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/src/list.rs"))
+    assert keyed(mut tree, .Left).is_empty()
+    assert tree.current == .Some(path("/work/src"))
+    assert keyed(mut tree, .Left) == [.Ask(.Collapse { folder: path("/work/src") })]
+}
+
+test "Enter opens a file and turns a folder" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/readme.md"))
+    assert keyed(mut tree, .Enter) == [.Open(path("/work/readme.md"))]
+    tree.reveal(files(), path("/work/src"))
+    assert keyed(mut tree, .Enter) == [.Ask(.Collapse { folder: path("/work/src") })]
+}
+
+test "typing letters goes to the next name that starts with them" {
+    let tree = opened()
+    let _ = tree.update(files(), .Typed("r"))
+    assert tree.current == .Some(path("/work/readme.md"))
+}
+
+test "renaming keeps the text until it is confirmed" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/src/main.rs"))
+    assert keyed(mut tree, .F { n: 2 }) == [.FocusName]
+    let _ = tree.update(files(), .NameTyped("start.rs"))
+    assert tree.update(files(), .NameConfirmed) == [.Ask(.Rename { path: path("/work/src/main.rs"), name: "start.rs" }), .FocusTree]
+}
+
+test "a name that is taken or empty is refused with a reason" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/src/main.rs"))
+    let _ = tree.update(files(), .Chosen(.Rename))
+    let _ = tree.update(files(), .NameTyped("list.rs"))
+    assert tree.update(files(), .NameConfirmed).is_empty()
+    assert tree.name_problem(files()) == .Some(.Taken)
+    let _ = tree.update(files(), .NameTyped("a/b"))
+    assert tree.name_problem(files()) == .Some(.HoldsSlash)
+    let _ = tree.update(files(), .NameTyped(" "))
+    assert tree.name_problem(files()) == .Some(.Empty)
+}
+
+test "a new file is named inside the current folder, which opens for it" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/docs"))
+    assert tree.update(files(), .Chosen(.NewFile)) == [.Ask(.Expand { folder: path("/work/docs") }), .FocusName]
+    let _ = tree.update(files(), .NameTyped("plan.md"))
+    assert tree.update(files(), .NameConfirmed) == [.Ask(.Create { path: path("/work/docs/plan.md"), entry: .File }), .FocusTree]
+}
+
+test "a new file beside a file lands in the same folder" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/src/main.rs"))
+    let _ = tree.update(files(), .Chosen(.NewFile))
+    let rows = tree.rows(files())
+    assert rows[2].role == .Naming
+    assert rows[2].depth == 1
+}
+
+test "the trash is asked about before anything moves" {
+    let tree = opened()
+    tree.reveal(files(), path("/work/src"))
+    assert keyed(mut tree, .Delete).is_empty()
+    assert keyed(mut tree, .Escape).is_empty()
+    assert keyed(mut tree, .Delete).is_empty()
+    assert tree.update(files(), .Chosen(.ConfirmTrash)) == [.Ask(.Trash { path: path("/work/src") })]
+}
+
+test "dragging a file onto a folder moves it there" {
+    let tree = opened()
+    let _ = tree.update(files(), .Pressed { y: 5.0 * 28.0 + 3.0 })
+    let _ = tree.update(files(), .PointerMoved { y: 3.0 })
+    assert tree.update(files(), .Released) == [.Ask(.Move { path: path("/work/readme.md"), folder: path("/work/docs") })]
+}
+
+test "a folder is never dropped into itself or where it already is" {
+    let tree = opened()
+    let _ = tree.update(files(), .Pressed { y: 28.0 + 3.0 })
+    let _ = tree.update(files(), .PointerMoved { y: 2.0 * 28.0 + 3.0 })
+    assert tree.update(files(), .Released).is_empty()
+    let _ = tree.update(files(), .Pressed { y: 2.0 * 28.0 + 3.0 })
+    let _ = tree.update(files(), .PointerMoved { y: 28.0 + 3.0 })
+    assert tree.update(files(), .Released).is_empty()
+}
+
+test "a click opens a file on release" {
+    let tree = opened()
+    assert tree.update(files(), .Pressed { y: 5.0 * 28.0 + 3.0 }).is_empty()
+    assert tree.update(files(), .Released) == [.Open(path("/work/readme.md"))]
+}
+
+test "revealing a file asks for the closed folders above it" {
+    let tree = opened()
+    assert tree.reveal(files(), path("/work/docs/deep/plan.md")) == [
+        .Ask(.Expand { folder: path("/work/docs") }), .Ask(.Expand { folder: path("/work/docs/deep") }),
+    ]
+}
