@@ -1,48 +1,79 @@
 namespace agents
 
-priv fn open_tab(mut organisation: Organisation, space: SpaceId, index: u64) -> Vec<Fact> fails { Refusal } {
-    let tab = TabId { number: issue_id(mut organisation) }
-    seat_tab(mut organisation, tab, space, index)?
-    [.TabOpened { tab, space }]
+priv struct Unseated {
+    tab: Tab
+    space: SpaceId
+    index: u64
+    neighbour: Option<TabId>
+}
+
+priv fn open_tab(mut organisation: Organisation, space: SpaceId, index: u64, program: LaunchProgram) -> Vec<Fact> fails { Refusal } {
+    let id = TabId { number: issue_id(mut organisation) }
+    seat_tab(mut organisation, Tab { id, name: .None, program: program.clone() }, space, index)?
+    [.TabOpened { tab: id, space }]
 }
 
 priv fn move_tab(mut organisation: Organisation, tab: TabId, space: SpaceId, index: u64) -> Vec<Fact> fails { Refusal } {
-    let _ = unseat_tab(mut organisation, tab)?
-    seat_tab(mut organisation, tab, space, index)?
-    [.TabMoved { tab, space }]
+    let unseated = unseat_tab(mut organisation, tab)?
+    let stays = unseated.space == space && unseated.index == index
+    seat_tab(mut organisation, unseated.tab.clone(), space, index)?
+    if stays { [] } else { [.TabMoved { tab, space }] }
 }
 
-priv fn close_tab(mut organisation: Organisation, tab: TabId) -> Vec<Fact> fails { Refusal } {
-    let neighbour = unseat_tab(mut organisation, tab)?
-    [.TabClosed { tab, neighbour }]
+priv fn rename_tab(mut organisation: Organisation, tab: TabId, name: Option<Name>) -> Vec<Fact> fails { Refusal } {
+    let unseated = unseat_tab(mut organisation, tab)?
+    let renamed = Tab { id: tab, name: name.clone(), program: unseated.tab.program.clone() }
+    let facts: Vec<Fact> = if renamed == unseated.tab { [] } else { [.TabRenamed(tab)] }
+    seat_tab(mut organisation, move renamed, unseated.space, unseated.index)?
+    facts
 }
 
-priv fn seat_tab(mut organisation: Organisation, tab: TabId, space: SpaceId, index: u64) fails { Refusal } {
+priv fn close_tab(mut organisation: Organisation, tab: TabId, status: Status, ongoing_work: OngoingWork) -> Vec<Fact> fails { Refusal } {
+    let unseated = unseat_tab(mut organisation, tab)?
+    if ongoing_work == .KeepAndRefuse && is_ongoing(status) { fail Refusal.TabHasOngoingWork { tab, status } }
+    [.TabClosed { tab, neighbour: unseated.neighbour }]
+}
+
+priv fn is_ongoing(status: Status) -> bool {
+    match status {
+        .Working | .Waiting => true
+        .Finished | .Idle | .UnknownProgram => false
+    }
+}
+
+priv fn seat_tab(mut organisation: Organisation, move tab: Tab, space: SpaceId, index: u64) fails { Refusal } {
     let (at, found) = lift_space(mut organisation, space)?
     if index > found.tabs.len() { fail Refusal.PositionOutOfRange(index) }
-    let tabs: Vec<TabId> = []
+    let tabs: Vec<Tab> = []
     for seated in found.tabs {
-        if tabs.len() == index { tabs.push(tab) }
-        tabs.push(seated)
+        if tabs.len() == index { tabs.push(tab.clone()) }
+        tabs.push(seated.clone())
     }
-    if tabs.len() == index { tabs.push(tab) }
-    put(mut organisation, at, [.Space(Space { id: space, profile: move found.profile, tabs })])
+    if tabs.len() == index { tabs.push(move tab) }
+    found.tabs = move tabs
+    put(mut organisation, at, [.Space(move found)])
 }
 
-priv fn unseat_tab(mut organisation: Organisation, tab: TabId) -> Option<TabId> fails { Refusal } {
+priv fn unseat_tab(mut organisation: Organisation, tab: TabId) -> Unseated fails { Refusal } {
     let .Some(space) = holder_of(organisation.entries, tab) else { fail Refusal.UnknownTab(tab) }
     let (at, found) = lift_space(mut organisation, space)?
-    let neighbour = neighbour_of(found.tabs, tab)
-    let tabs = [seated for seated in found.tabs if seated != tab]
-    put(mut organisation, at, [.Space(Space { id: space, profile: move found.profile, tabs })])
-    neighbour
+    let .Some(index) = position_of(found.tabs, tab) else { fail Refusal.UnknownTab(tab) }
+    let neighbour = neighbour_of(found.tabs, index)
+    let unseated = Unseated { tab: found.tabs[index].clone(), space, index, neighbour }
+    found.tabs = [seated.clone() for seated in found.tabs if seated.id != tab]
+    put(mut organisation, at, [.Space(move found)])
+    unseated
 }
 
-priv fn neighbour_of(tabs: Vec<TabId>, tab: TabId) -> Option<TabId> {
+priv fn position_of(tabs: Vec<Tab>, wanted: TabId) -> Option<u64> {
     for index in 0..tabs.len() {
-        if tabs[index] != tab { continue }
-        if index + 1 < tabs.len() { return .Some(tabs[index + 1]) }
-        if index > 0 { return .Some(tabs[index - 1]) }
+        if tabs[index].id == wanted { return .Some(index) }
     }
+    .None
+}
+
+priv fn neighbour_of(tabs: Vec<Tab>, index: u64) -> Option<TabId> {
+    if index + 1 < tabs.len() { return .Some(tabs[index + 1].id) }
+    if index > 0 { return .Some(tabs[index - 1].id) }
     .None
 }

@@ -1,7 +1,25 @@
 namespace agents
 
-priv fn profile(name: str) -> SpaceProfile fails { Blank } {
-    SpaceProfile { name: Name.from(name)?, icon: Name.from("terminal")?, colour: .Blue, directory: Directory.from("/work")? }
+priv fn profile(name: str) -> Profile fails { Blank } {
+    Profile { name: Name.from(name)?, icon: Name.from("terminal")?, colour: .Blue }
+}
+
+priv fn work_directory() -> Directory fails { Blank } { Directory.from("/work")? }
+
+priv fn folder_of(name: str, at: Place) -> Change fails { Blank } {
+    .CreateFolder { profile: profile(name)?, at }
+}
+
+priv fn space_of(name: str, at: Place) -> Change fails { Blank } {
+    .CreateSpace { profile: profile(name)?, directory: work_directory()?, at }
+}
+
+priv fn shell_tab(space: SpaceId, index: u64) -> Change {
+    .OpenTab { space, index, program: .Shell }
+}
+
+priv fn closing(tab: TabId, status: Status) -> Change {
+    .CloseTab { tab, status, ongoing_work: .KeepAndRefuse }
 }
 
 priv fn at_top(index: u64) -> Place { Place { index } }
@@ -36,7 +54,7 @@ priv fn outline(entries: Vec<Entry>) -> str {
             }
             .Space(space) => {
                 text.push("s${space.id.number}(")
-                for tab in space.tabs { text.push("${tab.number},") }
+                for tab in space.tabs { text.push("${tab.id.number},") }
                 text.push(")")
             }
         }
@@ -56,13 +74,13 @@ priv const THIRD: TabId = TabId { number: 7 }
 
 priv fn sample() -> Organisation fails { Refusal, Blank } {
     let empty = Organisation.empty()
-    let work = done(empty, .CreateFolder { name: Name.from("Work")?, at: at_top(0) })?
-    let clients = done(work, .CreateFolder { name: Name.from("Clients")?, at: inside(WORK, 0) })?
-    let site = done(clients, .CreateSpace { profile: profile("Site")?, at: inside(CLIENTS, 0) })?
-    let api = done(site, .CreateSpace { profile: profile("Api")?, at: at_top(1) })?
-    let first = done(api, .OpenTab { space: SITE, index: 0 })?
-    let second = done(first, .OpenTab { space: SITE, index: 1 })?
-    done(second, .OpenTab { space: SITE, index: 2 })?
+    let work = done(empty, folder_of("Work", at_top(0))?)?
+    let clients = done(work, folder_of("Clients", inside(WORK, 0))?)?
+    let site = done(clients, space_of("Site", inside(CLIENTS, 0))?)?
+    let api = done(site, space_of("Api", at_top(1))?)?
+    let first = done(api, shell_tab(SITE, 0))?
+    let second = done(first, shell_tab(SITE, 1))?
+    done(second, shell_tab(SITE, 2))?
 }
 
 test "folders nest and spaces and tabs keep the order they were given" {
@@ -145,34 +163,126 @@ test "a tab is reordered within its space" {
 }
 
 test "a closed tab leaves the one after it as neighbour" {
-    let facts = facts_of(sample()?, .CloseTab(SECOND))?
+    let facts = facts_of(sample()?, closing(SECOND, .Idle))?
     assert facts == [.TabClosed { tab: SECOND, neighbour: .Some(THIRD) }]
 }
 
 test "the last tab closed leaves the one before it as neighbour" {
-    let facts = facts_of(sample()?, .CloseTab(THIRD))?
+    let facts = facts_of(sample()?, closing(THIRD, .Idle))?
     assert facts == [.TabClosed { tab: THIRD, neighbour: .Some(SECOND) }]
 }
 
 test "the only tab of a space leaves no neighbour" {
-    let one = done(sample()?, .OpenTab { space: API, index: 0 })?
-    let facts = facts_of(one, .CloseTab(TabId { number: 8 }))?
+    let one = done(sample()?, shell_tab(API, 0))?
+    let facts = facts_of(one, closing(TabId { number: 8 }, .Idle))?
     assert facts == [.TabClosed { tab: TabId { number: 8 }, neighbour: .None }]
 }
 
 test "a tab that does not exist cannot be closed" {
-    assert refusal_of(sample()?, .CloseTab(TabId { number: 99 })) == .Some(.UnknownTab(TabId { number: 99 }))
+    assert refusal_of(sample()?, closing(TabId { number: 99 }, .Idle)) == .Some(.UnknownTab(TabId { number: 99 }))
 }
 
-test "renaming a folder keeps its place and content" {
-    let renamed = done(sample()?, .RenameFolder { folder: CLIENTS, name: Name.from("Friends")? })?
-    assert shape(renamed) == shape(sample()?)
+priv fn saved_of(organisation: Organisation, id: u64) -> Option<SavedEntry> {
+    for entry in organisation.to_saved().entries {
+        if entry.id == id { return .Some(entry.clone()) }
+    }
+    .None
 }
 
-test "an edited space keeps its tabs and shows the new profile" {
-    let edited = done(sample()?, .EditSpace { space: SITE, profile: profile("Shop")? })?
-    assert edited.profile_of(SITE).map { move found => found.name.as_text().clone() } == .Some("Shop")
-    assert edited.tabs_of(SITE).map { move tabs => tabs.len() } == .Some(3)
+priv fn fold_in(organisation: Organisation, id: u64) -> Option<Fold> {
+    saved_of(organisation, id).map { move entry => entry.fold }
+}
+
+priv fn look_in(organisation: Organisation, id: u64) -> Option<str> {
+    saved_of(organisation, id).map { move entry => "${entry.name} ${entry.icon}" }
+}
+
+priv fn twice(organisation: Organisation, move first: Change, move second: Change) -> Vec<Fact> fails { Refusal } {
+    facts_of(done(organisation, first)?, second)?
+}
+
+test "a folder and a space are renamed, redrawn and recoloured in place" {
+    let renamed = done(sample()?, .Rename { node: .Folder(CLIENTS), name: Name.from("Friends")? })?
+    let redrawn = done(renamed, .SetIcon { node: .Folder(CLIENTS), icon: Name.from("star")? })?
+    let recoloured = done(redrawn, .SetColour { node: .Folder(CLIENTS), colour: .Pink })?
+    assert look_in(recoloured, CLIENTS.number) == .Some("Friends star")
+    assert saved_of(recoloured, CLIENTS.number).map { move entry => entry.colour } == .Some(.Pink)
+    assert shape(recoloured) == shape(sample()?)
+}
+
+test "folders and spaces start expanded and remember being collapsed" {
+    let original = sample()?
+    assert fold_in(original, WORK.number) == .Some(.Expanded)
+    assert fold_in(original, SITE.number) == .Some(.Expanded)
+    let folded = done(original, .SetFold { node: .Space(SITE), fold: .Collapsed })?
+    assert fold_in(folded, SITE.number) == .Some(.Collapsed)
+    assert facts_of(original, .SetFold { node: .Folder(WORK), fold: .Collapsed })? == [.FoldChanged(.Folder(WORK))]
+}
+
+test "a space is given another working directory" {
+    let elsewhere = done(sample()?, .SetDirectory { space: SITE, directory: Directory.from("/site")? })?
+    let facts = facts_of(sample()?, .SetDirectory { space: SITE, directory: Directory.from("/site")? })?
+    assert facts == [.DirectoryChanged(SITE)]
+    assert elsewhere.tabs_of(SITE).map { move tabs => tabs.len() } == .Some(3)
+}
+
+test "renaming twice says so once" {
+    let first: Change = .Rename { node: .Space(SITE), name: Name.from("Shop")? }
+    let again: Change = .Rename { node: .Space(SITE), name: Name.from("Shop")? }
+    assert twice(sample()?, move first, move again)? == []
+}
+
+test "setting what is already set says nothing" {
+    assert facts_of(sample()?, .SetColour { node: .Space(SITE), colour: .Blue })? == []
+    assert facts_of(sample()?, .SetFold { node: .Folder(WORK), fold: .Expanded })? == []
+    assert facts_of(sample()?, .SetIcon { node: .Space(API), icon: Name.from("terminal")? })? == []
+    assert facts_of(sample()?, .SetDirectory { space: API, directory: work_directory()? })? == []
+}
+
+test "moving something to where it already is says nothing" {
+    assert facts_of(sample()?, .Move { node: .Space(API), to: at_top(1) })? == []
+    assert facts_of(sample()?, .MoveTab { tab: SECOND, space: SITE, index: 1 })? == []
+}
+
+test "moving a tab twice says so once" {
+    let first: Change = .MoveTab { tab: FIRST, space: API, index: 0 }
+    let again: Change = .MoveTab { tab: FIRST, space: API, index: 0 }
+    assert twice(sample()?, move first, move again)? == []
+}
+
+test "a tab keeps the program it was opened with" {
+    let opened = done(sample()?, .OpenTab { space: API, index: 0, program: .Other(Name.from("aider")?) })?
+    let tab = opened.tab(TabId { number: 8 })
+    assert tab == .Some(Tab { id: TabId { number: 8 }, name: .None, program: .Other(Name.from("aider")?) })
+}
+
+test "a person names a tab and takes the name away again" {
+    let named = done(sample()?, .RenameTab { tab: FIRST, name: .Some(Name.from("Server")?) })?
+    assert named.tab(FIRST).map { move tab => tab.name.clone() } == .Some(.Some(Name.from("Server")?))
+    assert shape(named) == shape(sample()?)
+    let unnamed = done(named, .RenameTab { tab: FIRST, name: .None })?
+    assert unnamed.tab(FIRST).map { move tab => tab.name.clone() } == .Some(.None)
+}
+
+test "naming a tab the same twice says so once" {
+    let first: Change = .RenameTab { tab: FIRST, name: .Some(Name.from("Server")?) }
+    let again: Change = .RenameTab { tab: FIRST, name: .Some(Name.from("Server")?) }
+    assert twice(sample()?, move first, move again)? == []
+}
+
+test "a tab with work going on is not closed unless the person ends it" {
+    for status in [Status.Working, Status.Waiting] {
+        let refused = refusal_of(sample()?, closing(FIRST, status))
+        assert refused == .Some(.TabHasOngoingWork { tab: FIRST, status })
+        let ended = facts_of(sample()?, .CloseTab { tab: FIRST, status, ongoing_work: .End })?
+        assert ended == [.TabClosed { tab: FIRST, neighbour: .Some(SECOND) }]
+    }
+}
+
+test "a tab with nothing going on closes without asking" {
+    for status in [Status.Finished, Status.Idle, Status.UnknownProgram] {
+        assert refusal_of(sample()?, closing(FIRST, status)) == .None
+    }
 }
 
 test "tabs are listed in sidebar order" {
