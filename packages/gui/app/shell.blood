@@ -106,7 +106,7 @@ fn Shell.tell(mut shell: Shell, message: Message) needs { ui.WindowHost, std.sys
 }
 
 priv fn Shell.patience(shell: Shell, now: std.time.Instant) -> u64 {
-    if shell.haste == .Now || shell.window.has_pending_submit() { return 0 }
+    if shell.haste == .Now || shell.awaits_submission() { return 0 }
     let wake = gui.terminal.earliest(shell.state.wakes_at(), shell.frame_due(now))
     wake = gui.terminal.earliest(wake, .Some(shell.theme_due(now)))
     if shell.state.connection.has_unsent_bytes() { wake = gui.terminal.earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
@@ -119,6 +119,10 @@ priv fn Shell.frame_due(shell: Shell, now: std.time.Instant) -> Option<std.time.
     if shell.haste == .WhenPaced || shell.pane_changed() { return .Some(after(last, FRAME_TIME)) }
     if shell.scene.wants_frame() { return .Some(after(last, MOVING_FRAME_TIME)) }
     if shell.scene.next_deadline_ns() is .Some(ns) { .Some(std.time.Instant { ns }) } else { .None }
+}
+
+priv fn Shell.awaits_submission(shell: Shell) -> bool {
+    shell.surface == .OnDesktop && shell.window.has_pending_submit()
 }
 
 priv fn Shell.pane_changed(shell: Shell) -> bool {
@@ -184,15 +188,20 @@ fn Shell.forget_line(mut shell: Shell) needs { ui.WindowHost } {
 priv fn Shell.draw_frame(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
     let moment = now()
     let is_early = shell.framed_at is .Some(last) && moment < after(last, FRAME_TIME)
-    if shell.haste != .Now && is_early && !shell.window.has_pending_submit() { return }
+    if shell.haste != .Now && is_early && !shell.awaits_submission() { return }
     shell.prepare_pane()
+    if shell.scene.wants_frame() || shell.scene.next_deadline_ns() is .Some(_) { shell.pass_scene_time(moment) }
     if shell.haste != .None || shell.state.screen.pane.dirty { shell.scene.invalidate() }
     shell.state.screen.pane.dirty = false
     shell.haste = .None
     let kind = shell.scene.step_host_with(shell.state, mut shell.window) { state, mut v => draw(state, mut v) }
-    if kind != .Idle || shell.window.has_pending_submit() { shell.present(kind, moment) }
+    if kind != .Idle || shell.awaits_submission() { shell.present(kind, moment) }
     shell.focus_field()
     shell.place_terminal()
+}
+
+priv fn Shell.pass_scene_time(mut shell: Shell, moment: std.time.Instant) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    shell.give_to_scene(ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: moment.ns })
 }
 
 priv fn Shell.release_retired(mut shell: Shell) needs { ui.WindowHost } {
@@ -217,7 +226,7 @@ priv fn Shell.present(mut shell: Shell, kind: ui.engine.FrameKind, moment: std.t
         .OnDesktop => { let _ = shell.window.present(mut shell.scene, kind, shell.scene.wants_frame()) }
     }
     shell.framed_at = .Some(moment)
-    if !shell.window.has_pending_submit() { shell.state.screen.pane.mark_presented() }
+    if !shell.awaits_submission() { shell.state.screen.pane.mark_presented() }
     if is_first && shell.surface == .OnDesktop { shell.window.set_visible(true) }
 }
 
