@@ -1,0 +1,85 @@
+namespace presenting.figures
+
+priv const USUAL_LEVELS: Levels = Levels { high: 75, critical: 90 }
+
+fn session_line(percent_used: u16, minutes_left: u64, minutes_since: u64) -> LimitLine {
+    limit_line(session(percent_used, minutes_left), NOON, USUAL_LEVELS, after_noon(minutes_since))
+}
+
+test "a limit used slower than its time passes is told by the share it reaches at the reset" {
+    let line = session_line(40, 150, 0)
+    assert line.outlook == .Lasts { percent: 80 }
+    assert line.outlook.words() == "Heading for 80% by the reset"
+    assert line.heading == .Some(0.8)
+}
+
+test "a limit used faster than its time passes tells when it runs out and how early that is" {
+    let line = session_line(60, 150, 0)
+    assert line.outlook == .RunsOut { left_milliseconds: 100 * MINUTE, early_milliseconds: 50 * MINUTE }
+    assert line.outlook.words() == "Runs out in 1h 40m, 50m early"
+}
+
+test "the forecast of an old reading counts down and its heading does not drift" {
+    let line = session_line(60, 150, 30)
+    assert line.outlook == .RunsOut { left_milliseconds: 70 * MINUTE, early_milliseconds: 50 * MINUTE }
+    assert line.heading == session_line(60, 150, 0).heading
+}
+
+test "the even pace is the share of the time gone by now" {
+    assert session_line(40, 150, 0).even_pace == .Some(0.5)
+    assert session_line(40, 150, 75).even_pace == .Some(0.75)
+}
+
+test "a window that just began is not foretold unless it is already spent too fast" {
+    assert session_line(4, 290, 0).outlook == .Fresh
+    assert session_line(30, 290, 0).outlook is .RunsOut { .. }
+}
+
+test "a used up limit tells when it is back" {
+    let line = session_line(100, 134, 0)
+    assert line.outlook.words() == "Used up, back in 2h 14m"
+    assert line.heading.is_none()
+}
+
+test "a window that has reset foretells nothing and has no pace" {
+    let line = session_line(60, 10, 20)
+    assert line.outlook == .Reset && line.even_pace.is_none() && line.heading.is_none()
+}
+
+test "a limit without a reset has nothing to foretell" {
+    let endless = session(60, 150)
+    endless.resets_at = .None
+    let line = limit_line(endless, NOON, USUAL_LEVELS, NOON)
+    assert line.outlook == .Untold && line.outlook.words() == ""
+    endless.used = contract.Fraction { basis_points: contract.BasisPoints(10_000) }
+    assert limit_line(endless, NOON, USUAL_LEVELS, NOON).outlook.words() == "Used up"
+}
+
+fn both(claude: Vec<contract.usage.WindowUsage>, codex: Vec<contract.usage.WindowUsage>) -> Vec<ProviderLimits> {
+    let usage = contract.usage.Snapshot {
+        providers: [
+            contract.usage.ProviderUsage { provider: .Claude, reading: .Known { windows: claude.clone(), measured_at: NOON } },
+            contract.usage.ProviderUsage { provider: .Codex, reading: .Known { windows: codex.clone(), measured_at: NOON } },
+        ],
+        history: [],
+    }
+    provider_limits(.Some(usage), usual_choices(), NOON)
+}
+
+test "the limit that matters most is the used up one, then the first to run out, then the highest heading" {
+    let .Some(spent) = foremost_limit(both([session(95, 150)], [session(100, 60)])) else { fail std.NotFound {} }
+    assert spent.provider == .Codex
+    let .Some(hurried) = foremost_limit(both([session(95, 150)], [session(60, 150)])) else { fail std.NotFound {} }
+    assert hurried.provider == .Claude
+    let .Some(fullest) = foremost_limit(both([session(20, 150)], [session(40, 150)])) else { fail std.NotFound {} }
+    assert fullest.provider == .Codex
+    assert foremost_limit(both([], [])).is_none()
+}
+
+test "the verdict names the limit that ends first, or says that all of them last" {
+    assert verdict(both([session(60, 150)], [session(20, 150)])) == "Claude's session runs out in 1h 40m, 50m before it resets"
+    assert verdict(both([session(20, 150)], [session(100, 134)])) == "Codex's session is used up, back in 2h 14m"
+    assert verdict(both([session(20, 150)], [session(40, 150)])) == "Every limit lasts until it resets"
+    assert verdict(both([session(2, 295)], [])) == "The limits have only just begun"
+    assert verdict(both([], [])) == "No limits known yet"
+}
