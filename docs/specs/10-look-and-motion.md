@@ -34,8 +34,10 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 | Leave | the same things going away | 160 ms, always quicker than arriving |
 | Tell | bars, charts and figures reaching their value | 420 ms, staggered by 18 ms, once per opening |
 
-- Panels grow out of what opened them (a row, a card, a button) and return into it: position, size, corner and
-  opacity together, content fading in during the last half.
+- Panels grow out of what opened them (a row, a card, a button) and return into it. The finished panel, with its
+  content, is scaled evenly from the height of that row while its centre travels to the middle; opacity and the
+  dimming of the rest, up to 40 % black, follow the same progress. Content is laid out once, at full size.
+- The first moving frame is on screen within one frame of the key.
 - Movements start from the present position and speed, so a second key press reverses them without a jump.
 - Selection is one shape that travels, not two rows that blink.
 - Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
@@ -55,7 +57,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 
 | Panel | Size | Comes from |
 |---|---|---|
-| Last file | at most 760 wide and 70 % of the height, over the terminal, the terminal stays readable around it | its row in Open files, or the breadcrumb |
+| Last file | at most 800 wide, 64 from the top and the bottom, centred over the terminal, which stays readable around it | its row in Open files, or the breadcrumb |
 | Usage | 920 by 640 at most | the limit in the sidebar |
 | Settings | 960 by 680 at most | the button of the sidebar |
 
