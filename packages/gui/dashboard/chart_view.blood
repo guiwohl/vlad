@@ -1,0 +1,119 @@
+namespace gui.dashboard
+
+priv const BAR_SHARE: f32 = 0.7
+
+priv const CHART_EDGE: f32 = gui.tokens.SPACE_LARGE
+
+fn chart(mut v: ui.View<Event>, state: State, summary: Summary, width: f32, look: gui.parts.Look) {
+    let highest: u64 = 0
+    for day in summary.days { highest = std.num.max(highest, day.total) }
+    let grid = grid_values(highest)
+    let top = if grid.is_empty() { 1 } else { grid[grid.len() - 1] }
+    let axis = v.measure_text(short_count(top), gui.tokens.TextRole.Caption.font()).ceil() + gui.tokens.SPACE_SMALL
+    let plot = width - axis
+    v.row("chart", ui.Box { h: .Fixed(gui.tokens.CHART_HEIGHT + 2.0 * CHART_EDGE) }) { mut v =>
+        axis_values(mut v, grid, top, axis, look)
+        let ground = v.style(ui.Style { radius: gui.tokens.RADIUS_SMALL, focus_for: v.scope_id().child("plot") })
+        v.stack("plot", ui.Box { w: .Fixed(plot), h: .Fill, style: ground }) { mut v =>
+            grid_lines(mut v, grid, top, look)
+            bars(mut v, state, summary, top, plot, look)
+            day_names(mut v, summary, plot, look)
+        }
+        v.describe(0, summary.finding())
+        let days = summary.days.len()
+        v.on_input { move event => pointed_day(event, days) }
+    }
+}
+
+priv fn height_of(tokens: u64, top: u64) -> f32 { gui.tokens.CHART_HEIGHT * (tokens.to_f32() / top.to_f32()) }
+
+priv fn axis_values(mut v: ui.View<Event>, grid: Vec<u64>, top: u64, width: f32, look: gui.parts.Look) {
+    v.stack("axis", ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
+        v.decorative()
+        for i in 0..grid.len() {
+            let place = v.style(ui.Style { pad: ui.Insets { top: CHART_EDGE + gui.tokens.CHART_HEIGHT - height_of(grid[i], top) - gui.tokens.CAPTION_LINE / 2.0, right: gui.tokens.SPACE_SMALL } })
+            v.row_ix(i, ui.Box { justify: .End, style: place }) { mut v => gui.parts.words(mut v, "value", short_count(grid[i]), .Caption, look.theme.quiet_text) }
+        }
+    }
+}
+
+priv fn grid_lines(mut v: ui.View<Event>, grid: Vec<u64>, top: u64, look: gui.parts.Look) {
+    let line = v.style(ui.Style { bg: .Some(look.theme.hover_ink()) })
+    let base = v.style(ui.Style { bg: .Some(look.theme.border.ink()) })
+    v.stack("grid", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        for i in 0..grid.len() + 1 {
+            let height = if i == 0 { 0.0 } else { height_of(grid[i - 1], top) }
+            v.col_ix(i, ui.Box { pad: ui.Insets { top: CHART_EDGE + gui.tokens.CHART_HEIGHT - height } }) { mut v =>
+                v.rect("line", ui.Box { h: .Fixed(gui.tokens.BORDER_WIDTH), style: if i == 0 { base } else { line } })
+            }
+        }
+    }
+}
+
+priv fn bars(mut v: ui.View<Event>, state: State, summary: Summary, top: u64, plot: f32, look: gui.parts.Look) {
+    let slot = plot / summary.days.len().to_f32()
+    let thickness = std.num.min(slot * BAR_SHARE, gui.tokens.CHART_BAR_WIDEST)
+    let pointed = v.style(ui.Style { bg: .Some(look.theme.hover_ink()), radius: gui.tokens.RADIUS_SMALL })
+    v.row("bars", ui.Box { h: .Fixed(gui.tokens.CHART_HEIGHT + CHART_EDGE) }) { mut v =>
+        v.decorative()
+        for i in 0..summary.days.len() {
+            v.col_ix(i, ui.Box { w: .Fixed(slot), h: .Fill, align: .Center, justify: .End, gap: gui.tokens.MARK_GAP, style: if state.pointed == .Some(i) { pointed } else { ui.StyleId.none() } }) { mut v =>
+                bar(mut v, summary.days[i], top, thickness, look)
+            }
+        }
+    }
+}
+
+priv fn bar(mut v: ui.View<Event>, day: DayTotal, top: u64, thickness: f32, look: gui.parts.Look) {
+    let is_highest = true
+    for i in 0..day.tokens.len() {
+        let position = day.tokens.len() - 1 - i
+        let height = height_of(day.tokens[position], top) - gui.tokens.MARK_GAP
+        if height < gui.tokens.BORDER_WIDTH { continue }
+        let rounding = if is_highest { std.num.min(gui.tokens.RADIUS_SMALL, thickness / 2.0) } else { 0.0 }
+        is_highest = false
+        let style = v.style(ui.Style {
+            bg: .Some(look.theme.series(colour_position(day, position)).ink()),
+            radii: .Some(ui.CornerRadii { tl: rounding, tr: rounding, br: 0.0, bl: 0.0 }),
+        })
+        v.rect("part $position", ui.Box { w: .Fixed(thickness), h: .Fixed(height), style })
+    }
+}
+
+priv fn colour_position(day: DayTotal, position: u64) -> u64 {
+    if position + 1 == day.tokens.len() { gui.theme.MOST_SERIES } else { position }
+}
+
+priv const DAY_NAME_ROOM: f32 = 72.0
+
+priv fn day_names(mut v: ui.View<Event>, summary: Summary, plot: f32, look: gui.parts.Look) {
+    let slot = plot / summary.days.len().to_f32()
+    let every = std.num.max((DAY_NAME_ROOM / slot).ceil().to_u64(), 1)
+    let place = v.style(ui.Style { pad: ui.Insets { top: CHART_EDGE + gui.tokens.CHART_HEIGHT + gui.tokens.SPACE_TIGHT } })
+    v.row("day names", ui.Box { style: place }) { mut v =>
+        v.decorative()
+        for i in 0..summary.days.len() {
+            if (summary.days.len() - 1 - i) % every != 0 { continue }
+            let first_shown = (summary.days.len() - 1) % every
+            let columns = if i == first_shown { first_shown + 1 } else { every }
+            let day = day_text(summary.days[i].day)
+            v.row_ix(i, ui.Box { w: .Fixed(slot * columns.to_f32()), justify: .End }) { mut v =>
+                if slot * columns.to_f32() >= v.measure_text(day, gui.tokens.TextRole.Caption.font()) { gui.parts.words(mut v, "day", day, .Caption, look.theme.quiet_text) }
+            }
+        }
+    }
+}
+
+priv fn pointed_day(event: ui.InputEvent, days: u64) -> ui.Reply<Event> {
+    match event.kind {
+        .Move | .Down { .. } => {
+            if event.rect.w <= 0.0 || event.x < 0.0 { return .Pass }
+            .Send(.DayPointed((event.x / event.rect.w * days.to_f32()).to_u64()))
+        }
+        .Leave | .Blur => .Send(.DayLeft),
+        .Key { key: .Left, .. } => .Send(.DayStepped(.Earlier)),
+        .Key { key: .Right, .. } => .Send(.DayStepped(.Later)),
+        _ => .Pass,
+    }
+}
