@@ -1,16 +1,16 @@
 <p align="center">
-  Claude, Codex and your shells, all in one window.<br>
-  Close the window. They keep working.
-</p>
-
-<h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/cover-dark.svg">
     <img src="docs/pictures/cover-light.svg" alt="Vlad" width="480">
   </picture>
-</h1>
+</p>
 
-Vlad is an agents manager and Markdown editor for Linux.
+<p align="center">
+  Vlad is an agents manager and code editor for Linux<br>
+  Written in <a href="https://github.com/anomalyco/blood">blood</a>
+</p>
+
+<h1></h1>
 
 - **Your agents outlive the window.** They also survive a crash of Vlad and an update of it.
 - **You see who needs you.** A mark in the sidebar and a notification, the moment an agent stops to ask.
@@ -60,4 +60,4 @@ panes you can split any way you like, tmux is still the better choice.
 [The window](docs/window.md) ·
 [Design](docs/specs)
 
-Written in [Blood](https://github.com/anomalyco/blood). [Apache 2.0](LICENSE), with [notices](NOTICE).
+[Apache 2.0](LICENSE), with [notices](NOTICE).
