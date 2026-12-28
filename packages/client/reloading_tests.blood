@@ -1,0 +1,183 @@
+namespace client
+
+priv const NOTES_AGAIN: contract.DocumentId = contract.DocumentId { number: 2 }
+
+priv fn reopened(mut document: Document, text: str, standing: contract.document.Standing) -> Vec<Change> {
+    document.renumber(NOTES_AGAIN)
+    document.reload(COLLEAGUE, notes_standing(text, standing))
+}
+
+priv fn confirmed_by_the_core(mut document: Document, replacement: contract.document.Replacement) fails { UnusableEdit } {
+    document.edit([replacement.clone()])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.absorb(edited_by(US, FIRST_REQUEST, replacement))
+}
+
+priv fn torn() -> Document fails { UnusableEdit } {
+    let document = notes("one two")
+    document.edit([replacing(4, 3, "2")])?
+    let _ = reopened(mut document, "one TWO", .Saved)
+    document
+}
+
+priv fn sent(document: Document) -> Vec<contract.document.Replacement> {
+    if document.next_action(START) is .Some(.Edit { replacements, .. }) { replacements.clone() } else { [] }
+}
+
+test "text typed while the core was away is sent as it is when the core returns with the same text" {
+    let document = notes("ab")
+    document.edit([typed(1, "x")])?
+    assert reopened(mut document, "ab", .Unsaved) == []
+    assert text_in(document) == "axb"
+    assert sent(document) == [typed(1, "x")]
+}
+
+test "text the core confirmed and then lost is brought back before what was typed after it" {
+    let document = notes("ab")
+    confirmed_by_the_core(mut document, typed(2, "c"))?
+    document.edit([typed(3, "d")])?
+    assert reopened(mut document, "ab", .Saved) == []
+    assert text_in(document) == "abcd"
+    assert sent(document) == [typed(2, "c")]
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, typed(2, "c")))
+    assert sent(document) == [typed(3, "d")]
+}
+
+test "a passage the core confirmed as removed does not come back" {
+    let document = notes("abc")
+    confirmed_by_the_core(mut document, replacing(1, 1, ""))?
+    assert reopened(mut document, "abc", .Saved) == []
+    assert text_in(document) == "ac"
+    assert sent(document) == [replacing(1, 1, "")]
+}
+
+test "an edit the core kept before it died is not repeated" {
+    let document = notes("ab")
+    document.edit([typed(2, "c")])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.lose_track(FIRST_REQUEST)
+    assert reopened(mut document, "abc", .Unsaved) == []
+    assert text_in(document) == "abc"
+    assert sent(document).is_empty()
+}
+
+test "the caret and the selection stay and are told to the core that returned" {
+    let document = notes("abcd")
+    let chosen = contract.document.Selection { anchor_byte: 1, head_byte: 3 }
+    document.select([chosen])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.settle(FIRST_REQUEST, .Done(.Nothing), START, .Current)
+    let _ = reopened(mut document, "abcd", .Saved)
+    assert carets_in(document) == [chosen]
+    assert document.next_action(START) == .Some(.MoveSelections { base: START, selections: [chosen] })
+}
+
+test "the caret is told to the core that returned also when typed text goes first" {
+    let document = notes("ab")
+    document.select([caret(2)])?
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.settle(FIRST_REQUEST, .Done(.Nothing), START, .Current)
+    document.edit([typed(2, "c")])?
+    let _ = reopened(mut document, "ab", .Saved)
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, typed(2, "c")))
+    assert document.next_action(later_revision()) == .Some(.MoveSelections { base: later_revision(), selections: [caret(3)] })
+}
+
+test "what another program saved elsewhere in the file joins what was typed" {
+    let document = notes("one two")
+    document.edit([typed(0, "zero ")])?
+    assert reopened(mut document, "one 2", .Saved) == []
+    assert text_in(document) == "zero one 2"
+    assert sent(document) == [typed(0, "zero ")]
+}
+
+test "a file another program changed is shown when nothing was typed" {
+    let document = notes("one two")
+    assert reopened(mut document, "one", .Saved) == []
+    assert text_in(document) == "one"
+    assert document.is_settled()
+}
+
+test "what was typed where another program changed the file stays whole and waits for a choice" {
+    let document = notes("one two")
+    document.edit([replacing(4, 3, "2")])?
+    let found = reopened(mut document, "one TWO", .Saved)
+    assert found == [.Happened(.Document { document: NOTES_AGAIN, event: .ConflictFound("one TWO") })]
+    assert text_in(document) == "one 2"
+    assert document.standing() == .Conflicted("one TWO")
+    assert document.next_action(START) == .None
+}
+
+test "unsaved text the returned core knows nothing about stays whole and waits for a choice" {
+    let document = notes("one two")
+    confirmed_by_the_core(mut document, typed(7, " three"))?
+    let _ = reopened(mut document, "other", .Saved)
+    assert text_in(document) == "one two three"
+    assert document.standing() == .Conflicted("other")
+}
+
+test "keeping what was typed sends it whole" {
+    let document = torn()?
+    let changes = document.ask(.ResolveConflict(.KeepEdited))
+    assert changes[0] == .Happened(.Document { document: NOTES_AGAIN, event: .ConflictResolved(.KeepEdited) })
+    assert text_in(document) == "one 2"
+    assert sent(document) == [replacing(4, 3, "2")]
+    assert document.standing() == .Unsaved
+}
+
+test "taking the file shows it and sends nothing" {
+    let document = torn()?
+    let _ = document.ask(.ResolveConflict(.TakeDisk))
+    assert text_in(document) == "one TWO"
+    assert sent(document).is_empty()
+    assert document.standing() == .Saved
+}
+
+test "what is typed while a choice is awaited is part of the version kept" {
+    let document = torn()?
+    document.edit([typed(5, "!")])?
+    let _ = document.ask(.ResolveConflict(.KeepEdited))
+    assert text_in(document) == "one 2!"
+    document.departed(FIRST_REQUEST, START)
+    let _ = document.absorb(edited_by(COLLEAGUE, FIRST_REQUEST, replacing(4, 3, "2")))
+    assert sent(document) == [typed(5, "!")]
+}
+
+test "a document that waits for a choice is neither saved nor closed over it" {
+    let document = torn()?
+    for (action, kind) in [
+        (contract.document.Action.Save, contract.RefusalKind.Stale),
+        (contract.document.Action.Close(.KeepAndRefuse), contract.RefusalKind.UnsavedText),
+    ] {
+        let answer = document.ask(action)
+        assert answer.len() == 1
+        assert answer[0] is .DocumentActed { fate: .Answered(.Refused(refusal)), .. } && refusal.kind == kind
+    }
+    assert text_in(document) == "one 2"
+}
+
+test "closing without the unsaved text ends the wait for a choice" {
+    let document = torn()?
+    let _ = document.ask(.Close(.Discard))
+    assert document.next_action(START) == .Some(.Close(.Discard))
+}
+
+test "when the core returns with a conflict of its own the text is sent and that conflict decides" {
+    let document = notes("one two")
+    confirmed_by_the_core(mut document, typed(7, " three"))?
+    assert reopened(mut document, "one 2", .Conflicted("disk")) == []
+    assert text_in(document) == "one two three"
+    assert document.standing() == .Conflicted("disk")
+    assert !sent(document).is_empty()
+}
+
+test "an undo asked of the core that died is refused rather than undoing something else" {
+    let document = notes("ab")
+    let _ = document.ask(.Undo)
+    let ended = reopened(mut document, "ab", .Unsaved)
+    assert ended.len() == 1
+    assert ended[0] is .DocumentActed { action: .Undo, fate: .Answered(.Refused(_)), .. }
+    assert document.next_action(START) == .None
+}

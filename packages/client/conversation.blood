@@ -63,7 +63,7 @@ priv fn hear_message(mut connection: Connection, message: contract.CoreMessage) 
         .Greeting { version, client } => hear_greeting(mut connection, version, client)?
         .Reply { request, outcome } => {
             require_greeted(connection)?
-            hear_reply(mut connection, request, outcome)
+            hear_reply(mut connection, request, outcome)?
         }
         .Event { revision, event } => {
             require_greeted(connection)?
@@ -82,7 +82,7 @@ priv fn hear_message(mut connection: Connection, message: contract.CoreMessage) 
         .Refused { explanation, .. } => change_status(mut connection, .Refused(explanation.clone()))
         .Absent(subject) => {
             require_greeted(connection)?
-            if stop_following(mut connection, subject) { connection.changes.push(.Absent(subject)) }
+            hear_absence(mut connection, subject)
         }
         .TooLarge(subject) => {
             require_greeted(connection)?
@@ -134,9 +134,13 @@ priv fn take_new_identity(mut connection: Connection, client: contract.ClientId)
 }
 
 priv fn forsake_command(mut connection: Connection, forsaken: Unanswered) {
-    let .Document(document) = forsaken.sender else {
-        connection.changes.push(.CommandEnded { request: forsaken.request, fate: .Unknown })
-        return
+    let document = match forsaken.sender {
+        .Caller => {
+            connection.changes.push(.CommandEnded { request: forsaken.request, fate: .Unknown })
+            return
+        }
+        .Reopening(_) => return
+        .Document(document) => document
     }
     let ended = connection.mirror.change_document(document) { mut held =>
         if forsaken.delivery == .HandedOver {
@@ -149,10 +153,18 @@ priv fn forsake_command(mut connection: Connection, forsaken: Unanswered) {
     connection.changes.append_move(ended)
 }
 
-priv fn hear_reply(mut connection: Connection, request: contract.RequestId, outcome: contract.Outcome) {
+priv fn hear_reply(mut connection: Connection, request: contract.RequestId, outcome: contract.Outcome) fails { Breach } {
     let .Some(sender) = connection.requests.settle(request) else { return }
-    let .Document(document) = sender else {
-        connection.changes.push(.CommandEnded { request, fate: .Answered(outcome.clone()) })
+    let document = match sender {
+        .Caller => {
+            connection.changes.push(.CommandEnded { request, fate: .Answered(outcome.clone()) })
+            return
+        }
+        .Reopening(document) => return hear_reopening(mut connection, document, outcome)?
+        .Document(document) => document
+    }
+    if is_edit_of_a_missing_document(connection, document, request, outcome) {
+        reopen_with_edit(mut connection, document, request)
         return
     }
     let subject = contract.Subject.Document(document)

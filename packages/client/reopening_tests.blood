@@ -1,0 +1,137 @@
+namespace client
+
+priv fn open_notes(text: str) -> Connection needs { ByteStream, MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let connection = connected()?
+    connection.follow(.Document(NOTES))
+    notes_arrive(NOTES, text)?
+    let _ = connection.step(NOON) { => already_started() }
+    let _ = heard_by_core()?
+    connection
+}
+
+priv fn notes_arrive(document: contract.DocumentId, text: str) needs { MemoryCore } fails { contract.FrameTooLarge } {
+    core_message(.Snapshot { revision: START, state: .Document { document, snapshot: notes_holding(text) } })?
+}
+
+priv fn return_as_another_core(mut connection: Connection) needs { ByteStream, MemoryCore } fails { contract.FrameTooLarge } {
+    MemoryCore.cut()
+    let _ = connection.step(NOON) { => already_started() }
+    let _ = connection.step(after_ms(100)) { => already_started() }
+    core_greets(COLLEAGUE)?
+    core_message(.Absent(.Document(NOTES)))?
+    let _ = connection.step(after_ms(100)) { => already_started() }
+}
+
+priv fn request_to_open(messages: [contract.ClientMessage]) -> Option<contract.RequestId> {
+    let opening = contract.Command.Document(.Open(contract.Path { text: "/work/notes.md" }))
+    for message in messages {
+        if message is .Command { request, command } && command == opening { return .Some(request) }
+    }
+    .None
+}
+
+test "a document the returned core knows by another number is opened by its path and stays the same document" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        return_as_another_core(mut connection)?
+        connection.edit(NOTES, [typed(2, "c")])?
+        let .Some(opening) = request_to_open(heard_by_core()?) else { assert false }
+        core_message(.Reply { request: opening, outcome: .Done(.DocumentOpened(NOTES_AGAIN)) })?
+        assert connection.step(after_ms(100)) { => already_started() } == [.DocumentRenumbered { before: NOTES, now: NOTES_AGAIN }]
+        assert connection.mirror().documents() == [NOTES_AGAIN]
+        assert shown_text(connection) == "abc"
+        assert heard_by_core()? == [.Subscribe(.Document(NOTES_AGAIN))]
+        notes_arrive(NOTES_AGAIN, "ab")?
+        assert connection.step(after_ms(100)) { => already_started() } == [.Loaded(.Document(NOTES_AGAIN))]
+        assert heard_by_core()?.any({ message =>
+            message is .Command { command: .Document(.Act { document, action: .Edit { replacements, .. } }), .. }
+                && document == NOTES_AGAIN && replacements == [typed(2, "c")]
+        })
+    }
+}
+
+test "text stays on screen when its file cannot be opened again, and following it tries once more" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        return_as_another_core(mut connection)?
+        let .Some(opening) = request_to_open(heard_by_core()?) else { assert false }
+        let refusal = contract.Refusal { kind: .Missing, explanation: "gone" }
+        core_message(.Reply { request: opening, outcome: .Refused(refusal.clone()) })?
+        assert connection.step(after_ms(100)) { => already_started() } == [.DocumentUnreachable { document: NOTES, refusal }]
+        connection.edit(NOTES, [typed(2, "c")])?
+        assert shown_text(connection) == "abc"
+        connection.follow(.Document(NOTES))
+        core_message(.Absent(.Document(NOTES)))?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        assert request_to_open(heard_by_core()?).is_some()
+    }
+}
+
+test "text typed into a document that was closed elsewhere opens it again" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        connection.edit(NOTES, [typed(2, "c")])?
+        let _ = connection.step(NOON) { => already_started() }
+        let _ = heard_by_core()?
+        core_message(.Reply { request: FIRST_REQUEST, outcome: refused(.Missing) })?
+        let _ = connection.step(NOON) { => already_started() }
+        assert shown_text(connection) == "abc"
+        assert request_to_open(heard_by_core()?).is_some()
+    }
+}
+
+test "a document that was closed is not opened again" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        core_message(.Event { revision: later_revision(), event: .Document { document: NOTES, event: .Closed } })?
+        let _ = connection.step(NOON) { => already_started() }
+        return_as_another_core(mut connection)?
+        assert request_to_open(heard_by_core()?).is_none()
+        assert connection.mirror().documents().is_empty()
+    }
+}
+
+test "a document left with text on the way is carried to the returned core and then left" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        connection.edit(NOTES, [typed(2, "c")])?
+        connection.unfollow(.Document(NOTES))
+        let _ = connection.step(NOON) { => already_started() }
+        return_as_another_core(mut connection)?
+        let .Some(opening) = request_to_open(heard_by_core()?) else { assert false }
+        core_message(.Reply { request: opening, outcome: .Done(.DocumentOpened(NOTES_AGAIN)) })?
+        notes_arrive(NOTES_AGAIN, "abc")?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        assert heard_by_core()?.contains(.Unsubscribe(.Document(NOTES_AGAIN)))
+        assert connection.mirror().documents().is_empty()
+    }
+}
+
+test "a document is asked for once while its opening is not answered" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        return_as_another_core(mut connection)?
+        assert request_to_open(heard_by_core()?).is_some()
+        core_message(.Absent(.Document(NOTES)))?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        assert request_to_open(heard_by_core()?).is_none()
+    }
+}
+
+test "text typed under the new number before the old one is carried there is not lost" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        return_as_another_core(mut connection)?
+        let .Some(opening) = request_to_open(heard_by_core()?) else { assert false }
+        connection.follow(.Document(NOTES_AGAIN))
+        notes_arrive(NOTES_AGAIN, "ab")?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        connection.edit(NOTES_AGAIN, [typed(0, "new ")])?
+        core_message(.Reply { request: opening, outcome: .Done(.DocumentOpened(NOTES_AGAIN)) })?
+        let _ = connection.step(after_ms(100)) { => already_started() }
+        let .Some(open) = connection.mirror().document(NOTES_AGAIN) else { assert false }
+        assert text_in(open) == "new ab"
+        assert connection.mirror().document(NOTES) is .Some(_)
+        assert request_to_open(heard_by_core()?).is_some()
+    }
+}
