@@ -6,7 +6,7 @@ pleasure to look at and to use. It wins over older words about looks in the othe
 ## Principles
 
 1. Calm first. One ground, hairlines, small text, a lot of air between groups and little inside them.
-2. Colour is information. Icons of spaces and agents carry their own colour; levels carry theirs; the rest is ink.
+2. Colour is information. Avatars of spaces and icons of agents carry their own colour; levels carry theirs; the rest is ink.
 3. Everything that appears comes from somewhere, and goes back there.
 4. Motion never makes a person wait. Input is accepted during every movement, and a movement can be reversed halfway.
 5. A detail nobody would miss is left out. A detail everybody feels is polished until it disappears.
@@ -48,12 +48,17 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 
 ## Agents
 
-- Top of the content: a breadcrumb, space icon and name, a chevron, agent icon and title. No strip of tabs. Each
+- Top of the content: a breadcrumb, space avatar and name, a chevron, agent icon and title. No strip of tabs. Each
   part opens a small menu with its siblings. The same in the editor: folder, then file.
 - Top of the sidebar: the name of the view with its actions. Then the computer: processor, memory, temperature
   and disk in one row of four, each an icon and a figure over a thin bar. Then the limit that matters most, with
   its bar, a mark where an even pace would be, and one line that says where it is heading.
-- The tree has thin guides for depth, coloured icons for spaces and the logo of each agent.
+- The tree has thin guides for depth, the avatar of each space and the logo of each agent.
+
+An avatar comes from the name alone: trimmed and in lower case it seeds a generator, which picks the hue and the parts
+of the drawing, so the same name is the same avatar on every computer and a new name is a new one. Three tones of one
+hue, fixed for dark and for light grounds. `packages/avatars` holds the nine families; its golden test holds what the
+approved drafts gave for twenty names in each. A drawn avatar is kept until its name, family, size or ground changes.
 
 ## Panels
 

@@ -57,6 +57,8 @@ keeps everything else.
   its list, and a recorded structure never gains, loses or moves a field. What needs more fields becomes a new
   kind. A changed or removed message raises the major version, which may still change until somebody installs it.
   `INSTALLED_MAJOR` in the lock test names the last installed one.
+- `icon` and `colour` of a space, and `SetIcon` and `SetColour` about one, are unread since spaces have avatars. They
+  stay so that saved files and older clients keep working, and leave at the next major version. Folders use both.
 - Greetings and refusals read the same in every major version, so that two majors can always tell who is older.
 - A program that meets a running core of an older major asks that core to leave and starts the new one. Terminals
   stay, because the holder keeps them. It tries this at most six times, then says that an older program keeps
