@@ -2,10 +2,12 @@ namespace core.edges
 
 priv const RESTS_FOR_MS: u64 = 1_000
 
-priv enum Reception {
+@derive(Copy) priv enum Reception {
     Open
-    Resting { until_ms: u64, reason: str }
+    Resting { until_ms: u64 }
 }
+
+priv struct Untold { reason: str, tell_at_ms: u64 }
 
 priv fn welcome(mut server: Server) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let accepted = try std.sys.Unix.accept(server.listener)
@@ -26,15 +28,23 @@ priv fn welcome(mut server: Server) needs { std.sys.Unix, std.sys.Net, std.sys.P
 
 priv fn rest(mut server: Server, trouble: std.sys.IoError) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Poll.deregister(mut server.poller, server.listener.borrow().raw_fd())?
-    server.reception = .Resting { until_ms: now_ms() + RESTS_FOR_MS, reason: trouble.kind.message() }
+    let until_ms = now_ms() + RESTS_FOR_MS
+    server.reception = .Resting(until_ms)
+    if server.untold.is_none() { server.untold = .Some(Untold { reason: trouble.kind.message(), tell_at_ms: until_ms }) }
 }
 
-priv fn reopen_when_rested(mut server: Server) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let .Resting { until_ms, reason } = server.reception else { return }
+priv fn reopen_when_rested(mut server: Server) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Resting(until_ms) = server.reception else { return }
     if now_ms() < until_ms { return }
-    record(server.link.locations, "no more clients could be taken for a while: $reason.")
     std.sys.Poll.register(mut server.poller, server.listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     server.reception = .Open
+}
+
+priv fn tell_why_clients_waited(mut server: Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(Untold { reason, tell_at_ms }) = server.untold else { return }
+    if now_ms() < tell_at_ms { return }
+    let is_told = is_recorded(server.link.locations, "no more clients could be taken for a while: $reason.")
+    server.untold = if is_told { .None } else { .Some(Untold { reason: reason.clone(), tell_at_ms: now_ms() + RESTS_FOR_MS }) }
 }
 
 priv fn is_same_user(socket: std.os.Fd) -> bool needs { std.sys.Unix } {
