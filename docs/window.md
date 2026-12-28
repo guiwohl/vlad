@@ -79,7 +79,13 @@ on its way when the core restarted is never sent again; a notice says it may not
 ## What a program in a terminal may do
 
 It may write the clipboard while its tab is on screen in the focused window, unless `terminal.programs_may_copy` is
-off. It can never read it. A link opens only when it is a web or mail address, in a terminal as in a Markdown page.
+off. It can never read it. A web or mail address opens outside, in a terminal as in a Markdown page. No other address does.
+
+While Ctrl is held, the link under the pointer is underlined and a click opens it, also in a program that uses the
+mouse. A named link, a plain address, a `file://` address and a path count as links. A path opens in Vlad, at its
+line when the output gives one. A path that is not full starts from the folder the program told, else from the folder
+of the space. The machine named in a `file://` address is not compared with this one. A path without a line number
+that is broken over two rows is not found.
 
 ## Starting
 

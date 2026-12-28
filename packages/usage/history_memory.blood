@@ -12,27 +12,32 @@ priv const REPEATABLE_FOR_SECONDS: u64 = 3_024_000
 
 priv const UNNAMED_MODEL: str = "unknown"
 
+priv const WRITTEN_BY_NO_MODEL: str = "<synthetic>"
+
 pub fn History.remembered_messages(history: History) -> u64 {
     history.messages.len()
 }
 
 fn History.count(mut history: History, mut feed: Feed, provider: Provider, message: CountedMessage) {
-    if message.tokens == no_tokens() { return }
+    if message.tokens == no_tokens() || message.model == .Some(WRITTEN_BY_NO_MODEL) { return }
     history.newest = std.num.max(history.newest, message.sent_at)
     let known = history.messages.remove(message.identity)
     if known.is_none() && history.was_counted_before_the_restart(feed, message.sent_at) { return }
-    let counted = known ?? history.first_sight(feed, provider, message)
+    let counted = known ?? history.first_sight(mut feed, provider, message)
     let largest = counted.tokens.largest_of(message.tokens)
     history.add_to_total(counted.total_index, largest.beyond(counted.tokens))
+    if largest != counted.tokens { history.hear_from_session(feed.session, message.sent_at) }
     history.messages.insert(message.identity, Counted { total_index: counted.total_index, sent_at: counted.sent_at, tokens: largest })
     feed.latest = .Some(message.identity)
     feed.counted_up_to = std.num.max(feed.counted_up_to, message.sent_at)
 }
 
-priv fn History.first_sight(mut history: History, feed: Feed, provider: Provider, message: CountedMessage) -> Counted {
+priv fn History.first_sight(mut history: History, mut feed: Feed, provider: Provider, message: CountedMessage) -> Counted {
     let model = message.model ?? feed.model ?? UNNAMED_MODEL
-    let day = history.day_of(message.sent_at)
-    Counted { total_index: history.total_index(day, provider, model), sent_at: message.sent_at, tokens: no_tokens() }
+    let worker = if message.worker == .Subagent { Worker.Subagent } else { feed.worker }
+    history.meet_session(mut feed, provider, Conversation { folder: message.folder.clone(), worker })
+    let tally = Tally { hour: history.hour_of(message.sent_at), provider, model: history.models.place(model), folder: feed.folder, session: .Some(feed.session), worker }
+    Counted { total_index: history.total_index(tally), sent_at: message.sent_at, tokens: no_tokens() }
 }
 
 priv fn History.was_counted_before_the_restart(history: History, feed: Feed, sent_at: Moment) -> bool {

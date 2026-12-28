@@ -1,0 +1,94 @@
+namespace usage
+
+@derive(bind.Pack) struct Session {
+    provider: Provider
+    folder: Option<u32>
+    told_by: Worker
+    title: Option<str>
+    last_at: Moment
+    recorded: Option<Recorded>
+}
+
+@derive(Copy, bind.Pack) struct Recorded { nanodollars: u64, counting_since: u64, is_outdated: bool }
+
+struct Conversation { folder: Option<str>, worker: Worker }
+
+priv const LONGEST_TITLE: u64 = 120
+
+fn session_key(provider: Provider, name: str) -> u64 { std.hash.xxh64(std.bytes.of_str("$provider $name"), 0) }
+
+priv const FOLDER_OF_SUBAGENTS: str = "/subagents/"
+
+fn worker_of_source(source: str) -> Worker { if source.contains(FOLDER_OF_SUBAGENTS) { .Subagent } else { .Main } }
+
+fn session_of_source(source: str) -> str {
+    let main = source.split(FOLDER_OF_SUBAGENTS)[0].clone()
+    let parts = main.split("/")
+    parts[parts.len() - 1].replace(".jsonl", "")
+}
+
+fn History.meet_session(mut history: History, mut feed: Feed, provider: Provider, told: Conversation) {
+    if told.folder is .Some(folder) && feed.folder.is_none() { feed.folder = .Some(history.folders.place(folder)) }
+    let session = history.sessions.remove(feed.session) ?? Session { provider, folder: .None, told_by: told.worker, title: .None, last_at: Moment { unix_seconds: 0 }, recorded: .None }
+    if feed.folder.is_some() && (session.folder.is_none() || (session.told_by == .Subagent && told.worker == .Main)) {
+        session.folder = feed.folder
+        session.told_by = told.worker
+    }
+    history.sessions.insert(feed.session, session)
+}
+
+fn History.introduce(mut history: History, mut feed: Feed, provider: Provider, introduction: Introduction) {
+    if feed.is_introduced { return }
+    feed.is_introduced = true
+    feed.session = session_key(provider, introduction.session)
+    feed.worker = introduction.worker
+    feed.folder = .None
+    history.meet_session(mut feed, provider, Conversation { folder: introduction.folder.clone(), worker: feed.worker })
+}
+
+fn History.name_session(mut history: History, mut feed: Feed, provider: Provider, title: str) {
+    if feed.worker == .Subagent { return }
+    history.meet_session(mut feed, provider, Conversation { folder: .None, worker: feed.worker })
+    let .Some(session) = history.sessions.remove(feed.session) else { return }
+    session.title = .Some(shortened(title))
+    history.sessions.insert(feed.session, session)
+}
+
+fn History.record_cost(mut history: History, mut feed: Feed, provider: Provider, nanodollars: u64, counting_since: u64) {
+    history.meet_session(mut feed, provider, Conversation { folder: .None, worker: feed.worker })
+    let .Some(session) = history.sessions.remove(feed.session) else { return }
+    let is_higher = if session.recorded is .Some(held) { nanodollars >= held.nanodollars } else { true }
+    if is_higher { session.recorded = .Some(Recorded { nanodollars, counting_since, is_outdated: false }) }
+    history.sessions.insert(feed.session, session)
+}
+
+fn History.hear_from_session(mut history: History, key: u64, moment: Moment) {
+    let .Some(session) = history.sessions.remove(key) else { return }
+    session.last_at = std.num.max(session.last_at, moment)
+    if session.recorded is .Some(held) { session.recorded = .Some(Recorded { is_outdated: true, ..held }) }
+    history.sessions.insert(key, session)
+}
+
+fn History.recorded_cost(history: History, key: u64) -> Option<u64> {
+    let .Some(session) = history.sessions.get_view(key) else { return .None }
+    let .Some(held) = session.recorded else { return .None }
+    if held.is_outdated { return .None }
+    let already: u64 = 0
+    for other in history.sessions.values_view() {
+        let .Some(earlier) = other.recorded else { continue }
+        if earlier.counting_since != held.counting_since || other.folder != session.folder { continue }
+        if earlier.nanodollars < held.nanodollars { already = std.num.max(already, earlier.nanodollars) }
+    }
+    .Some(held.nanodollars - already)
+}
+
+priv fn shortened(title: str) -> str {
+    let kept = ""
+    let count: u64 = 0
+    for code in title.chars() {
+        if count == LONGEST_TITLE { return "$kept…" }
+        if std.text.Char.check(code) is .Some(sign) { kept.push_char(sign) }
+        count += 1
+    }
+    kept
+}

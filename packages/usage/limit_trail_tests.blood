@@ -1,0 +1,50 @@
+namespace usage
+
+priv const WEEK_END: u64 = 1_000_000
+
+priv fn week_at(minute: u64, percent: u16, resets_at: u64) -> LimitReading {
+    let window = WindowUsage { window: .Week, used: Share { basis_points: percent * 100 }, resets_at: .Some(Moment { unix_seconds: resets_at }) }
+    LimitReading { windows: [window], measured_at: Moment { unix_seconds: 500_000 + minute * 60 } }
+}
+
+priv fn heard(readings: Vec<LimitReading>) -> LimitTrail {
+    let trail = LimitTrail.empty()
+    for reading in readings { let _ = trail.hear(.Claude, reading) }
+    trail
+}
+
+priv fn percents(course: LimitCourse) -> Vec<u16> { [point.used.basis_points / 100 for point in course.points] }
+
+test "only what rises is kept of a week" {
+    let courses = heard([week_at(0, 10, WEEK_END), week_at(1, 10, WEEK_END), week_at(2, 12, WEEK_END), week_at(3, 11, WEEK_END), week_at(4, 15, WEEK_END + 60)]).courses()
+    assert courses.len() == 1 && percents(courses[0]) == [10u16, 12, 15]
+}
+
+test "a fall counts only when a later reading confirms it" {
+    let once = heard([week_at(0, 40, WEEK_END), week_at(1, 4, WEEK_END), week_at(2, 40, WEEK_END), week_at(30, 4, WEEK_END)])
+    assert percents(once.courses()[0]) == [40u16]
+    let _ = once.hear(.Claude, week_at(41, 5, WEEK_END))
+    assert percents(once.courses()[0]) == [40u16, 5]
+}
+
+test "a week that ended keeps its peak, and an old session cannot bring it back" {
+    let next = WEEK_END + 604_800
+    let trail = heard([week_at(0, 40, WEEK_END), week_at(1, 62, WEEK_END), week_at(10_000, 3, next), week_at(10_001, 62, WEEK_END)])
+    let courses = trail.courses()
+    assert courses.len() == 2 && percents(courses[0]) == [62u16] && percents(courses[1]) == [3u16]
+}
+
+test "a new week before the old one ended needs a second reading, and ends the old one then" {
+    let trail = heard([week_at(0, 40, WEEK_END), week_at(5, 1, WEEK_END + 400_000)])
+    assert trail.courses().len() == 1
+    let _ = trail.hear(.Claude, week_at(20, 2, WEEK_END + 400_000))
+    let courses = trail.courses()
+    assert courses.len() == 2 && courses[0].resets_at == Moment { unix_seconds: 501_200 }
+}
+
+test "the trail returns as it was saved, and holds a season of weeks" {
+    let trail = LimitTrail.empty()
+    for week in 0..20u64 { let _ = trail.hear(.Codex, week_at(week * 10_080, 50, 600_000 + week * 604_800)) }
+    let restored = LimitTrail.restore(trail.save())?
+    assert restored.courses() == trail.courses() && restored.courses().len() == 13
+}
