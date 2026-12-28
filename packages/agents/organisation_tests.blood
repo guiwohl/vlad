@@ -1,0 +1,184 @@
+namespace agents
+
+priv fn profile(name: str) -> SpaceProfile fails { Blank } {
+    SpaceProfile { name: Name.from(name)?, icon: Name.from("terminal")?, colour: .Blue, directory: Directory.from("/work")? }
+}
+
+priv fn at_top(index: u64) -> Place { Place { index } }
+
+priv fn inside(folder: FolderId, index: u64) -> Place { Place { folder: .Some(folder), index } }
+
+priv fn done(organisation: Organisation, change: Change) -> Organisation fails { Refusal } {
+    let applied = organisation.apply(change)?
+    let Applied { organisation: next, facts: _ } = move applied
+    next
+}
+
+priv fn refusal_of(organisation: Organisation, change: Change) -> Option<Refusal> {
+    let outcome = try organisation.apply(change)
+    match outcome {
+        .Ok(_) => .None
+        .Err(refusal) => .Some(refusal)
+    }
+}
+
+priv fn facts_of(organisation: Organisation, change: Change) -> Vec<Fact> fails { Refusal } {
+    organisation.apply(change)?.facts.clone()
+}
+
+priv fn outline(entries: Vec<Entry>) -> str {
+    let text = ""
+    for entry in entries {
+        match entry {
+            .Folder(folder) => {
+                let below = outline(folder.entries)
+                text.push("f${folder.id.number}[${below}]")
+            }
+            .Space(space) => {
+                text.push("s${space.id.number}(")
+                for tab in space.tabs { text.push("${tab.number},") }
+                text.push(")")
+            }
+        }
+    }
+    text
+}
+
+priv fn shape(organisation: Organisation) -> str { outline(organisation.entries()) }
+
+priv const WORK: FolderId = FolderId { number: 1 }
+priv const CLIENTS: FolderId = FolderId { number: 2 }
+priv const SITE: SpaceId = SpaceId { number: 3 }
+priv const API: SpaceId = SpaceId { number: 4 }
+priv const FIRST: TabId = TabId { number: 5 }
+priv const SECOND: TabId = TabId { number: 6 }
+priv const THIRD: TabId = TabId { number: 7 }
+
+priv fn sample() -> Organisation fails { Refusal, Blank } {
+    let empty = Organisation.empty()
+    let work = done(empty, .CreateFolder { name: Name.from("Work")?, at: at_top(0) })?
+    let clients = done(work, .CreateFolder { name: Name.from("Clients")?, at: inside(WORK, 0) })?
+    let site = done(clients, .CreateSpace { profile: profile("Site")?, at: inside(CLIENTS, 0) })?
+    let api = done(site, .CreateSpace { profile: profile("Api")?, at: at_top(1) })?
+    let first = done(api, .OpenTab { space: SITE, index: 0 })?
+    let second = done(first, .OpenTab { space: SITE, index: 1 })?
+    done(second, .OpenTab { space: SITE, index: 2 })?
+}
+
+test "folders nest and spaces and tabs keep the order they were given" {
+    assert shape(sample()?) == "f1[f2[s3(5,6,7,)]]s4()"
+}
+
+test "names are kept without surrounding blanks" {
+    assert Name.from("  Site  ")?.as_text() == "Site"
+}
+
+test "a blank name is refused" {
+    let outcome = try Name.from("   ")
+    assert outcome.is_err()
+}
+
+test "a blank working directory is refused" {
+    let outcome = try Directory.from("")
+    assert outcome.is_err()
+}
+
+test "a folder cannot be moved into itself" {
+    assert refusal_of(sample()?, .Move { node: .Folder(WORK), to: inside(WORK, 0) }) == .Some(.FolderInsideItself(WORK))
+}
+
+test "a folder cannot be moved into one of its own folders" {
+    assert refusal_of(sample()?, .Move { node: .Folder(WORK), to: inside(CLIENTS, 0) }) == .Some(.FolderInsideItself(CLIENTS))
+}
+
+test "a space moves between folders with its tabs" {
+    let moved = done(sample()?, .Move { node: .Space(SITE), to: at_top(2) })?
+    assert shape(moved) == "f1[f2[]]s4()s3(5,6,7,)"
+}
+
+test "a position counts the places left once the moved one is lifted" {
+    let moved = done(sample()?, .Move { node: .Folder(WORK), to: at_top(1) })?
+    assert shape(moved) == "s4()f1[f2[s3(5,6,7,)]]"
+}
+
+test "a position past the end is refused" {
+    assert refusal_of(sample()?, .Move { node: .Space(SITE), to: at_top(3) }) == .Some(.PositionOutOfRange(3))
+}
+
+test "deleting a folder moves its content up into its place" {
+    let flattened = done(sample()?, .DeleteFolder(WORK))?
+    assert shape(flattened) == "f2[s3(5,6,7,)]s4()"
+}
+
+test "deleting a space with tabs is refused while nobody says what happens to them" {
+    let refused = refusal_of(sample()?, .DeleteSpace { space: SITE, tabs: .None })
+    assert refused == .Some(.SpaceHasTabs { space: SITE, tabs: 3 })
+}
+
+test "deleting a space without tabs needs no word about tabs" {
+    assert shape(done(sample()?, .DeleteSpace { space: API, tabs: .None })?) == "f1[f2[s3(5,6,7,)]]"
+}
+
+test "deleting a space can close its tabs" {
+    let facts = facts_of(sample()?, .DeleteSpace { space: SITE, tabs: .Some(.Closed) })?
+    assert facts == [
+        .TabClosed { tab: FIRST, neighbour: .None },
+        .TabClosed { tab: SECOND, neighbour: .None },
+        .TabClosed { tab: THIRD, neighbour: .None },
+        .SpaceDeleted(SITE),
+    ]
+}
+
+test "deleting a space can hand its tabs to another space" {
+    let kept = done(sample()?, .DeleteSpace { space: SITE, tabs: .Some(.MovedTo(API)) })?
+    assert shape(kept) == "f1[f2[]]s4(5,6,7,)"
+}
+
+test "tabs cannot be handed to the space being deleted" {
+    let refused = refusal_of(sample()?, .DeleteSpace { space: SITE, tabs: .Some(.MovedTo(SITE)) })
+    assert refused == .Some(.UnknownSpace(SITE))
+}
+
+test "a tab is reordered within its space" {
+    let reordered = done(sample()?, .MoveTab { tab: FIRST, space: SITE, index: 2 })?
+    assert shape(reordered) == "f1[f2[s3(6,7,5,)]]s4()"
+}
+
+test "a closed tab leaves the one after it as neighbour" {
+    let facts = facts_of(sample()?, .CloseTab(SECOND))?
+    assert facts == [.TabClosed { tab: SECOND, neighbour: .Some(THIRD) }]
+}
+
+test "the last tab closed leaves the one before it as neighbour" {
+    let facts = facts_of(sample()?, .CloseTab(THIRD))?
+    assert facts == [.TabClosed { tab: THIRD, neighbour: .Some(SECOND) }]
+}
+
+test "the only tab of a space leaves no neighbour" {
+    let one = done(sample()?, .OpenTab { space: API, index: 0 })?
+    let facts = facts_of(one, .CloseTab(TabId { number: 8 }))?
+    assert facts == [.TabClosed { tab: TabId { number: 8 }, neighbour: .None }]
+}
+
+test "a tab that does not exist cannot be closed" {
+    assert refusal_of(sample()?, .CloseTab(TabId { number: 99 })) == .Some(.UnknownTab(TabId { number: 99 }))
+}
+
+test "renaming a folder keeps its place and content" {
+    let renamed = done(sample()?, .RenameFolder { folder: CLIENTS, name: Name.from("Friends")? })?
+    assert shape(renamed) == shape(sample()?)
+}
+
+test "an edited space keeps its tabs and shows the new profile" {
+    let edited = done(sample()?, .EditSpace { space: SITE, profile: profile("Shop")? })?
+    assert edited.profile_of(SITE).map { move found => found.name.as_text().clone() } == .Some("Shop")
+    assert edited.tabs_of(SITE).map { move tabs => tabs.len() } == .Some(3)
+}
+
+test "tabs are listed in sidebar order" {
+    assert sample()?.tabs() == [FIRST, SECOND, THIRD]
+}
+
+test "every tab knows its space" {
+    assert sample()?.space_of(SECOND) == .Some(SITE)
+}
