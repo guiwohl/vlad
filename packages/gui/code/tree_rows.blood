@@ -9,11 +9,38 @@ pub struct TreeRow {
     pub name: str
     pub depth: u64
     pub role: RowRole
-    pub git_attention: contract.tree.GitAttention
+    pub emphasis: Emphasis
 }
 
 @derive(Copy, Eq, Show)
+pub enum Emphasis { Plain, Quiet }
+
+@derive(Copy, Eq, Show)
 pub enum HiddenEntries { Listed, LeftOut }
+
+@derive(Copy, Eq, Show)
+pub enum IgnoredEntries { Listed, Dimmed, LeftOut }
+
+@derive(Copy, Eq, Show)
+pub enum EntryOrder { FoldersFirst, ByName }
+
+@derive(Eq, Show)
+pub struct Listing {
+    pub hidden: HiddenEntries = .Listed
+    pub ignored: IgnoredEntries = .Dimmed
+    pub excluded: Vec<str> = []
+    pub order: EntryOrder = .FoldersFirst
+}
+
+priv fn Listing.leaves_out(listing: Listing, entry: contract.tree.Entry) -> bool {
+    (listing.hidden == .LeftOut && entry.visibility == .Hidden) || (listing.ignored == .LeftOut && entry.git_attention == .Ignored) || listing.excluded.contains(entry.name)
+}
+
+priv fn Listing.arranged(listing: Listing, entries: Vec<contract.tree.Entry>) -> Vec<contract.tree.Entry> {
+    let kept = [entry.clone() for entry in entries if !listing.leaves_out(entry)]
+    if listing.order == .ByName { kept.sort_by_key { entry => entry.name.lower() } }
+    kept
+}
 
 pub fn child_path(folder: str, name: str) -> contract.Path {
     contract.Path { text: if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
@@ -38,21 +65,20 @@ priv fn entries_of(files: contract.tree.Snapshot, folder: str) -> Option<u64> {
     .None
 }
 
-priv struct Branches { priv places: Map<str, u64>, priv hidden: HiddenEntries, priv created_in: str }
+priv struct Branches { priv places: Map<str, u64>, priv listing: Listing, priv created_in: str }
 
-priv fn branches(files: contract.tree.Snapshot, hidden: HiddenEntries, move created_in: str) -> Branches {
+priv fn branches(files: contract.tree.Snapshot, move listing: Listing, move created_in: str) -> Branches {
     let places: Map<str, u64> = Map.new()
     for index in 0..files.expanded.len() { places.insert(files.expanded[index].folder.text.clone(), index) }
-    Branches { places, hidden, created_in }
+    Branches { places, listing, created_in }
 }
 
 priv fn add_rows(mut rows: Vec<TreeRow>, files: contract.tree.Snapshot, branches: Branches, folder: str, depth: u64) {
     if branches.created_in == folder {
-        rows.push(TreeRow { path: child_path(folder, ""), name: "", depth, role: .Naming, git_attention: .Considered })
+        rows.push(TreeRow { path: child_path(folder, ""), name: "", depth, role: .Naming, emphasis: .Plain })
     }
     let at = branches.places.get(folder) ?? { return }
-    for entry in files.expanded[at].entries {
-        if branches.hidden == .LeftOut && entry.visibility == .Hidden { continue }
+    for entry in branches.listing.arranged(files.expanded[at].entries) {
         let path = child_path(folder, entry.name)
         let open = entry.kind == .Folder && (branches.places.contains(path.text) || branches.created_in == path.text)
         let role: RowRole = match entry.kind {
@@ -61,7 +87,7 @@ priv fn add_rows(mut rows: Vec<TreeRow>, files: contract.tree.Snapshot, branches
             .Folder => if open { .OpenFolder } else { .ClosedFolder }
         }
         let below = path.text.clone()
-        rows.push(TreeRow { path, name: entry.name.clone(), depth, role, git_attention: entry.git_attention })
+        rows.push(TreeRow { path, name: entry.name.clone(), depth, role, emphasis: if entry.git_attention == .Ignored && branches.listing.ignored == .Dimmed { .Quiet } else { .Plain } })
         if open { add_rows(mut rows, files, branches, below, depth + 1) }
     }
 }

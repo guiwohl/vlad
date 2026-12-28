@@ -1,0 +1,72 @@
+namespace window
+
+priv bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+@derive(Copy, Eq, Show)
+priv enum Mistake { NotDone, WrongUsage, CoreUnreachable }
+
+priv struct Refusal { mistake: Mistake, explanation: str }
+
+pub fn main() -> u8 needs { Host } {
+    std.sys.Process.ignore_sigpipe()
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let ended = provide { ui.WindowHost, gui.app.Desktop.Linux(home) } { try open(home, std.os.args()) }
+    match ended {
+        .Ok(.Closed) => 0
+        .Ok(.AlreadyOpen) => {
+            say(client.WINDOW_WAS_OPEN)
+            0
+        }
+        .Err(refusal) => {
+            std.sys.Stdio.eprintln(refusal.explanation)
+            refusal.mistake.exit_code()
+        }
+    }
+}
+
+priv fn Mistake.exit_code(mistake: Mistake) -> u8 {
+    match mistake {
+        .NotDone => 1
+        .WrongUsage => 2
+        .CoreUnreachable => 3
+    }
+}
+
+priv fn open(home_directory: str, arguments: [str]) -> gui.app.Opening needs { Host, ui.WindowHost, gui.app.Desktop } fails { Refusal } {
+    if home_directory.is_empty() { fail Refusal { mistake: .NotDone, explanation: "HOME is not set." } }
+    let place = client.core_place() catch {
+        client.NoCorePlace.NoSocket { problem } => fail Refusal { mistake: .CoreUnreachable, explanation: problem.explanation() }
+        client.NoCorePlace.NoHost { problem } => fail Refusal { mistake: .WrongUsage, explanation: problem.explanation() }
+    }
+    let visit = gui.app.Visit { home_directory: home_directory.clone(), doorbell: doorbell()?, first_path: first_path(arguments)? }
+    let starter = CoreStarter.for_place(place)
+    defer starter.release()
+    provide { client.ByteStream.Toward(place) } {
+        gui.app.run(visit, { => say(client.WINDOW_IS_UP) }) { => starter.advance() } catch {
+            problem => fail Refusal { mistake: .NotDone, explanation: problem.explanation() }
+        }
+    }
+}
+
+priv fn first_path(arguments: [str]) -> Option<contract.Path> fails { Refusal } {
+    if arguments.is_empty() { return .None }
+    if arguments.len() > 1 || !arguments[0].starts_with("/") {
+        fail Refusal { mistake: .WrongUsage, explanation: "vlad-window takes one path that starts with /. Open the window with: vlad" }
+    }
+    .Some(contract.Path { text: arguments[0].clone() })
+}
+
+priv fn doorbell() -> str needs { std.sys.Env } fails { Refusal } {
+    let socket = client.socket_path() catch { problem => fail Refusal { mistake: .CoreUnreachable, explanation: problem.explanation() } }
+    let host = client.named_host() catch { problem => fail Refusal { mistake: .WrongUsage, explanation: problem.explanation() } }
+    window_socket_beside(socket, if host is .Some(named) { .Some(named.name().to_owned()) } else { .None })
+}
+
+fn window_socket_beside(core_socket: str, host: Option<str>) -> str {
+    let folder = core_socket.strip_suffix("core.sock") ?? core_socket
+    if host is .Some(name) { "${folder}window-$name.sock" } else { "${folder}window.sock" }
+}
+
+priv fn say(sentence: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(sentence) catch { std.sys.IoError { .. } => return }
+}

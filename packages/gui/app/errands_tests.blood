@@ -1,0 +1,65 @@
+namespace gui.app
+
+priv const AT_MOST: u64 = 10_000_000_000
+
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live }
+
+priv const TARGET: PictureTarget = .Terminal(contract.TerminalId { number: 5 })
+
+priv fn placed_program(folder: str, name: str, script: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let program = "$folder/$name"
+    std.sys.Fs.write_atomic(program, "#!/bin/sh\n$script\n")?
+    let _ = std.sys.Process.run_status(std.sys.Command { args: ["700", program.clone()], ..std.sys.command("chmod") })?
+    program
+}
+
+priv fn outcome(mut errands: Errands, order: Order) -> Vec<Message> needs { TrialHost } {
+    if errands.begin(order, now()) is .Some(message) { return [message] }
+    let deadline = now().ns + AT_MOST
+    let messages: Vec<Message> = []
+    while errands.look_again_at(now()) is .Some(_) && now().ns < deadline {
+        messages.append_move(errands.hear(now()))
+        std.sys.Clock.sleep(std.time.nanos(LOOK_AT_CLIPBOARD_EVERY))
+    }
+    messages
+}
+
+priv fn finding_with(folder: str, script: str) -> PictureFinding needs { TrialHost } fails { std.sys.IoError } {
+    let errands = Errands.none(Helpers { clipboard_reader: placed_program(folder, "reader", script)?, notifier: "none" })
+    defer errands.leave()
+    let messages = outcome(mut errands, .ReadPicture(TARGET))
+    let .PictureFound { finding, .. } = messages[0] else { assert false }
+    finding.clone()
+}
+
+@tag("processes")
+test "a picture is read from the clipboard by its best kind, and its absence is told apart from a missing reader" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_errands")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let picture = "case $1 in --list-types) printf 'text/html\\nimage/png\\n';; --type) printf \"$2\";; esac"
+        assert finding_with(folder.path(), picture)? == .Picture { bytes: std.bytes.of_str("image/png"), format: .Png }
+        assert finding_with(folder.path(), "exit 1")? == .Nothing
+        let absent = Errands.none(Helpers { clipboard_reader: "/nowhere/reader", notifier: "none" })
+        defer absent.leave()
+        let messages = outcome(mut absent, .ReadPicture(TARGET))
+        let .PictureFound { finding, .. } = messages[0] else { assert false }
+        assert finding == .NoReader
+    }
+}
+
+@tag("processes")
+test "a notification leads to its tab only when it is opened" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_errands")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let news = AgentNews { tab: contract.TabId { number: 4 }, title: "t", text: "x", sound: .Silent }
+        for (script, count) in [("echo default", 1u64), ("exit 0", 0u64)] {
+            let errands = Errands.none(Helpers { clipboard_reader: "none", notifier: placed_program(folder.path(), "notifier", script)? })
+            defer errands.leave()
+            let messages = outcome(mut errands, .Announce(news.clone()))
+            assert messages.len() == count
+            if count == 1 { assert messages[0] is .NewsOpened(_) }
+        }
+    }
+}

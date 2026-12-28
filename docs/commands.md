@@ -1,11 +1,12 @@
 # Commands
 
-`vlad` is the only program. It starts every part and offers every action to people, scripts and agents.
+`vlad` starts every part and offers every action to people, scripts and agents. The window is a program of its
+own, `vlad-window`, which `vlad` starts; a machine without it, such as a server, can use everything else.
 Run `vlad --help`, or `--help` after any command, for the full list of arguments.
 
 | Command | Does |
 |---|---|
-| `vlad` | Opens the window, or focuses it when open |
+| `vlad` | Opens the window and returns, or focuses the one that is open |
 | `vlad PATH` | Opens a file in the window, or a folder in the editor; opens the window first when none is open |
 | `vlad tui` | The terminal interface (not built yet) |
 | `vlad core run\|start\|status` | Runs the core here, starts it in the background, says whether it runs |

@@ -42,10 +42,38 @@ them. The machine and the usage are followed only while something on screen show
 The window holds `window.sock` beside the socket of the core, or `window-HOST.sock` for a core on another machine. A second `vlad` finds it held, rings it, passes
 its path to the core and ends. The window that is open then asks Hyprland to focus it.
 
+## Starting
+
+`vlad` starts `vlad-window` as a process apart and returns when the first frame is on screen. A window that ends
+before that has its message and kind of failure told by `vlad`. See [two programs](specs/01-architecture.md#two-programs).
+
+The window never waits for the core. `CoreStarter` runs `vlad core start` and only looks whether it ended; the
+window draws "Starting" meanwhile and shows what a failed start said.
+
 ## The desktop
 
-`Desktop` is the only way out: notifications, addresses, the bell, font files and the theme file, which is
-read once a second.
+`Desktop` is the way out: addresses, the bell, font files and the theme file, which is read once a second.
+
+`Errands` holds the programs whose answer the window awaits. They are read without waiting, every 10 ms while
+the clipboard is read and four times a second while a notification stays open. No frame is drawn for that.
+
+| Errand | Program |
+|---|---|
+| A picture on the clipboard: first the kinds offered, then the best one | `wl-paste` |
+| A notification; opening it shows its tab | `notify-send` |
+
+## Pictures
+
+Pasting takes text first. Without text, the picture goes to the core: into a terminal it is saved and its path
+is pasted; into a Markdown page it is saved in the picture folder and written as a picture. The target is the
+one that had the keyboard when the paste was asked. The limit is one message to the core, 8 MB.
+
+The pictures of a page are read by the core too, so they show for a core on another machine.
+
+## Text size and density
+
+`gui.tokens.Measure` turns the two settings into every row height, line height and font size of the interface.
+It travels inside the theme, so a view never sees a raw size.
 
 ## The editor
 

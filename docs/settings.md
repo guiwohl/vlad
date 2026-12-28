@@ -15,7 +15,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `appearance.interface_font_size` | Interface text size | `13` | a whole number from 9 to 24 | The size of text in menus, tabs and the sidebar, in points. |
 | `appearance.density` | Density | `comfortable` | one of compact, comfortable, spacious | How much room rows and tabs take. |
 | `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
-| `appearance.scale` | Scale | `1.0` | a number from 0.5 to 3.0 in steps of 0.05 | Enlarges or shrinks the whole interface on top of the display scale. |
+| `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks the whole interface on top of the display scale. |
 
 ## Terminal
 
@@ -30,7 +30,6 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.scroll_speed` | Scroll speed | `3` | a whole number from 1 to 20 | How many lines one notch of the wheel moves. |
 | `terminal.copy_on_select` | Copy on select | `false` | true or false | Puts selected text on the clipboard without a shortcut. |
 | `terminal.bell` | Bell | `visual` | one of none, visual, sound | What happens when a program rings the bell. |
-| `terminal.ligatures` | Ligatures | `false` | true or false | Joins character pairs such as -> into one shape when the font has them. |
 | `terminal.padding` | Padding | `8` | a whole number from 0 to 32 | The empty space around the text of a terminal, in pixels. |
 | `terminal.shell` | Shell | empty | text of at most 1024 bytes | The program a new terminal runs. Empty uses your login shell. |
 
@@ -101,7 +100,6 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `markdown.font` | Text font | `sans-serif` | the name of a font family | The font of rendered text. |
 | `markdown.font_size` | Text size | `16` | a whole number from 9 to 32 | The size of rendered text, in points. |
 | `markdown.line_height` | Line height | `1.5` | a number from 1.0 to 2.4 in steps of 0.05 | The height of a rendered line as a multiple of the text size. |
-| `markdown.spell_check` | Spell check | `false` | true or false | Underlines misspelled words. |
 | `markdown.continue_lists` | Continue lists | `true` | true or false | Enter starts the next list item or quote line. |
 | `markdown.picture_folder` | Picture folder | `assets` | text of at most 255 bytes | Where pasted pictures are saved, relative to the file. |
 | `markdown.list_marker` | List marker | `dash` | one of dash, asterisk, plus | The character new list items start with. |
@@ -113,7 +111,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `files.hidden` | Hidden files | `shown` | one of shown, hidden | Whether files whose names start with a dot appear in the tree. |
 | `files.ignored` | Git ignored files | `dimmed` | one of shown, dimmed, hidden | How files that git ignores appear in the tree. |
 | `files.excluded` | Excluded names | `.git, .DS_Store` | a list of texts | Names that never appear in the tree. |
-| `files.sort_order` | Sort order | `folders_first` | one of folders_first, mixed, modified | How the tree orders its entries. |
+| `files.sort_order` | Sort order | `folders_first` | one of folders_first, mixed | How the tree orders its entries. |
 | `files.large_file_limit` | Large file limit | `10` | a whole number from 1 to 512 | The size in megabytes above which a file is not opened as text. |
 
 ## Keys
@@ -133,6 +131,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.next_tab` | Next tab | `Ctrl+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the next tab. |
 | `keys.previous_tab` | Previous tab | `Ctrl+Shift+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the previous tab. |
 | `keys.new_terminal` | New terminal | `Ctrl+Shift+T` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Opens a terminal in a new tab. |
+| `keys.rename_tab` | Rename tab | `Ctrl+Shift+R` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Lets you type a new name for the selected tab. |
 | `keys.close_terminal` | Close terminal | `Ctrl+Shift+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Closes the selected terminal. |
 | `keys.last_file` | Last file | `Ctrl+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows the last file, or minimises it again. |
 | `keys.toggle_sidebar` | Sidebar | `Ctrl+Shift+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or hides the sidebar. |
@@ -164,8 +163,8 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.duplicate_line` | Duplicate line | `Ctrl+Shift+D` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Copies the line below itself. |
 | `keys.move_line_up` | Move line up | `Alt+Up` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Moves the line up. |
 | `keys.move_line_down` | Move line down | `Alt+Down` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Moves the line down. |
-| `keys.fold` | Fold | `Ctrl+Shift+[` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Folds the block at the cursor. |
-| `keys.unfold` | Unfold | `Ctrl+Shift+]` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Unfolds the block at the cursor. |
+| `keys.fold` | Fold | `Ctrl+Shift+[` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Folds the section of a Markdown page at the cursor. |
+| `keys.unfold` | Unfold | `Ctrl+Shift+]` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the editor | Unfolds the section of a Markdown page at the cursor. |
 | `keys.bold` | Bold | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Makes the selection bold. |
 | `keys.italic` | Italic | `Ctrl+I` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Makes the selection italic. |
 | `keys.strikethrough` | Strikethrough | `Ctrl+Shift+X` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Strikes the selection through. |
