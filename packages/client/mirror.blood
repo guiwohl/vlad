@@ -1,0 +1,160 @@
+namespace client
+
+@derive(Copy, Eq, Show) pub enum Freshness { Current, Behind }
+
+@derive(Eq, Show) priv enum Followed {
+    Awaiting
+    Held { revision: contract.Revision, freshness: Freshness, state: LocalState }
+}
+
+@derive(Eq, Show) pub enum Reception {
+    Applied { changes: Vec<Change> }
+    Ignored
+    NeedsSnapshot
+}
+
+@derive(Eq, Show) pub struct Mirror {
+    priv us: contract.ClientId
+    priv followed: Map<contract.Subject, Followed>
+}
+
+pub fn Mirror.new() -> Mirror { Mirror { us: contract.ClientId { number: 0 }, followed: Map.new() } }
+
+pub fn Mirror.recognise(mut mirror: Mirror, us: contract.ClientId) { mirror.us = us }
+
+pub fn Mirror.follow(mut mirror: Mirror, subject: contract.Subject) {
+    let held = mirror.followed.take_or(subject, .Awaiting)
+    mirror.followed.insert(subject, outdated(move held))
+}
+
+pub fn Mirror.forget(mut mirror: Mirror, subject: contract.Subject) { let _ = mirror.followed.remove(subject) }
+
+pub fn Mirror.subjects(mirror: Mirror) -> Vec<contract.Subject> { mirror.followed.keys() }
+
+pub fn Mirror.distrust(mut mirror: Mirror) {
+    for subject in mirror.subjects() { mirror.follow(subject) }
+}
+
+pub fn Mirror.freshness(mirror: Mirror, subject: contract.Subject) -> Freshness {
+    if mirror.current_revision(subject).is_some() { .Current } else { .Behind }
+}
+
+pub fn Mirror.load(mut mirror: Mirror, revision: contract.Revision, state: contract.State) -> Reception {
+    let subject = state.subject()
+    if !mirror.followed.contains(subject) { return .Ignored }
+    if mirror.current_revision(subject) is .Some(current) && revision < current { return .Ignored }
+    let held = held_state(mirror.followed.take_or(subject, .Awaiting))
+    let loading = loaded_state(move held, state, mirror.us)
+    mirror.followed.insert(subject, .Held { revision, freshness: .Current, state: loading.state })
+    .Applied(loading.changes)
+}
+
+pub fn Mirror.absorb(mut mirror: Mirror, revision: contract.Revision, event: contract.Event) -> Reception {
+    let subject = event.subject()
+    let .Some(current) = mirror.current_revision(subject) else { return .Ignored }
+    if revision <= current { return .Ignored }
+    if revision.number > current.number + 1 {
+        mirror.follow(subject)
+        return .NeedsSnapshot
+    }
+    let .Some(state) = held_state(mirror.followed.take_or(subject, .Awaiting)) else { return .Ignored }
+    let transition = state_after(move state, event)
+    match move transition.absorption {
+        .Absorbed(changes) => {
+            mirror.followed.insert(subject, .Held { revision, freshness: .Current, state: transition.state })
+            .Applied(changes)
+        }
+        .Contradicted => {
+            mirror.followed.insert(subject, .Held { revision: current, freshness: .Behind, state: transition.state })
+            .NeedsSnapshot
+        }
+    }
+}
+
+pub fn Mirror.current_revision(mirror: Mirror, subject: contract.Subject) -> Option<contract.Revision> {
+    let .Some(followed) = mirror.followed.get_view(subject) else { return .None }
+    if followed is .Held { revision, freshness: .Current, .. } { .Some(revision) } else { .None }
+}
+
+priv fn Mirror.state(mirror: Mirror, subject: contract.Subject) -> Option<view LocalState> {
+    let .Some(followed) = mirror.followed.get_view(subject) else { return .None }
+    match followed {
+        .Held { state, .. } => .Some(state)
+        .Awaiting => .None
+    }
+}
+
+pub fn Mirror.organisation(mirror: Mirror) -> Option<view contract.organisation.Snapshot> {
+    let .Some(state) = mirror.state(.Organisation) else { return .None }
+    match state { .Organisation(snapshot) => .Some(snapshot), _ => .None }
+}
+
+pub fn Mirror.terminal(mirror: Mirror, terminal: contract.TerminalId) -> Option<view Terminal> {
+    let .Some(state) = mirror.state(.Terminal(terminal)) else { return .None }
+    match state { .Terminal(held) => .Some(held), _ => .None }
+}
+
+pub fn Mirror.document(mirror: Mirror, document: contract.DocumentId) -> Option<view Document> {
+    let .Some(state) = mirror.state(.Document(document)) else { return .None }
+    match state { .Document(held) => .Some(held), _ => .None }
+}
+
+pub fn Mirror.tree(mirror: Mirror, space: contract.SpaceId) -> Option<view contract.tree.Snapshot> {
+    let .Some(state) = mirror.state(.Tree(space)) else { return .None }
+    match state { .Tree(snapshot) => .Some(snapshot), _ => .None }
+}
+
+pub fn Mirror.git(mirror: Mirror, space: contract.SpaceId) -> Option<view contract.git.Snapshot> {
+    let .Some(state) = mirror.state(.Git(space)) else { return .None }
+    match state { .Git(snapshot) => .Some(snapshot), _ => .None }
+}
+
+pub fn Mirror.settings(mirror: Mirror) -> Option<view contract.settings.Snapshot> {
+    let .Some(state) = mirror.state(.Settings) else { return .None }
+    match state { .Settings(snapshot) => .Some(snapshot), _ => .None }
+}
+
+pub fn Mirror.meters(mirror: Mirror) -> Option<view contract.meters.Snapshot> {
+    let .Some(state) = mirror.state(.Meters) else { return .None }
+    match state { .Meters(snapshot) => .Some(snapshot), _ => .None }
+}
+
+pub fn Mirror.usage(mirror: Mirror) -> Option<view contract.usage.Snapshot> {
+    let .Some(state) = mirror.state(.Usage) else { return .None }
+    match state { .Usage(snapshot) => .Some(snapshot), _ => .None }
+}
+
+pub fn Mirror.documents(mirror: Mirror) -> Vec<contract.DocumentId> {
+    let documents: Vec<contract.DocumentId> = []
+    for subject in mirror.followed.keys_view() {
+        if subject is .Document(document) { documents.push(document) }
+    }
+    documents
+}
+
+pub fn Mirror.change_document<R>(
+    mut mirror: Mirror, document: contract.DocumentId, change: (mut Document) -> R fails E,
+) -> Option<R> fails E {
+    let subject = contract.Subject.Document(document)
+    let .Some(followed) = mirror.followed.get_cloned(subject) else { return .None }
+    let .Held { revision, freshness, state } = followed else { return .None }
+    let .Document(held) = state else { return .None }
+    let changed = held
+    let result = change(mut changed)?
+    mirror.followed.insert(subject, .Held { revision, freshness, state: .Document(changed) })
+    .Some(result)
+}
+
+priv fn held_state(move followed: Followed) -> Option<LocalState> {
+    match move followed {
+        .Held { state, .. } => .Some(state)
+        .Awaiting => .None
+    }
+}
+
+priv fn outdated(move followed: Followed) -> Followed {
+    match move followed {
+        .Held { revision, state, .. } => .Held { revision, freshness: .Behind, state }
+        .Awaiting => .Awaiting
+    }
+}

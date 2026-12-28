@@ -1,0 +1,58 @@
+namespace client
+
+@derive(Copy, Eq, Show) pub enum Sender {
+    Caller
+    Document { document: contract.DocumentId }
+}
+
+@derive(Copy, Eq, Show) pub enum Delivery { Kept, HandedOver }
+
+@derive(Eq, Show) pub struct Unanswered {
+    pub request: contract.RequestId
+    pub sender: Sender
+    pub delivery: Delivery
+    pub frame: Vec<u8>
+}
+
+@derive(Eq, Show) pub struct Requests { priv last: u64, priv unanswered: Vec<Unanswered> }
+
+pub fn Requests.new() -> Requests { Requests { last: 0, unanswered: [] } }
+
+pub fn Requests.issue(
+    mut requests: Requests, sender: Sender, command: contract.Command,
+) -> contract.RequestId fails { contract.FrameTooLarge } {
+    let request = contract.RequestId { number: requests.last + 1 }
+    let frame = contract.frame(contract.ClientMessage.Command { request, command: command.clone() }.encode())?
+    requests.last = request.number
+    requests.unanswered.push(Unanswered { request, sender, delivery: .Kept, frame })
+    request
+}
+
+pub fn Requests.unanswered(requests: Requests) -> [Unanswered] { requests.unanswered.view_of() }
+
+pub fn Requests.hand_over(mut requests: Requests, request: contract.RequestId) {
+    for unanswered in mut requests.unanswered {
+        if unanswered.request == request { unanswered.delivery = .HandedOver }
+    }
+}
+
+pub fn Requests.settle(mut requests: Requests, request: contract.RequestId) -> Option<Sender> {
+    for unanswered in requests.unanswered {
+        if unanswered.request == request {
+            let sender = unanswered.sender
+            requests.unanswered.retain { kept => kept.request != request }
+            return .Some(sender)
+        }
+    }
+    .None
+}
+
+pub fn Requests.forsake(mut requests: Requests) -> Vec<Unanswered> {
+    let forsaken = [unanswered.clone() for unanswered in requests.unanswered if !survives_new_identity(unanswered)]
+    requests.unanswered.retain { kept => survives_new_identity(kept) }
+    forsaken
+}
+
+priv fn survives_new_identity(unanswered: Unanswered) -> bool {
+    unanswered.delivery == .Kept && unanswered.sender == .Caller
+}

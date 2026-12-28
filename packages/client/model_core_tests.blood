@@ -1,0 +1,234 @@
+namespace client
+
+@derive(Copy, Eq) priv enum StaleEdits { Rebased, Refused }
+
+@derive(Copy, Eq) priv enum Line { ToCore, ToClient }
+
+priv const NOTES: contract.DocumentId = contract.DocumentId { number: 1 }
+
+priv struct Known { client: contract.ClientId, answered: Map<contract.RequestId, contract.Outcome> }
+
+priv struct Link {
+    frames: contract.FrameReader
+    client: Option<contract.ClientId>
+    follows: Vec<contract.Subject>
+    to_core: Vec<u8>
+    to_client: Vec<u8>
+}
+
+priv struct ModelCore {
+    stale_edits: StaleEdits
+    text: str
+    history: Vec<Vec<contract.document.Replacement>>
+    space_names: Vec<str>
+    known: Vec<Known>
+    last_client: u64
+    edits_done: u64
+    links: Vec<Link>
+}
+
+priv fn model_core(text: str, stale_edits: StaleEdits, links: u64) -> ModelCore {
+    ModelCore {
+        stale_edits, text: text.clone(), history: [], space_names: [], known: [], last_client: 0, edits_done: 0,
+        links: [new_link() for _ in 0..links],
+    }
+}
+
+priv fn new_link() -> Link {
+    Link { frames: contract.FrameReader.new(), client: .None, follows: [], to_core: [], to_client: [] }
+}
+
+priv fn carry(mut core: ModelCore, at: u64, line: Line, byte_count: u64, mut connection: Connection) fails { Breach, contract.FrameTooLarge, std.Malformed } {
+    match line {
+        .ToCore => {
+            let bytes = core.links[at].to_core.view_of()[0..byte_count].to_vec()
+            core.links[at].to_core.consume(byte_count)
+            core_hears(mut core, at, bytes)?
+        }
+        .ToClient => {
+            let bytes = core.links[at].to_client.view_of()[0..byte_count].to_vec()
+            core.links[at].to_client.consume(byte_count)
+            hear(mut connection, bytes)?
+            write_out(mut core, at, mut connection)
+        }
+    }
+}
+
+priv fn write_out(mut core: ModelCore, at: u64, mut connection: Connection) {
+    while connection.outgoing.pop_front() is .Some(next) {
+        core.links[at].to_core.push_bytes(next.bytes.view_of())
+        if next.request is .Some(request) { connection.requests.hand_over(request) }
+    }
+}
+
+priv fn cut_and_return(mut core: ModelCore, at: u64, mut connection: Connection) {
+    core.links[at] = new_link()
+    wait_to_retry(mut connection, std.time.Instant { ns: 0 }, "cut")
+    greet(mut connection, std.time.Instant { ns: 0 })
+    write_out(mut core, at, mut connection)
+}
+
+priv fn restart(mut core: ModelCore) {
+    core.known = []
+    core.history = []
+}
+
+priv fn carry_everything(mut core: ModelCore, at: u64, mut connection: Connection) -> bool fails { Breach, contract.FrameTooLarge, std.Malformed } {
+    let outward = core.links[at].to_core.len()
+    carry(mut core, at, .ToCore, outward, mut connection)?
+    let inward = core.links[at].to_client.len()
+    carry(mut core, at, .ToClient, inward, mut connection)?
+    outward + inward > 0
+}
+
+priv fn core_hears(mut core: ModelCore, at: u64, bytes: [u8]) fails { contract.FrameTooLarge, std.Malformed } {
+    core.links[at].frames.receive(bytes)
+    while core.links[at].frames.next_payload()? is .Some(payload) {
+        core_hears_message(mut core, at, contract.ClientMessage.decode(payload)?)?
+    }
+}
+
+priv fn core_hears_message(mut core: ModelCore, at: u64, message: contract.ClientMessage) fails { contract.FrameTooLarge } {
+    match message {
+        .Greeting { returning, .. } => {
+            let client = identity_for(mut core, returning)
+            core.links[at].client = .Some(client)
+            core_says(mut core, at, .Greeting { version: contract.CURRENT, client })?
+        }
+        .Subscribe(subject) => {
+            if !core.links[at].follows.contains(subject) { core.links[at].follows.push(subject) }
+            core_says(mut core, at, .Snapshot { revision: revision_of(core, subject), state: state_of(core, subject) })?
+        }
+        .Unsubscribe(subject) => core.links[at].follows.retain { followed => followed != subject }
+        .Acknowledge { .. } => {}
+        .Command { request, command } => {
+            let client = core.links[at].client ?? contract.ClientId { number: 0 }
+            let outcome = outcome_once(mut core, client, request, command)?
+            core_says(mut core, at, .Reply { request, outcome })?
+        }
+    }
+}
+
+priv fn identity_for(mut core: ModelCore, returning: Option<contract.ClientId>) -> contract.ClientId {
+    for known in core.known { if returning == .Some(known.client) { return known.client } }
+    core.last_client += 1
+    let client = contract.ClientId { number: core.last_client }
+    core.known.push(Known { client, answered: Map.new() })
+    client
+}
+
+priv fn outcome_once(
+    mut core: ModelCore, client: contract.ClientId, request: contract.RequestId, command: contract.Command,
+) -> contract.Outcome fails { contract.FrameTooLarge } {
+    for known in core.known {
+        if known.client == client && known.answered.get_cloned(request) is .Some(outcome) { return outcome }
+    }
+    let outcome = perform(mut core, client, request, command)?
+    for known in mut core.known { if known.client == client { known.answered.insert(request, outcome.clone()) } }
+    outcome
+}
+
+priv fn perform(
+    mut core: ModelCore, client: contract.ClientId, request: contract.RequestId, command: contract.Command,
+) -> contract.Outcome fails { contract.FrameTooLarge } {
+    match command {
+        .Organisation(.CreateSpace { name, .. }) => {
+            core.space_names.push(name.clone())
+            let space = model_space(core.space_names.len() - 1, name)
+            announce(mut core, .Organisation(.SpaceCreated(space)))?
+            .Done(.Nothing)
+        }
+        .Document(.Act { action: .Edit { base, replacements }, .. }) => {
+            let latest = core.history.len()
+            if base.number > latest || (core.stale_edits == .Refused && base.number != latest) { return stale() }
+            let landing = replacements.clone()
+            for index in base.number..latest { landing = rebased(landing, core.history[index], .Later) }
+            core.edits_done += 1
+            change_text(mut core, client, request, landing)?
+            .Done(.Nothing)
+        }
+        .Document(.Act { action: .Undo, .. }) => {
+            if core.text.is_empty() { return .Done(.Nothing) }
+            change_text(mut core, client, request, [replacing(0, first_character_bytes(core.text), "")])?
+            .Done(.Nothing)
+        }
+        _ => .Refused(contract.Refusal { kind: .Invalid, explanation: "not in the model" })
+    }
+}
+
+priv fn first_character_bytes(text: str) -> u64 {
+    let end: u64 = 1
+    while !text.is_char_boundary(end) { end += 1 }
+    end
+}
+
+priv fn stale() -> contract.Outcome { .Refused(contract.Refusal { kind: .Stale, explanation: "The text changed." }) }
+
+priv fn change_text(
+    mut core: ModelCore, client: contract.ClientId, request: contract.RequestId,
+    replacements: Vec<contract.document.Replacement>,
+) fails { contract.FrameTooLarge } {
+    if replacements.is_empty() { return }
+    core.text = edited(core.text, replacements)
+    core.history.push(replacements.clone())
+    let cause = contract.document.Cause.Client { client, request }
+    announce(mut core, .Document { document: NOTES, event: .Edited { cause, replacements: replacements.clone() } })?
+}
+
+priv fn announce(mut core: ModelCore, event: contract.Event) fails { contract.FrameTooLarge } {
+    let subject = event.subject()
+    let revision = revision_of(core, subject)
+    for at in 0..core.links.len() {
+        if core.links[at].follows.contains(subject) { core_says(mut core, at, .Event { revision, event: event.clone() })? }
+    }
+}
+
+priv fn core_says(mut core: ModelCore, at: u64, message: contract.CoreMessage) fails { contract.FrameTooLarge } {
+    core.links[at].to_client.append_copy(contract.frame(message.encode())?)
+}
+
+priv fn revision_of(core: ModelCore, subject: contract.Subject) -> contract.Revision {
+    contract.Revision { number: if subject is .Document(_) { core.history.len() } else { core.space_names.len() } }
+}
+
+priv fn state_of(core: ModelCore, subject: contract.Subject) -> contract.State {
+    if subject is .Document(document) { return .Document { document, snapshot: notes_holding(core.text) } }
+    .Organisation(model_organisation(core))
+}
+
+priv fn model_organisation(core: ModelCore) -> contract.organisation.Snapshot {
+    contract.organisation.Snapshot {
+        folders: [], spaces: [model_space(index, core.space_names[index]) for index in 0..core.space_names.len()], tabs: [], documents: [],
+    }
+}
+
+priv fn model_space(index: u64, name: str) -> contract.organisation.Space {
+    contract.organisation.Space {
+        space: contract.SpaceId { number: index },
+        place: contract.organisation.ItemPlace { parent: .None, index: index.to_u32() },
+        name: name.clone(),
+        icon: contract.organisation.Icon { name: "folder" },
+        colour: .Grey,
+        directory: contract.Path { text: "/work" },
+        fold: .Expanded,
+    }
+}
+
+priv fn creating_space(name: str) -> contract.Command {
+    .Organisation(.CreateSpace {
+        name: name.clone(), directory: contract.Path { text: "/work" },
+        place: contract.organisation.ItemPlace { parent: .None, index: 0 },
+    })
+}
+
+priv fn notes_holding(text: str) -> contract.document.Snapshot {
+    contract.document.Snapshot {
+        path: contract.Path { text: "/work/notes.md" },
+        content: .Text(contract.document.EditableText { text: text.clone(), standing: .Saved, selections: [] }),
+    }
+}
+
+priv fn shown_text(connection: Connection) -> str {
+    let .Some(document) = connection.mirror().document(NOTES) else { return "<not loaded>" }
+    if document.body() is .Text(text) { text.text().to_owned() } else { "<not text>" }
+}

@@ -1,0 +1,77 @@
+namespace client
+
+priv fn absorb_tree(mut snapshot: contract.tree.Snapshot, event: contract.tree.Event) -> Fit {
+    match event {
+        .Expanded(expanded) => {
+            snapshot.expanded.retain { open => open.folder != expanded.folder }
+            snapshot.expanded.push(expanded.clone())
+            .Fits
+        }
+        .Collapsed(folder) => {
+            snapshot.expanded.retain { open => open.folder != folder }
+            .Fits
+        }
+        .Created { folder, entry } => put_entry(mut snapshot, folder, entry)
+        .EntryChanged { folder, entry } => put_entry(mut snapshot, folder, entry)
+        .Moved { from, to } => move_entry(mut snapshot, from, to)
+        .Removed(path) => {
+            let _ = take_entry(mut snapshot, path)
+            snapshot.expanded.retain { open => !is_within(open.folder, path) }
+            .Fits
+        }
+    }
+}
+
+priv fn put_entry(mut snapshot: contract.tree.Snapshot, folder: contract.Path, entry: contract.tree.Entry) -> Fit {
+    for open in mut snapshot.expanded {
+        if open.folder != folder { continue }
+        for held in mut open.entries {
+            if held.name == entry.name {
+                held = entry.clone()
+                return .Fits
+            }
+        }
+        open.entries.push(entry.clone())
+    }
+    .Fits
+}
+
+priv fn move_entry(mut snapshot: contract.tree.Snapshot, from: contract.Path, to: contract.Path) -> Fit {
+    let moved = take_entry(mut snapshot, from)
+    for open in mut snapshot.expanded {
+        if is_within(open.folder, from) { open.folder = contract.Path { text: "${to.text}${open.folder.text[from.text.len()..]}" } }
+    }
+    let .Some(folder) = parent_of(to) else { return .Contradicts }
+    if !snapshot.expanded.any({ open => open.folder == folder }) { return .Fits }
+    let .Some(entry) = moved else { return .Contradicts }
+    entry.name = name_of(to)
+    put_entry(mut snapshot, folder, entry)
+}
+
+priv fn take_entry(mut snapshot: contract.tree.Snapshot, path: contract.Path) -> Option<contract.tree.Entry> {
+    let .Some(folder) = parent_of(path) else { return .None }
+    let name = name_of(path)
+    let taken: Option<contract.tree.Entry> = .None
+    for open in snapshot.expanded {
+        if open.folder != folder { continue }
+        for entry in open.entries { if entry.name == name { taken = .Some(entry.clone()) } }
+    }
+    for open in mut snapshot.expanded {
+        if open.folder == folder { open.entries.retain { entry => entry.name != name } }
+    }
+    taken
+}
+
+priv fn parent_of(path: contract.Path) -> Option<contract.Path> {
+    let parent = try std.path.parent_in(.Posix, path.text)
+    match parent {
+        .Ok(text) => .Some(contract.Path { text })
+        .Err(_) => .None
+    }
+}
+
+priv fn name_of(path: contract.Path) -> str { std.path.file_name_in(.Posix, path.text) ?? path.text.clone() }
+
+priv fn is_within(path: contract.Path, folder: contract.Path) -> bool {
+    path == folder || (path.text.starts_with(folder.text) && path.text.byte(folder.text.len()) == '/')
+}

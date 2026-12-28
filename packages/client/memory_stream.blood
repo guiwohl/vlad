@@ -1,0 +1,76 @@
+namespace client
+
+pub shareable service MemoryCore {
+    fn listen();
+    fn stop_listening();
+    fn deliver(bytes: [u8]);
+    fn take_received() -> Vec<u8>;
+    fn limit_room(bytes: u64);
+    fn cut();
+    fn openings() -> u64;
+}
+
+priv struct MemoryLine {
+    listening: bool
+    open: bool
+    ended: bool
+    room: u64
+    openings: u64
+    to_client: std.bytes.Bytes
+    to_core: std.bytes.Bytes
+}
+
+priv fn silent_line() -> MemoryLine {
+    MemoryLine {
+        listening: false, open: false, ended: false, room: std.u64.MAX, openings: 0,
+        to_client: std.bytes.Bytes.new(), to_core: std.bytes.Bytes.new(),
+    }
+}
+
+pub layer ByteStream.Memory: ByteStream, MemoryCore {
+    let line: Shared<Mutex<MemoryLine>> = Shared.new_mutex<MemoryLine>(silent_line())
+    fn open() fails { Unreachable } { line.with_mutex { mut held => open_line(mut held)? } }
+    fn descriptor() -> Option<i32> { .None }
+    fn receive(mut into: std.bytes.Bytes) -> Arrival { line.with_mutex { mut held => receive_line(mut held, mut into) } }
+    fn send(bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } {
+        line.with_mutex { mut held => send_line(mut held, bytes, from)? }
+    }
+    fn close() { line.with_mutex { mut held => { held.open = false } } }
+    fn listen() { line.with_mutex { mut held => { held.listening = true } } }
+    fn stop_listening() { line.with_mutex { mut held => { held.listening = false } } }
+    fn deliver(bytes: [u8]) { line.with_mutex { mut held => held.to_client.push_bytes(bytes) } }
+    fn take_received() -> Vec<u8> { line.with_mutex { mut held => take_received_line(mut held) } }
+    fn limit_room(bytes: u64) { line.with_mutex { mut held => { held.room = bytes } } }
+    fn cut() { line.with_mutex { mut held => { held.ended = true } } }
+    fn openings() -> u64 { line.with_mutex { mut held => held.openings } }
+}
+
+priv fn open_line(mut line: MemoryLine) fails { Unreachable } {
+    if !line.listening { fail Unreachable.NobodyListens }
+    line.open = true
+    line.ended = false
+    line.openings += 1
+    line.to_client.clear()
+    line.to_core.clear()
+}
+
+priv fn receive_line(mut line: MemoryLine, mut into: std.bytes.Bytes) -> Arrival {
+    if line.to_client.is_empty() { return if line.ended || !line.open { .Ended } else { .Nothing } }
+    into.push_bytes(line.to_client.view_of())
+    line.to_client.clear()
+    .Bytes
+}
+
+priv fn send_line(mut line: MemoryLine, bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } {
+    if line.ended || !line.open { fail not_open() }
+    let taken = std.num.min(line.room, bytes.len() - from)
+    line.to_core.push_bytes(bytes.view_of()[from..from + taken])
+    line.room -= taken
+    taken
+}
+
+priv fn take_received_line(mut line: MemoryLine) -> Vec<u8> {
+    let received = line.to_core.view_of().to_vec()
+    line.to_core.clear()
+    received
+}

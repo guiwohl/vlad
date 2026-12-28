@@ -1,0 +1,103 @@
+namespace client
+
+@derive(Eq, Show) pub struct Terminal {
+    pub size: contract.terminal.Size
+    pub title: Option<str>
+    pub life: contract.terminal.Life
+    pub next_output: contract.terminal.OutputOffset
+}
+
+@derive(Eq, Show) priv enum LocalState {
+    Organisation { snapshot: contract.organisation.Snapshot }
+    Terminal { terminal: Terminal }
+    Document { document: Document }
+    Tree { snapshot: contract.tree.Snapshot }
+    Git { snapshot: contract.git.Snapshot }
+    Settings { snapshot: contract.settings.Snapshot }
+    Meters { snapshot: contract.meters.Snapshot }
+    Usage { snapshot: contract.usage.Snapshot }
+}
+
+priv struct Transition { state: LocalState, absorption: Absorption }
+
+priv struct Loading { state: LocalState, changes: Vec<Change> }
+
+priv fn loaded_state(move held: Option<LocalState>, state: contract.State, us: contract.ClientId) -> Loading {
+    let loaded: Vec<Change> = [Change.Loaded(state.subject())]
+    match state {
+        .Organisation(snapshot) => Loading { state: .Organisation(snapshot.clone()), changes: loaded }
+        .Terminal { terminal, snapshot } => Loading {
+            state: .Terminal(Terminal {
+                size: snapshot.size, title: snapshot.title.clone(), life: snapshot.life, next_output: snapshot.next_output,
+            }),
+            changes: [.TerminalReplayed { terminal, replay: snapshot.replay.clone() }],
+        }
+        .Document { document: id, snapshot } => {
+            if held is .Some(.Document(document)) {
+                let reloaded = document
+                loaded.append_move(reloaded.reload(us, snapshot))
+                return Loading { state: .Document(reloaded), changes: loaded }
+            }
+            Loading { state: .Document(Document.from_snapshot(id, us, snapshot)), changes: loaded }
+        }
+        .Tree { snapshot, .. } => Loading { state: .Tree(snapshot.clone()), changes: loaded }
+        .Git { snapshot, .. } => Loading { state: .Git(snapshot.clone()), changes: loaded }
+        .Settings(snapshot) => Loading { state: .Settings(snapshot.clone()), changes: loaded }
+        .Meters(snapshot) => Loading { state: .Meters(snapshot), changes: loaded }
+        .Usage(snapshot) => Loading { state: .Usage(snapshot.clone()), changes: loaded }
+    }
+}
+
+priv fn state_after(move state: LocalState, event: contract.Event) -> Transition {
+    match move state {
+        .Document(document) => {
+            let absorption = if event is .Document { event: change, .. } { document.absorb(change) } else { Absorption.Contradicted }
+            Transition { state: .Document(document), absorption }
+        }
+        plain => {
+            let next = plain
+            let fit = absorb_plainly(mut next, event)
+            let absorption = if fit == .Fits { Absorption.Absorbed([.Happened(event.clone())]) } else { Absorption.Contradicted }
+            Transition { state: next, absorption }
+        }
+    }
+}
+
+priv fn absorb_plainly(mut state: LocalState, event: contract.Event) -> Fit {
+    let fit = Fit.Contradicts
+    match move std.mem.replace(mut state, .Meters(contract.meters.Snapshot { processor: .None, graphics: .None, memory: .None, temperature: .None })) {
+        .Organisation(snapshot) => {
+            if event is .Organisation(change) { fit = absorb_organisation(mut snapshot, change) }
+            state = .Organisation(snapshot)
+        }
+        .Terminal(terminal) => {
+            if event is .Terminal { event: change, .. } { fit = absorb_terminal(mut terminal, change) }
+            state = .Terminal(terminal)
+        }
+        .Tree(snapshot) => {
+            if event is .Tree { event: change, .. } { fit = absorb_tree(mut snapshot, change) }
+            state = .Tree(snapshot)
+        }
+        .Git(snapshot) => {
+            if event is .Git { event: change, .. } { fit = absorb_git(mut snapshot, change) }
+            state = .Git(snapshot)
+        }
+        .Settings(snapshot) => {
+            if event is .Settings(change) { fit = absorb_settings(mut snapshot, change) }
+            state = .Settings(snapshot)
+        }
+        .Meters(snapshot) => {
+            if event is .Meters(.Measured(readings)) {
+                snapshot = readings
+                fit = .Fits
+            }
+            state = .Meters(snapshot)
+        }
+        .Usage(snapshot) => {
+            if event is .Usage(change) { fit = absorb_usage(mut snapshot, change) }
+            state = .Usage(snapshot)
+        }
+        .Document(document) => { state = .Document(document) }
+    }
+    fit
+}

@@ -1,0 +1,170 @@
+namespace client
+
+@derive(Copy, Eq, Show) pub struct NotLoaded { pub document: contract.DocumentId }
+
+@derive(Eq, Show) pub enum Status {
+    NotStarted
+    Greeting { deadline: std.time.Instant }
+    Connected
+    Waiting { retry_at: std.time.Instant, explanation: str }
+    Refused { explanation: str }
+}
+
+priv struct Outgoing { bytes: std.bytes.Bytes, request: Option<contract.RequestId> }
+
+pub struct Connection {
+    priv status: Status
+    priv failures: u64
+    priv us: Option<contract.ClientId>
+    priv frames: contract.FrameReader
+    priv outgoing: std.VecDeque<Outgoing>
+    priv written: u64
+    priv requests: Requests
+    priv mirror: Mirror
+    priv changes: Vec<Change>
+    priv departing: Vec<contract.DocumentId>
+    priv unacknowledged: Vec<contract.Subject>
+}
+
+pub fn Connection.new() -> Connection {
+    Connection {
+        status: .NotStarted,
+        failures: 0,
+        us: .None,
+        frames: contract.FrameReader.new(),
+        outgoing: std.VecDeque.new(),
+        written: 0,
+        requests: Requests.new(),
+        mirror: Mirror.new(),
+        changes: [],
+        departing: [],
+        unacknowledged: [],
+    }
+}
+
+pub fn Connection.status(connection: Connection) -> view Status { connection.status }
+
+pub fn Connection.mirror(connection: Connection) -> view Mirror { connection.mirror }
+
+pub fn Connection.has_unsent_bytes(connection: Connection) -> bool { !connection.outgoing.is_empty() }
+
+pub fn Connection.is_settled(connection: Connection) -> bool {
+    connection.requests.unanswered().is_empty() && connection.mirror.documents().all { document =>
+        if connection.mirror.document(document) is .Some(held) { held.is_settled() } else { true }
+    }
+}
+
+pub fn Connection.wake_at(connection: Connection) -> Option<std.time.Instant> {
+    match connection.status {
+        .Greeting(deadline) => .Some(deadline)
+        .Waiting { retry_at, .. } => .Some(retry_at)
+        .NotStarted | .Connected | .Refused(_) => .None
+    }
+}
+
+pub fn Connection.follow(mut connection: Connection, subject: contract.Subject) {
+    if subject is .Document(document) { connection.departing.retain { leaving => leaving != document } }
+    connection.mirror.follow(subject)
+    tell(mut connection, .Subscribe(subject))
+}
+
+pub fn Connection.unfollow(mut connection: Connection, subject: contract.Subject) {
+    if subject is .Document(document) && connection.mirror.document(document) is .Some(held) && !held.is_settled() {
+        if !connection.departing.contains(document) { connection.departing.push(document) }
+        return
+    }
+    connection.mirror.forget(subject)
+    tell(mut connection, .Unsubscribe(subject))
+}
+
+pub fn Connection.request(
+    mut connection: Connection, command: contract.Command,
+) -> contract.RequestId fails { contract.FrameTooLarge } {
+    let request = connection.requests.issue(.Caller, command)?
+    enqueue_request(mut connection, request)
+    request
+}
+
+pub fn Connection.edit(
+    mut connection: Connection, document: contract.DocumentId, replacements: [contract.document.Replacement],
+) fails { NotLoaded, NotEditable, UnusableEdit } {
+    let changed = connection.mirror.change_document(document) { mut held => held.edit(replacements)? }?
+    if changed.is_none() { fail NotLoaded { document } }
+    dispatch(mut connection, document)
+}
+
+pub fn Connection.select(
+    mut connection: Connection, document: contract.DocumentId, selections: [contract.document.Selection],
+) fails { NotLoaded, NotEditable, UnusableEdit } {
+    let changed = connection.mirror.change_document(document) { mut held => held.select(selections)? }?
+    if changed.is_none() { fail NotLoaded { document } }
+    dispatch(mut connection, document)
+}
+
+pub fn Connection.act(
+    mut connection: Connection, document: contract.DocumentId, action: contract.document.Action,
+) fails { NotLoaded } {
+    let changed = connection.mirror.change_document(document) { mut held => held.ask(action) }
+    if changed.is_none() { fail NotLoaded { document } }
+    dispatch(mut connection, document)
+}
+
+priv fn dispatch(mut connection: Connection, document: contract.DocumentId) {
+    if connection.status != .Connected { return }
+    let .Some(base) = connection.mirror.current_revision(.Document(document)) else { return }
+    let .Some(held) = connection.mirror.document(document) else { return }
+    let .Some(action) = held.next_action(base) else { return }
+    let issued = try connection.requests.issue(.Document(document), .Document(.Act { document, action }))
+    match issued {
+        .Ok(request) => {
+            let _ = connection.mirror.change_document(document) { mut sending => sending.departed(request, base) }
+            enqueue_request(mut connection, request)
+        }
+        .Err(too_large) => {
+            refuse_oversized(mut connection, document, base, too_large)
+            dispatch(mut connection, document)
+        }
+    }
+}
+
+priv fn refuse_oversized(
+    mut connection: Connection, document: contract.DocumentId, base: contract.Revision, too_large: contract.FrameTooLarge,
+) {
+    let explanation = "This is too large to send at once: ${too_large.payload_bytes} bytes of at most ${contract.MAX_PAYLOAD_BYTES}."
+    let refusal = contract.Refusal { kind: .Invalid, explanation }
+    let ended = connection.mirror.change_document(document) { mut held => held.refuse_next(base, refusal) } ?? []
+    connection.changes.append_move(ended)
+}
+
+priv fn leave_when_settled(mut connection: Connection, document: contract.DocumentId) {
+    if !connection.departing.contains(document) { return }
+    if connection.mirror.document(document) is .Some(held) && !held.is_settled() { return }
+    connection.departing.retain { leaving => leaving != document }
+    connection.unfollow(.Document(document))
+}
+
+priv fn tell(mut connection: Connection, message: contract.ClientMessage) {
+    if connection.status != .Connected { return }
+    enqueue_message(mut connection, message)
+}
+
+priv fn enqueue_message(mut connection: Connection, message: contract.ClientMessage) {
+    let frame = contract.frame(message.encode()) catch {
+        contract.FrameTooLarge { .. } => {
+            assert false
+            return
+        }
+    }
+    connection.outgoing.push_back(Outgoing { bytes: std.bytes.Bytes.from_vec(move frame), request: .None })
+}
+
+priv fn enqueue_request(mut connection: Connection, request: contract.RequestId) {
+    if connection.status != .Connected { return }
+    for unanswered in connection.requests.unanswered() {
+        if unanswered.request == request {
+            let bytes = std.bytes.Bytes.from_vec(unanswered.frame.clone())
+            connection.outgoing.push_back(Outgoing { bytes, request: .Some(request) })
+            return
+        }
+    }
+}

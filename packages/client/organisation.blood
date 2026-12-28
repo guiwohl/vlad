@@ -1,0 +1,144 @@
+namespace client
+
+@derive(Copy, Eq) priv enum Fit { Fits, Contradicts }
+
+priv fn absorb_organisation(mut snapshot: contract.organisation.Snapshot, event: contract.organisation.Event) -> Fit {
+    match event {
+        .SpaceCreated(space) => {
+            open_item_gap(mut snapshot, space.place)
+            snapshot.spaces.push(space.clone())
+            .Fits
+        }
+        .FolderCreated(folder) => {
+            open_item_gap(mut snapshot, folder.place)
+            snapshot.folders.push(folder.clone())
+            .Fits
+        }
+        .Moved { item, place } => move_item(mut snapshot, item, place)
+        .Deleted(item) => delete_item(mut snapshot, item)
+        .Renamed { item, name } => restyle(mut snapshot, item, .Name(name.clone()))
+        .IconChanged { item, icon } => restyle(mut snapshot, item, .Icon(icon.clone()))
+        .ColourChanged { item, colour } => restyle(mut snapshot, item, .Colour(colour))
+        .FoldChanged { item, fold } => restyle(mut snapshot, item, .Fold(fold))
+        .DirectoryChanged { space, directory } => {
+            let .Some(at) = space_index(snapshot, space) else { return .Contradicts }
+            snapshot.spaces[at].directory = directory.clone()
+            .Fits
+        }
+        .DocumentOpened(document) => {
+            snapshot.documents.retain { open => open.document != document.document }
+            snapshot.documents.push(document.clone())
+            .Fits
+        }
+        .DocumentClosed(document) => {
+            snapshot.documents.retain { open => open.document != document }
+            .Fits
+        }
+        .PathOpened(_) => .Fits
+        .TabCreated(_) | .TabRenamed { .. } | .TabMoved { .. } | .TabClosed(_)
+            | .TabProgramChanged { .. } | .TabStatusChanged { .. } => absorb_tab(mut snapshot, event)
+    }
+}
+
+priv enum Style {
+    Name { name: str }
+    Icon { icon: contract.organisation.Icon }
+    Colour { colour: contract.organisation.Colour }
+    Fold { fold: contract.organisation.Fold }
+}
+
+priv fn restyle(mut snapshot: contract.organisation.Snapshot, item: contract.organisation.Item, style: Style) -> Fit {
+    match item {
+        .Space(space) => {
+            let .Some(at) = space_index(snapshot, space) else { return .Contradicts }
+            match style {
+                .Name(name) => { snapshot.spaces[at].name = name.clone() }
+                .Icon(icon) => { snapshot.spaces[at].icon = icon.clone() }
+                .Colour(colour) => { snapshot.spaces[at].colour = colour }
+                .Fold(fold) => { snapshot.spaces[at].fold = fold }
+            }
+        }
+        .Folder(folder) => {
+            let .Some(at) = folder_index(snapshot, folder) else { return .Contradicts }
+            match style {
+                .Name(name) => { snapshot.folders[at].name = name.clone() }
+                .Icon(icon) => { snapshot.folders[at].icon = icon.clone() }
+                .Colour(colour) => { snapshot.folders[at].colour = colour }
+                .Fold(fold) => { snapshot.folders[at].fold = fold }
+            }
+        }
+    }
+    .Fits
+}
+
+priv fn space_index(snapshot: contract.organisation.Snapshot, space: contract.SpaceId) -> Option<u64> {
+    for at in 0..snapshot.spaces.len() { if snapshot.spaces[at].space == space { return .Some(at) } }
+    .None
+}
+
+priv fn folder_index(snapshot: contract.organisation.Snapshot, folder: contract.FolderId) -> Option<u64> {
+    for at in 0..snapshot.folders.len() { if snapshot.folders[at].folder == folder { return .Some(at) } }
+    .None
+}
+
+priv fn place_of(
+    snapshot: contract.organisation.Snapshot, item: contract.organisation.Item,
+) -> Option<contract.organisation.ItemPlace> {
+    match item {
+        .Space(space) => if space_index(snapshot, space) is .Some(at) { .Some(snapshot.spaces[at].place) } else { .None }
+        .Folder(folder) => if folder_index(snapshot, folder) is .Some(at) { .Some(snapshot.folders[at].place) } else { .None }
+    }
+}
+
+priv fn move_item(
+    mut snapshot: contract.organisation.Snapshot, item: contract.organisation.Item,
+    place: contract.organisation.ItemPlace,
+) -> Fit {
+    let .Some(old) = place_of(snapshot, item) else { return .Contradicts }
+    close_item_gap(mut snapshot, old)
+    open_item_gap(mut snapshot, place)
+    match item {
+        .Space(space) => { for moved in mut snapshot.spaces { if moved.space == space { moved.place = place } } }
+        .Folder(folder) => { for moved in mut snapshot.folders { if moved.folder == folder { moved.place = place } } }
+    }
+    .Fits
+}
+
+priv fn delete_item(mut snapshot: contract.organisation.Snapshot, item: contract.organisation.Item) -> Fit {
+    let .Some(old) = place_of(snapshot, item) else { return .Contradicts }
+    match item {
+        .Space(space) => {
+            snapshot.spaces.retain { kept => kept.space != space }
+            snapshot.tabs.retain { tab => tab.place.space != space }
+        }
+        .Folder(folder) => {
+            if has_content(snapshot, folder) { return .Contradicts }
+            snapshot.folders.retain { kept => kept.folder != folder }
+        }
+    }
+    close_item_gap(mut snapshot, old)
+    .Fits
+}
+
+priv fn has_content(snapshot: contract.organisation.Snapshot, folder: contract.FolderId) -> bool {
+    snapshot.spaces.any({ space => space.place.parent == .Some(folder) })
+        || snapshot.folders.any({ inner => inner.place.parent == .Some(folder) })
+}
+
+priv fn close_item_gap(mut snapshot: contract.organisation.Snapshot, place: contract.organisation.ItemPlace) {
+    for space in mut snapshot.spaces { close_gap(mut space.place, place) }
+    for folder in mut snapshot.folders { close_gap(mut folder.place, place) }
+}
+
+priv fn open_item_gap(mut snapshot: contract.organisation.Snapshot, place: contract.organisation.ItemPlace) {
+    for space in mut snapshot.spaces { open_gap(mut space.place, place) }
+    for folder in mut snapshot.folders { open_gap(mut folder.place, place) }
+}
+
+priv fn close_gap(mut sibling: contract.organisation.ItemPlace, left: contract.organisation.ItemPlace) {
+    if sibling.parent == left.parent && sibling.index > left.index { sibling.index -= 1 }
+}
+
+priv fn open_gap(mut sibling: contract.organisation.ItemPlace, taken: contract.organisation.ItemPlace) {
+    if sibling.parent == taken.parent && sibling.index >= taken.index { sibling.index += 1 }
+}
