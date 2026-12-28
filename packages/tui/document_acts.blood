@@ -17,12 +17,14 @@ fn State.act_in_core(mut state: State, document: contract.DocumentId, action: co
 }
 
 priv fn State.change_view(mut state: State) {
+    state.end_insertion()
     let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
     reader.reading = if reader.reading == .Source && state.shows_markdown() { .Page } else { .Source }
     state.reader = .Some(reader)
 }
 
 priv fn State.act_on_text(mut state: State, action: tui.preferences.Action) {
+    if action == .Copy && state.reader is .Some(shown) && shown.reading == .Page { return state.put_on_clipboard(shown.marked_text()) }
     let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
     let requests: Vec<tui.editing.Request> = []
     let copied = ""
@@ -39,6 +41,13 @@ priv fn State.act_on_text(mut state: State, action: tui.preferences.Action) {
             .Paste => requests = reader.surface.replace_selection(selection, state.clipboard)
             .SelectAll => requests = [.Select(contract.document.Selection { anchor_byte: 0, head_byte: text.len() })]
             .Find => reader.surface.open_find(text, selection)
+            .Replace => reader.surface.open_replace(text, selection)
+            .ToggleComment => if tui.editing.line_comment(state.document_name(reader.document)) is .Some(comment) { requests = reader.surface.toggle_comment(text, selection, comment) }
+            .DuplicateLine => requests = reader.surface.duplicate(text, selection)
+            .MoveLineUp => requests = reader.surface.move_lines(text, selection, .Backward)
+            .MoveLineDown => requests = reader.surface.move_lines(text, selection, .Forward)
+            .Format(format) => requests = tui.editing.formatted(text, selection, format)
+            .ToggleTask => requests = tui.editing.task_toggled(text, selection)
             .GoToLine => reader.surface.open_go_to_line()
             .FindNext => requests = reader.surface.find_again(text, selection, .Forward)
             .FindPrevious => requests = reader.surface.find_again(text, selection, .Backward)
@@ -46,14 +55,24 @@ priv fn State.act_on_text(mut state: State, action: tui.preferences.Action) {
         }
     }
     state.reader = .Some(reader)
-    if !copied.is_empty() {
-        state.clipboard = copied.clone()
-        state.effects.push(.WriteClipboard(copied))
-    }
+    state.put_on_clipboard(copied)
     state.carry_out_edits(requests)
 }
 
+fn State.put_on_clipboard(mut state: State, text: str) {
+    if text.is_empty() { return }
+    state.clipboard = text.clone()
+    state.change_vim({ mut keys => keys.engine.set_clipboard(text) })
+    state.effects.push(.WriteClipboard(text.clone()))
+}
+
+fn State.copy_from_pane(mut state: State) {
+    let chosen = if state.pane is .Some(pane) { pane.selected_text() } else { "" }
+    if chosen.is_empty() { state.tell("Nothing is selected.") } else { state.put_on_clipboard(chosen) }
+}
+
 fn State.end_document_act(mut state: State, document: contract.DocumentId, action: contract.document.Action, fate: client.Fate) {
+    if action == .Undo || action == .Redo { state.end_vim_history_step() }
     match fate {
         .Answered(.Done(_)) => ()
         .Unknown => state.tell("The connection broke before the core answered. Check the result and try again if needed.")

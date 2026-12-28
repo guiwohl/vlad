@@ -1,0 +1,67 @@
+namespace tui.editing
+
+@derive(Copy)
+priv struct Block { first: u64, last: u64 }
+
+priv fn Surface.block(surface: Surface, selection: contract.document.Selection) -> Block {
+    let first = surface.lines.line_at(first_byte(selection))
+    let last = surface.lines.line_at(last_byte(selection))
+    if last > first && surface.lines.start(last) == last_byte(selection) { last -= 1 }
+    Block { first, last }
+}
+
+priv fn moved_by(selection: contract.document.Selection, distance: i64) -> contract.document.Selection {
+    contract.document.Selection {
+        anchor_byte: (selection.anchor_byte.to_i64() + distance).to_u64(), head_byte: (selection.head_byte.to_i64() + distance).to_u64(),
+    }
+}
+
+fn Surface.toggle_comment(surface: Surface, text: str, selection: contract.document.Selection, comment: str) -> Vec<Request> {
+    let block = surface.block(selection)
+    let written: Vec<(u64, u64)> = []
+    let shallowest = std.u64.MAX
+    let every_commented = true
+    for line in block.first..block.last + 1 {
+        let start = surface.lines.start(line)
+        let content = text[start..surface.lines.end(line)].clone()
+        if content.trim().is_empty() { continue }
+        let depth = indentation_length(content)
+        written.push((start, depth))
+        shallowest = std.num.min(shallowest, depth)
+        if !content[depth..].starts_with(comment) { every_commented = false }
+    }
+    if written.is_empty() { return [] }
+    let replacements: Vec<contract.document.Replacement> = []
+    for (start, depth) in written {
+        if every_commented {
+            let end = start + depth + comment.len()
+            replacements.push(replacing(start + depth, if end < text.len() && text.byte(end) == ' ' { end + 1 } else { end }, ""))
+        } else {
+            replacements.push(replacing(start + shallowest, start + shallowest, "$comment "))
+        }
+    }
+    [.Edit(replacements)]
+}
+
+fn Surface.duplicate(surface: Surface, text: str, selection: contract.document.Selection) -> Vec<Request> {
+    let block = surface.block(selection)
+    let end = surface.lines.end(block.last)
+    let copy = "\n${text[surface.lines.start(block.first)..end]}"
+    [.Edit([replacing(end, end, copy)]), .Select(moved_by(selection, copy.len().to_i64()))]
+}
+
+fn Surface.move_lines(surface: Surface, text: str, selection: contract.document.Selection, way: Way) -> Vec<Request> {
+    let block = surface.block(selection)
+    if way == .Backward && block.first == 0 { return [] }
+    if way == .Forward && block.last + 1 == surface.lines.count() { return [] }
+    let start = surface.lines.start(block.first)
+    let end = surface.lines.end(block.last)
+    let neighbour = if way == .Backward { block.first - 1 } else { block.last + 1 }
+    let beside = text[surface.lines.start(neighbour)..surface.lines.end(neighbour)].clone()
+    let moved = text[start..end].clone()
+    let distance = beside.len().to_i64() + 1
+    match way {
+        .Backward => [.Edit([replacing(surface.lines.start(neighbour), end, "$moved\n$beside")]), .Select(moved_by(selection, -distance))]
+        .Forward => [.Edit([replacing(start, surface.lines.end(neighbour), "$beside\n$moved")]), .Select(moved_by(selection, distance))]
+    }
+}

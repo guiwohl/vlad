@@ -1,0 +1,87 @@
+namespace tui.editing
+
+priv fn selecting(text: str, anchor_byte: u64, head_byte: u64) -> Page {
+    let page = page(text)
+    page.selection = contract.document.Selection { anchor_byte, head_byte }
+    page
+}
+
+priv fn commented(text: str, anchor_byte: u64, head_byte: u64) -> str {
+    let page = selecting(text, anchor_byte, head_byte)
+    page.obey(page.surface.toggle_comment(page.text, page.selection, "//"))
+    page.text
+}
+
+test "commenting lines keeps their shape and leaves blank lines alone" { assert commented("  a\n\n    b\n", 0, 9) == "  // a\n\n  //   b\n" }
+
+test "commenting commented lines gives the text back" { assert commented("  // a\n  //b\n", 0, 12) == "  a\n  b\n" }
+
+test "a selection that ends at the start of a line leaves that line alone" { assert commented("a\nb\n", 0, 2) == "// a\nb\n" }
+
+test "duplicating a line puts the caret in the copy" {
+    let page = page("on|e\ntwo")
+    page.obey(page.surface.duplicate(page.text, page.selection))
+    assert page.shown() == "one\non|e\ntwo"
+}
+
+test "a moved line takes the caret with it" {
+    let page = page("one\nt|wo\nthree")
+    page.obey(page.surface.move_lines(page.text, page.selection, .Backward))
+    assert page.shown() == "t|wo\none\nthree"
+    page.obey(page.surface.move_lines(page.text, page.selection, .Forward))
+    assert page.shown() == "one\nt|wo\nthree"
+}
+
+test "the first line does not move up and the last does not move down" {
+    let first = page("|a\nb")
+    assert first.surface.move_lines(first.text, first.selection, .Backward).is_empty()
+    let last = page("a\n|b")
+    assert last.surface.move_lines(last.text, last.selection, .Forward).is_empty()
+}
+
+test "replacing goes from match to match" {
+    let page = page("|one two one")
+    page.surface.open_replace(page.text, page.selection)
+    page.press(typed("one"))
+    page.press(key("Tab"))
+    page.press(typed("1"))
+    page.press(key("Enter"))
+    assert page.text == "1 two one"
+    page.press(key("Enter"))
+    assert page.text == "1 two 1"
+}
+
+test "replacing away from a match only goes to the next one" {
+    let page = page("one tw|o one")
+    page.surface.open_replace(page.text, page.selection)
+    page.surface.query = "one"
+    page.surface.bar = .Replace { query: tui.typing.Entry.of("one"), replacement: tui.typing.Entry.of("1"), field: .Replacement }
+    page.press(key("Enter"))
+    assert page.text == "one two one"
+    assert page.selection == contract.document.Selection { anchor_byte: 8, head_byte: 11 }
+}
+
+test "replacing every match is one edit" {
+    let page = page("|one two one")
+    page.surface.open_replace(page.text, page.selection)
+    page.press(typed("one"))
+    page.press(key("Tab"))
+    page.press(typed("one more"))
+    page.press(tui.keys.press_named("Alt+Enter"))
+    assert page.text == "one more two one more"
+}
+
+test "each language is commented in its own way" {
+    assert line_comment("main.blood") == .Some("//")
+    assert line_comment("Justfile") == .Some("#")
+    assert line_comment("query.sql") == .Some("--")
+    assert line_comment("notes.md") == .None
+}
+
+test "a Markdown word is made strong and plain again" {
+    let page = selecting("one two", 4, 7)
+    page.obey(formatted(page.text, page.selection, .Strong))
+    assert page.text == "one **two**"
+    page.obey(formatted(page.text, page.selection, .Strong))
+    assert page.text == "one two"
+}

@@ -1,0 +1,46 @@
+# The terminal interface
+
+`vlad tui` is the same product inside a terminal: the same core, spaces, tabs, files, usage and settings as the
+window, at the same time as it if wanted. It works over `ssh`, inside tmux and from 80 columns by 24 lines.
+It uses the 16 colours of the terminal, and never tells anything by colour alone.
+
+## Keys
+
+Every key goes to the program in the tab, except the prefix, Ctrl+Space (`keys.prefix`). After the prefix the
+foot shows every shortcut that works there, each by its letter: `Ctrl+Space T` opens a terminal.
+The prefix pressed twice reaches the program.
+
+| After the prefix | Does |
+|---|---|
+| `T` `W` `Tab` `1`-`9` | Opens, closes and selects tabs |
+| `Q` | Switches between Agents and Editor |
+| `S` | Moves the keyboard to the list: arrows, Enter, Space for its menu, Escape to return |
+| `U` `,` | Usage and settings |
+| `C` `F` | Copies the selection of a terminal; searches its history |
+| `D` | Leaves; programs and agents keep running |
+
+In a file the shortcuts of the settings work directly, among them Ctrl+S, Ctrl+F, Ctrl+H, Ctrl+/, Alt+Up and, in
+Markdown, Ctrl+B. Many terminals cannot tell some of them apart, such as Ctrl+I from Tab, Ctrl+H from Backspace or
+Ctrl+Enter from Enter: use the prefix there.
+
+With `editor.vim` on, Vim is asked before the shortcuts it shares, such as Ctrl+W, and Escape belongs to Vim.
+The last line shows the mode, the command being typed and why a command was refused.
+
+## Mouse and clipboard
+
+Dragging selects text in a terminal or a rendered page. Shift does so in a program that uses the mouse itself.
+Copied text is handed to the terminal (OSC 52), so it arrives on the machine in front of the person, also over
+`ssh`. tmux passes it on only with `set -g set-clipboard on` or `set -g allow-passthrough on`.
+
+## Icons and colours of spaces
+
+The menu of a space or a folder chooses both. The list shows the colour on the mark before the name; the icon is
+chosen by name and seen in the window.
+
+## Leaving
+
+The terminal gets back its screen, cursor and modes on exit, and also when vlad itself fails.
+
+## Left to the window
+
+Pictures, folding of code, and the source beside its page.

@@ -1,9 +1,26 @@
 namespace tui.editing
 
 fn Surface.open_find(mut surface: Surface, text: str, selection: contract.document.Selection) {
+    surface.query = surface.suggested_query(text, selection)
+    surface.bar = .Find(tui.typing.Entry.of(surface.query))
+}
+
+fn Surface.open_replace(mut surface: Surface, text: str, selection: contract.document.Selection) {
+    surface.query = surface.suggested_query(text, selection)
+    surface.bar = .Replace { query: tui.typing.Entry.of(surface.query), replacement: tui.typing.Entry.of(""), field: if surface.query.is_empty() { .Query } else { .Replacement } }
+}
+
+priv fn Surface.suggested_query(surface: Surface, text: str, selection: contract.document.Selection) -> str {
     let chosen = chosen_text(text, selection)
-    let suggested = if chosen.is_empty() || chosen.contains("\n") { surface.query.clone() } else { chosen }
-    surface.bar = .Find(tui.typing.Entry.of(suggested))
+    if chosen.is_empty() || chosen.contains("\n") { surface.query.clone() } else { chosen }
+}
+
+fn Surface.bar_height(surface: Surface) -> u64 {
+    match surface.bar {
+        .Closed => 0
+        .Find { .. } | .GoToLine { .. } => 1
+        .Replace { .. } => 2
+    }
 }
 
 fn Surface.open_go_to_line(mut surface: Surface) { surface.bar = .GoToLine(tui.typing.Entry.of("")) }
@@ -34,6 +51,7 @@ fn Surface.press_bar(mut surface: Surface, text: str, selection: contract.docume
     match surface.bar {
         .Closed => []
         .Find { query } => surface.press_find(text, selection, query.clone(), press)
+        .Replace { query, replacement, field } => surface.press_replace(text, selection, query.clone(), replacement.clone(), field, press)
         .GoToLine { number } => surface.press_go_to_line(number.clone(), press)
     }
 }
@@ -49,8 +67,55 @@ priv fn Surface.press_find(
     let _ = query.press(press)
     surface.query = query.text.clone()
     surface.bar = .Find(query)
+    surface.find_as_typed(text, selection)
+}
+
+priv fn Surface.find_as_typed(mut surface: Surface, text: str, selection: contract.document.Selection) -> Vec<Request> {
     let found = next_match(text, surface.query, first_byte(selection), .AnyCase)
     surface.select_found(found)
+}
+
+priv fn Surface.press_replace(
+    mut surface: Surface, text: str, selection: contract.document.Selection, move query: tui.typing.Entry, move replacement: tui.typing.Entry,
+    field: ReplaceField, press: tui.keys.Press,
+) -> Vec<Request> {
+    match press.chord() {
+        "Tab" | "Shift+Tab" => {
+            surface.bar = .Replace { query, replacement, field: if field == .Query { .Replacement } else { .Query } }
+            return []
+        }
+        "Down" | "F3" => return surface.find_again(text, selection, .Forward)
+        "Up" | "Shift+Enter" | "Shift+F3" => return surface.find_again(text, selection, .Backward)
+        "Alt+Enter" => return surface.replace_every_match(text, replacement.text)
+        "Enter" => return if field == .Query { surface.find_again(text, selection, .Forward) } else { surface.replace_match(text, selection, replacement.text) }
+        _ => ()
+    }
+    let _ = if field == .Query { query.press(press) } else { replacement.press(press) }
+    surface.query = query.text.clone()
+    surface.bar = .Replace { query, replacement, field }
+    if field == .Query { surface.find_as_typed(text, selection) } else { [] }
+}
+
+priv fn Surface.replace_match(mut surface: Surface, text: str, selection: contract.document.Selection, replacement: str) -> Vec<Request> {
+    let start = first_byte(selection)
+    let is_on_match = !surface.query.is_empty() && matches_in(text, surface.query, start, last_byte(selection), .AnyCase) == [start]
+    if !is_on_match { return surface.find_again(text, selection, .Forward) }
+    let swapped: Vec<contract.document.Replacement> = [replacing(start, start + surface.query.len(), replacement)]
+    let resume = start + replacement.len()
+    let after = client.edited(text, swapped)
+    let requests: Vec<Request> = [.Edit(swapped)]
+    if next_match(after, surface.query, resume, .AnyCase) is .Some(at) {
+        requests.append_move(surface.select_found(.Some(at)))
+    } else {
+        requests.push(.Select(caret(resume)))
+    }
+    requests
+}
+
+priv fn Surface.replace_every_match(surface: Surface, text: str, replacement: str) -> Vec<Request> {
+    let starts = matches_in(text, surface.query, 0, text.len(), .AnyCase)
+    if starts.is_empty() { return [] }
+    [.Edit([replacing(start, start + surface.query.len(), replacement) for start in starts])]
 }
 
 priv fn Surface.press_go_to_line(mut surface: Surface, move number: tui.typing.Entry, press: tui.keys.Press) -> Vec<Request> {
@@ -73,6 +138,13 @@ fn Surface.insert_in_bar(mut surface: Surface, typed: str) {
             longer.insert(typed)
             surface.query = longer.text.clone()
             surface.bar = .Find(longer)
+        }
+        .Replace { query, replacement, field } => {
+            let longer_query = query.clone()
+            let longer_replacement = replacement.clone()
+            if field == .Query { longer_query.insert(typed) } else { longer_replacement.insert(typed) }
+            surface.query = longer_query.text.clone()
+            surface.bar = .Replace { query: longer_query, replacement: longer_replacement, field }
         }
         .GoToLine { number } => {
             let longer = number.clone()
