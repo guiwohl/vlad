@@ -1,0 +1,88 @@
+namespace core.organisation
+
+pub fn State.happened(mut state: State, happening: core.terminals.Happening, now_ms: u64) -> core.Reaction {
+    let terminal = happening.terminal
+    match happening.occurrence {
+        .Opened => opened(mut state, tab_in(terminal))
+        .OpeningFailed(explanation) => opening_failed(mut state, tab_in(terminal), explanation, now_ms)
+        .OutputProduced(_) => state.hear(terminal, .OutputSeen, now_ms)
+        .TitleChanged(title) => state.hear(terminal, .TitleChanged(title.clone()), now_ms)
+        .NotificationReceived(text) => state.hear(terminal, .NotificationReceived(text.clone()), now_ms)
+        .ForegroundChanged(process) => state.hear(terminal, .ForegroundProgramChanged(process.clone()), now_ms)
+        .Ended(_) => state.hear(terminal, .ProgramEnded, now_ms)
+    }
+}
+
+pub fn State.hear(mut state: State, terminal: contract.TerminalId, signal: agents.Signal, now_ms: u64) -> core.Reaction {
+    let tab = tab_in(terminal)
+    let .Some(before) = state.running.get_cloned(tab) else { return core.Reaction.none() }
+    let agent = before.agent.after(agents.Observation { at_ms: now_ms, signal: signal.clone() })
+    let program = foreground_program(agent.program()) ?? before.program.clone()
+    let silent_at_ms = silence_after(agent, signal, before.silent_at_ms, now_ms)
+    let reaction = core.Reaction.none()
+    if program != before.program {
+        reaction.events.push(.Organisation(.TabProgramChanged { tab: tab_id(tab), program: program.clone() }))
+    }
+    let status = shown_status(agent.status())
+    if status != shown_status(before.agent.status()) {
+        reaction.events.push(.Organisation(.TabStatusChanged { tab: tab_id(tab), status }))
+    }
+    state.running.insert(tab, Running { agent, program, silent_at_ms })
+    reaction
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> {
+    let earliest: Option<u64> = if state.saving is .Due(at_ms) { .Some(at_ms) } else { .None }
+    for running in state.running.values_view() { earliest = core.sooner(earliest, running.silent_at_ms) }
+    earliest
+}
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for tab in state.organisation.tabs() {
+        let .Some(running) = state.running.get_view(tab) else { continue }
+        let .Some(silent_at_ms) = running.silent_at_ms else { continue }
+        if silent_at_ms <= now_ms { reaction.then(state.hear(terminal_of(tab), .TimePassed, now_ms)) }
+    }
+    if is_due(state.saving, now_ms) {
+        state.saving = .Writing
+        reaction.requests.push(.Errand(.StoreOrganisation(saved_text(state))))
+    }
+    reaction
+}
+
+pub fn State.stored(mut state: State, now_ms: u64) { state.saving = after_write(state.saving, now_ms) }
+
+pub fn State.storing_failed(mut state: State, now_ms: u64) { state.saving = after_failure(now_ms) }
+
+pub fn State.unsaved(state: State) -> Option<str> {
+    if state.saving == .Settled { .None } else { .Some(saved_text(state)) }
+}
+
+priv fn saved_text(state: State) -> str { std.json.encode(state.organisation.to_saved()) }
+
+priv fn silence_after(agent: agents.Agent, signal: agents.Signal, expected: Option<u64>, now_ms: u64) -> Option<u64> {
+    if agent.status() != .Working || signal == .TimePassed { return .None }
+    if signal == .OutputSeen { .Some(now_ms + agents.SILENCE_MEANS_FINISHED_MS) } else { expected }
+}
+
+priv fn opened(mut state: State, tab: agents.TabId) -> core.Reaction {
+    let .Some(asker) = state.opening.remove(tab) else { return core.Reaction.none() }
+    core.Reaction.answering(asker, .TabCreated { tab: tab_id(tab), terminal: terminal_of(tab) })
+}
+
+priv fn opening_failed(mut state: State, tab: agents.TabId, explanation: str, now_ms: u64) -> core.Reaction {
+    let .Some(asker) = state.opening.remove(tab) else { return state.hear(terminal_of(tab), .ProgramEnded, now_ms) }
+    let refused = core.Reaction.refusing(asker, core.refusal(.Failed, "The terminal could not be opened: $explanation"))
+    let closing: agents.Change = .CloseTab { tab, status: .Idle, ongoing_work: .End }
+    let outcome = try apply(mut state, closing, now_ms)
+    match move outcome {
+        .Ok(changed) => {
+            let reaction = changed.reaction
+            reaction.requests.clear()
+            reaction.then(refused)
+            reaction
+        }
+        .Err(_) => refused
+    }
+}

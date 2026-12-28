@@ -1,0 +1,166 @@
+namespace core
+
+test "a created space is announced and then answered with its identity" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let messages = heard(mut process, FIRST)
+    assert events_in(messages) == [.SpaceCreated(organisation_of(process).spaces[0].clone())]
+    assert answer_in(messages) == .Some(.SpaceCreated(contract.SpaceId { number: 1 }))
+}
+
+test "a space without a name is refused and changes nothing" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("  ", at_top(0)))
+    let messages = heard(mut process, FIRST)
+    assert refusal_in(messages) == .Some(.Invalid)
+    assert events_in(messages) == [] && organisation_of(process).spaces.is_empty()
+}
+
+test "a place that no longer exists is refused as stale" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(3)))
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Stale)
+}
+
+test "the look of a space is changed one property at a time" {
+    let process = space_with_a_tab()
+    let item = space_item(1)
+    let _ = organise(mut process, 3, .Rename { item, name: "Shop" })
+    let _ = organise(mut process, 4, .SetColour { item, colour: .Pink })
+    let _ = organise(mut process, 5, .SetIcon { item, icon: contract.organisation.Icon { name: "star" } })
+    let _ = organise(mut process, 6, .SetFold { item, fold: .Collapsed })
+    let _ = organise(mut process, 7, .SetDirectory { space: contract.SpaceId { number: 1 }, directory: contract.Path { text: "/shop" } })
+    assert events_in(heard(mut process, FIRST)) == [
+        .Renamed { item, name: "Shop" },
+        .ColourChanged { item, colour: .Pink },
+        .IconChanged { item, icon: contract.organisation.Icon { name: "star" } },
+        .FoldChanged { item, fold: .Collapsed },
+        .DirectoryChanged { space: contract.SpaceId { number: 1 }, directory: contract.Path { text: "/shop" } },
+    ]
+}
+
+test "a deleted folder announces where its content went before it goes" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Before", at_top(0)))
+    let _ = organise(mut process, 2, .CreateFolder { name: "Work", place: at_top(1) })
+    let inside: contract.organisation.ItemPlace = contract.organisation.ItemPlace { parent: .Some(contract.FolderId { number: 2 }), index: 0 }
+    let _ = organise(mut process, 3, space_named("Second", inside))
+    let _ = organise(mut process, 4, .CreateFolder { name: "First", place: inside })
+    let _ = heard(mut process, FIRST)
+    let _ = organise(mut process, 5, .Delete { item: folder_item(2), running_tabs: .KeepAndRefuse })
+    assert events_in(heard(mut process, FIRST)) == [
+        .Moved { item: folder_item(4), place: at_top(1) },
+        .Moved { item: space_item(3), place: at_top(2) },
+        .Deleted(folder_item(2)),
+    ]
+}
+
+test "a tab is answered once its terminal is open" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let _ = heard(mut process, FIRST)
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    let requests = organise(mut process, 2, .CreateTab { place, program: .Agent(.Claude) })
+    let launch = core.terminals.Launch { program: .Command(["claude"]), directory: "/work", size: core.terminals.SIZE_BEFORE_ATTACHING }
+    assert requests == [.Terminal(core.terminals.Request { terminal: terminal(2), action: .Open(launch) })]
+    assert answer_in(heard(mut process, FIRST)).is_none()
+    let _ = process.happened(occurred(2, .Opened), 0)
+    assert answer_in(heard(mut process, FIRST)) == .Some(.TabCreated { tab: tab(2), terminal: terminal(2) })
+}
+
+test "a tab whose terminal cannot open is taken back and refused" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    let _ = organise(mut process, 2, .CreateTab { place, program: .Shell })
+    let _ = heard(mut process, FIRST)
+    let _ = process.happened(occurred(2, .OpeningFailed("no such folder")), 0)
+    let messages = heard(mut process, FIRST)
+    assert events_in(messages) == [.TabClosed(tab(2))]
+    assert refusal_in(messages) == .Some(.Failed)
+    assert organisation_of(process).tabs.is_empty()
+}
+
+test "a tab whose agent is working is kept unless the person ends it" {
+    let process = space_with_a_tab()
+    let _ = ask(mut process, FIRST, 3, .Agent(.Report { terminal: terminal(2), status: .Working }), 0)
+    assert events_in(heard(mut process, FIRST)) == [.TabStatusChanged { tab: tab(2), status: .Working }]
+    let _ = organise(mut process, 4, .CloseTab { tab: tab(2), ongoing_work: .KeepAndRefuse })
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Occupied)
+    let requests = organise(mut process, 5, .CloseTab { tab: tab(2), ongoing_work: .End })
+    assert requests == [.Terminal(core.terminals.Request { terminal: terminal(2), action: .End })]
+}
+
+test "a space with tabs is deleted only when told to end them" {
+    let process = space_with_a_tab()
+    let _ = organise(mut process, 3, .Delete { item: space_item(1), running_tabs: .KeepAndRefuse })
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Occupied)
+    let requests = organise(mut process, 4, .Delete { item: space_item(1), running_tabs: .End })
+    assert events_in(heard(mut process, FIRST)) == [.TabClosed(tab(2)), .Deleted(space_item(1))]
+    assert requests.len() == 1
+}
+
+test "a tab given a blank name shows its program again" {
+    let process = space_with_a_tab()
+    let _ = organise(mut process, 3, .RenameTab { tab: tab(2), name: "Server" })
+    let _ = organise(mut process, 4, .RenameTab { tab: tab(2), name: "" })
+    assert events_in(heard(mut process, FIRST)) == [
+        .TabRenamed { tab: tab(2), name: "Server" },
+        .TabRenamed { tab: tab(2), name: "Claude" },
+    ]
+}
+
+test "a finished agent becomes idle once its tab is seen" {
+    let process = space_with_a_tab()
+    let _ = ask(mut process, FIRST, 3, .Agent(.Report { terminal: terminal(2), status: .Finished }), 0)
+    let _ = heard(mut process, FIRST)
+    let _ = organise(mut process, 4, .MarkTabSeen(tab(2)))
+    assert events_in(heard(mut process, FIRST)) == [.TabStatusChanged { tab: tab(2), status: .Idle }]
+}
+
+test "an agent that falls silent is finished without anyone asking" {
+    let process = space_with_a_tab()
+    let _ = process.happened(occurred(2, .OutputProduced([120])), 10_000)
+    assert events_in(heard(mut process, FIRST)) == [.TabStatusChanged { tab: tab(2), status: .Working }]
+    let _ = process.time_passed(12_999)
+    assert events_in(heard(mut process, FIRST)) == []
+    let _ = process.time_passed(13_000)
+    assert events_in(heard(mut process, FIRST)) == [.TabStatusChanged { tab: tab(2), status: .Finished }]
+}
+
+test "a change is stored once soon after it, and not again" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let _ = organise(mut process, 2, space_named("Shop", at_top(1)))
+    assert process.next_deadline() == .Some(core.organisation.SAVED_AFTER_MS)
+    assert process.time_passed(core.organisation.SAVED_AFTER_MS).len() == 1
+    let _ = process.happened(.OrganisationStored, 300)
+    assert process.next_deadline().is_none() && process.unsaved().is_empty()
+}
+
+test "a change made while storing is stored afterwards" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let _ = process.time_passed(200)
+    let _ = organise(mut process, 2, space_named("Shop", at_top(1)))
+    let _ = process.happened(.OrganisationStored, 300)
+    assert process.next_deadline().is_some() && process.unsaved().len() == 1
+}
+
+test "an organisation that could not be stored is tried again" {
+    let process = watching(.Organisation)
+    let _ = organise(mut process, 1, space_named("Site", at_top(0)))
+    let _ = process.time_passed(200)
+    let _ = process.happened(.StoringOrganisationFailed, 300)
+    assert process.next_deadline() == .Some(300 + core.organisation.RETRIED_AFTER_MS)
+}
+
+test "stopping is refused while an agent works, and ends every terminal when insisted" {
+    let process = space_with_a_tab()
+    let _ = ask(mut process, FIRST, 3, .Agent(.Report { terminal: terminal(2), status: .Working }), 0)
+    let _ = heard(mut process, FIRST)
+    assert ask(mut process, FIRST, 4, .StopCore(.KeepAndRefuse), 0).is_empty()
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Occupied)
+    let requests = ask(mut process, FIRST, 5, .StopCore(.StopAnyway), 0)
+    assert requests == [.Terminal(core.terminals.Request { terminal: terminal(2), action: .End }), .Stop]
+}

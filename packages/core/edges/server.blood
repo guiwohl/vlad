@@ -1,0 +1,199 @@
+namespace core.edges
+
+pub bundle Host = { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+
+priv const LISTENER: u64 = 1
+
+priv const SIGNALS: u64 = 2
+
+priv const SETTINGS: u64 = 3
+
+priv const TERMINALS: u64 = 4
+
+priv const WORKERS: u64 = 5
+
+priv const FIRST_VISITOR: u64 = 16
+
+priv const MOST_VISITORS: u64 = 256
+
+priv const NANOSECONDS_IN_A_MILLISECOND: u64 = 1_000_000
+
+priv const FAREWELL_MS: u64 = 500
+
+@derive(Copy, Eq) priv enum Course {
+    Serving
+    Leaving { until_ms: u64 }
+}
+
+priv linear struct Server {
+    served: core.Core
+    poller: std.sys.Poller
+    listener: std.os.Fd
+    signals: std.sys.SignalWatcher
+    settings: SettingsWatch
+    visitors: Vec<Visitor>
+    next_visitor: u64
+    course: Course
+}
+
+priv fn attend(mut server: Server, lanes: [std.sync.Channel<core.Errand>], results: std.sync.Channel<core.Happening>) needs { Host, core.terminals.Terminals } fails { std.sys.IoError } {
+    watch_sources(mut server)?
+    perform(mut server, lanes, server.served.begin())
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        take_part(mut server, lanes, results)?
+        if has_left(server) { return }
+        let _ = std.sys.Poll.wait(mut server.poller, mut events, patience(server))?
+        for event in events { react(mut server, event)? }
+    }
+}
+
+priv fn watch_sources(mut server: Server) needs { std.sys.Poll, std.sys.Signals, core.terminals.Terminals } fails { std.sys.IoError } {
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut server.poller, server.listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, readable)?
+    std.sys.Poll.register(mut server.poller, watched_descriptor(server.settings), std.sys.Token { raw: SETTINGS }, readable)?
+    if std.sys.Signals.poll_fd(server.signals) is .Some(descriptor) {
+        std.sys.Poll.register(mut server.poller, descriptor.raw_fd(), std.sys.Token { raw: SIGNALS }, readable)?
+    }
+    if core.terminals.Terminals.descriptor() is .Some(descriptor) {
+        std.sys.Poll.register(mut server.poller, descriptor, std.sys.Token { raw: TERMINALS }, readable)?
+    }
+}
+
+priv fn react(mut server: Server, event: std.sys.PollEvent) needs { Host } fails { std.sys.IoError } {
+    match event.token.raw {
+        LISTENER => welcome(mut server)
+        SIGNALS => heed_signals(mut server)?
+        SETTINGS => {
+            clear_notices(server.settings)
+            let _ = server.served.happened(.Settings(.FileTouched), now_ms())
+        }
+        TERMINALS | WORKERS => {}
+        _ => hear_visitor(mut server, event)
+    }
+}
+
+priv fn hear_visitor(mut server: Server, event: std.sys.PollEvent) needs { std.sys.Net } {
+    if !event.readable && !event.hangup && !event.error { return }
+    let connection = core.hub.ConnectionId { number: event.token.raw }
+    for at in 0..server.visitors.len_linear() {
+        if server.visitors[at].connection == connection { hear(mut server.visitors[at]) }
+    }
+}
+
+priv fn take_part(mut server: Server, lanes: [std.sync.Channel<core.Errand>], results: std.sync.Channel<core.Happening>) needs { Host, core.terminals.Terminals } fails { std.sys.IoError } {
+    let now = now_ms()
+    perform(mut server, lanes, server.served.time_passed(now))
+    for at in 0..server.visitors.len_linear() {
+        perform(mut server, lanes, absorb(mut server.visitors[at], mut server.served, now))
+    }
+    let finished: Vec<core.Happening> = []
+    let _ = results.drain(mut finished)
+    for happening in finished { perform(mut server, lanes, server.served.happened(happening, now)) }
+    loop {
+        let arrived = core.terminals.Terminals.arrived()
+        if arrived.is_empty() { break }
+        for happening in arrived { perform(mut server, lanes, server.served.happened(.Terminal(happening.clone()), now)) }
+    }
+    for at in 0..server.visitors.len_linear() { speak(mut server.visitors[at], mut server.served) }
+    see_off(mut server)?
+    renew_watches(mut server)?
+}
+
+priv fn perform(mut server: Server, lanes: [std.sync.Channel<core.Errand>], requests: Vec<core.Request>) needs { std.sys.Clock, core.terminals.Terminals } {
+    for request in requests {
+        match request {
+            .Terminal(asked) => core.terminals.Terminals.request(asked)
+            .Errand(errand) => {
+                let _ = lanes[errand.lane()].send(errand.clone())
+            }
+            .Stop => leave(mut server)
+        }
+    }
+}
+
+priv fn leave(mut server: Server) needs { std.sys.Clock } {
+    if server.course == .Serving { server.course = .Leaving(now_ms() + FAREWELL_MS) }
+}
+
+priv fn has_left(server: Server) -> bool needs { std.sys.Clock } {
+    let .Leaving(until_ms) = server.course else { return false }
+    now_ms() >= until_ms || !server.visitors.view_linear().any { visitor => has_unsent(visitor) }
+}
+
+priv fn heed_signals(mut server: Server) needs { std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    while std.sys.Signals.try_recv(server.signals)? is .Some(signal) {
+        if signal != .Hup { leave(mut server) }
+    }
+}
+
+priv fn welcome(mut server: Server) needs { std.sys.Unix, std.sys.Net } {
+    let accepted = try std.sys.Unix.accept(server.listener)
+    match move accepted {
+        .Err(_) => {}
+        .Ok(socket) => {
+            if server.visitors.len_linear() == MOST_VISITORS || !is_same_user(socket) || (try std.sys.Net.set_nonblocking(socket, true)).is_err() {
+                std.sys.Net.close_quiet(move socket)
+                return
+            }
+            let connection = core.hub.ConnectionId { number: server.next_visitor }
+            server.next_visitor += 1
+            server.served.connect(connection)
+            server.visitors.push_linear(visitor_at(connection, move socket))
+        }
+    }
+}
+
+priv fn is_same_user(socket: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let peer = std.sys.Unix.peer(socket) catch { std.sys.IoError { .. } => return false }
+    std.os.current_euid() == .Some(peer.uid())
+}
+
+priv fn see_off(mut server: Server) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < server.visitors.len_linear() {
+        if server.visitors[at].presence == .Present {
+            at += 1
+            continue
+        }
+        std.sys.Poll.deregister(mut server.poller, server.visitors[at].socket.borrow().raw_fd())?
+        let visitor = server.visitors.remove(at) catch { std.NotFound {} => return }
+        server.served.disconnect(visitor.connection)
+        close_visitor(move visitor)
+    }
+}
+
+priv fn close_visitor(move visitor: Visitor) needs { std.sys.Net } {
+    let Visitor { socket, .. } = move visitor
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn renew_watches(mut server: Server) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for at in 0..server.visitors.len_linear() {
+        let wanted = wanted_interest(server.visitors[at], server.served)
+        if wanted == server.visitors[at].watched { continue }
+        let descriptor = server.visitors[at].socket.borrow().raw_fd()
+        let token = std.sys.Token { raw: server.visitors[at].connection.number }
+        match wanted {
+            .None => std.sys.Poll.deregister(mut server.poller, descriptor)?
+            .Some(interest) => if server.visitors[at].watched.is_some() {
+                std.sys.Poll.modify(mut server.poller, descriptor, token, interest)?
+            } else {
+                std.sys.Poll.register(mut server.poller, descriptor, token, interest)?
+            }
+        }
+        server.visitors[at].watched = wanted
+    }
+}
+
+priv fn patience(server: Server) -> Option<u64> needs { std.sys.Clock } {
+    let catches_up = server.visitors.view_linear().any { visitor =>
+        visitor.hearing == .HeldBack && server.served.is_listening(visitor.connection)
+    }
+    if catches_up { return .Some(0) }
+    let farewell: Option<u64> = if server.course is .Leaving(until_ms) { .Some(until_ms) } else { .None }
+    let .Some(deadline_ms) = core.sooner(server.served.next_deadline(), farewell) else { return .None }
+    .Some((deadline_ms * NANOSECONDS_IN_A_MILLISECOND).saturating_sub(std.sys.Clock.now()))
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / NANOSECONDS_IN_A_MILLISECOND }
