@@ -54,9 +54,10 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `documents` | Text, undo, cursors, conflicts | nothing of ours |
 | `markdown` | Source to blocks, and editing rules of Markdown | nothing of ours |
 | `vim` | Keys to editing commands | `documents` |
-| `usage` | Meter and usage calculations | nothing of ours |
+| `usage` | Meter readings, agent limits and token history, from text to figures | nothing of ours |
+| `project` | Files, watching and git of one directory | nothing of ours |
 | `holder` | The holder process and its protocol | nothing of ours |
-| `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder` |
+| `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `project` |
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
 | `gui` | The desktop interface | `client`, `contract`, `settings`, `markdown`, `icons` |

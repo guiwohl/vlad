@@ -1,0 +1,118 @@
+namespace contract
+
+priv fn client_message_in(payload: [u8]) -> Option<ClientMessage> { try ClientMessage.decode(payload) }
+
+priv fn core_message_in(payload: [u8]) -> Option<CoreMessage> { try CoreMessage.decode(payload) }
+
+priv fn reencoded_client_message(payload: [u8]) -> Vec<u8> {
+    match client_message_in(payload) {
+        .Some(message) => message.encode()
+        .None => payload.to_vec()
+    }
+}
+
+priv fn reencoded_core_message(payload: [u8]) -> Vec<u8> {
+    match core_message_in(payload) {
+        .Some(message) => message.encode()
+        .None => payload.to_vec()
+    }
+}
+
+test "a client message decodes to itself" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let message = t.draw<ClientMessage>()
+        assert ClientMessage.decode(message.encode())? == message
+    }
+}
+
+test "a core message decodes to itself" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let message = t.draw<CoreMessage>()
+        assert CoreMessage.decode(message.encode())? == message
+    }
+}
+
+test "arbitrary bytes decode to a message or are refused" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let bytes = t.bytes(60)
+        assert reencoded_client_message(bytes) == bytes
+        assert reencoded_core_message(bytes) == bytes
+    }
+}
+
+test "a damaged message decodes to a message or is refused" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let bytes = t.draw<CoreMessage>().encode()
+        bytes[t.pick(bytes.len())] = t.draw<u8>()
+        assert reencoded_core_message(bytes) == bytes
+    }
+}
+
+test "a truncated message is refused" (seed: u64, mut t: std.Tape) {
+    let bytes = t.draw<CoreMessage>().encode()
+    assert core_message_in(bytes.view_of()[0..t.pick(bytes.len())]) is .None
+}
+
+test "bytes after a message are refused" {
+    let bytes = ClientMessage.Greeting(CURRENT).encode()
+    bytes.push(0)
+    assert client_message_in(bytes) is .None
+}
+
+test "an unknown kind of message is refused" {
+    assert client_message_in(b"\x05") is .None
+    assert core_message_in(b"\x04") is .None
+}
+
+test "text that is not UTF-8 is refused" {
+    let open_path_kind: [u8; 5] = b"\x01\x01\x07\x01A"
+    assert client_message_in(open_path_kind) is .Some(_)
+    assert client_message_in(b"\x01\x01\x07\x01\xff") is .None
+}
+
+test "a payload over the frame limit is refused" {
+    let input = contract.terminal.Command.Input(Vec.filled<u8>(MAX_PAYLOAD_BYTES, 0))
+    let command = Command.Terminal { terminal: TerminalId { number: 1 }, command: input }
+    let message = ClientMessage.Command { request: RequestId { number: 1 }, command }
+    assert client_message_in(message.encode()) is .None
+}
+
+test "an announced list length reserves no memory for absent items" {
+    let announced: [u8; 9] = b"\x03\x00\x00\xff\xff\xff\xff\xff\x07"
+    let before = std.perf.heap_bytes()
+    assert core_message_in(announced) is .None
+    assert std.perf.heap_bytes() - before < 4096
+}
+
+test "the client greeting keeps its bytes in every version" {
+    assert ClientMessage.Greeting(Version { major: 2, minor: 3 }).encode() == b"\x00\x02\x03"
+}
+
+test "the core greeting keeps its bytes in every version" {
+    let greeting = CoreMessage.Greeting { version: Version { major: 2, minor: 3 }, client: ClientId { number: 4 } }
+    assert greeting.encode() == b"\x00\x02\x03\x04"
+}
+
+test "a client message keeps its bytes within a version" {
+    let place = contract.organisation.ItemPlace { parent: .Some(FolderId { number: 300 }), index: 2 }
+    let command = contract.organisation.Command.CreateSpace { name: "vlad", directory: Path { text: "/v" }, place }
+    let message = ClientMessage.Command { request: RequestId { number: 5 }, command: .Organisation(command) }
+    assert message.encode() == b"\x01\x05\x00\x00\x04vlad\x02/v\x01\xac\x02\x02"
+}
+
+test "a core message keeps its bytes within a version" {
+    let temperature = contract.meters.Temperature { tenths_of_celsius: -5 }
+    let processor = Fraction { basis_points: BasisPoints(5_000) }
+    let readings = contract.meters.Snapshot { processor: .Some(processor), graphics: .None, memory: .None, temperature: .Some(temperature) }
+    let message = CoreMessage.Event { revision: Revision { number: 1 }, event: .Meters(.Measured(readings)) }
+    assert message.encode() == b"\x02\x01\x06\x00\x01\x88\x27\x00\x00\x01\x09"
+}
+
+test "a fraction above the whole is refused" {
+    assert core_message_in(b"\x02\x01\x06\x00\x01\x91\x4e\x00\x00\x00") is .None
+}
+
+test "a terminal without columns is refused" {
+    assert client_message_in(b"\x01\x01\x01\x01\x03\x50\x18") is .Some(_)
+    assert client_message_in(b"\x01\x01\x01\x01\x03\x00\x18") is .None
+}
