@@ -52,23 +52,23 @@ priv fn limit_reading(usage: Option<contract.usage.Snapshot>, provider: contract
         if held.provider != provider { continue }
         return match held.reading {
             .Unavailable { explanation } => .Unavailable(explanation.clone()),
-            .Known { windows, measured_at } => known_limits(windows, measured_at, choices, now),
+            .Known { windows, measured_at } => known_limits(windows, measured_at, choices, now, choices.resting.at(known.offset_minutes)),
         }
     }
     .Waiting
 }
 
-priv fn known_limits(windows: Vec<contract.usage.WindowUsage>, measured_at: contract.Timestamp, choices: Choices, now: contract.Timestamp) -> LimitReading {
+priv fn known_limits(windows: Vec<contract.usage.WindowUsage>, measured_at: contract.Timestamp, choices: Choices, now: contract.Timestamp, rest: Rest) -> LimitReading {
     let age = now.unix_milliseconds.saturating_sub(measured_at.unix_milliseconds)
     let missed = age > choices.usage_refreshed_every * MISSED_REFRESHES
     .Known {
-        lines: [limit_line(window, measured_at, choices.usage_levels, now) for window in windows],
+        lines: [limit_line(window, measured_at, choices.usage_levels, now, rest) for window in windows],
         age: "${age_text(age)} ago",
         freshness: if missed { .Old } else { .Current },
     }
 }
 
-fn limit_line(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, levels: Levels, now: contract.Timestamp) -> LimitLine {
+pub fn limit_line(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, levels: Levels, now: contract.Timestamp, rest: Rest) -> LimitLine {
     let used = percent(limit.used)
     LimitLine {
         name: window_name(limit.window),
@@ -76,10 +76,10 @@ fn limit_line(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp
         used: "$used%",
         level: Level.reached(used, levels.high, levels.critical),
         time_left: time_left(limit.resets_at, now),
-        pace: pace(limit, measured_at, now),
-        even_pace: even_pace(limit, now),
-        heading: heading(limit, measured_at, now),
-        outlook: outlook(limit, measured_at, now),
+        pace: pace(limit, measured_at, now, rest),
+        even_pace: even_pace(limit, now, rest),
+        heading: heading(limit, measured_at, now, rest),
+        outlook: outlook(limit, measured_at, now, rest),
     }
 }
 
@@ -131,14 +131,12 @@ pub fn age_text(milliseconds: u64) -> str {
     "${minutes / (24 * 60)}d"
 }
 
-pub fn pace(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp) -> Pace {
-    let .Some(reset) = limit.resets_at else { return if limit.used.basis_points >= 10_000 { .Exhausted } else { .Steady } }
-    if reset.unix_milliseconds <= now.unix_milliseconds { return .Steady }
-    if limit.used.basis_points >= 10_000 { return .Exhausted }
-    let length = window_length(limit.window)
-    let remaining = std.num.min(reset.unix_milliseconds.saturating_sub(measured_at.unix_milliseconds), length)
-    let elapsed = std.num.max(length - remaining, length / 10)
-    if limit.used.basis_points.to_u64() * length > elapsed * 10_000 { .RunningOut } else { .Steady }
+pub fn pace(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp, rest: Rest) -> Pace {
+    match outlook(limit, measured_at, now, rest) {
+        .Exhausted { .. } => .Exhausted,
+        .RunsOut { .. } => .RunningOut,
+        .Untold | .Fresh | .Lasts { .. } | .Reset => .Steady,
+    }
 }
 
 fn window_length(window: contract.usage.Window) -> u64 {
