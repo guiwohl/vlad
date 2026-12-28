@@ -1,6 +1,6 @@
 namespace gui.settings_page
 
-priv struct Stage { state: State, snapshot: contract.settings.Snapshot, width: f32, requests: Vec<Request> }
+priv struct Stage { state: State, snapshot: contract.settings.Snapshot, width: f32, motion: gui.tokens.MotionChoice = .Reduced, requests: Vec<Request> }
 
 priv const PAGE_HEIGHT: f32 = 1_600.0
 
@@ -12,7 +12,7 @@ fn staged(section: settings.Section, width: f32) -> Stage {
 }
 
 fn draw_stage(stage: Stage, mut v: ui.View<Event>) {
-    let look = gui.parts.Look { theme: gui.theme.Theme.dark(), motion: .Reduced }
+    let look = gui.parts.Look { theme: gui.theme.Theme.dark(), motion: stage.motion }
     v.stack("window", ui.Box { h: .Fill }) { mut v =>
         settings_page(mut v, "settings", stage.state, Contents { snapshot: .Some(stage.snapshot.clone()), desktop: .None }, ui.Size { w: stage.width, h: PAGE_HEIGHT }, gui.motion.Telling.over(), look)
         over(mut v, "over", stage.state, look)
@@ -103,4 +103,34 @@ test "a font is chosen from the list with the pointer while the field holds the 
     scene.input_with(mut stage, .Down { x: panel.x + 40.0, y: panel.y + 40.0 }, draw_stage, hear)
     let fonts = offered_fonts(installed(), "terminal.font", "o")
     assert stage.requests == change_to("terminal.font", .Text { text: fonts[1].clone() })
+}
+
+priv fn pass(mut scene: ui.Scene<Event>, mut stage: Stage, mut shell: ui.FakeShell, now: u64) {
+    scene.input_with(mut stage, .Tick { now_ns: now }, draw_stage, hear)
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+}
+
+test "a turned page comes to rest and then nothing is drawn, and reduced motion never slides it" {
+    for motion in [gui.tokens.MotionChoice.Full, gui.tokens.MotionChoice.Reduced] {
+        let stage = Stage { motion, ..staged(.Appearance, 1_000.0) }
+        let scene = ui.Scene.open<Event>(4096, 1_000.0, PAGE_HEIGHT)
+        scene.prefer(motion.preference())
+        let shell = ui.FakeShell {}
+        let now: u64 = 1_000_000_000
+        scene.rebase_clock(now)
+        let page = page_area(ui.key("window").child("settings"))
+        let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+        for _ in 0..3 { now += 1_000_000_000; pass(mut scene, mut stage, mut shell, now) }
+        let _ = stage.state.receive(.SectionPicked(.Agents), stage.snapshot)
+        scene.invalidate()
+        let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+        let leaving = (scene.rect_of(page) ?? ui.Rect.zero()).y
+        for _ in 0..3 { now += 1_000_000_000; pass(mut scene, mut stage, mut shell, now) }
+        let resting = (scene.rect_of(page) ?? ui.Rect.zero()).y
+        assert (leaving != resting) == (motion == .Full)
+        assert !scene.wants_frame()
+        let shown = shell.presented
+        for _ in 0..10 { now += 16_000_000; pass(mut scene, mut stage, mut shell, now) }
+        assert shell.presented == shown
+    }
 }
