@@ -1,0 +1,172 @@
+namespace gui.markdown
+
+pub fn Page.target_of(page: Page, target: Target) -> u64 {
+    let head = page.selection.head
+    match target {
+        .LetterBefore => page.stop_before(head)
+        .LetterAfter => page.stop_after(head)
+        .WordBefore => word_before(page.document.source(), head)
+        .WordAfter => word_after(page.document.source(), head)
+        .RowAbove => page.row_beside(.Up)
+        .RowBelow => page.row_beside(.Down)
+        .RowStart => if page.current_row() is .Some(row) { row.start() } else { head }
+        .RowEnd => if page.current_row() is .Some(row) { row.end() } else { head }
+        .PageAbove => page.source_beside(0.0 - page.view_height())
+        .PageBelow => page.source_beside(page.view_height())
+        .TextStart => 0
+        .TextEnd => page.document.source().len()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Way { Up, Down }
+
+priv fn Page.current_row(page: Page) -> Option<Row> {
+    if page.arrangement.blank is .Some(_) { return .None }
+    let drawing = page.arrangement.drawing(block_holding(page.document, page.selection.head)?)?
+    .Some(drawing.rows[drawing.row_of(page.selection.head, page.leaning)?].clone())
+}
+
+priv fn Page.stop_after(page: Page, head: u64) -> u64 {
+    let block = block_holding(page.document, head)
+    if block is .Some(at) && page.arrangement.drawing(at) is .Some(drawing) && head <= page.document.blocks()[at].range.end {
+        for row in drawing.rows { for stop in row.stops { if stop.source > head { return stop.source } } }
+        if head < page.document.blocks()[at].range.end && page.arrangement.slots[at].shown == .Shown { return page.document.blocks()[at].range.end }
+    }
+    if page.shown_beyond(block) is .Some(next) { return page.entry_of(next) }
+    page.document.source().len()
+}
+
+priv fn Page.stop_before(page: Page, head: u64) -> u64 {
+    let .Some(block) = block_holding(page.document, head) else { return 0 }
+    if head > page.document.blocks()[block].range.end { return page.document.blocks()[block].range.end }
+    if page.arrangement.drawing(block) is .Some(drawing) {
+        let found: Option<u64> = .None
+        for row in drawing.rows { for stop in row.stops { if stop.source < head && stop.source >= (found ?? 0) { found = .Some(stop.source) } } }
+        if found is .Some(source) { return source }
+    }
+    if page.arrangement.shown_before(block) is .Some(previous) { return page.document.blocks()[previous].range.end }
+    if head > 0 { 0 } else { head }
+}
+
+priv fn Page.shown_beyond(page: Page, block: Option<u64>) -> Option<u64> {
+    if block is .Some(at) { return page.arrangement.shown_after(at) }
+    if page.arrangement.slots.is_empty() { .None } else { .Some(0) }
+}
+
+priv fn Page.entry_of(page: Page, block: u64) -> u64 {
+    if page.arrangement.drawing(block) is .Some(drawing) && !drawing.rows.is_empty() { return drawing.rows[0].start() }
+    page.document.blocks()[block].range.start
+}
+
+priv fn Page.goal_x(page: Page) -> f32 {
+    if page.goal is .Some(x) { return x }
+    if page.caret_box() is .Some(place) { place.x } else { page.column.left }
+}
+
+priv fn Page.row_beside(page: Page, way: Way) -> u64 {
+    let head = page.selection.head
+    let x = page.goal_x()
+    let holder = block_holding(page.document, head)
+    let inside = page.arrangement.blank is .None
+    if inside && holder is .Some(block) && page.arrangement.drawing(block) is .Some(drawing) && drawing.row_of(head, page.leaning) is .Some(at) {
+        if row_next_to(drawing, drawing.rows[at], x + page.across_of(block), way) is .Some(row) { return row.source_at(x + page.across_of(block)) }
+    }
+    let neighbour: Option<u64> = match (way, holder) {
+        (.Down, _) => page.shown_beyond(holder)
+        (.Up, .Some(block)) => if inside { page.arrangement.shown_before(block) } else { .Some(block) }
+        (.Up, .None) => .None
+    }
+    let .Some(block) = neighbour else { return if way == .Up { 0 } else { page.document.source().len() } }
+    let .Some(drawing) = page.arrangement.drawing(block) else { return page.document.blocks()[block].range.start }
+    let y = if way == .Down { 0.0 } else { drawing.height }
+    let .Some(row) = drawing.row_at(x + page.across_of(block), y) else { return page.document.blocks()[block].range.start }
+    drawing.rows[row].source_at(x + page.across_of(block))
+}
+
+priv fn row_next_to(drawing: Drawing, current: Row, x: f32, way: Way) -> Option<Row> {
+    let nearest: Option<Row> = .None
+    for row in drawing.rows {
+        let beyond = if way == .Down { row.top - current.top } else { current.top - row.top }
+        let clears = if way == .Down { row.top >= current.top + current.height } else { row.top + row.height <= current.top }
+        if !clears { continue }
+        let .Some(best) = nearest else {
+            nearest = .Some(row.clone())
+            continue
+        }
+        let best_beyond = if way == .Down { best.top - current.top } else { current.top - best.top }
+        let level = std.f32.abs(best_beyond - beyond) < best.height / 2.0
+        if (!level && beyond < best_beyond) || (level && outside(x, row.left(), row.right()) < outside(x, best.left(), best.right())) { nearest = .Some(row.clone()) }
+    }
+    nearest
+}
+
+priv fn Page.source_beside(page: Page, down: f32) -> u64 {
+    let .Some(place) = page.caret_box() else { return page.selection.head }
+    let y = place.y + place.h / 2.0 + down
+    let at = page.arrangement.locate(y - page.top_room())
+    if is_above_first_line(page.arrangement, at) { return 0 }
+    if page.arrangement.room_below(at, 1.0) < 0.0 { return page.document.source().len() }
+    page.source_at(page.goal_x(), y)
+}
+
+pub fn Page.move_caret(mut page: Page, target: Target, reach: Reach) -> Vec<Request> {
+    let range = page.selection.range()
+    let collapses = reach != .Extend && !range.is_empty()
+    let to = match target {
+        .LetterBefore if collapses => range.start
+        .LetterAfter if collapses => range.end
+        _ => page.target_of(target)
+    }
+    let goal: Option<f32> = if target is .RowAbove | .RowBelow | .PageAbove | .PageBelow { .Some(page.goal_x()) } else { .None }
+    let anchor = if reach == .Extend { page.selection.anchor } else { to }
+    let requests = page.choose(markdown.Selection { anchor, head: to })
+    page.goal = goal
+    page.leaning = if target == .RowEnd { .Backward } else { .Forward }
+    page.attention = .Reveal
+    requests
+}
+
+pub fn Page.choose(mut page: Page, selection: markdown.Selection) -> Vec<Request> {
+    page.caret_use = .Used
+    page.slash = .None
+    page.goal = .None
+    page.leaning = .Forward
+    page.selected_by = .Keys
+    if page.selection == selection { return [] }
+    page.selection = selection
+    [.Select(selection)]
+}
+
+pub fn word_after(text: str, from: u64) -> u64 {
+    let start = loop (at: u64 = from) {
+        if at >= text.len() || is_word_letter(text, at) { break at }
+        continue(letter_end(text, at))
+    }
+    loop (at: u64 = start) {
+        if at >= text.len() || !is_word_letter(text, at) { break at }
+        continue(letter_end(text, at))
+    }
+}
+
+pub fn word_before(text: str, from: u64) -> u64 {
+    let end = loop (at: u64 = from) {
+        if at == 0 || is_word_letter(text, letter_start(text, at)) { break at }
+        continue(letter_start(text, at))
+    }
+    loop (at: u64 = end) {
+        if at == 0 || !is_word_letter(text, letter_start(text, at)) { break at }
+        continue(letter_start(text, at))
+    }
+}
+
+pub fn word_around(text: str, at: u64) -> markdown.Range {
+    if at < text.len() && is_word_letter(text, at) { return markdown.Range { start: word_before(text, letter_end(text, at)), end: word_after(text, at) } }
+    if at > 0 && is_word_letter(text, letter_start(text, at)) { return markdown.Range { start: word_before(text, at), end: at } }
+    markdown.Range { start: at, end: if at < text.len() && text.byte(at) != '\n' { letter_end(text, at) } else { at } }
+}
+
+priv fn is_word_letter(text: str, at: u64) -> bool {
+    let letter = scalar_at(text, at)
+    (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') || (letter >= '0' && letter <= '9') || letter == '_' || letter >= 0xC0
+}

@@ -1,0 +1,168 @@
+namespace core.terminals
+
+priv const OUT_OF_REACH: str = "This program is still running in an older vlad holder, which this version cannot reach.\r\nIt goes on undisturbed. Close this tab, or end the program, to start a new one here.\r\n"
+
+pub struct State {
+    priv held: Vec<Held>
+    priv directories: Map<contract.TerminalId, str>
+    priv history_lines: u64
+    priv saving: core.Saving
+}
+
+pub fn State.empty(history_lines: u64) -> State {
+    State { held: [], directories: Map.new(), history_lines, saving: .Settled }
+}
+
+pub fn State.recover(mut state: State, survivors: [Survivor], saved: SavedTerminals) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for terminal in saved.terminals {
+        let id = contract.TerminalId { number: terminal.terminal }
+        if terminal.directory is .Some(directory) { state.directories.insert(id, directory.clone()) }
+    }
+    for survivor in survivors {
+        let held = held_since(survivor, sizes_of(saved, survivor.terminal), state.history_lines)
+        reaction.requests.push(request_to(held, .Follow(survivor.oldest)))
+        state.held.push(held)
+    }
+    reaction
+}
+
+pub fn State.leave_out_of_reach(mut state: State, terminal: contract.TerminalId) {
+    let held = held_from_start(terminal, state.history_lines)
+    held.condition = .OutOfReach
+    let _ = held.screen.show(OUT_OF_REACH)
+    held.shown = OUT_OF_REACH.len()
+    state.held.push(held)
+}
+
+pub fn State.keep_history(mut state: State, lines: u64) { state.history_lines = lines }
+
+pub fn State.directory_of(state: State, terminal: contract.TerminalId) -> Option<str> { state.directories.get_cloned(terminal) }
+
+pub fn State.snapshot(mut state: State, terminal: contract.TerminalId) -> Option<contract.terminal.Snapshot> {
+    let at = state.place_of(terminal)?
+    .Some(contract.terminal.Snapshot {
+        size: state.held[at].screen.size(),
+        title: state.held[at].screen.title(),
+        life: life_of(state.held[at]),
+        replay: state.held[at].screen.replay(state.history_lines),
+        next_output: contract.terminal.OutputOffset { bytes: state.held[at].shown },
+    })
+}
+
+pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> Heard {
+    let terminal = happening.terminal
+    match happening.occurrence {
+        .Opened(process) => state.opened(terminal, process)
+        .OpeningFailed(explanation) => state.failed_to_open(terminal, explanation, now_ms)
+        .Gone => {
+            state.forget(terminal, now_ms)
+            unheard()
+        }
+        .ForegroundChanged(_) => unheard()
+        .OutputProduced { offset, bytes } => state.heard_output(terminal, offset, bytes, now_ms)
+        .Ended(ending) => state.ended(terminal, ending)
+    }
+}
+
+pub fn State.forget(mut state: State, terminal: contract.TerminalId, now_ms: u64) {
+    state.held.retain { held => held.terminal != terminal }
+    let _ = state.directories.remove(terminal)
+    state.saving = state.saving.after_change(now_ms)
+}
+
+pub fn State.living(state: State) -> Vec<contract.TerminalId> {
+    [held.terminal for held in state.held if held.condition == .Live]
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> {
+    let earliest = state.saving.deadline()
+    for held in state.held { earliest = core.sooner(earliest, held.look_at_ms) }
+    earliest
+}
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for held in mut state.held {
+        let .Some(look_at_ms) = held.look_at_ms else { continue }
+        if look_at_ms > now_ms { continue }
+        held.look_at_ms = .None
+        if held.process is .Some(process) && held.condition == .Live {
+            reaction.requests.push(.Errand(.FindForeground { terminal: held.terminal, process }))
+        }
+    }
+    if state.saving.is_due(now_ms) {
+        state.saving = .Writing
+        reaction.requests.push(.Errand(.Store { record: .Terminals, text: state.saved_text() }))
+    }
+    reaction
+}
+
+pub fn State.stored(mut state: State, now_ms: u64) { state.saving = state.saving.after_write(now_ms) }
+
+pub fn State.storing_failed(mut state: State, now_ms: u64) { state.saving = core.Saving.after_failure(now_ms) }
+
+pub fn State.unsaved(state: State) -> Option<str> {
+    if state.saving == .Settled { .None } else { .Some(state.saved_text()) }
+}
+
+pub fn State.place_of(state: State, terminal: contract.TerminalId) -> Option<u64> {
+    state.held.find_index { held => held.terminal == terminal }
+}
+
+priv fn State.saved_text(state: State) -> str {
+    let terminals = [
+        SavedTerminal {
+            terminal: held.terminal.number,
+            directory: state.directories.get_cloned(held.terminal),
+            sizes: [saved_size(since) for since in held.sizes],
+        }
+        for held in state.held
+    ]
+    std.json.encode(SavedTerminals { terminals })
+}
+
+priv fn State.opened(mut state: State, terminal: contract.TerminalId, process: u32) -> Heard {
+    let heard = unheard()
+    let at = state.place_of(terminal) ?? state.held.len()
+    if at == state.held.len() { state.held.push(held_from_start(terminal, state.history_lines)) }
+    let size = size_of(state.held[at])
+    state.held[at].process = .Some(process)
+    state.held[at].condition = .Live
+    state.held[at].heard_until = 0
+    state.held[at].already_answered_until = 0
+    state.held[at].sizes = [SizeSince { offset: 0, size }]
+    if size != SIZE_BEFORE_ATTACHING { heard.reaction.requests.push(request_to(state.held[at], .Resize(size))) }
+    heard
+}
+
+priv fn State.failed_to_open(mut state: State, terminal: contract.TerminalId, explanation: str, now_ms: u64) -> Heard {
+    let heard = unheard()
+    let held = held_from_start(terminal, state.history_lines)
+    write_down(mut held, mut heard, 0, std.bytes.of_str("The program could not be started: $explanation\r\n"), now_ms)
+    held.condition = .Ended(.Exited(127))
+    heard.signals.clear()
+    state.held.retain { other => other.terminal != terminal }
+    state.held.push(held)
+    heard
+}
+
+priv fn State.heard_output(mut state: State, terminal: contract.TerminalId, offset: u64, output: [u8], now_ms: u64) -> Heard {
+    let heard = unheard()
+    let .Some(at) = state.place_of(terminal) else { return heard }
+    write_down(mut state.held[at], mut heard, offset, output, now_ms)
+    let .Some(directory) = state.held[at].screen.directory() else { return heard }
+    if state.directories.get_view(terminal) != .Some(directory) {
+        state.directories.insert(terminal, directory)
+        state.saving = state.saving.after_change(now_ms)
+    }
+    heard
+}
+
+priv fn State.ended(mut state: State, terminal: contract.TerminalId, ending: contract.terminal.Ending) -> Heard {
+    let heard = unheard()
+    let .Some(at) = state.place_of(terminal) else { return heard }
+    state.held[at].condition = .Ended(ending)
+    heard.reaction.events.push(event_of(state.held[at], .Ended(ending)))
+    heard
+}

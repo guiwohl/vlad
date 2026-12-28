@@ -9,18 +9,19 @@ priv const PRIVATE_SOCKET: u32 = 0o600
 @derive(Eq, Show) pub enum RunError {
     Location { error: LocationError }
     System { error: std.sys.IoError }
+    Holder { failure: HolderFailure }
     NoRandomness
 }
 
-pub fn run() -> Ending needs { Host, std.sys.Env, std.sys.Random, std.tasks.Tasks, core.terminals.Terminals } fails { RunError } {
+pub fn run(holder_command: HolderCommand) -> Ending needs { Host, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { RunError } {
     let locations = Locations.from_environment() catch { error => fail .Location(error) }
     let last_identity = random_identity()?
-    let ended = try run_at(locations, last_identity)
+    let ended = try run_at(locations, last_identity, holder_command, surroundings_of_core())
     match move ended {
         .Ok(ending) => ending
         .Err(error) => {
-            record(locations, "$error")
-            fail .System(error)
+            record(locations, error.message())
+            fail error
         }
     }
 }
@@ -29,26 +30,52 @@ pub fn RunError.message(error: RunError) -> str {
     match error {
         .Location(problem) => problem.message()
         .System(problem) => "$problem"
+        .Holder(HolderFailure { reason }) => reason.clone()
         .NoRandomness => "the system gave no random bytes."
     }
 }
 
-priv fn run_at(locations: Locations, last_identity: u64) -> Ending
-    needs { Host, std.tasks.Tasks, core.terminals.Terminals } fails { std.sys.IoError } {
-    prepare_folders(locations)?
-    let .Some(lock) = std.sys.Fs.try_lock_path(locations.claim())? else { return .AlreadyRunning }
+priv fn run_at(locations: Locations, last_identity: u64, holder_command: HolderCommand, surroundings: Surroundings) -> Ending
+    needs { Host, std.tasks.Tasks } fails { RunError } {
+    let claimed = claim(locations) catch { error => fail .System(error) }
+    let .Some(lock) = move claimed else { return .AlreadyRunning }
     defer std.sys.Fs.Lock.release(move lock)
-    let server = open_server(locations, last_identity)?
+    let link = link_to_holder(locations, holder_command, surroundings) catch { failure => fail .Holder(failure) }
+    let server = open_server(locations, last_identity, move link)?
+    serve(move server, locations) catch { error => fail .System(error) }
+    .Stopped
+}
+
+priv fn claim(locations: Locations) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    prepare_folders(locations)?
+    std.sys.Fs.try_lock_path(locations.claim())?
+}
+
+priv fn serve(move server: Server, locations: Locations) needs { Host, std.tasks.Tasks } fails { std.sys.IoError } {
     let attended = try attend_with_workers(mut server, locations)
     let saved = try save_rest(server.served, locations)
     close_server(move server, locations)
     attended?
     saved?
-    .Stopped
 }
 
-priv fn open_server(locations: Locations, last_identity: u64) -> Server needs { Host } fails { std.sys.IoError } {
-    let served = core.Core.new(core.Subjects.restore(locations)?, last_identity)
+priv fn open_server(locations: Locations, last_identity: u64, move link: HolderLink) -> Server needs { Host } fails { RunError } {
+    let older_holder = look_for_older_holder(locations)
+    if older_holder == .StillServing { record(locations, "a holder of another version still runs; its programs are left alone.") }
+    let survivors = survivors_in(mut link, older_holder) catch {
+        failure => {
+            hang_up_on_holder(move link)
+            fail .Holder(failure)
+        }
+    }
+    open_server_with(locations, last_identity, survivors, move link) catch { error => fail .System(error) }
+}
+
+priv fn open_server_with(locations: Locations, last_identity: u64, survivors: core.terminals.Survivors, move link: HolderLink) -> Server
+    needs { Host } fails { std.sys.IoError } {
+    errdefer hang_up_on_holder(move link)
+    let served = core.Core.new(core.Subjects.restore(locations, survivors)?, last_identity)
+    let owed = served.begin(survivors, core.saved_terminals(locations), now_ms())
     let settings = watch_settings(locations.settings())?
     let poller = std.sys.Poll.open()?
     let listener = listen(locations.socket())?
@@ -60,6 +87,8 @@ priv fn open_server(locations: Locations, last_identity: u64) -> Server needs { 
         listener: move listener,
         signals: move signals,
         settings,
+        link: move link,
+        owed,
         visitors: Vec.new_linear(),
         next_visitor: FIRST_VISITOR,
         course: .Serving,
@@ -67,7 +96,7 @@ priv fn open_server(locations: Locations, last_identity: u64) -> Server needs { 
 }
 
 priv fn attend_with_workers(mut server: Server, locations: Locations)
-    needs { Host, std.tasks.Tasks, core.terminals.Terminals } fails { std.sys.IoError } {
+    needs { Host, std.tasks.Tasks } fails { std.sys.IoError } {
     let waker = server.poller.waker(std.sys.Token { raw: WORKERS })?
     let lanes = open_lanes()
     let results = std.sync.Channel.unbounded<core.Happening>()
@@ -87,7 +116,7 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
 
 priv fn save_rest(served: core.Core, locations: Locations) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     for errand in served.unsaved() {
-        if errand.run(locations) == .StoringOrganisationFailed { fail std.sys.io(.Invalid, locations.organisation()) }
+        if errand.run(locations) is .StoringFailed(record) { fail std.sys.io(.Invalid, locations.record(record)) }
     }
 }
 
@@ -100,9 +129,10 @@ priv fn listen(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys
 }
 
 priv fn close_server(move server: Server, locations: Locations) needs { Host } {
-    let Server { poller, listener, signals, settings, visitors, .. } = move server
+    let Server { poller, listener, signals, settings, link, visitors, .. } = move server
     std.sys.Fs.remove(locations.socket()) catch { error => note(locations, "the socket could not be removed: $error") }
     std.sys.Net.close_quiet(move listener)
+    hang_up_on_holder(move link)
     for visitor in move visitors { close_visitor(move visitor) }
     stop_watching(settings)
     std.sys.Poll.close(mut poller) catch { error => note(locations, "the poller could not be closed: $error") }

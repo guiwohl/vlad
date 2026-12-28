@@ -1,0 +1,113 @@
+namespace gui.markdown
+
+pub struct Tool { pub command: Command, pub label: str, pub icon: Option<icons.Name>, pub state: ToolState, pub group: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum ToolState { Off, On }
+
+pub struct Bar { pub tools: Vec<Tool>, pub around: ui.Rect }
+
+pub fn Page.bar(page: Page) -> Option<Bar> {
+    if page.view != .Live && page.view != .Split { return .None }
+    if page.press is .Some(_) || page.focus == .Elsewhere { return .None }
+    if page.selection.range().is_empty() { return page.table_bar() }
+    if page.selected_by != .Pointer || page.is_verbatim(page.selection.head) { return .None }
+    let boxes = page.selection_boxes()
+    if boxes.is_empty() { return .None }
+    let first = boxes[0]
+    let last = boxes[boxes.len() - 1]
+    let around = if first.y == last.y { first } else { ui.Rect.new(first.x, first.y, 0.0, last.bottom() - first.y) }
+    .Some(Bar { tools: page.format_tools(), around })
+}
+
+priv fn Page.format_tools(page: Page) -> Vec<Tool> {
+    let formats: [(markdown.Format, str, icons.FormatIcon, u64); 6] = [
+        (.Strong, "Bold", .Bold, 0), (.Emphasis, "Italic", .Italic, 0), (.Strike, "Strikethrough", .Strikethrough, 0),
+        (.Highlight, "Highlight", .Highlight, 0), (.Code, "Code", .Code, 1), (.Link, "Link", .Link, 2),
+    ]
+    let tools: Vec<Tool> = []
+    for (format, label, icon, group) in formats {
+        let state: ToolState = if page.wears(format) { .On } else { .Off }
+        tools.push(Tool { command: .Format(format), label: label.clone(), icon: Option.Some(icons.Name.Format(icon)), state, group })
+    }
+    tools
+}
+
+priv fn Page.wears(page: Page, format: markdown.Format) -> bool {
+    let range = page.selection.range()
+    let .Some(block) = block_holding(page.document, range.start) else { return false }
+    let found = false
+    each_inline(page.document.blocks()[block]) { inline => if format_of(inline) == .Some(format) && inline.range.start <= range.start && range.end <= inline.range.end { found = true } }
+    found
+}
+
+priv fn format_of(inline: markdown.Inline) -> Option<markdown.Format> {
+    match inline.content {
+        .Strong { .. } => .Some(.Strong)
+        .Emphasis { .. } => .Some(.Emphasis)
+        .Strike { .. } => .Some(.Strike)
+        .Highlight { .. } => .Some(.Highlight)
+        .Code { .. } => .Some(.Code)
+        .Link { .. } => .Some(.Link)
+        _ => .None
+    }
+}
+
+priv fn each_inline(block: markdown.Block, visit: |markdown.Inline| -> ()) {
+    match block.content {
+        .Paragraph { inlines } | .Heading { inlines, .. } => visit_inlines(inlines, visit)
+        .Quote { blocks } | .Callout { blocks, .. } | .Footnote { blocks, .. } => for inner in blocks { each_inline(inner, visit) }
+        .List { items, .. } => for item in items { for inner in item.blocks { each_inline(inner, visit) } }
+        .Table { header, rows, .. } => {
+            for cell in header.cells { visit_inlines(cell.inlines, visit) }
+            for row in rows { for cell in row.cells { visit_inlines(cell.inlines, visit) } }
+        }
+        _ => {}
+    }
+}
+
+priv fn visit_inlines(inlines: [markdown.Inline], visit: |markdown.Inline| -> ()) {
+    for inline in inlines {
+        visit(inline)
+        match inline.content {
+            .Emphasis { inlines: inner } | .Strong { inlines: inner } | .Strike { inlines: inner } | .Highlight { inlines: inner }
+                | .Link { inlines: inner, .. } | .Image { inlines: inner, .. } => visit_inlines(inner, visit)
+            _ => {}
+        }
+    }
+}
+
+priv fn Page.table_bar(page: Page) -> Option<Bar> {
+    if page.caret_use == .Untouched { return .None }
+    let head = page.selection.head
+    let block = block_holding(page.document, head)?
+    let .Table { alignments, header, rows } = page.document.blocks()[block].content else { return .None }
+    let column = column_holding(header, rows, head)?
+    let alignment = alignments[column]
+    let drawing = page.arrangement.drawing(block)?
+    let place = page.box_of(head, .Forward)?
+    let around = ui.Rect.new(page.column.left, page.screen_top(block), std.num.max(place.x - page.column.left, 1.0), drawing.height)
+    .Some(Bar {
+        tools: [
+            align_tool(.Left, "Left", alignment), align_tool(.Center, "Centre", alignment), align_tool(.Right, "Right", alignment),
+            table_tool(.RowBelow, "Add row", 1), table_tool(.ColumnAfter, "Add column", 1),
+            table_tool(.RemoveRow, "Remove row", 2), table_tool(.RemoveColumn, "Remove column", 2),
+        ],
+        around: ui.Rect.new(around.x, around.y, 0.0, around.h),
+    })
+}
+
+priv fn align_tool(wanted: markdown.Alignment, label: str, current: markdown.Alignment) -> Tool {
+    let state: ToolState = if current == wanted { .On } else { .Off }
+    Tool { state, ..table_tool(.Align { alignment: wanted }, label, 0) }
+}
+
+priv fn table_tool(change: markdown.TableChange, label: str, group: u64) -> Tool {
+    Tool { command: .ChangeTable(change), label: label.clone(), icon: .None, state: .Off, group }
+}
+
+priv fn column_holding(header: markdown.TableRow, rows: [markdown.TableRow], head: u64) -> Option<u64> {
+    for i in 0..header.cells.len() { if header.cells[i].range.touches(head) { return .Some(i) } }
+    for row in rows { for i in 0..row.cells.len() { if row.cells[i].range.touches(head) { return .Some(i) } } }
+    .None
+}

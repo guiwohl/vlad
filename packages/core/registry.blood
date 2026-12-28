@@ -6,41 +6,51 @@ namespace core
     Stop
 }
 
+@derive(Copy, Eq, Show) pub enum Record { Organisation, Terminals }
+
 @derive(Eq) pub enum Errand {
-    StoreOrganisation { text: str }
+    Store { record: Record, text: str }
+    FindForeground { terminal: contract.TerminalId, process: u32 }
     Settings { errand: core.settings.Errand }
 }
 
 @derive(Eq, Show) pub enum Happening {
     Terminal { happening: core.terminals.Happening }
-    OrganisationStored
-    StoringOrganisationFailed
+    TerminalsLost
+    ClientLeft { client: contract.ClientId }
+    Stored { record: Record }
+    StoringFailed { record: Record }
     Settings { happening: core.settings.Happening }
+    Nothing
 }
 
-pub const LANES: u64 = 2
+pub const LANES: u64 = 3
 
 pub fn Errand.lane(errand: Errand) -> u64 {
     match errand {
-        .StoreOrganisation { .. } => 0
+        .Store { .. } => 0
         .Settings { .. } => 1
+        .FindForeground { .. } => 2
     }
 }
 
 pub struct Subjects {
     pub organisation: core.organisation.State
+    pub terminals: core.terminals.State
     pub settings: core.settings.State
 }
 
 pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: Asker, now_ms: u64) -> Reaction {
     match command {
-        .Organisation(change) => {
-            subjects.organisation.obey(change, asker, start_commands(subjects.settings), now_ms)
-        }
+        .Organisation(change) => subjects.organisation.obey(change, asker, start_commands(subjects.settings), now_ms)
         .Agent(report) => subjects.organisation.report(report, asker, now_ms)
         .Settings(change) => subjects.settings.obey(change, asker)
+        .Terminal { terminal, command: wish } => {
+            let heard = subjects.terminals.obey(terminal, wish, asker, now_ms)
+            subjects.with_signals(terminal, heard, now_ms)
+        }
         .StopCore(working_agents) => stop(subjects.organisation, working_agents, asker)
-        .Terminal { .. } | .Document { .. } | .Tree { .. } | .Git { .. } | .OpenPath { .. } => {
+        .Document { .. } | .Tree { .. } | .Git { .. } | .OpenPath { .. } | .ReportStatusLine { .. } => {
             Reaction.refusing(asker, refusal(.Failed, "This core cannot do that yet."))
         }
     }
@@ -48,97 +58,113 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
 
 pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u64) -> Reaction {
     match happening {
-        .Terminal(terminal) => subjects.organisation.happened(terminal, now_ms)
-        .OrganisationStored => {
-            subjects.organisation.stored(now_ms)
+        .Terminal(terminal) => subjects.terminal_happened(terminal, now_ms)
+        .TerminalsLost => subjects.terminals_lost(now_ms)
+        .ClientLeft(client) => {
+            subjects.terminals.left_by(client)
             Reaction.none()
         }
-        .StoringOrganisationFailed => {
-            subjects.organisation.storing_failed(now_ms)
+        .Stored(record) => {
+            match record {
+                .Organisation => subjects.organisation.stored(now_ms)
+                .Terminals => subjects.terminals.stored(now_ms)
+            }
             Reaction.none()
         }
-        .Settings(file) => subjects.settings.happened(file, now_ms)
+        .StoringFailed(record) => {
+            match record {
+                .Organisation => subjects.organisation.storing_failed(now_ms)
+                .Terminals => subjects.terminals.storing_failed(now_ms)
+            }
+            Reaction.none()
+        }
+        .Settings(file) => {
+            let reaction = subjects.settings.happened(file, now_ms)
+            subjects.terminals.keep_history(history_lines(subjects.settings))
+            reaction
+        }
+        .Nothing => Reaction.none()
     }
 }
 
-pub fn Subjects.state(subjects: Subjects, subject: contract.Subject) -> Option<contract.State> {
+pub fn Subjects.state(mut subjects: Subjects, subject: contract.Subject) -> Option<contract.State> {
     match subject {
         .Organisation => .Some(.Organisation(subjects.organisation.snapshot([])))
+        .Terminal(terminal) => subjects.terminals.snapshot(terminal).map { move snapshot => .Terminal { terminal, snapshot } }
         .Settings => .Some(.Settings(subjects.settings.snapshot()))
-        .Terminal { .. } | .Document { .. } | .Tree { .. } | .Git { .. } | .Meters | .Usage => .None
+        .Document { .. } | .Tree { .. } | .Git { .. } | .Meters | .Usage => .None
     }
-}
-
-pub fn Subjects.restore(locations: core.edges.Locations) -> Subjects needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let organisation = match core.organisation.restore(locations.organisation())? {
-        .Found(found) => found
-        .SetAside { reason, kept_at } => {
-            core.edges.note(locations, "the saved organisation was set aside because $reason; it is kept at $kept_at.")
-            agents.Organisation.empty()
-        }
-    }
-    let settings = core.settings.State.of("")
-    let _ = settings.happened(core.settings.run(.ReadFile, locations.settings()), 0)
-    Subjects { organisation: core.organisation.State.of(organisation), settings }
-}
-
-pub fn Errand.run(errand: Errand, locations: core.edges.Locations) -> Happening needs { std.sys.Fs, std.sys.Stdio } {
-    match errand {
-        .StoreOrganisation(text) => try {
-            core.organisation.store(locations.organisation(), text)?
-            .OrganisationStored
-        } catch {
-            error => {
-                core.edges.note(locations, "the organisation could not be saved: $error")
-                .StoringOrganisationFailed
-            }
-        }
-        .Settings(change) => .Settings(core.settings.run(change, locations.settings()))
-    }
-}
-
-pub fn Subjects.begin(subjects: Subjects) -> Reaction {
-    subjects.organisation.resume(start_commands(subjects.settings))
 }
 
 pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
-    sooner(subjects.organisation.next_deadline(), subjects.settings.next_deadline())
+    let earliest = sooner(subjects.organisation.next_deadline(), subjects.settings.next_deadline())
+    sooner(earliest, subjects.terminals.next_deadline())
 }
 
 pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     let reaction = subjects.organisation.time_passed(now_ms)
+    reaction.then(subjects.terminals.time_passed(now_ms))
     reaction.then(subjects.settings.time_passed(now_ms))
     reaction
 }
 
 pub fn Subjects.unsaved(subjects: Subjects) -> Vec<Errand> {
-    match subjects.organisation.unsaved() {
-        .Some(text) => [.StoreOrganisation(text)]
-        .None => []
+    let errands: Vec<Errand> = []
+    if subjects.organisation.unsaved() is .Some(text) { errands.push(.Store { record: .Organisation, text }) }
+    if subjects.terminals.unsaved() is .Some(text) { errands.push(.Store { record: .Terminals, text }) }
+    errands
+}
+
+pub fn Errand.run(errand: Errand, locations: core.edges.Locations) -> Happening needs { std.sys.Fs, std.sys.Stdio } {
+    match errand {
+        .Store { record, text } => try {
+            std.sys.Fs.write(locations.record(record), std.bytes.of_str(text))?
+            .Stored(record)
+        } catch {
+            error => {
+                core.edges.note(locations, "a change could not be saved: $error")
+                .StoringFailed(record)
+            }
+        }
+        .Settings(change) => .Settings(core.settings.run(change, locations.settings()))
+        .FindForeground { terminal, process } => match core.edges.foreground_of(process) {
+            .Some(name) => .Terminal(core.terminals.Happening { terminal, occurrence: .ForegroundChanged(name) })
+            .None => .Nothing
+        }
     }
 }
 
-pub fn sooner(first: Option<u64>, second: Option<u64>) -> Option<u64> {
-    match (first, second) {
-        (.Some(left), .Some(right)) => .Some(std.num.min(left, right))
-        (.Some(left), .None) => .Some(left)
-        (.None, other) => other
+priv fn Subjects.terminal_happened(mut subjects: Subjects, happening: core.terminals.Happening, now_ms: u64) -> Reaction {
+    let terminal = happening.terminal
+    if happening.occurrence is .Ended(ending) {
+        let again = subjects.organisation.launch_after_failed_resume(terminal, ending, start_commands(subjects.settings), now_ms)
+        if again is .Some(launch) {
+            return Reaction.asking(.Terminal(core.terminals.Request { terminal, action: .StartAgain(launch.clone()) }))
+        }
     }
+    let heard = subjects.terminals.happened(happening, now_ms)
+    let reaction = subjects.organisation.happened(happening, now_ms)
+    reaction.then(subjects.with_signals(terminal, heard, now_ms))
+    if happening.occurrence is .OpeningFailed(_) && !subjects.organisation.terminals().contains(terminal) {
+        subjects.terminals.forget(terminal, now_ms)
+    }
+    reaction
 }
 
-priv fn start_commands(chosen: core.settings.State) -> core.organisation.StartCommands {
-    let shell = words(chosen, "terminal.shell")
-    core.organisation.StartCommands {
-        claude: words(chosen, "agents.claude_command"),
-        codex: words(chosen, "agents.codex_command"),
-        shell: if shell.is_empty() { .LoginShell } else { .Command(shell) },
+priv fn Subjects.terminals_lost(mut subjects: Subjects, now_ms: u64) -> Reaction {
+    let reaction = Reaction.none()
+    for terminal in subjects.terminals.living() {
+        let ended = core.terminals.Happening { terminal, occurrence: .Ended(.Signalled(1)) }
+        reaction.then(subjects.terminal_happened(ended, now_ms))
     }
+    reaction
 }
 
-priv fn words(chosen: core.settings.State, key: str) -> Vec<str> {
-    match chosen.value(key) {
-        .Some(.TextList { items }) => items.clone()
-        .Some(.Text { text }) => if text.is_empty() { [] } else { [text.clone()] }
-        _ => []
-    }
+priv fn Subjects.with_signals(
+    mut subjects: Subjects, terminal: contract.TerminalId, heard: core.terminals.Heard, now_ms: u64,
+) -> Reaction {
+    let reaction = Reaction { events: heard.reaction.events.clone(), replies: [], requests: heard.reaction.requests.clone() }
+    for signal in heard.signals { reaction.then(subjects.organisation.hear(terminal, signal, now_ms)) }
+    reaction.replies = heard.reaction.replies.clone()
+    reaction
 }

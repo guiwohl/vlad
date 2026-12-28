@@ -1,0 +1,242 @@
+namespace gui.markdown
+
+@derive(Copy, Eq, Show)
+pub enum Dish {
+    Heading(u64)
+    BulletList
+    OrderedList
+    TaskList
+    Quote
+    Code
+    Table
+    Picture
+    Link
+    Divider
+    Callout(markdown.CalloutKind)
+    Mathematics
+    InlineMathematics
+    Diagram
+}
+
+@derive(Eq, Show)
+pub struct Slash { pub start: u64, pub picks: Vec<Dish>, pub chosen: u64, pub standing: Standing }
+
+@derive(Copy, Eq, Show)
+pub enum Standing { Open, Dismissed }
+
+pub const MENU_ROWS: u64 = 10
+
+priv const LONGEST_QUERY: u64 = 24
+
+priv const MOST_RECENT: u64 = 3
+
+priv const DISHES: [Dish; 20] = [
+    .Heading(1), .Heading(2), .Heading(3), .BulletList, .OrderedList, .TaskList, .Quote, .Code, .Table, .Picture, .Link, .Divider,
+    .Callout(.Note), .Callout(.Tip), .Callout(.Important), .Callout(.Warning), .Callout(.Caution), .Mathematics, .InlineMathematics, .Diagram,
+]
+
+pub fn Dish.title(dish: Dish) -> str {
+    match dish {
+        .Heading(level) => "Heading $level"
+        .BulletList => "Bullet list"
+        .OrderedList => "Numbered list"
+        .TaskList => "Task list"
+        .Quote => "Quote"
+        .Code => "Code block"
+        .Table => "Table"
+        .Picture => "Picture"
+        .Link => "Link"
+        .Divider => "Divider"
+        .Callout(kind) => "${callout_title(kind)} callout"
+        .Mathematics => "Mathematics"
+        .InlineMathematics => "Inline mathematics"
+        .Diagram => "Diagram"
+    }
+}
+
+priv fn Dish.other_words(dish: Dish) -> str {
+    match dish {
+        .Heading(level) => "h$level title"
+        .BulletList => "unordered ul"
+        .OrderedList => "ordered ol"
+        .TaskList => "todo checkbox"
+        .Quote => "blockquote"
+        .Code => "fence"
+        .Table => "grid"
+        .Picture => "image photo"
+        .Link => "url address"
+        .Divider => "rule line hr"
+        .Callout(_) => "alert callout"
+        .Mathematics | .InlineMathematics => "formula equation latex tex"
+        .Diagram => "mermaid flowchart"
+    }
+}
+
+pub fn Dish.icon(dish: Dish) -> icons.Name {
+    match dish {
+        .Heading(_) => .Format(.Heading)
+        .BulletList => .Format(.BulletList)
+        .OrderedList => .Format(.NumberedList)
+        .TaskList => .Format(.TaskList)
+        .Quote => .Format(.Quote)
+        .Code => .Format(.Code)
+        .Table => .Format(.Table)
+        .Picture => .Format(.Image)
+        .Link => .Format(.Link)
+        .Divider => .Format(.Divider)
+        .Callout(_) => .Format(.Callout)
+        .Mathematics | .InlineMathematics => .Format(.Mathematics)
+        .Diagram => .Format(.Diagram)
+    }
+}
+
+pub fn dishes_for(query: str, recent: [Dish]) -> Vec<Dish> {
+    let found: Vec<Dish> = []
+    if query.is_empty() { for dish in recent { found.push(dish) } }
+    let wanted = std.text.lower(query)
+    for dish in DISHES {
+        if found.contains(dish) { continue }
+        if wanted.is_empty() || matches_words(dish, wanted) { found.push(dish) }
+    }
+    found
+}
+
+priv fn matches_words(dish: Dish, wanted: str) -> bool {
+    let title = std.text.lower(dish.title())
+    if title.starts_with(wanted) || title.replace(" ", "").starts_with(wanted) { return true }
+    for word in "$title ${dish.other_words()}".split(" ") { if word.starts_with(wanted) { return true } }
+    false
+}
+
+pub fn slash_start(text: str, caret: u64) -> Option<u64> {
+    loop (at: u64 = caret) {
+        if at == 0 || caret - at > LONGEST_QUERY { break .None }
+        let before = letter_start(text, at)
+        let letter = text[before..at]
+        if letter == " " || letter == "\n" || letter == "\t" { break .None }
+        if letter == "/" {
+            let opens = before == 0 || text.byte(before - 1) == ' ' || text.byte(before - 1) == '\n' || text.byte(before - 1) == '\t'
+            break if opens { .Some(before) } else { .None }
+        }
+        continue(before)
+    }
+}
+
+pub fn Page.follow_slash(mut page: Page) {
+    let caret = page.selection.head
+    let found: Option<u64> = if page.selection.range().is_empty() && page.view is .Live | .Split && !page.is_verbatim(caret) { slash_start(page.document.source(), caret) } else { .None }
+    let .Some(start) = found else {
+        page.slash = .None
+        return
+    }
+    let standing: Standing = if page.slash is .Some(slash) && slash.start == start { slash.standing } else { .Open }
+    page.slash = .Some(Slash { start, picks: dishes_for(page.document.source()[start + 1..caret], page.recent), chosen: 0, standing })
+}
+
+pub fn Page.menu(page: Page) -> Option<Slash> {
+    if page.slash is .Some(slash) && slash.standing == .Open && !slash.picks.is_empty() { return .Some(slash.clone()) }
+    .None
+}
+
+pub fn Page.step_menu(mut page: Page, forward: Way) {
+    let .Some(slash) = page.menu() else { return }
+    let count = slash.picks.len()
+    let chosen = if forward == .Down { (slash.chosen + 1) % count } else { (slash.chosen + count - 1) % count }
+    page.slash = .Some(Slash { chosen, ..slash })
+}
+
+pub fn Page.point_menu(mut page: Page, chosen: u64) {
+    let .Some(slash) = page.menu() else { return }
+    if chosen < slash.picks.len() { page.slash = .Some(Slash { chosen, ..slash }) }
+}
+
+pub fn Page.dismiss_menu(mut page: Page) {
+    let .Some(slash) = page.menu() else { return }
+    page.slash = .Some(Slash { standing: .Dismissed, ..slash })
+}
+
+pub fn Page.pick(mut page: Page, chosen: u64) -> Vec<Request> {
+    let .Some(slash) = page.menu() else { return [] }
+    if chosen >= slash.picks.len() { return [] }
+    let dish = slash.picks[chosen]
+    page.slash = .None
+    page.remember(dish)
+    let written = markdown.Range { start: slash.start, end: page.selection.head }
+    page.edited(.Some(page.served(dish, written)), .Moved)
+}
+
+priv fn Page.remember(mut page: Page, dish: Dish) {
+    let recent: Vec<Dish> = [dish]
+    for known in page.recent { if known != dish && recent.len() < MOST_RECENT { recent.push(known) } }
+    page.recent = recent
+}
+
+priv fn Page.served(page: Page, dish: Dish, written: markdown.Range) -> markdown.Edit {
+    if inline_dish(dish) is .Some(text) {
+        let edit = replacing(written, text)
+        return markdown.Edit { selection: markdown.Selection.caret(written.start + 1), ..edit }
+    }
+    let .Some(block) = block_holding(page.document, written.start) else { return replacing(written, "") }
+    let around = page.document.blocks()[block].range
+    let whole = markdown.Range { start: around.start, end: std.num.max(around.end, written.end) }
+    let text = whole.text(page.document.source())
+    let rest = "${text[..written.start - whole.start]}${text[written.end - whole.start..]}"
+    let small = markdown.parse(rest)
+    let caret = markdown.Selection.caret(written.start - whole.start)
+    let inserted = dish_edit(small, caret, dish) ?? markdown.Edit { replacements: [], selection: caret }
+    after_removal(inserted, whole.start, written)
+}
+
+priv fn inline_dish(dish: Dish) -> Option<str> {
+    match dish {
+        .Link => .Some("[]()")
+        .InlineMathematics => .Some("$$$$")
+        _ => .None
+    }
+}
+
+priv fn dish_edit(document: markdown.Document, caret: markdown.Selection, dish: Dish) -> Option<markdown.Edit> {
+    if dish == .Picture { return .Some(markdown.Edit { selection: markdown.Selection.caret(caret.head + 4), ..replacing(caret.range(), "![]()") }) }
+    markdown.insert_block(document, caret, dish_template(dish)?)
+}
+
+priv fn dish_template(dish: Dish) -> Option<markdown.BlockTemplate> {
+    match dish {
+        .Heading(level) => .Some(.Heading { level: markdown.HeadingLevel(level) })
+        .BulletList => .Some(.BulletList)
+        .OrderedList => .Some(.OrderedList)
+        .TaskList => .Some(.TaskList)
+        .Quote => .Some(.Quote)
+        .Code => .Some(.Code { language: "" })
+        .Table => .Some(.Table { columns: 3, rows: 2 })
+        .Divider => .Some(.Rule)
+        .Callout(kind) => .Some(.Callout { kind })
+        .Mathematics => .Some(.Mathematics)
+        .Diagram => .Some(.Mermaid)
+        .Picture | .Link | .InlineMathematics => .None
+    }
+}
+
+priv fn moved_past(at: u64, removed: markdown.Range) -> u64 { if at > removed.start { at + removed.length() } else { at } }
+
+pub fn after_removal(edit: markdown.Edit, offset: u64, removed: markdown.Range) -> markdown.Edit {
+    let gone = removed.length()
+    let replacements: Vec<markdown.Replacement> = []
+    let absorbed = false
+    for replacement in edit.replacements {
+        let start = replacement.range.start + offset
+        let end = replacement.range.end + offset
+        if start <= removed.start && removed.start <= end && !absorbed {
+            absorbed = true
+            replacements.push(markdown.Replacement { range: markdown.Range { start, end: end + gone }, text: replacement.text.clone() })
+            continue
+        }
+        if start > removed.start && !absorbed {
+            absorbed = true
+            replacements.push(markdown.Replacement { range: removed, text: "" })
+        }
+        replacements.push(markdown.Replacement { range: markdown.Range { start: moved_past(start, removed), end: moved_past(end, removed) }, text: replacement.text.clone() })
+    }
+    if !absorbed { replacements.push(markdown.Replacement { range: removed, text: "" }) }
+    markdown.Edit { replacements, selection: markdown.Selection { anchor: edit.selection.anchor + offset, head: edit.selection.head + offset } }
+}

@@ -1,0 +1,226 @@
+namespace gui.markdown
+
+pub fn Sheet.lay(mut sheet: Sheet, document: markdown.Document, block: markdown.Block, column: Column) -> Drawing needs { Ruler } {
+    let _ = sheet.lay_block(document, block, Frame { left: column.left, width: column.width })
+    let drawing = sheet.finished()
+    drawing.origin = block.range.start
+    drawing
+}
+
+@derive(Copy, Eq, Show)
+pub struct Margins { pub above: f32, pub below: f32 }
+
+pub fn margins(block: markdown.Block, size: f32, container: Container) -> Margins {
+    let (above, below): (f32, f32) = match block.content {
+        .List { .. } if container == .Item => (gui.tokens.LIST_GAP, 0.0)
+        .Paragraph { .. } if container == .Item => (0.0, 0.0)
+        .Heading { .. } => (gui.tokens.HEADING_ABOVE, 1.0)
+        .Rule => (gui.tokens.RULE_AROUND, gui.tokens.RULE_AROUND)
+        .Footnote { .. } => (0.0, gui.tokens.FOOTNOTE_BELOW)
+        .Definition { .. } => (0.0, 0.0)
+        _ => (0.0, 1.0)
+    }
+    Margins { above: above * size, below: below * size }
+}
+
+pub fn Sheet.lay_blocks(mut sheet: Sheet, document: markdown.Document, blocks: [markdown.Block], frame: Frame) -> Option<f32> needs { Ruler } {
+    let first: Option<f32> = .None
+    let below: f32 = 0.0
+    for i in 0..blocks.len() {
+        let around = margins(blocks[i], sheet.look.size, frame.container)
+        if i > 0 { sheet.top += std.num.max(below, around.above) }
+        below = around.below
+        let baseline = sheet.lay_block(document, blocks[i], frame)
+        if first is .None { first = baseline }
+    }
+    first
+}
+
+pub fn Sheet.lay_block(mut sheet: Sheet, document: markdown.Document, block: markdown.Block, frame: Frame) -> Option<f32> needs { Ruler } {
+    sheet.room = frame.width
+    match block.content {
+        .Paragraph { inlines } => {
+            let passage = sheet.passage(document, inlines, Voice { ink: frame.ink, ..Voice.plain(sheet.look.size) }, block.range.start)
+            .Some(sheet.flow(passage, frame, sheet.prose_setting(), .Prose))
+        }
+        .Heading { level, inlines } => .Some(sheet.lay_heading(document, block, level, inlines, frame))
+        .Quote { blocks } => sheet.lay_quote(document, block, blocks, frame)
+        .Callout { kind, blocks } => .Some(sheet.lay_callout(document, block, kind, blocks, frame))
+        .List { numbering, items, .. } => sheet.lay_list(document, numbering, items, frame)
+        .Table { alignments, header, rows } => sheet.lay_table(document, block, alignments, header, rows, frame)
+        .Code { origin, lines } => sheet.lay_code(document, block, lines, language_of(document, origin), frame)
+        .Mermaid { lines } => sheet.lay_diagram(document, block, lines, frame)
+        .Mathematics { lines } => sheet.lay_mathematics(document, block, lines, frame)
+        .Html { lines } => sheet.lay_code(document, block, lines, "html", frame)
+        .FrontMatter { lines } => sheet.lay_code(document, block, lines, "yaml", frame)
+        .Rule => sheet.lay_rule(document, block, frame)
+        .Footnote { label, blocks } => sheet.lay_footnote(document, block, label, blocks, frame)
+        .Definition { .. } => if sheet.caret_in(block.range) { .Some(sheet.lay_source(document, block.range, frame)) } else { .None }
+    }
+}
+
+pub fn Sheet.prose_setting(sheet: Sheet) -> Setting { Setting { size: sheet.look.size, line_height: sheet.look.size * sheet.look.line } }
+
+priv fn language_of(document: markdown.Document, origin: markdown.CodeOrigin) -> str {
+    if origin is .Fenced { language: .Some(language) } { return language.text(document.source()).to_owned() }
+    ""
+}
+
+priv fn Sheet.lay_heading(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, level: u64, inlines: [markdown.Inline], frame: Frame,
+) -> f32 needs { Ruler } {
+    let size = sheet.look.size * gui.tokens.HEADING_SIZES[level - 1]
+    let voice = Voice { face: .Strong, size, ink: if level == 6 { .Quiet } else { frame.ink } }
+    let passage = Passage.at(block.range.end)
+    let marks = if sheet.caret_in(block.range) { block.marks.view_of() } else { [] }
+    let content_end = if inlines.is_empty() { block.range.start } else { inlines[inlines.len() - 1].range.end }
+    for mark in marks { if mark.start < content_end || inlines.is_empty() { sheet.add_source(mut passage, document, mark, quiet(voice)) } }
+    sheet.add_inlines(mut passage, document, inlines, voice)
+    for mark in marks { if mark.start >= content_end && !inlines.is_empty() { sheet.add_closing(mut passage, document, mark, content_end, quiet(voice)) } }
+    let baseline = sheet.flow(passage, frame, Setting { size, line_height: size * gui.tokens.HEADING_LINE }, .Strong)
+    if level <= 2 {
+        sheet.top += size * gui.tokens.HEADING_RULE_GAP
+        sheet.fill(ui.Rect.new(frame.left, sheet.top, frame.width, gui.tokens.BORDER_WIDTH), 0.0, .Border)
+        sheet.top += gui.tokens.BORDER_WIDTH
+    }
+    baseline
+}
+
+priv fn Sheet.add_closing(
+    mut sheet: Sheet, mut passage: Passage, document: markdown.Document, mark: markdown.Range, content_end: u64, voice: Voice,
+) needs { Ruler } {
+    let start = line_start(document.source(), mark.start)
+    if start >= content_end { passage.new_line(voice, content_end, start) }
+    sheet.add_source(mut passage, document, mark, voice)
+}
+
+priv fn Sheet.lay_quote(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, blocks: [markdown.Block], frame: Frame,
+) -> Option<f32> needs { Ruler } {
+    let bar = std.f32.round(sheet.look.size * gui.tokens.QUOTE_BAR)
+    let start = sheet.top
+    let inside = Frame { ink: .Quiet, container: .Page, ..frame.inset(bar + sheet.look.size) }
+    let baseline = if blocks.is_empty() { .Some(sheet.lay_empty_line(block.range.end, inside)) } else { sheet.lay_blocks(document, blocks, inside) }
+    sheet.fill(ui.Rect.new(frame.left, start, bar, sheet.top - start), 0.0, .Border)
+    baseline
+}
+
+priv fn Sheet.lay_callout(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, kind: markdown.CalloutKind, blocks: [markdown.Block], frame: Frame,
+) -> f32 needs { Ruler } {
+    let bar = std.f32.round(sheet.look.size * gui.tokens.QUOTE_BAR)
+    let start = sheet.top
+    let inside = Frame { container: .Page, ..frame.inset(bar + sheet.look.size) }
+    let baseline = sheet.lay_callout_title(document, block, kind, inside)
+    if !blocks.is_empty() {
+        sheet.top += sheet.look.size * gui.tokens.LIST_GAP
+        let _ = sheet.lay_blocks(document, blocks, inside)
+    }
+    sheet.fill(ui.Rect.new(frame.left, start, bar, sheet.top - start), 0.0, .Callout(kind))
+    baseline
+}
+
+priv fn Sheet.lay_callout_title(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, kind: markdown.CalloutKind, frame: Frame,
+) -> f32 needs { Ruler } {
+    let line = markdown.Range { start: block.range.start, end: line_end(document.source(), block.range.start) }
+    let voice = Voice { face: .Strong, size: sheet.look.size, ink: .Callout(kind) }
+    let name = markdown.Range { start: line.start + (line.text(document.source()).find("[") ?? 0), end: line.end }
+    let passage = Passage.at(line.end)
+    if sheet.caret_in(line) {
+        sheet.add_source(mut passage, document, name, voice)
+    } else {
+        passage.write(mut sheet.measures, callout_title(kind), voice, name.start, .Whole { end: line.end })
+    }
+    sheet.flow(passage, frame, sheet.prose_setting(), .Strong)
+}
+
+pub fn callout_title(kind: markdown.CalloutKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Tip => "Tip"
+        .Important => "Important"
+        .Warning => "Warning"
+        .Caution => "Caution"
+    }
+}
+
+pub fn Sheet.lay_empty_line(mut sheet: Sheet, source: u64, frame: Frame) -> f32 needs { Ruler } {
+    sheet.flow(Passage.at(source), frame, sheet.prose_setting(), .Prose)
+}
+
+pub fn Sheet.lay_source(mut sheet: Sheet, document: markdown.Document, range: markdown.Range, frame: Frame) -> f32 needs { Ruler } {
+    let voice = Voice { ink: .Quiet, ..Voice.code(sheet.look.size) }
+    let passage = Passage.at(range.start)
+    loop (start: u64 = range.start) {
+        let end = std.num.min(line_end(document.source(), start), range.end)
+        sheet.add_source(mut passage, document, markdown.Range { start, end }, voice)
+        if end >= range.end { break }
+        passage.new_line(voice, end, end + 1)
+        continue(end + 1)
+    }
+    sheet.flow(passage, frame, sheet.code_setting(), .Mono)
+}
+
+pub fn Sheet.code_setting(sheet: Sheet) -> Setting {
+    let size = sheet.look.size * gui.tokens.CODE_SIZE
+    Setting { size, line_height: std.f32.round(size * gui.tokens.CODE_LINE), wrapping: .Letters }
+}
+
+priv fn Sheet.lay_rule(mut sheet: Sheet, document: markdown.Document, block: markdown.Block, frame: Frame) -> Option<f32> needs { Ruler } {
+    let size = sheet.look.size
+    let thickness = std.f32.round(size * gui.tokens.RULE_THICKNESS)
+    let top = sheet.top
+    if !sheet.caret_in(block.range) {
+        sheet.fill(ui.Rect.new(frame.left, top, frame.width, thickness), 0.0, .Border)
+        let reach = size * RULE_TARGET
+        sheet.drawing.spots.push(.Source { place: ui.Rect.new(frame.left, top - reach, frame.width, thickness + reach * 2.0), source: block.range.start })
+        sheet.top += thickness
+        return .None
+    }
+    let setting = sheet.code_setting()
+    sheet.top = top + (thickness - setting.line_height) / 2.0
+    let baseline = sheet.lay_source(document, block.range, frame)
+    let row = sheet.drawing.rows[sheet.drawing.rows.len() - 1]
+    let left = row.right() + std.f32.round(size * RULE_AFTER_SOURCE)
+    if left < frame.left + frame.width { sheet.fill(ui.Rect.new(left, top, frame.left + frame.width - left, thickness), 0.0, .Border) }
+    sheet.top = top + thickness
+    .Some(baseline)
+}
+
+priv const RULE_TARGET: f32 = 0.75
+
+priv const RULE_AFTER_SOURCE: f32 = 0.6
+
+priv fn Sheet.lay_footnote(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, label: markdown.Range, blocks: [markdown.Block], frame: Frame,
+) -> Option<f32> needs { Ruler } {
+    if opens_notes(document, block) {
+        sheet.fill(ui.Rect.new(frame.left, sheet.top, frame.width, gui.tokens.BORDER_WIDTH), 0.0, .Border)
+        sheet.top += gui.tokens.BORDER_WIDTH + sheet.look.size
+    }
+    let inside = Frame { ink: .Quiet, container: .Page, ..frame.inset(sheet.look.size * gui.tokens.LIST_INDENT) }
+    let baseline = if blocks.is_empty() { sheet.lay_empty_line(block.range.end, inside) } else { sheet.lay_blocks(document, blocks, inside) ?? sheet.top }
+    let name = label.text(document.source())
+    sheet.write_marker("$name.", inside.left, baseline, .Quiet)
+    sheet.write_way_back(name, baseline)
+    .Some(baseline)
+}
+
+priv fn opens_notes(document: markdown.Document, block: markdown.Block) -> bool {
+    let at = block_holding(document, block.range.start) ?? 0
+    at > 0 && document.blocks()[at].range.start == block.range.start && !(document.blocks()[at - 1].content is .Footnote { .. })
+}
+
+priv const WAY_BACK: str = "↩"
+
+priv fn Sheet.write_way_back(mut sheet: Sheet, name: str, baseline: f32) needs { Ruler } {
+    let count = sheet.drawing.rows.len()
+    if count == 0 { return }
+    let row = sheet.drawing.rows[count - 1].clone()
+    let voice = Voice { ink: .Link, ..Voice.plain(sheet.look.size) }
+    let width = sheet.measures.width(WAY_BACK, voice)
+    let x = row.right() + sheet.look.size * gui.tokens.LIST_GAP
+    sheet.drawing.runs.push(Run { text: WAY_BACK, x, baseline: row.baseline, width, voice })
+    sheet.drawing.spots.push(.Link { place: ui.Rect.new(x, row.top, width, row.height), address: "^^$name" })
+}

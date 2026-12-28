@@ -1,0 +1,75 @@
+namespace core.terminals
+
+pub const REPLAY_LIMIT_BYTES: u64 = 4_194_304
+
+pub fn Screen.replay(mut screen: Screen, history_lines: u64) -> Vec<u8> {
+    let lines = history_lines
+    loop {
+        let replay = replay_with(mut screen, lines)
+        if replay.len() <= REPLAY_LIMIT_BYTES || lines == 0 { return replay.view_of().to_vec() }
+        lines /= 2
+    }
+}
+
+priv fn replay_with(mut screen: Screen, history_lines: u64) -> std.bytes.Bytes {
+    let replay = std.bytes.Bytes.new()
+    if screen.emulator.modes.screen is .Alternate {
+        replay.push_str(primary_beneath(mut screen, history_lines))
+        replay.push_str("\x1b[?1047h\x1b[0m\x1b[r\x1b[H\x1b[2J")
+    }
+    replay.push_str(screen.emulator.format_vt(history_lines))
+    push_modes(mut replay, screen.emulator)
+    replay.push_bytes(unfinished_part(screen.recent.view_of()))
+    replay
+}
+
+priv fn primary_beneath(mut screen: Screen, history_lines: u64) -> str {
+    let cursor_visible = screen.emulator.modes.cursor_visible
+    screen.emulator.modes.screen = .Primary
+    screen.emulator.modes.cursor_visible = true
+    screen.emulator.primary.cursor.visible = true
+    let beneath = "${screen.emulator.format_vt(history_lines)}${keyboard_mode(screen.emulator)}"
+    screen.emulator.modes.screen = .Alternate
+    screen.emulator.modes.cursor_visible = cursor_visible
+    beneath
+}
+
+priv fn push_modes(mut replay: std.bytes.Bytes, emulator: vt.Terminal) {
+    let modes = emulator.modes()
+    push_if(mut replay, modes.app_cursor, "\x1b[?1h")
+    push_if(mut replay, modes.app_keypad, "\x1b=")
+    push_if(mut replay, modes.insert_mode, "\x1b[4h")
+    push_if(mut replay, !modes.bidi_implicit, "\x1b[8l")
+    push_if(mut replay, modes.sixel_display, "\x1b[?80h")
+    push_if(mut replay, modes.newline_mode, "\x1b[20h")
+    push_if(mut replay, modes.reverse_video, "\x1b[?5h")
+    push_if(mut replay, modes.win32_input, "\x1b[?9001h")
+    push_if(mut replay, !modes.alt_scroll, "\x1b[?1007l")
+    push_private_modes(mut replay, [
+        (1004, modes.focus_events), (2004, modes.bracketed_paste), (2031, modes.color_scheme_reports),
+        (2048, modes.in_band_resize), (2026, modes.sync_output),
+        (9, modes.has_mouse_tracking_bit(9)), (1000, modes.has_mouse_tracking_bit(1000)),
+        (1002, modes.has_mouse_tracking_bit(1002)), (1003, modes.has_mouse_tracking_bit(1003)),
+        (1005, modes.has_mouse_encoding_bit(1005)), (1006, modes.has_mouse_encoding_bit(1006)),
+        (1015, modes.has_mouse_encoding_bit(1015)), (1016, modes.has_mouse_encoding_bit(1016)),
+    ])
+    match modes.modify_other_keys {
+        .Off => {}
+        .Other => replay.push_str("\x1b[>4;1m")
+        .All => replay.push_str("\x1b[>4;2m")
+    }
+    replay.push_str(keyboard_mode(emulator))
+}
+
+priv fn keyboard_mode(emulator: vt.Terminal) -> str {
+    let flags = emulator.kitty_flags().bits()
+    if flags == 0 { "" } else { "\x1b[=$flags;1u" }
+}
+
+priv fn push_private_modes(mut replay: std.bytes.Bytes, modes: [(u64, bool)]) {
+    for (mode, on) in modes { push_if(mut replay, on, "\x1b[?${mode}h") }
+}
+
+priv fn push_if(mut replay: std.bytes.Bytes, on: bool, sequence: str) {
+    if on { replay.push_str(sequence) }
+}

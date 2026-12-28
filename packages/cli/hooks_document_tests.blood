@@ -1,0 +1,73 @@
+namespace cli
+
+priv const EXISTING: str = """
+{"model":"x","statusLine":{"type":"command","command":"my 'line'","padding":0},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}
+"""
+
+priv fn read(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn installed(text: str, program: AgentProgram) -> Plan fails { Failure, std.json.Bad } {
+    installation(read(text)?, program, "/bin/vlad")?
+}
+
+test "installing keeps every setting and hook that was there" {
+    let after = installed(EXISTING, .Claude)?.document.encode()
+    assert after.contains("\"model\":\"x\"") && after.contains("say done") && after.contains("\"padding\":0")
+}
+
+test "installing for Claude reports working, waiting and finished" {
+    let after = installed("{}", .Claude)?.document.encode()
+    assert after.contains("/bin/vlad agent report working") && after.contains("/bin/vlad agent report waiting")
+    assert after.contains("/bin/vlad agent report finished")
+}
+
+test "installing for Codex leaves no status line" {
+    assert !installed("{}", .Codex)?.document.encode().contains("statusLine")
+}
+
+test "installing twice changes nothing the second time" {
+    let once = installed(EXISTING, .Claude)?.document
+    assert installation(once, .Claude, "/bin/vlad")?.changes.is_empty()
+}
+
+test "installing again from another place replaces the old commands" {
+    let once = installed(EXISTING, .Claude)?.document
+    let again = installation(once, .Claude, "/usr/bin/vlad")?.document.encode()
+    assert !again.contains("/bin/vlad agent report working\"},") && !again.contains("\"/bin/vlad")
+    assert again.contains("say done")
+}
+
+test "removing after installing gives back what was there" {
+    let after = installed(EXISTING, .Claude)?.document
+    assert removal(after, .Claude)?.document.encode() == read(EXISTING)?.encode()
+}
+
+test "removing from settings without vlad changes nothing" {
+    assert removal(read(EXISTING)?, .Claude)?.changes.is_empty()
+}
+
+test "a status line that only reported to vlad goes away with it" {
+    let after = installed("{}", .Claude)?.document
+    assert removal(after, .Claude)?.document.encode() == "{}"
+}
+
+test "settings of an unexpected shape are left alone" {
+    let document = read("{\"hooks\":[]}")?
+    assert (try installation(document, .Claude, "/bin/vlad")) is .Err(_)
+}
+
+test "a command of another program is never taken for a report of vlad" {
+    assert !is_report("notvlad agent report working") && !is_report("vlad agent report working && rm x")
+    assert is_report("'/home/a b/vlad' agent report waiting")
+}
+
+test "removing keeps a hook of the person that shares a group with a report of vlad" {
+    let shared = read("{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"say done\"},{\"command\":\"vlad agent report finished\"}]}]}}")?
+    let after = removal(shared, .Claude)?.document.encode()
+    assert after.contains("say done") && !after.contains("agent report")
+}
+
+test "a status line of another program that looks like vlad's is kept as it is" {
+    let other = read("{\"statusLine\":{\"command\":\"other agent usage --chain 'x'\"}}")?
+    assert removal(other, .Claude)?.changes.is_empty()
+}

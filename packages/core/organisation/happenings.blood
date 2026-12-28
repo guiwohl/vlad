@@ -3,11 +3,9 @@ namespace core.organisation
 pub fn State.happened(mut state: State, happening: core.terminals.Happening, now_ms: u64) -> core.Reaction {
     let terminal = happening.terminal
     match happening.occurrence {
-        .Opened => opened(mut state, tab_in(terminal))
+        .Opened { .. } => opened(mut state, tab_in(terminal))
         .OpeningFailed(explanation) => opening_failed(mut state, tab_in(terminal), explanation, now_ms)
-        .OutputProduced(_) => state.hear(terminal, .OutputSeen, now_ms)
-        .TitleChanged(title) => state.hear(terminal, .TitleChanged(title.clone()), now_ms)
-        .NotificationReceived(text) => state.hear(terminal, .NotificationReceived(text.clone()), now_ms)
+        .OutputProduced { .. } | .Gone => core.Reaction.none()
         .ForegroundChanged(process) => state.hear(terminal, .ForegroundProgramChanged(process.clone()), now_ms)
         .Ended(_) => state.hear(terminal, .ProgramEnded, now_ms)
     }
@@ -32,7 +30,7 @@ pub fn State.hear(mut state: State, terminal: contract.TerminalId, signal: agent
 }
 
 pub fn State.next_deadline(state: State) -> Option<u64> {
-    let earliest: Option<u64> = if state.saving is .Due(at_ms) { .Some(at_ms) } else { .None }
+    let earliest = state.saving.deadline()
     for running in state.running.values_view() { earliest = core.sooner(earliest, running.silent_at_ms) }
     earliest
 }
@@ -44,16 +42,16 @@ pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
         let .Some(silent_at_ms) = running.silent_at_ms else { continue }
         if silent_at_ms <= now_ms { reaction.then(state.hear(terminal_of(tab), .TimePassed, now_ms)) }
     }
-    if is_due(state.saving, now_ms) {
+    if state.saving.is_due(now_ms) {
         state.saving = .Writing
-        reaction.requests.push(.Errand(.StoreOrganisation(saved_text(state))))
+        reaction.requests.push(.Errand(.Store { record: .Organisation, text: saved_text(state) }))
     }
     reaction
 }
 
-pub fn State.stored(mut state: State, now_ms: u64) { state.saving = after_write(state.saving, now_ms) }
+pub fn State.stored(mut state: State, now_ms: u64) { state.saving = state.saving.after_write(now_ms) }
 
-pub fn State.storing_failed(mut state: State, now_ms: u64) { state.saving = after_failure(now_ms) }
+pub fn State.storing_failed(mut state: State, now_ms: u64) { state.saving = core.Saving.after_failure(now_ms) }
 
 pub fn State.unsaved(state: State) -> Option<str> {
     if state.saving == .Settled { .None } else { .Some(saved_text(state)) }
@@ -79,7 +77,6 @@ priv fn opening_failed(mut state: State, tab: agents.TabId, explanation: str, no
     match move outcome {
         .Ok(changed) => {
             let reaction = changed.reaction
-            reaction.requests.clear()
             reaction.then(refused)
             reaction
         }

@@ -1,0 +1,85 @@
+namespace cli
+
+priv const PAUSE_NS: u64 = 200_000
+
+pub const PATIENCE_OF_A_PERSON_NS: u64 = 10_000_000_000
+
+pub const PATIENCE_OF_A_HOOK_NS: u64 = 200_000_000
+
+pub bundle Reach = { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock }
+
+pub fn ask_core(command: contract.Command, patience_ns: u64) -> contract.Answer needs { Reach } fails { Failure } {
+    provide { client.ByteStream.UnixSocket(socket_of_core()?) } {
+        let connection = client.Connection.new()
+        let request = issue(mut connection, command)?
+        let deadline = std.sys.Clock.now() + patience_ns
+        loop {
+            for change in step(mut connection, deadline)? {
+                if change is .CommandEnded { request: ended, fate } && ended == request { return answer_of(fate)? }
+            }
+            std.sys.Clock.sleep(std.time.nanos(PAUSE_NS))
+        }
+    }
+}
+
+pub fn look_at(subject: contract.Subject) -> contract.State needs { Reach } fails { Failure } {
+    provide { client.ByteStream.UnixSocket(socket_of_core()?) } {
+        let connection = client.Connection.new()
+        connection.follow(subject)
+        let deadline = std.sys.Clock.now() + PATIENCE_OF_A_PERSON_NS
+        loop {
+            for change in step(mut connection, deadline)? {
+                if change == client.Change.Loaded(subject) { return state_of(connection.mirror(), subject)? }
+            }
+            std.sys.Clock.sleep(std.time.nanos(PAUSE_NS))
+        }
+    }
+}
+
+priv fn socket_of_core() -> str needs { std.sys.Env } fails { Failure } {
+    client.socket_path() catch { problem => fail unreachable(problem.explanation()) }
+}
+
+priv fn issue(mut connection: client.Connection, command: contract.Command) -> contract.RequestId fails { Failure } {
+    connection.request(command) catch {
+        contract.FrameTooLarge { payload_bytes } => fail not_done("That is too long to send: $payload_bytes bytes.")
+    }
+}
+
+priv fn step(mut connection: client.Connection, deadline: u64) -> Vec<client.Change>
+    needs { client.ByteStream, std.sys.Clock } fails { Failure } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail unreachable("The core did not answer in time.") }
+    let changes = connection.step(std.time.Instant { ns: now }) { => client.CoreStart.Failed("The core is not running. Start it with: vlad core start") }
+    match connection.status() {
+        .Waiting { explanation, .. } => fail unreachable(explanation.clone())
+        .Refused(explanation) => fail unreachable(explanation.clone())
+        .NotStarted | .Greeting(_) | .Connected => changes
+    }
+}
+
+priv fn answer_of(fate: client.Fate) -> contract.Answer fails { Failure } {
+    match fate {
+        .Unknown => fail not_done("The core restarted before answering; check whether it was done.")
+        .Answered(outcome) => match outcome {
+            .Done(answer) => answer.clone()
+            .Refused(refusal) => fail not_done(refusal.explanation.clone())
+        }
+    }
+}
+
+priv fn state_of(mirror: client.Mirror, subject: contract.Subject) -> contract.State fails { Failure } {
+    match subject {
+        .Organisation => {
+            let .Some(snapshot) = mirror.organisation() else { fail nothing_to_show() }
+            .Organisation(snapshot.to_owned())
+        }
+        .Settings => {
+            let .Some(snapshot) = mirror.settings() else { fail nothing_to_show() }
+            .Settings(snapshot.to_owned())
+        }
+        .Terminal { .. } | .Document { .. } | .Tree { .. } | .Git { .. } | .Meters | .Usage => fail nothing_to_show()
+    }
+}
+
+priv fn nothing_to_show() -> Failure { not_done("The core sent nothing to show.") }
