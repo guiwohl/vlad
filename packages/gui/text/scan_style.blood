@@ -1,0 +1,75 @@
+namespace gui.text
+
+@derive(Copy, Eq)
+priv enum StylePart { Selector, Property, Value }
+
+@derive(Copy, Eq)
+priv enum StyleText { Code, Comment }
+
+@derive(Copy, Eq)
+pub struct StylePlace { priv part: StylePart, priv text: StyleText }
+
+priv fn style_start() -> StylePlace { StylePlace { part: .Selector, text: .Code } }
+
+priv fn scan_style(place: StylePlace, line: str, mut spans: Vec<syntax.Span>) -> StylePlace {
+    let current = place
+    let at: u64 = 0
+    while at < line.len() {
+        if current.text == .Comment {
+            let .Some(found) = found_from(line, "*/", at) else {
+                mark(mut spans, at, line.len(), .Comment)
+                return current
+            }
+            mark(mut spans, at, found + 2, .Comment)
+            at = found + 2
+            current.text = .Code
+            continue
+        }
+        if line[at..].starts_with("/*") {
+            mark(mut spans, at, at + 2, .Comment)
+            at += 2
+            current.text = .Comment
+            continue
+        }
+        let (end, tone) = style_token(current.part, line, at)
+        mark(mut spans, at, end, tone)
+        current.part = style_part_after(current.part, line, at)
+        at = end
+    }
+    current
+}
+
+priv fn style_part_after(part: StylePart, line: str, at: u64) -> StylePart {
+    match line.byte(at) {
+        '{' => .Property
+        '}' => .Property
+        ';' => .Property
+        ':' => {
+            let nested = found_from(line, "{", at).is_some()
+            if part == .Property && !nested { .Value } else { part }
+        }
+        _ => part
+    }
+}
+
+priv fn style_token(part: StylePart, line: str, at: u64) -> (u64, syntax.Tone) {
+    let byte = line.byte(at)
+    if byte == '"' || byte == '\'' { return (quoted_end(line, at), .StringLit) }
+    if byte == '@' { return (dashed_name_end(line, at + 1), .Keyword) }
+    if byte == ' ' || byte == '\t' { return (at + 1, .Space) }
+    let selects = part == .Selector || (part == .Property && found_from(line, "{", at).is_some())
+    if selects && (byte == '.' || byte == '#') { return (dashed_name_end(line, at + 1), .Type) }
+    if byte == '#' { return (name_end(line, at + 1), .Number) }
+    if is_digit(byte) || (byte == '.' && at + 1 < line.len() && is_digit(line.byte(at + 1))) {
+        let end = number_end(line, at)
+        return (if end < line.len() && line.byte(end) == '%' { end + 1 } else { end }, .Number)
+    }
+    if is_name_byte(byte) || byte == '-' {
+        let end = dashed_name_end(line, at + 1)
+        if selects { return (end, .Type) }
+        if part == .Property { return (end, .Property) }
+        let called = end < line.len() && line.byte(end) == '('
+        return (end, if called { .Function } else { .Plain })
+    }
+    (at + 1, .Punctuation)
+}
