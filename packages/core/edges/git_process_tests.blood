@@ -83,3 +83,37 @@ test "a file created by another program appears in an open folder" {
         assert next_heard(mut call)? is .Event { event: .Tree { event: .Created { entry, .. }, .. }, .. } && entry.name == "new.txt"
     }
 }
+
+@timeout(ms: 60_000)
+@tag("processes")
+test "a git that never ends does not keep unsaved text from being saved" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-endless")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let site = "${folder.path()}/site"
+        std.sys.Fs.create_dir(site)?
+        git_in(site, ["init", "--quiet", "--initial-branch", "main"])?
+        std.sys.write_text("$site/a.txt", "one\n")?
+        let programs = "${folder.path()}/programs"
+        std.sys.Fs.create_dir(programs)?
+        std.sys.write_text("$programs/git", "#!/bin/sh\necho begun > '${folder.path()}/begun'\nexec sleep 600\n")?
+        let _ = std.sys.Process.run_status(std.sys.Command { args: ["755", "$programs/git"], ..std.sys.command("chmod") })?
+        trial.environment.retain { entry => !entry.starts_with("PATH=") }
+        trial.environment.push("PATH=$programs:/usr/bin:/bin")
+        let server = serve_in(trial)?
+        defer std.sys.IoChild.abort(move server)
+        let call = call_core(trial)?
+        defer hang_up(move call)
+        let _ = ask_core(mut call, create_space_at(site))?
+        let document = open_in(mut call, "$site/a.txt")?
+        let stage: contract.Command = .Git { space: contract.SpaceId { number: 1 }, command: .Stage([contract.Path { text: "$site/a.txt" }]) }
+        say(mut call, .Command { request: contract.RequestId { number: 90 }, command: stage })?
+        await_file("${folder.path()}/begun")?
+        call.last_request = 90
+        assert ask_core(mut call, typing(document, 0, 0, "a "))? == .Done(.Nothing)
+        assert end_with(15, mut server)?.is_some()
+        await_recovery(trial)?
+    }
+}

@@ -1,0 +1,62 @@
+namespace core.documents
+
+pub const RECOVERY_KEPT_AFTER_MS: u64 = 600
+
+@derive(Copy, Eq, Show) priv enum Recovery {
+    Unneeded
+    Due { at_ms: u64 }
+    Writing
+    WritingOutdated
+    Kept
+}
+
+priv fn Recovery.after_change(recovery: Recovery, now_ms: u64) -> Recovery {
+    match recovery {
+        .Unneeded | .Kept => .Due(now_ms + RECOVERY_KEPT_AFTER_MS)
+        .Due(at_ms) => .Due(at_ms)
+        .Writing | .WritingOutdated => .WritingOutdated
+    }
+}
+
+priv fn recovery_deadline(text: EditedText) -> Option<u64> { if text.recovery is .Due(at_ms) { .Some(at_ms) } else { .None } }
+
+priv fn is_safe_from_a_crash(text: EditedText) -> bool { text.recovery == .Unneeded || text.recovery == .Kept }
+
+priv fn keep_recovery_soon(mut text: EditedText, now_ms: u64) { text.recovery = text.recovery.after_change(now_ms) }
+
+priv fn keep_recovery_elsewhere(mut text: EditedText, new_place: str, now_ms: u64) {
+    if text.recovery != .Unneeded {
+        text.places_left.push(text.seat.place.clone())
+        text.recovery = .Due(now_ms)
+    }
+    text.places_left.retain { place => place != new_place }
+    text.seat.place = new_place.clone()
+}
+
+priv fn recovery_kept(mut text: EditedText, place: str, now_ms: u64) {
+    if place != text.seat.place { return }
+    text.places_left = []
+    if text.recovery == .Writing { text.recovery = .Kept }
+    if text.recovery == .WritingOutdated { text.recovery = .Due(now_ms + RECOVERY_KEPT_AFTER_MS) }
+}
+
+priv fn keeping_recovery_failed(mut text: EditedText, now_ms: u64) {
+    if text.recovery != .Unneeded { text.recovery = .Due(now_ms + core.RETRIED_AFTER_MS) }
+}
+
+priv fn keeping_recovery(text: EditedText) -> Errand {
+    .KeepRecovery {
+        document: text.seat.id,
+        place: text.seat.place.clone(),
+        record: text.document.recovery_record().to_bytes(),
+        places_left: text.places_left.clone(),
+    }
+}
+
+priv fn settle(mut text: EditedText, mut reaction: core.Reaction) {
+    text.recovery = .Unneeded
+    text.save_due_ms = .None
+    let places = std.mem.take(mut text.places_left)
+    places.push(text.seat.place.clone())
+    for place in places { reaction.requests.push(.Errand(.Documents(.ForgetRecovery { place: place.clone() }))) }
+}
