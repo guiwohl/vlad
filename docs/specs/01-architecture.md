@@ -84,6 +84,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
 | `window` | The entry point of `vlad-window` | `client`, `contract`, `gui` |
+| `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `core`, `gui`, `holder`, `renewal` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 
 The table is data: `architecture.toml` holds it and `guard` fails the build when a manifest disagrees.
