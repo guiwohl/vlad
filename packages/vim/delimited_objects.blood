@@ -1,0 +1,159 @@
+namespace vim
+
+priv fn quoted_object(buffer: Buffer, at: u64, quote: u32, surround: Surround) -> Option<Range> {
+    let places = quote_places(buffer, at, quote)
+    let pair: u64 = 0
+    while pair + 1 < places.len() {
+        let opening = places[pair]
+        let closing = places[pair + 1]
+        pair += 2
+        if at > closing { continue }
+        if surround == .Inner {
+            return .Some(Range { start: buffer.next(opening), end: closing, shape: .Charwise })
+        }
+        let start = opening
+        let end = buffer.next(closing)
+        let widened = skip_spaces(buffer, end, buffer.line_end(at))
+        if widened > end {
+            end = widened
+        } else {
+            while start > buffer.line_start(at) && is_space_byte(buffer.byte(start - 1)) { start -= 1 }
+        }
+        return .Some(Range { start, end, shape: .Charwise })
+    }
+    .None
+}
+
+priv fn skip_spaces(buffer: Buffer, from: u64, limit: u64) -> u64 {
+    let at = from
+    while at < limit && is_space_byte(buffer.byte(at)) { at += 1 }
+    at
+}
+
+priv fn quote_places(buffer: Buffer, at: u64, quote: u32) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let found = buffer.line_start(at)
+    let escaped = false
+    while found < buffer.line_end(at) {
+        let scalar = buffer.scalar(found)
+        if scalar == quote && !escaped { places.push(found) }
+        escaped = !escaped && scalar == '\\'
+        found = buffer.next(found)
+    }
+    places
+}
+
+priv fn bracketed_object(
+    buffer: Buffer, at: u64, opening: u32, closing: u32, surround: Surround, count: u64,
+) -> Option<Range> {
+    let first = if buffer.scalar(at) == opening {
+        Option.Some(at)
+    } else {
+        match opening_before(buffer, at, opening, closing) {
+            .Some(found) => Option.Some(found),
+            .None => opening_after(buffer, at, opening),
+        }
+    }
+    let .Some(open) = first else { return .None }
+    for _ in 1..count {
+        let .Some(outer) = opening_before(buffer, open, opening, closing) else { return .None }
+        open = outer
+    }
+    let .Some(close) = closing_after(buffer, buffer.next(open), opening, closing) else { return .None }
+    if surround == .Around { return .Some(Range { start: open, end: buffer.next(close), shape: .Charwise }) }
+    .Some(inside_brackets(buffer, open, close))
+}
+
+priv fn opening_after(buffer: Buffer, from: u64, opening: u32) -> Option<u64> {
+    let at = from
+    while at < buffer.line_end(from) {
+        if buffer.scalar(at) == opening { return .Some(at) }
+        at = buffer.next(at)
+    }
+    .None
+}
+
+priv fn inside_brackets(buffer: Buffer, open: u64, close: u64) -> Range {
+    let start = buffer.next(open)
+    let opens_line = buffer.is_break(start)
+    if opens_line { start = buffer.next(start) }
+    let closes_line = buffer.first_non_blank(close) == close && buffer.line_start(close) > open
+    if closes_line && opens_line {
+        let end = buffer.line_end(buffer.line_start(close) - 1)
+        return Range { start, end: std.num.max(start, end), shape: .Linewise }
+    }
+    Range { start, end: close, shape: .Charwise }
+}
+
+@derive(Copy, Eq) priv enum TagEnd { Opening, Closing }
+
+priv struct Tag { priv name: str, priv start: u64, priv end: u64, priv side: TagEnd }
+
+@derive(Copy) priv struct Element { priv open_start: u64, priv open_end: u64, priv close_start: u64, priv close_end: u64 }
+
+priv fn tags_of(buffer: Buffer) -> Vec<Tag> {
+    let tags: Vec<Tag> = []
+    let at: u64 = 0
+    while at < buffer.end() {
+        if buffer.byte(at) != '<' {
+            at += 1
+            continue
+        }
+        let inside = at + 1
+        let side = TagEnd.Opening
+        if inside < buffer.end() && buffer.byte(inside) == '/' {
+            side = .Closing
+            inside += 1
+        }
+        let after = inside
+        while after < buffer.end() && is_name_byte(buffer.byte(after)) { after += 1 }
+        let close = after
+        while close < buffer.end() && buffer.byte(close) != '>' && buffer.byte(close) != '<' { close += 1 }
+        if after == inside || close >= buffer.end() || buffer.byte(close) != '>' || buffer.byte(close - 1) == '/' {
+            at += 1
+            continue
+        }
+        tags.push(Tag { name: buffer.slice(inside, after), start: at, end: close + 1, side })
+        at = close + 1
+    }
+    tags
+}
+
+priv fn is_name_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '-' || byte == ':' || byte == '_'
+}
+
+priv fn elements_around(buffer: Buffer, at: u64) -> Vec<Element> {
+    let tags = tags_of(buffer)
+    let open: Vec<u64> = []
+    let around: Vec<Element> = []
+    for index in 0..tags.len() {
+        if tags[index].side == .Opening {
+            open.push(index)
+            continue
+        }
+        let depth = open.len()
+        while depth > 0 && tags[open[depth - 1]].name != tags[index].name { depth -= 1 }
+        if depth == 0 { continue }
+        let opener = open[depth - 1]
+        open.truncate(depth - 1)
+        let element = Element {
+            open_start: tags[opener].start,
+            open_end: tags[opener].end,
+            close_start: tags[index].start,
+            close_end: tags[index].end,
+        }
+        if at >= element.open_start && at < element.close_end { around.push(element) }
+    }
+    around
+}
+
+priv fn tag_object(buffer: Buffer, at: u64, surround: Surround, count: u64) -> Option<Range> {
+    let around = elements_around(buffer, at)
+    if count == 0 || count > around.len() { return .None }
+    let element = around[count - 1]
+    match surround {
+        .Inner => .Some(Range { start: element.open_end, end: element.close_start, shape: .Charwise }),
+        .Around => .Some(Range { start: element.open_start, end: element.close_end, shape: .Charwise }),
+    }
+}

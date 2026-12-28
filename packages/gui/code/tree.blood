@@ -1,0 +1,105 @@
+namespace gui.code
+
+@derive(Eq, Show)
+priv enum Naming { Renaming { path: contract.Path }, Creating { folder: contract.Path, entry: contract.tree.NewEntry } }
+
+@derive(Copy, Eq, Show)
+pub enum NameProblem { Empty, HoldsSlash, Taken }
+
+priv struct Carry { priv path: contract.Path, priv start_y: f32, priv folder: Option<contract.Path>, priv travelled: bool }
+
+pub struct Tree {
+    priv rolling: Rolling
+    priv current: Option<contract.Path>
+    priv pointed: Option<u64>
+    priv carry: Option<Carry>
+    priv naming: Option<Naming>
+    priv name: str
+    priv trashing: Option<contract.Path>
+    priv focus: gui.text.Focus
+    priv hidden: HiddenEntries
+    priv turned: Option<contract.Path>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TreeCommand { NewFile, NewFolder, Rename, Trash, ConfirmTrash, KeepFile, CollapseAll }
+
+@derive(Eq, Show)
+pub enum TreeMessage {
+    Keyed(gui.text.Keystroke)
+    Typed(str)
+    Pressed { y: f32 }
+    PointerMoved { y: f32 }
+    PointerLeft
+    Released
+    Rolled { down: f32 }
+    Focused
+    Blurred
+    NameTyped(str)
+    NameConfirmed
+    NameAbandoned
+    Chosen(TreeCommand)
+}
+
+@derive(Eq, Show)
+pub enum TreeRequest {
+    Ask(contract.tree.Command)
+    Open(contract.Path)
+    FocusName
+    FocusTree
+}
+
+pub fn Tree.new() -> Tree {
+    Tree {
+        rolling: Rolling.of(gui.tokens.ROW_HEIGHT), current: .None, pointed: .None, carry: .None, naming: .None, name: "",
+        trashing: .None, focus: .Elsewhere, hidden: .Listed, turned: .None,
+    }
+}
+
+pub fn Tree.resize(mut tree: Tree, size: ui.Size, files: contract.tree.Snapshot) { tree.rolling.resize(size, tree.rows(files).len()) }
+
+pub fn Tree.list_hidden(mut tree: Tree, hidden: HiddenEntries) { tree.hidden = hidden }
+
+pub fn Tree.rows(tree: Tree, files: contract.tree.Snapshot) -> Vec<TreeRow> {
+    let created_in = match tree.naming {
+        .Some(.Creating { folder, .. }) => folder.text.clone()
+        _ => ""
+    }
+    let rows: Vec<TreeRow> = []
+    add_rows(mut rows, files, branches(files, tree.hidden, created_in), files.root.text, 0)
+    rows
+}
+
+pub fn Tree.reveal(mut tree: Tree, files: contract.tree.Snapshot, path: contract.Path) -> Vec<TreeRequest> {
+    tree.current = .Some(path.clone())
+    let rows = tree.rows(files)
+    if position(rows, path.text) is .Some(row) { tree.rolling.reveal(row, rows.len()) }
+    let asked: Vec<TreeRequest> = []
+    let folder = parent_of(path.text)
+    let closed: Vec<str> = []
+    while is_inside(folder, files.root.text) && folder != files.root.text {
+        if entries_of(files, folder).is_none() { closed.push(folder.clone()) }
+        folder = parent_of(folder)
+    }
+    for index in 0..closed.len() { asked.push(.Ask(.Expand { folder: contract.Path { text: closed[closed.len() - 1 - index].clone() } })) }
+    asked
+}
+
+pub fn Tree.name_problem(tree: Tree, files: contract.tree.Snapshot) -> Option<NameProblem> {
+    let .Some(naming) = tree.naming else { return .None }
+    let name = tree.name.trim()
+    if name.is_empty() { return .Some(.Empty) }
+    if name.contains("/") { return .Some(.HoldsSlash) }
+    let (folder, own) = match naming {
+        .Renaming { path } => (parent_of(path.text), name_of(path.text))
+        .Creating { folder, .. } => (folder.text.clone(), "")
+    }
+    let .Some(at) = entries_of(files, folder) else { return .None }
+    for entry in files.expanded[at].entries { if entry.name == name && entry.name != own { return .Some(.Taken) } }
+    .None
+}
+
+priv fn position(rows: [TreeRow], path: str) -> Option<u64> {
+    for index in 0..rows.len() { if rows[index].path.text == path && rows[index].role != .Naming { return .Some(index) } }
+    .None
+}

@@ -1,0 +1,257 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Leaving { Escaped, ForOneCommand }
+
+@derive(Copy, Eq) priv enum Pending { Text, RegisterName }
+
+priv struct Insertion {
+    priv place: Place
+    priv repeat: u64
+    priv began: u64
+    priv typed: Vec<Key>
+    priv overwritten: Option<Vec<Option<str>>>
+    priv block: Option<BlockColumn>
+    priv auto_indented: Option<u64>
+    priv pending: Pending
+}
+
+priv fn fresh_insertion(place: Place, repeat: u64, began: u64) -> Insertion {
+    Insertion {
+        place,
+        repeat,
+        began,
+        typed: [],
+        overwritten: .None,
+        block: .None,
+        auto_indented: .None,
+        pending: .Text,
+    }
+}
+
+priv fn begin_insert(mut vim: Vim, mut work: Work, place: Place, count: u64) {
+    let insertion = fresh_insertion(place, count, 0)
+    match place {
+        .Here => {}
+        .After => if vim.head < work.buffer.line_end(vim.head) { vim.head = work.buffer.next(vim.head) },
+        .FirstNonBlank => { vim.head = work.buffer.first_non_blank(vim.head) }
+        .LineEnd => { vim.head = work.buffer.line_end(vim.head) }
+        .LineBelow => open_below(mut vim, mut work, mut insertion),
+        .LineAbove => open_above(mut vim, mut work, mut insertion),
+        .LastInsert => {
+            if vim.memory.marks.lookup('^') is .Some(at) { vim.head = std.num.min(at, work.buffer.end()) }
+        }
+    }
+    insertion.began = vim.head
+    vim.state = .Insert(insertion)
+}
+
+priv fn begin_overtype(mut vim: Vim, count: u64) {
+    let insertion = fresh_insertion(.Here, count, vim.head)
+    insertion.overwritten = .Some([])
+    vim.state = .Insert(insertion)
+}
+
+priv fn open_below(mut vim: Vim, mut work: Work, mut insertion: Insertion) {
+    let indent = work.buffer.indent_of(vim.head)
+    let newline = work.buffer.newline()
+    let at = work.buffer.line_end(vim.head)
+    change(mut vim, mut work, at, at, "${newline}${indent}")
+    vim.head = at + newline.len() + indent.len()
+    insertion.auto_indented = .Some(vim.head)
+}
+
+priv fn open_above(mut vim: Vim, mut work: Work, mut insertion: Insertion) {
+    let indent = work.buffer.indent_of(vim.head)
+    let newline = work.buffer.newline()
+    let at = work.buffer.line_start(vim.head)
+    change(mut vim, mut work, at, at, "${indent}${newline}")
+    vim.head = at + indent.len()
+    insertion.auto_indented = .Some(vim.head)
+}
+
+priv fn insert_key(mut vim: Vim, mut work: Work, move key: Key) {
+    let .Insert(insertion) = std.mem.replace(mut vim.state, .Normal) else { return }
+    if key == .Escape && insertion.pending == .Text {
+        finish_insert(mut vim, mut work, move insertion, .Escaped)
+        return
+    }
+    if key == .Control(.O) && insertion.pending == .Text {
+        finish_insert(mut vim, mut work, move insertion, .ForOneCommand)
+        return
+    }
+    insertion.typed.push(key.clone())
+    type_key(mut vim, mut work, mut insertion, key)
+    vim.state = .Insert(insertion)
+}
+
+priv fn type_key(mut vim: Vim, mut work: Work, mut insertion: Insertion, key: Key) {
+    if insertion.pending == .RegisterName {
+        insertion.pending = .Text
+        type_register(mut vim, mut work, mut insertion, key)
+        return
+    }
+    let auto_indented = std.mem.replace(mut insertion.auto_indented, .None)
+    match key {
+        .Character(typed) => write_text(mut vim, mut work, mut insertion, typed),
+        .Tab => {
+            let spacing = tab_at(vim, work.buffer)
+            write_text(mut vim, mut work, mut insertion, spacing)
+        }
+        .Enter | .Control(.J) => break_line(mut vim, mut work, mut insertion, auto_indented),
+        .Backspace | .Control(.H) => rub_out(mut vim, mut work, mut insertion),
+        .Control(.W) => delete_word_back(mut vim, mut work),
+        .Control(.U) => delete_to_line_start(mut vim, mut work),
+        .Control(.R) => { insertion.pending = .RegisterName }
+        .Delete => {
+            let after = work.buffer.next(vim.head)
+            if after > vim.head { change(mut vim, mut work, vim.head, after, "") }
+        }
+        .ArrowLeft => if vim.head > work.buffer.line_start(vim.head) { vim.head = work.buffer.previous(vim.head) },
+        .ArrowRight => if vim.head < work.buffer.line_end(vim.head) { vim.head = work.buffer.next(vim.head) },
+        .ArrowUp => move_line_inserting(mut vim, work.buffer, .Backward),
+        .ArrowDown => move_line_inserting(mut vim, work.buffer, .Forward),
+        .Home => { vim.head = work.buffer.line_start(vim.head) }
+        .End => { vim.head = work.buffer.line_end(vim.head) }
+        _ => { insertion.auto_indented = auto_indented }
+    }
+}
+
+priv fn move_line_inserting(mut vim: Vim, buffer: Buffer, direction: Direction) {
+    let line = lines_away(buffer, vim.head, direction, 1)
+    if line == buffer.line_start(vim.head) { return }
+    vim.head = buffer.at_column(line, buffer.column(vim.head))
+}
+
+priv fn tab_at(vim: Vim, buffer: Buffer) -> str {
+    let options = vim.memory.options
+    if options.expand_tab == .Tabs { return "\t" }
+    let column = indent_width(options, buffer.slice(buffer.line_start(vim.head), vim.head))
+    std.text.repeat(" ", options.shift_width - column % options.shift_width)
+}
+
+priv fn write_text(mut vim: Vim, mut work: Work, mut insertion: Insertion, content: str) {
+    let end = vim.head
+    if insertion.overwritten.is_some() {
+        let replaced: Option<str> = if vim.head < work.buffer.line_end(vim.head) {
+            end = work.buffer.next(vim.head)
+            .Some(work.buffer.slice(vim.head, end))
+        } else {
+            .None
+        }
+        remember_overwritten(mut insertion, move replaced)
+    }
+    change(mut vim, mut work, vim.head, end, content)
+    vim.head += content.len()
+}
+
+priv fn remember_overwritten(mut insertion: Insertion, move replaced: Option<str>) {
+    let .Some(history) = std.mem.replace(mut insertion.overwritten, .None) else { return }
+    history.push(replaced)
+    insertion.overwritten = .Some(history)
+}
+
+priv fn type_register(mut vim: Vim, mut work: Work, mut insertion: Insertion, key: Key) {
+    let name = scalar_of(key)
+    if name == 0 { return }
+    match try register_named(vim, .Some(name)) {
+        .Ok(held) => if held is .Some(register) {
+            write_text(mut vim, mut work, mut insertion, in_buffer(work.buffer, register.content))
+        },
+        .Err(rejection) => { work.requests.push(.Rejected(rejection.clone())) }
+    }
+}
+
+priv fn break_line(mut vim: Vim, mut work: Work, mut insertion: Insertion, auto_indented: Option<u64>) {
+    let start = work.buffer.line_start(vim.head)
+    let indent = work.buffer.slice(start, std.num.min(work.buffer.first_non_blank(vim.head), vim.head))
+    let newline = work.buffer.newline()
+    let from = vim.head
+    if auto_indented == .Some(vim.head) && work.buffer.is_blank_line(vim.head) { from = start }
+    change(mut vim, mut work, from, vim.head, "${newline}${indent}")
+    vim.head = from + newline.len() + indent.len()
+    insertion.auto_indented = .Some(vim.head)
+}
+
+priv fn rub_out(mut vim: Vim, mut work: Work, mut insertion: Insertion) {
+    if vim.head == 0 { return }
+    let before = if insertion.overwritten.is_none() {
+        previous_stop(vim, work.buffer)
+    } else {
+        work.buffer.previous(vim.head)
+    }
+    let restored = take_overwritten(mut insertion)
+    match restored {
+        .Some(original) => {
+            match original {
+                .Some(content) => change(mut vim, mut work, before, vim.head, content),
+                .None => change(mut vim, mut work, before, vim.head, ""),
+            }
+        }
+        .None => if insertion.overwritten.is_none() { change(mut vim, mut work, before, vim.head, "") },
+    }
+    vim.head = before
+}
+
+priv fn previous_stop(vim: Vim, buffer: Buffer) -> u64 {
+    let start = buffer.line_start(vim.head)
+    if vim.head == start || buffer.first_non_blank(vim.head) < vim.head { return buffer.previous(vim.head) }
+    let width = indent_width(vim.memory.options, buffer.slice(start, vim.head))
+    let stop = (width - 1) / vim.memory.options.shift_width * vim.memory.options.shift_width
+    let at = vim.head
+    while at > start && indent_width(vim.memory.options, buffer.slice(start, at)) > stop { at -= 1 }
+    at
+}
+
+priv fn take_overwritten(mut insertion: Insertion) -> Option<Option<str>> {
+    let .Some(history) = std.mem.replace(mut insertion.overwritten, .None) else { return .None }
+    let last = (try history.pop()).ok()
+    insertion.overwritten = .Some(history)
+    last
+}
+
+priv fn delete_word_back(mut vim: Vim, mut work: Work) {
+    if vim.head == 0 { return }
+    let start = work.buffer.line_start(vim.head)
+    let from = if vim.head == start {
+        work.buffer.previous(vim.head)
+    } else {
+        std.num.max(previous_word_start(work.buffer, vim.head, .Small), start)
+    }
+    change(mut vim, mut work, from, vim.head, "")
+    vim.head = from
+}
+
+priv fn delete_to_line_start(mut vim: Vim, mut work: Work) {
+    let indented = work.buffer.first_non_blank(vim.head)
+    let from = if vim.head > indented { indented } else { work.buffer.line_start(vim.head) }
+    if from == vim.head { return }
+    change(mut vim, mut work, from, vim.head, "")
+    vim.head = from
+}
+
+priv fn finish_insert(mut vim: Vim, mut work: Work, move insertion: Insertion, leaving: Leaving) {
+    let typed = insertion.typed.clone()
+    for _ in 1..insertion.repeat {
+        if insertion.place == .LineBelow || insertion.place == .LineAbove {
+            open_below(mut vim, mut work, mut insertion)
+        }
+        for key in typed { type_key(mut vim, mut work, mut insertion, key) }
+    }
+    if insertion.block.clone() is .Some(block) {
+        replicate_block(mut vim, mut work, block, insertion.began)
+        return
+    }
+    if insertion.auto_indented == .Some(vim.head) && work.buffer.is_blank_line(vim.head) {
+        let start = work.buffer.line_start(vim.head)
+        if start < vim.head { change(mut vim, mut work, start, vim.head, "") }
+        vim.head = start
+    }
+    match leaving {
+        .ForOneCommand => leave_for_one_command(mut vim, mut work),
+        .Escaped => {
+            marked(mut vim.memory.marks, '^', vim.head)
+            if vim.head > work.buffer.line_start(vim.head) { vim.head = work.buffer.previous(vim.head) }
+            vim.memory.column = .None
+        }
+    }
+}

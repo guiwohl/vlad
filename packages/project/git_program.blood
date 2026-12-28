@@ -1,0 +1,48 @@
+namespace project
+
+@derive(Eq, Show) pub struct GitRefused { pub words: str }
+
+pub fn Repository.stage(repository: Repository, paths: [RelativePath])
+    needs { std.sys.Process } fails { GitRefused, std.sys.IoError } {
+    if paths.is_empty() { return }
+    run_git(repository, with_paths(repository, ["add", "--all", "--"], paths))?
+}
+
+pub fn Repository.unstage(repository: Repository, paths: [RelativePath])
+    needs { std.sys.Process } fails { GitRefused, std.sys.IoError } {
+    if paths.is_empty() { return }
+    run_git(repository, with_paths(repository, ["reset", "--quiet", "--"], paths))?
+}
+
+pub fn Repository.commit(repository: Repository, message: str) -> CommitName
+    needs { std.sys.Fs, std.sys.Process } fails { GitRefused, GitUnreadable, std.sys.IoError } {
+    run_git(repository, ["commit", "--message", message.clone()])?
+    let .Some(commit) = repository.last_commit()? else { fail GitUnreadable { reason: "HEAD names no commit" } }
+    commit
+}
+
+priv fn with_paths(repository: Repository, move words: Vec<str>, paths: [RelativePath]) -> Vec<str> {
+    let project_folder = project_folder_of(repository)
+    for path in paths {
+        let tracked = path_in_repository(project_folder, path)
+        words.push(if tracked.is_empty() { "." } else { tracked })
+    }
+    words
+}
+
+priv fn run_git(repository: Repository, words: [str]) needs { std.sys.Process } fails { GitRefused, std.sys.IoError } {
+    let command = std.sys.command("git")
+    command.args.push("--literal-pathspecs")
+    for word in words { command.args.push(word.clone()) }
+    command.cwd = repository.location.root.clone()
+    let output = std.sys.Process.run_status(command)?
+    if !(output.status is .Code(0)) { fail GitRefused { words: words_of(output) } }
+}
+
+priv fn words_of(output: std.sys.Output) -> str {
+    let said: Vec<str> = []
+    for stream in [output.stderr.trim(), output.stdout.trim()] {
+        if !stream.is_empty() { said.push(stream.clone()) }
+    }
+    if said.is_empty() { "git ended with ${output.status}" } else { std.text.join(said, "\n") }
+}

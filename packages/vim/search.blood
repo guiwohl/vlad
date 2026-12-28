@@ -1,0 +1,70 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Wrapping { Wraps, Stops }
+
+@derive(Copy) priv struct Match { priv start: u64, priv end: u64 }
+
+priv fn matches_in_line(buffer: Buffer, pattern: Pattern, line: u64) -> Vec<Match> {
+    let content = buffer.slice(line, buffer.line_end(line))
+    let found: Vec<Match> = []
+    let at: u64 = 0
+    while at <= content.len() {
+        if match_end(pattern, content, at) is .Some(end) {
+            found.push(Match { start: line + at, end: line + end })
+        }
+        if at == content.len() { break }
+        at = after_scalar(content, at)
+    }
+    found
+}
+
+priv fn line_to_try(buffer: Buffer, pattern: Pattern, line: u64) -> Option<u64> {
+    if pattern.literal.is_empty() { return .Some(line) }
+    let .Some(at) = buffer.find_forward(pattern.literal, line) else { return .None }
+    .Some(buffer.line_start(at))
+}
+
+priv fn first_match_from(buffer: Buffer, pattern: Pattern, line: u64, after: Option<u64>) -> Option<Match> {
+    let candidate = line
+    loop {
+        let .Some(start) = line_to_try(buffer, pattern, candidate) else { break }
+        for found in matches_in_line(buffer, pattern, start) {
+            if found.start >= (after ?? 0) { return .Some(found) }
+        }
+        let .Some(next) = buffer.next_line(start) else { break }
+        candidate = next
+    }
+    .None
+}
+
+priv fn search_forward(buffer: Buffer, pattern: Pattern, from: u64, wrapping: Wrapping) -> Option<Match> {
+    if first_match_from(buffer, pattern, buffer.line_start(from), .Some(from + 1)) is .Some(found) {
+        return .Some(found)
+    }
+    if wrapping == .Stops { return .None }
+    first_match_from(buffer, pattern, 0, .None)
+}
+
+priv fn search_backward(buffer: Buffer, pattern: Pattern, from: u64, wrapping: Wrapping) -> Option<Match> {
+    if last_match_before(buffer, pattern, buffer.line_start(from), from) is .Some(found) { return .Some(found) }
+    if wrapping == .Stops { return .None }
+    last_match_before(buffer, pattern, buffer.line_start(buffer.end()), buffer.end() + 1)
+}
+
+priv fn last_match_before(buffer: Buffer, pattern: Pattern, first_line: u64, limit: u64) -> Option<Match> {
+    let line = first_line
+    loop {
+        if !pattern.literal.is_empty() {
+            let .Some(at) = buffer.find_backward(pattern.literal, buffer.line_end(line)) else { break }
+            line = std.num.min(line, buffer.line_start(at))
+        }
+        let found = matches_in_line(buffer, pattern, line)
+        for back in 1..=found.len() {
+            let candidate = found[found.len() - back]
+            if candidate.start < limit { return .Some(candidate) }
+        }
+        if line == 0 { break }
+        line = buffer.line_start(line - 1)
+    }
+    .None
+}

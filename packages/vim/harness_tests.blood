@@ -1,0 +1,147 @@
+namespace vim
+
+priv const WRITER: documents.ClientId = documents.ClientId { number: 7 }
+
+priv struct Editor {
+    priv vim: Vim
+    priv document: documents.Document
+    priv selections: Vec<Highlight>
+    priv viewport: Viewport
+    priv requests: Vec<Request>
+}
+
+priv fn editor(before: str) -> Editor {
+    let marked_at = before.find("|") catch { std.NotFound => 0u64 }
+    let content = before.replace("|", "")
+    Editor {
+        vim: Vim.new(),
+        document: documents.Document.open(documents.FileText { byte_order_mark: .Absent, content }),
+        selections: [Highlight { anchor: marked_at, head: marked_at }],
+        viewport: Viewport { first_line: 0, height: 10 },
+        requests: [],
+    }
+}
+
+priv fn send(mut editor: Editor, move key: Key) {
+    let selection = editor.selections[0]
+    let selected: Option<()> = try editor.document.select(WRITER, editor.document.revision(), selection.anchor, selection.head)
+    assert selected.is_some()
+    let outcome = editor.vim.press(key, editor.document.text(), selection, editor.viewport)
+    while carry_out(mut editor, outcome) == .Waiting {
+        outcome = editor.vim.resume(editor.document.text(), editor.selections[0], editor.viewport)
+    }
+}
+
+priv fn carry_out(mut editor: Editor, outcome: Outcome) -> Replay {
+    if outcome.undo_step == .Open || outcome.undo_step == .OpenAndClose { editor.document.begin_undo_step(WRITER) }
+    for batch in outcome.edits { apply_batch(mut editor, batch) }
+    if outcome.undo_step == .Close || outcome.undo_step == .OpenAndClose { editor.document.finish_undo_step() }
+    editor.selections = outcome.selections.clone()
+    for request in outcome.requests {
+        editor.requests.push(request.clone())
+        match request {
+            .Undo { count } => for _ in 0..count {
+                if editor.document.undo(WRITER).is_some() { adopt_restored(mut editor) }
+            },
+            .Redo { count } => for _ in 0..count {
+                if editor.document.redo(WRITER).is_some() { adopt_restored(mut editor) }
+            },
+            _ => {}
+        }
+    }
+    outcome.replay
+}
+
+priv fn apply_batch(mut editor: Editor, batch: Batch) {
+    let built = try documents.Edit.new(editor.document.revision(), batch.replacements.clone())
+    let .Ok(edit) = built else {
+        assert false
+        return
+    }
+    let applied: Option<documents.Edit> = try editor.document.apply(WRITER, edit)
+    assert applied.is_some()
+}
+
+priv fn adopt_restored(mut editor: Editor) {
+    let .Some(restored) = editor.document.selection(WRITER) else { return }
+    editor.selections = [Highlight { anchor: restored.anchor.byte(), head: restored.head.byte() }]
+}
+
+priv fn type_keys(mut editor: Editor, notation: str) {
+    for key in keys_from(notation) { send(mut editor, key.clone()) }
+}
+
+priv fn keys_from(notation: str) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    let at: u64 = 0
+    while at < notation.len() {
+        if notation.byte(at) == '<' {
+            let tail: view str = notation[at..]
+            let close = tail.find(">") catch { std.NotFound => 0u64 }
+            if close > 1 {
+                let name: view str = notation[at + 1..at + close]
+                keys.push(named_key(name.to_owned()))
+                at += close + 1
+                continue
+            }
+        }
+        let next = std.text.next_grapheme(notation, at)
+        let typed: view str = notation[at..next]
+        keys.push(.Character(typed.to_owned()))
+        at = next
+    }
+    keys
+}
+
+priv fn named_key(name: str) -> Key {
+    match name {
+        "Esc" => .Escape,
+        "CR" => .Enter,
+        "BS" => .Backspace,
+        "Del" => .Delete,
+        "Tab" => .Tab,
+        "Left" => .ArrowLeft,
+        "Right" => .ArrowRight,
+        "Up" => .ArrowUp,
+        "Down" => .ArrowDown,
+        "lt" => .Character("<"),
+        "C-a" => .Control(.A),
+        "C-b" => .Control(.B),
+        "C-o" => .Control(.O),
+        "C-x" => .Control(.X),
+        "C-d" => .Control(.D),
+        "C-f" => .Control(.F),
+        "C-h" => .Control(.H),
+        "C-r" => .Control(.R),
+        "C-u" => .Control(.U),
+        "C-v" => .Control(.V),
+        "C-w" => .Control(.W),
+        _ => .Character(name.clone()),
+    }
+}
+
+priv fn shown(editor: Editor) -> str {
+    let content = editor.document.text().to_str()
+    let head = std.num.min(editor.selections[0].head, content.len())
+    let before: view str = content[0..head]
+    let after: view str = content[head..]
+    "${before}|${after}"
+}
+
+priv fn content_of(editor: Editor) -> str { editor.document.text().to_str() }
+
+priv fn after_keys(before: str, keys: str) -> str {
+    let editor = editor(before)
+    type_keys(mut editor, keys)
+    shown(editor)
+}
+
+priv fn check_case(before: str, keys: str, after: str) {
+    let label = "${before} then ${keys}".replace("\n", "/")
+    let got = after_keys(before, keys).replace("\n", "/")
+    let want = after.replace("\n", "/")
+    let actual = "$label => $got"
+    let expected = "$label => $want"
+    if actual != expected { let _ = dbg(actual.clone()) }
+    assert actual == expected
+}

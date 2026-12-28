@@ -1,0 +1,172 @@
+namespace vim
+
+priv const WIDEST_CHARACTER: u64 = 4
+priv const FIRST_REACH: u64 = 64
+
+@derive(Copy, Eq) priv enum Origin { Original, Added }
+
+@derive(Copy) priv struct Piece {
+    priv origin: Origin
+    priv start: u64
+    priv length: u64
+    priv at: u64
+    priv line: u64
+    priv breaks: u64
+}
+
+struct Buffer {
+    text: view documents.Text
+    added: std.bytes.Bytes
+    pieces: Vec<Piece>
+    length: u64
+    terminator: u64
+    tab_stop: u64
+}
+
+priv fn buffer_over(text: documents.Text, tab_stop: u64) -> Buffer from { text } {
+    let pieces: Vec<Piece> = []
+    let length = text.len()
+    if length > 0 {
+        pieces.push(Piece { origin: .Original, start: 0, length, at: 0, line: 0, breaks: text.line_count() - 1 })
+    }
+    let buffer = Buffer { text, added: std.bytes.Bytes.new(), pieces, length, terminator: 0, tab_stop }
+    buffer.terminator = terminator_of(buffer)
+    buffer
+}
+
+priv fn terminator_of(buffer: Buffer) -> u64 {
+    if buffer.length == 0 || buffer.byte(buffer.length - 1) != '\n' { return 0 }
+    if buffer.length > 1 && buffer.byte(buffer.length - 2) == '\r' { 2u64 } else { 1u64 }
+}
+
+fn Buffer.end(buffer: Buffer) -> u64 { buffer.length - buffer.terminator }
+
+priv fn piece_holding(pieces: [Piece], at: u64) -> u64 {
+    let low: u64 = 0
+    let high = pieces.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if pieces[middle].at <= at { low = middle } else { high = middle }
+    }
+    low
+}
+
+priv fn stored(buffer: Buffer, origin: Origin, from: u64) -> [u8] {
+    match origin {
+        .Original => buffer.text.bytes_from(from),
+        .Added => {
+            let added = buffer.added.view_of()
+            added[from..added.len()]
+        }
+    }
+}
+
+fn Buffer.from(buffer: Buffer, at: u64) -> [u8] {
+    if at >= buffer.length { return "" }
+    let piece = buffer.pieces[piece_holding(buffer.pieces, at)]
+    let inside = at - piece.at
+    let stretch = stored(buffer, piece.origin, piece.start + inside)
+    stretch[0..std.num.min(stretch.len(), piece.length - inside)]
+}
+
+fn Buffer.before(buffer: Buffer, at: u64) -> [u8] {
+    if at == 0 || at > buffer.length { return "" }
+    let piece = buffer.pieces[piece_holding(buffer.pieces, at - 1)]
+    let inside = at - piece.at
+    match piece.origin {
+        .Original => {
+            let stretch = buffer.text.bytes_before(piece.start + inside)
+            stretch[stretch.len() - std.num.min(stretch.len(), inside)..stretch.len()]
+        }
+        .Added => {
+            let added = buffer.added.view_of()
+            added[piece.start..piece.start + inside]
+        }
+    }
+}
+
+fn Buffer.byte(buffer: Buffer, at: u64) -> u8 { buffer.from(at)[0] }
+
+fn Buffer.gather(buffer: Buffer, start: u64, end: u64) -> std.bytes.Bytes {
+    let gathered = std.bytes.Bytes.with_capacity(end - start)
+    let at = start
+    while at < end {
+        let stretch = buffer.from(at)
+        let taken = std.num.min(stretch.len(), end - at)
+        gathered.push_bytes(stretch[0..taken])
+        at += taken
+    }
+    gathered
+}
+
+fn Buffer.slice(buffer: Buffer, start: u64, end: u64) -> str {
+    let gathered = buffer.gather(start, end)
+    gathered.into_str() catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+fn Buffer.scalar(buffer: Buffer, at: u64) -> u32 {
+    if at >= buffer.end() { return '\n' }
+    let lead: u32 = buffer.byte(at).to_u32()
+    if lead < 128 { return lead }
+    let following: u64 = if lead >= 240 { 3u64 } else if lead >= 224 { 2u64 } else { 1u64 }
+    let scalar: u32 = if lead >= 240 { lead - 240 } else if lead >= 224 { lead - 224 } else { lead - 192 }
+    for index in 1..=following {
+        scalar = scalar * 64 + (buffer.byte(at + index).to_u32() - 128)
+    }
+    scalar
+}
+
+fn Buffer.boundary_at_or_before(buffer: Buffer, at: u64) -> u64 {
+    let found = at
+    while found > 0 && found < buffer.length && buffer.byte(found) & 0xC0 == 0x80 { found -= 1 }
+    found
+}
+
+fn Buffer.is_break(buffer: Buffer, at: u64) -> bool {
+    if at >= buffer.end() { return false }
+    let byte = buffer.byte(at)
+    if byte == '\n' { return true }
+    byte == '\r' && at + 1 < buffer.length && buffer.byte(at + 1) == '\n'
+}
+
+fn Buffer.next(buffer: Buffer, at: u64) -> u64 {
+    let end = buffer.end()
+    if at >= end { return end }
+    let lead = buffer.byte(at)
+    if at + 1 >= buffer.length { return at + 1 }
+    let following = buffer.byte(at + 1)
+    if lead == '\r' && following == '\n' { return at + 2 }
+    if lead < 128 && following < 128 { return at + 1 }
+    let reach = FIRST_REACH
+    loop {
+        let limit = buffer.boundary_at_or_before(std.num.min(at + reach, buffer.length))
+        let ahead = buffer.gather(at, limit)
+        let length = std.text.next_grapheme_bytes(ahead.view_of(), 0)
+        if limit == buffer.length || length < ahead.len() { return at + length }
+        reach *= 2
+    }
+    end
+}
+
+fn Buffer.previous(buffer: Buffer, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let last = buffer.byte(at - 1)
+    if at == 1 { return 0 }
+    let earlier = buffer.byte(at - 2)
+    if last == '\n' && earlier == '\r' { return at - 2 }
+    if last < 128 && earlier < 128 { return at - 1 }
+    let reach = FIRST_REACH
+    loop {
+        let start = if reach < at { buffer.boundary_at_or_before(at - reach) } else { 0u64 }
+        let behind = buffer.gather(start, at)
+        let inside = std.text.prev_grapheme_bytes(behind.view_of(), behind.len())
+        if start == 0 || inside > WIDEST_CHARACTER { return start + inside }
+        reach *= 2
+    }
+    0
+}

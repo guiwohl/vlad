@@ -1,0 +1,126 @@
+namespace vim
+
+priv struct Prose { priv quote: str, priv content: str }
+
+priv struct Paragraph { priv quote: str, priv first: str, priv rest: str, priv words: Vec<str> }
+
+priv fn prose_of(line: str) -> Prose {
+    let at: u64 = 0
+    let quoted: u64 = 0
+    loop {
+        while at < line.len() && is_space_byte(line.byte(at)) { at += 1 }
+        if at >= line.len() || line.byte(at) != '>' { break }
+        at += 1
+        if at < line.len() && line.byte(at) == ' ' { at += 1 }
+        quoted = at
+    }
+    let quote: view str = line[0..quoted]
+    let content: view str = line[quoted..line.len()]
+    Prose { quote: quote.to_owned(), content: content.to_owned() }
+}
+
+priv fn indent_length(content: str) -> u64 {
+    let at: u64 = 0
+    while at < content.len() && is_space_byte(content.byte(at)) { at += 1 }
+    at
+}
+
+priv fn list_marker_length(content: str) -> Option<u64> {
+    let at = indent_length(content)
+    if at >= content.len() { return .None }
+    let symbol = content.byte(at)
+    if symbol == '-' || symbol == '*' || symbol == '+' {
+        at += 1
+    } else {
+        let digits = at
+        while at < content.len() && content.byte(at) >= '0' && content.byte(at) <= '9' { at += 1 }
+        if at == digits || at >= content.len() || content.byte(at) != '.' { return .None }
+        at += 1
+    }
+    let spaced = at
+    while at < content.len() && is_space_byte(content.byte(at)) { at += 1 }
+    if at == spaced { return .None }
+    .Some(at)
+}
+
+priv fn paragraph_opened_by(prose: Prose) -> Paragraph {
+    let indent: view str = prose.content[0..indent_length(prose.content)]
+    let opening = indent.to_owned()
+    let rest = opening.clone()
+    let marked_up = indent_length(prose.content)
+    if list_marker_length(prose.content) is .Some(length) {
+        let marker: view str = prose.content[0..length]
+        opening = marker.to_owned()
+        rest = std.text.repeat(" ", std.text.str_width(marker))
+        marked_up = length
+    }
+    let body: view str = prose.content[marked_up..prose.content.len()]
+    Paragraph {
+        quote: prose.quote.clone(),
+        first: "${prose.quote}${opening}",
+        rest: "${prose.quote}${rest}",
+        words: words_of(body.to_owned()),
+    }
+}
+
+priv fn continues(paragraph: Paragraph, prose: Prose) -> bool {
+    paragraph.quote.trim() == prose.quote.trim() && list_marker_length(prose.content).is_none()
+}
+
+priv fn filled(paragraph: Paragraph, width: u64, mut lines: Vec<str>) {
+    let line = paragraph.first.clone()
+    let holding = false
+    for word in paragraph.words {
+        if !holding {
+            line.push(word)
+        } else if std.text.str_width(line) + 1 + std.text.str_width(word) <= width {
+            line.push(" ")
+            line.push(word)
+        } else {
+            lines.push(std.mem.replace(mut line, "${paragraph.rest}${word}"))
+        }
+        holding = true
+    }
+    lines.push(line)
+}
+
+priv fn close_paragraph(mut open: Option<Paragraph>, width: u64, mut lines: Vec<str>) {
+    if std.mem.replace(mut open, .None) is .Some(paragraph) { filled(paragraph, width, mut lines) }
+}
+
+priv fn reflowed(source: Vec<str>, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let open: Option<Paragraph> = .None
+    for line in source {
+        let prose = prose_of(line)
+        if prose.content.trim_view().is_empty() {
+            close_paragraph(mut open, width, mut lines)
+            lines.push(prose.quote.clone())
+            continue
+        }
+        if std.mem.replace(mut open, .None) is .Some(paragraph) {
+            if continues(paragraph, prose) {
+                for word in words_of(prose.content) { paragraph.words.push(word.clone()) }
+                open = .Some(paragraph)
+                continue
+            }
+            filled(paragraph, width, mut lines)
+        }
+        open = .Some(paragraph_opened_by(prose))
+    }
+    close_paragraph(mut open, width, mut lines)
+    lines
+}
+
+priv fn format_lines(mut vim: Vim, mut work: Work, range: Range) {
+    let start = work.buffer.line_start(range.start)
+    let end = work.buffer.line_end(range.end)
+    let source: Vec<str> = []
+    for at in line_starts(work.buffer, Range { start, end, shape: .Linewise }) {
+        source.push(work.buffer.slice(at, work.buffer.line_end(at)))
+    }
+    let newline = work.buffer.newline()
+    let content = std.text.join(reflowed(source, vim.memory.options.text_width), newline)
+    if content != work.buffer.slice(start, end) { change(mut vim, mut work, start, end, content) }
+    vim.head = work.buffer.on_character(work.buffer.first_non_blank(start + content.len()))
+}

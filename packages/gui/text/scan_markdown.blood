@@ -1,0 +1,105 @@
+namespace gui.text
+
+@derive(Copy, Eq)
+pub enum MarkdownPlace {
+    Prose
+    Fence { mark: u8, length: u64, lexer: syntax.Lexer }
+}
+
+priv const SHORTEST_FENCE: u64 = 3
+
+priv fn scan_markdown(place: MarkdownPlace, line: str, mut spans: Vec<syntax.Span>) -> MarkdownPlace {
+    match place {
+        .Fence { mark: fence, length, lexer } => {
+            let start = indentation_end(line)
+            if repeated(line, start, fence) >= length && line[start..].trim().len() == repeated(line, start, fence) {
+                mark(mut spans, 0, line.len(), .Punctuation)
+                return .Prose
+            }
+            let next = lexer
+            syntax.lex_line(mut next, line, mut spans)
+            .Fence { mark: fence, length, lexer: next }
+        }
+        .Prose => prose_line(line, mut spans)
+    }
+}
+
+priv fn prose_line(line: str, mut spans: Vec<syntax.Span>) -> MarkdownPlace {
+    let start = indentation_end(line)
+    mark(mut spans, 0, start, .Space)
+    if start == line.len() { return .Prose }
+    let first = line.byte(start)
+    if first == '`' || first == '~' {
+        let length = repeated(line, start, first)
+        if length >= SHORTEST_FENCE {
+            mark(mut spans, start, start + length, .Punctuation)
+            mark(mut spans, start + length, line.len(), .Type)
+            let words = line[start + length..].trim().split(" ")
+            return .Fence { mark: first, length, lexer: shipped_lexer(Language.named(words[0])) }
+        }
+    }
+    let hashes = repeated(line, start, '#')
+    if hashes > 0 && hashes <= 6 && (start + hashes == line.len() || line.byte(start + hashes) == ' ') {
+        mark(mut spans, start, line.len(), .Keyword)
+        return .Prose
+    }
+    let from = start + block_mark_length(line, start)
+    mark(mut spans, start, from, .Punctuation)
+    inline_marks(line, from, mut spans)
+    .Prose
+}
+
+priv fn block_mark_length(line: str, start: u64) -> u64 {
+    let first = line.byte(start)
+    if first == '>' { return 1 }
+    let digits = start
+    while digits < line.len() && is_digit(line.byte(digits)) { digits += 1 }
+    let bullet = first == '-' || first == '*' || first == '+'
+    let ordered = digits > start && digits < line.len() && (line.byte(digits) == '.' || line.byte(digits) == ')')
+    let end = if ordered { digits + 1 } else { start + 1 }
+    if (bullet || ordered) && end < line.len() && line.byte(end) == ' ' { end - start } else { 0 }
+}
+
+priv fn inline_marks(line: str, from: u64, mut spans: Vec<syntax.Span>) {
+    let at = from
+    while at < line.len() {
+        let byte = line.byte(at)
+        if byte == '`' {
+            let ticks = std.text.repeat("`", repeated(line, at, '`'))
+            if found_from(line, ticks, at + ticks.len()) is .Some(close) {
+                mark(mut spans, at, close + ticks.len(), .StringLit)
+                at = close + ticks.len()
+                continue
+            }
+        }
+        if byte == '[' && link_at(line, at) is .Some((middle, end)) {
+            mark(mut spans, at, at + 1, .Punctuation)
+            mark(mut spans, at + 1, middle, .Function)
+            mark(mut spans, middle, middle + 2, .Punctuation)
+            mark(mut spans, middle + 2, end, .Comment)
+            mark(mut spans, end, end + 1, .Punctuation)
+            at = end + 1
+            continue
+        }
+        mark(mut spans, at, at + 1, if byte == '*' || byte == '~' { .Punctuation } else { .Plain })
+        at += 1
+    }
+}
+
+priv fn link_at(line: str, open: u64) -> Option<(u64, u64)> {
+    let middle = found_from(line, "](", open)?
+    let end = found_from(line, ")", middle)?
+    .Some((middle, end))
+}
+
+priv fn indentation_end(line: str) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && is_blank(line.byte(at)) { at += 1 }
+    at
+}
+
+priv fn repeated(line: str, from: u64, wanted: u8) -> u64 {
+    let at = from
+    while at < line.len() && line.byte(at) == wanted { at += 1 }
+    at - from
+}

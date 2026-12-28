@@ -1,0 +1,140 @@
+namespace core.settings
+
+pub const READ_AFTER_MS: u64 = 50
+
+@derive(Eq) pub enum Change {
+    Set { key: str, value: settings.Value }
+    Reset { key: str }
+}
+
+@derive(Eq) pub enum Errand {
+    ReadFile
+    ChangeFile { asker: core.Asker, change: Change }
+}
+
+@derive(Eq, Show) pub enum Happening {
+    FileTouched
+    FileRead { text: str }
+    FileUnreadable { explanation: str }
+    FileChanged { asker: core.Asker, text: str }
+    ChangeRefused { asker: core.Asker, refusal: contract.Refusal }
+}
+
+pub struct State {
+    priv values: Map<str, settings.Value>
+    priv problems: Vec<contract.settings.FileProblem>
+    priv read_at_ms: Option<u64>
+}
+
+pub fn State.of(text: str) -> State {
+    let state = State { values: Map.new(), problems: [], read_at_ms: .None }
+    for setting in settings.catalogue() { state.values.insert(setting.key(), setting.kind.default_value()) }
+    let _ = state.adopt(text)
+    state
+}
+
+pub fn State.value(state: State, key: str) -> Option<settings.Value> { state.values.get_cloned(key) }
+
+pub fn State.snapshot(state: State) -> contract.settings.Snapshot {
+    let shown: Vec<contract.settings.Setting> = []
+    for setting in settings.catalogue() {
+        if state.values.get_view(setting.key()) is .Some(value) { shown.push(shown_setting(setting, value)) }
+    }
+    contract.settings.Snapshot { settings: shown, problems: state.problems.clone() }
+}
+
+pub fn State.obey(state: State, command: contract.settings.Command, asker: core.Asker) -> core.Reaction {
+    let outcome = try change_of(command)
+    match move outcome {
+        .Ok(change) => core.Reaction.asking(.Errand(.Settings(.ChangeFile { asker, change })))
+        .Err(refusal) => core.Reaction.refusing(asker, refusal)
+    }
+}
+
+pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
+    match happening {
+        .FileTouched => {
+            state.read_at_ms = .Some(now_ms + READ_AFTER_MS)
+            core.Reaction.none()
+        }
+        .FileRead(text) => core.Reaction { events: state.adopt(text), ..core.Reaction.none() }
+        .FileUnreadable(explanation) => core.Reaction { events: state.replace_problems([file_problem(explanation)]), ..core.Reaction.none() }
+        .FileChanged { asker, text } => {
+            let reaction = core.Reaction.answering(asker, .Nothing)
+            reaction.events = state.adopt(text)
+            reaction
+        }
+        .ChangeRefused { asker, refusal } => core.Reaction.refusing(asker, refusal.clone())
+    }
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> { state.read_at_ms }
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    let .Some(read_at_ms) = state.read_at_ms else { return core.Reaction.none() }
+    if read_at_ms > now_ms { return core.Reaction.none() }
+    state.read_at_ms = .None
+    core.Reaction.asking(.Errand(.Settings(.ReadFile)))
+}
+
+priv fn State.adopt(mut state: State, text: str) -> Vec<contract.Event> {
+    let resolved = settings.Settings.resolve(text)
+    let events: Vec<contract.Event> = []
+    if !is_unreadable(resolved.problems) {
+        for setting in settings.catalogue() {
+            let key = setting.key()
+            let .Some(value) = resolved.value(key) else { continue }
+            if has_bad_value(resolved.problems, key) || state.values.get_view(key) == .Some(value) { continue }
+            events.push(.Settings(.Changed(shown_setting(setting, value))))
+            state.values.insert(key, value)
+        }
+    }
+    let problems = [contract.settings.FileProblem { line: problem.line.to_u32(), explanation: problem.message.clone() } for problem in resolved.problems]
+    events.append_move(state.replace_problems(problems))
+    events
+}
+
+priv fn State.replace_problems(mut state: State, move problems: Vec<contract.settings.FileProblem>) -> Vec<contract.Event> {
+    if problems == state.problems { return [] }
+    state.problems = problems.clone()
+    [.Settings(.FileChecked(problems))]
+}
+
+priv fn change_of(command: contract.settings.Command) -> Change fails { contract.Refusal } {
+    match command {
+        .Set { key, value } => {
+            let setting = known(key)?
+            let chosen = try { chosen_value(setting, value)? } catch {
+                settings.ValueProblem { key: refused, problem, accepted } => {
+                    fail core.refusal(.Invalid, "$refused: $problem; use $accepted.")
+                }
+            }
+            .Set { key: key.name.clone(), value: chosen }
+        }
+        .Reset(key) => .Reset { key: known(key)?.key() }
+    }
+}
+
+priv fn known(key: contract.settings.Key) -> settings.Setting fails { contract.Refusal } {
+    let .Some(setting) = settings.find(key.name) else {
+        fail core.refusal(.Missing, "${key.name}: there is no such setting.")
+    }
+    setting.clone()
+}
+
+priv fn shown_setting(setting: settings.Setting, value: settings.Value) -> contract.settings.Setting {
+    let source: contract.settings.Source = if value == setting.kind.default_value() { .Default } else { .Chosen }
+    contract.settings.Setting { key: contract.settings.Key { name: setting.key() }, value: shown_value(value), source }
+}
+
+priv fn file_problem(explanation: str) -> contract.settings.FileProblem {
+    contract.settings.FileProblem { line: 1, explanation: explanation.clone() }
+}
+
+priv fn is_unreadable(problems: Vec<settings.Problem>) -> bool {
+    problems.any { problem => problem.cause == .Unreadable }
+}
+
+priv fn has_bad_value(problems: Vec<settings.Problem>, key: str) -> bool {
+    problems.any { problem => problem.cause == .BadValue && problem.key == .Some(key.clone()) }
+}

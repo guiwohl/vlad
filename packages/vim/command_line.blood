@@ -1,0 +1,101 @@
+namespace vim
+
+priv struct CommandEntry {
+    priv prompt: Prompt
+    priv content: str
+    priv operator: Option<Operator>
+    priv register: Option<u32>
+    priv count: Option<u64>
+    priv visual: Option<VisualState>
+}
+
+priv fn open_command_line(mut vim: Vim, prompt: Prompt, command: Command) {
+    let visual: Option<VisualState> = if vim.state is .Visual(held) { .Some(held) } else { .None }
+    let content = if visual.is_some() && prompt == .Ex { "'<,'>" } else { "" }
+    let count = command.count
+    if prompt == .Ex && visual.is_none() && count is .Some(lines) {
+        content = if lines > 1 { ".,.+${lines - 1}" } else { "." }
+    }
+    vim.state = .CommandLine(CommandEntry {
+        prompt,
+        content,
+        operator: .None,
+        register: command.register,
+        count,
+        visual,
+    })
+}
+
+priv fn open_operator_search(mut vim: Vim, prompt: Prompt, operator: Operator, command: Command) {
+    vim.state = .CommandLine(CommandEntry {
+        prompt,
+        content: "",
+        operator: .Some(operator),
+        register: command.register,
+        count: command.count,
+        visual: .None,
+    })
+}
+
+priv fn state_under(entry: CommandEntry) -> State {
+    match entry.visual {
+        .Some(visual) => .Visual(visual),
+        .None => .Normal,
+    }
+}
+
+priv fn entry_key(mut vim: Vim, mut work: Work, move key: Key) {
+    let .CommandLine(held) = std.mem.replace(mut vim.state, .Normal) else { return }
+    let entry = held.clone()
+    match key {
+        .Escape => { vim.state = state_under(entry) }
+        .Enter | .Control(.J) => run_entry(mut vim, mut work, move entry),
+        .Backspace | .Control(.H) => {
+            if entry.content.is_empty() {
+                vim.state = state_under(entry)
+                return
+            }
+            let end = std.text.prev_grapheme(entry.content, entry.content.len())
+            let kept: view str = entry.content[0..end]
+            entry.content = kept.to_owned()
+            vim.state = .CommandLine(entry)
+        }
+        .Control(.U) => {
+            entry.content = ""
+            vim.state = .CommandLine(entry)
+        }
+        .Character(typed) => {
+            entry.content.push(typed)
+            vim.state = .CommandLine(entry)
+        }
+        .Tab => {
+            entry.content.push("\t")
+            vim.state = .CommandLine(entry)
+        }
+        _ => { vim.state = .CommandLine(entry) }
+    }
+}
+
+priv fn run_entry(mut vim: Vim, mut work: Work, move entry: CommandEntry) {
+    vim.state = state_under(entry)
+    let direction = match entry.prompt {
+        .Ex => {
+            vim.tracking = .Ignored
+            leave_visual(mut vim)
+            let done = try run_ex(mut vim, mut work, entry.content)
+            if done.err() is .Some(rejection) { reject(mut work, rejection.clone()) }
+            return
+        }
+        .SearchForward => Direction.Forward,
+        .SearchBackward => Direction.Backward,
+    }
+    let motion = Motion.SearchFor { pattern: entry.content.clone(), direction }
+    let action = match entry.operator {
+        .Some(operator) => Action.Operate { operator, span: .Over(motion) },
+        .None => Action.Move(motion),
+    }
+    execute(mut vim, mut work, Command { register: entry.register, count: entry.count, action })
+    if vim.memory.search is .Some(searched) {
+        work.requests.push(.HighlightSearch { pattern: searched.pattern.clone() })
+    }
+}

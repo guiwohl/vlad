@@ -1,0 +1,54 @@
+namespace vim
+
+priv fn put_first(mut queue: std.VecDeque<Key>, keys: Vec<Key>) {
+    for back in 1..=keys.len() { queue.push_front(keys[keys.len() - back].clone()) }
+}
+
+priv fn repeat_last_change(mut vim: Vim, command: Command) fails { Rejection } {
+    vim.tracking = .Ignored
+    if vim.last_change.is_empty() { fail Rejection.NothingThere }
+    let prefix = prefix_of(vim.last_change, 0)
+    let keys: Vec<Key> = []
+    let register = match command.register {
+        .Some(chosen) => Option.Some(chosen),
+        .None => prefix.register,
+    }
+    if register is .Some(name) {
+        keys.push(character('"'))
+        keys.push(character(name))
+    }
+    let count = match command.count {
+        .Some(given) => Option.Some(given),
+        .None => prefix.count,
+    }
+    if count is .Some(times) {
+        for digit in "${times}".chars() { keys.push(character(digit)) }
+    }
+    for index in prefix.length..vim.last_change.len() { keys.push(vim.last_change[index].clone()) }
+    put_first(mut vim.queue, keys)
+}
+
+priv fn stop_recording(mut vim: Vim) {
+    vim.tracking = .Ignored
+    let .Some(recording) = std.mem.replace(mut vim.recording, .None) else { return }
+    let keys = recording.keys.clone()
+    if !keys.is_empty() { keys.truncate(keys.len() - 1) }
+    let register = Register { content: text_of_keys(keys), shape: .Charwise }
+    let name = recording.name
+    if name >= 'A' && name <= 'Z' {
+        append_to(mut vim.registers, name - 'A' + 'a', register)
+    } else {
+        vim.registers.insert(name, register)
+    }
+}
+
+priv fn play_macro(mut vim: Vim, chosen: u32, count: u64) fails { Rejection } {
+    vim.tracking = .Ignored
+    let name = if chosen == '@' { vim.last_macro ?? chosen } else { chosen }
+    let .Some(register) = register_named(vim, .Some(name))? else { return }
+    let keys = keys_of_text(register.content)
+    vim.last_macro = .Some(name)
+    for _ in 0..std.num.min(count, MOST_KEYS_PER_PRESS / std.num.max(keys.len(), 1)) {
+        put_first(mut vim.queue, keys)
+    }
+}

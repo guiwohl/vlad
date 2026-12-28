@@ -1,0 +1,91 @@
+namespace vim
+
+priv fn paste(mut vim: Vim, mut work: Work, side: Side, command: Command) fails { Rejection } {
+    let register = register_named(vim, command.register)?
+    let .Some(held) = register else { return }
+    let count = command.count.unwrap_or(1)
+    if vim.state is .Visual(_) {
+        paste_over_selection(mut vim, mut work, move held, count)
+        return
+    }
+    match held.shape {
+        .Linewise => paste_lines(mut vim, mut work, side, held.content, count),
+        .Charwise => paste_characters(mut vim, mut work, side, held.content, count),
+        .Blockwise => paste_block(mut vim, mut work, side, held.content, count),
+    }
+}
+
+priv fn in_buffer(buffer: Buffer, content: str) -> str {
+    content.replace("\n", buffer.newline())
+}
+
+priv fn paste_lines(mut vim: Vim, mut work: Work, side: Side, content: str, count: u64) {
+    let newline = work.buffer.newline()
+    let whole = if content.ends_with("\n") { content.clone() } else { "${content}\n" }
+    let lines = std.text.repeat(in_buffer(work.buffer, whole), count)
+    let landing = match side {
+        .Before => {
+            let at = work.buffer.line_start(vim.head)
+            change(mut vim, mut work, at, at, lines)
+            at
+        }
+        .After => {
+            let at = work.buffer.line_end(vim.head)
+            let kept: view str = lines[0..lines.len() - newline.len()]
+            change(mut vim, mut work, at, at, "${newline}${kept}")
+            at + newline.len()
+        }
+    }
+    vim.head = work.buffer.on_character(work.buffer.first_non_blank(landing))
+}
+
+priv fn paste_characters(mut vim: Vim, mut work: Work, side: Side, content: str, count: u64) {
+    let written = std.text.repeat(in_buffer(work.buffer, content), count)
+    if written.is_empty() { return }
+    let at = if side == .After && vim.head < work.buffer.line_end(vim.head) {
+        work.buffer.next(vim.head)
+    } else {
+        vim.head
+    }
+    change(mut vim, mut work, at, at, written)
+    vim.head = if vim.resumption.is_some() {
+        at + written.len()
+    } else if written.contains("\n") {
+        work.buffer.on_character(at)
+    } else {
+        work.buffer.previous(at + written.len())
+    }
+}
+
+priv fn paste_block(mut vim: Vim, mut work: Work, side: Side, content: str, count: u64) {
+    let empty = work.buffer.is_empty_line(vim.head)
+    let under = work.buffer.cells(vim.head)
+    let column = if side == .After && !empty { under.last + 1 } else { under.first }
+    let first = work.buffer.line_number(vim.head)
+    let rows = content.split("\n")
+    let at = work.buffer.line_offset(first)
+    let widest: u64 = 0
+    let tab_stop = vim.memory.options.tab_stop
+    for row in rows { widest = std.num.max(widest, cells_spanned(row, column, tab_stop)) }
+    for index in 0..rows.len() {
+        let line = first + index
+        if line > work.buffer.last_line() {
+            let end = work.buffer.end()
+            let newline = work.buffer.newline()
+            change(mut vim, mut work, end, end, newline)
+        }
+        let start = work.buffer.line_offset(line)
+        let width = work.buffer.cells(work.buffer.line_end(start)).first
+        let place = split_tab(mut vim, mut work, start, column)
+        let padding = std.text.repeat(" ", column - std.num.min(column, width))
+        let spacing = std.text.repeat(" ", widest - cells_spanned(rows[index], column, tab_stop))
+        let row = std.text.repeat("${rows[index]}${spacing}", count)
+        if place >= work.buffer.line_end(start) && !spacing.is_empty() {
+            let kept: view str = row[0..row.len() - spacing.len()]
+            row = kept.to_owned()
+        }
+        change(mut vim, mut work, place, place, "${padding}${row}")
+        if index == 0 { at = place + padding.len() }
+    }
+    vim.head = work.buffer.on_character(at)
+}

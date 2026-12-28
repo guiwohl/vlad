@@ -1,0 +1,234 @@
+namespace vim
+
+priv const MOST_KEYS_PER_PRESS: u64 = 100000
+
+@derive(Copy) priv struct VisualState { priv shape: Shape, priv anchor: u64 }
+
+priv enum State {
+    Normal
+    Visual(VisualState)
+    Insert(Insertion)
+    CommandLine(CommandEntry)
+}
+
+@derive(Copy, Eq) priv enum Adoption { WholeSelection, CaretOnly }
+
+@derive(Copy, Eq) priv enum Tracking { Watching, Changed, Ignored }
+
+priv struct Recording { priv name: u32, priv keys: Vec<Key> }
+
+pub struct Vim {
+    priv state: State
+    priv typed: Vec<Key>
+    priv head: u64
+    priv shown: Option<Highlight>
+    priv adoption: Adoption
+    priv registers: Map<u32, Register>
+    priv memory: Memory
+    priv queue: std.VecDeque<Key>
+    priv change: Vec<Key>
+    priv tracking: Tracking
+    priv last_change: Vec<Key>
+    priv recording: Option<Recording>
+    priv last_macro: Option<u32>
+    priv last_visual: Option<(VisualState, u64)>
+    priv resumption: Option<Resumption>
+}
+
+pub fn Vim.new() -> Vim {
+    Vim {
+        state: .Normal,
+        typed: [],
+        head: 0,
+        shown: .None,
+        adoption: .WholeSelection,
+        registers: Map.new(),
+        memory: empty_memory(),
+        queue: std.VecDeque.new(),
+        change: [],
+        tracking: .Watching,
+        last_change: [],
+        recording: .None,
+        last_macro: .None,
+        last_visual: .None,
+        resumption: .None,
+    }
+}
+
+pub fn Vim.press(
+    mut vim: Vim, move key: Key, text: documents.Text, selection: Highlight, viewport: Viewport,
+) -> Outcome {
+    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop)
+    adopt_selection(mut vim, work.buffer, selection)
+    record_key(mut vim, key)
+    vim.queue.push_back(key)
+    run(mut vim, mut work)
+}
+
+pub fn Vim.resume(mut vim: Vim, text: documents.Text, selection: Highlight, viewport: Viewport) -> Outcome {
+    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop)
+    adopt_selection(mut vim, work.buffer, selection)
+    run(mut vim, mut work)
+}
+
+pub fn Vim.set_clipboard(mut vim: Vim, content: str) {
+    let shape: Shape = if content.ends_with("\n") { Shape.Linewise } else { Shape.Charwise }
+    vim.registers.insert('+', Register { content: content.replace("\r\n", "\n"), shape })
+}
+
+pub fn Vim.follow(mut vim: Vim, replacements: [documents.Replacement]) {
+    follow_marks(mut vim.memory.marks, replacements)
+}
+
+pub fn Vim.mode(vim: Vim) -> Mode {
+    match vim.state {
+        .Normal => if parse(vim.typed, .Normal) is .Incomplete(.Target) { Mode.OperatorPending } else { Mode.Normal },
+        .Visual(visual) => match visual.shape {
+            .Charwise => Mode.Visual,
+            .Linewise => Mode.VisualLine,
+            .Blockwise => Mode.VisualBlock,
+        },
+        .Insert(insertion) => if insertion.overwritten.is_some() { Mode.Replace } else { Mode.Insert },
+        .CommandLine(_) => Mode.CommandLine,
+    }
+}
+
+pub fn Vim.command_line(vim: Vim) -> Option<str> {
+    let .CommandLine(entry) = vim.state else { return .None }
+    let prompt = match entry.prompt {
+        .Ex => ":",
+        .SearchForward => "/",
+        .SearchBackward => "?",
+    }
+    .Some("${prompt}${entry.content}")
+}
+
+pub fn Vim.recording_register(vim: Vim) -> Option<str> {
+    match vim.recording {
+        .Some(recording) => .Some(std.text.from_scalar(recording.name)),
+        .None => .None,
+    }
+}
+
+priv fn record_key(mut vim: Vim, key: Key) {
+    let .Some(recording) = std.mem.replace(mut vim.recording, .None) else { return }
+    recording.keys.push(key.clone())
+    vim.recording = .Some(recording)
+}
+
+priv fn adopt_selection(mut vim: Vim, buffer: Buffer, selection: Highlight) {
+    let adoption = std.mem.replace(mut vim.adoption, .WholeSelection)
+    if vim.shown == .Some(selection) {
+        vim.head = std.num.min(vim.head, buffer.end())
+        return
+    }
+    let anchor = std.num.min(selection.anchor, buffer.end())
+    let head = std.num.min(selection.head, buffer.end())
+    match vim.state {
+        .Insert(_) => { vim.head = head }
+        .CommandLine(_) => {}
+        .Normal | .Visual(_) => {
+            vim.typed = []
+            if anchor == head || adoption == .CaretOnly {
+                vim.state = .Normal
+                vim.head = buffer.on_character(std.num.min(anchor, head))
+            } else if anchor < head {
+                vim.state = .Visual(VisualState { shape: .Charwise, anchor })
+                vim.head = buffer.previous(head)
+            } else {
+                vim.state = .Visual(VisualState { shape: .Charwise, anchor: buffer.previous(anchor) })
+                vim.head = head
+            }
+        }
+    }
+}
+
+priv fn run(mut vim: Vim, mut work: Work) -> Outcome {
+    let inserting = vim.state is .Insert(_)
+    let taken: u64 = 0
+    while work.flow == .Running {
+        let .Some(key) = vim.queue.pop_front() else { break }
+        step(mut vim, mut work, key)
+        taken += 1
+        if taken == MOST_KEYS_PER_PRESS { reject(mut work, .ReplayTooLong) }
+    }
+    if work.flow == .Rejected { vim.queue = std.VecDeque.new() }
+    outcome_of(mut vim, mut work, inserting)
+}
+
+priv fn step(mut vim: Vim, mut work: Work, move key: Key) {
+    if vim.state is .Normal && vim.typed.is_empty() {
+        vim.change = []
+        vim.tracking = .Watching
+    }
+    vim.change.push(key.clone())
+    let leaving = vim.state is .Insert(_) && key == .Control(.O)
+    let resuming = vim.resumption.is_some()
+    let edits = work.edits.len()
+    match vim.state {
+        .Normal | .Visual(_) => command_key(mut vim, mut work, move key),
+        .Insert(_) => insert_key(mut vim, mut work, move key),
+        .CommandLine(_) => entry_key(mut vim, mut work, move key),
+    }
+    let changed = work.edits.len() > edits || vim.state is .Insert(_)
+    if changed && vim.tracking == .Watching { vim.tracking = .Changed }
+    if leaving && vim.resumption.is_some() {
+        if (try vim.change.pop()).ok().is_some() { vim.change.push(.Escape) }
+    }
+    if vim.state is .Normal && vim.typed.is_empty() && vim.tracking == .Changed {
+        vim.last_change = vim.change.clone()
+    }
+    if resuming { resume_insert_when_done(mut vim, work) }
+}
+
+priv fn command_key(mut vim: Vim, mut work: Work, move key: Key) {
+    if key == .Escape && !vim.typed.is_empty() {
+        vim.typed = []
+        return
+    }
+    if vim.recording.is_some() && vim.typed.is_empty() && scalar_of(key) == 'q' {
+        stop_recording(mut vim)
+        return
+    }
+    vim.typed.push(key)
+    let grammar = if vim.state is .Visual(_) { Grammar.Visual } else { Grammar.Normal }
+    match parse(vim.typed, grammar) {
+        .Incomplete(_) => {}
+        .Invalid => {
+            let text = typed_text(vim.typed)
+            vim.typed = []
+            reject(mut work, .UnknownCommand { text })
+        }
+        .Complete(command) => {
+            vim.typed = []
+            execute(mut vim, mut work, command)
+        }
+    }
+}
+
+priv fn typed_text(keys: Vec<Key>) -> str {
+    let text = ""
+    for key in keys {
+        if key is .Character(typed) { text.push(typed) }
+    }
+    text
+}
+
+priv fn outcome_of(mut vim: Vim, mut work: Work, inserting: bool) -> Outcome {
+    let selections = highlights(vim, work.buffer)
+    vim.shown = if selections.is_empty() { Option.None } else { Option.Some(selections[0]) }
+    let undo_step = undo_mark(inserting, vim.state is .Insert(_), !work.edits.is_empty())
+    let replay = if vim.queue.is_empty() { Replay.Finished } else { Replay.Waiting }
+    let mode = vim.mode()
+    let edits = std.mem.replace(mut work.edits, [])
+    let requests = std.mem.replace(mut work.requests, [])
+    Outcome { edits, selections, mode, undo_step, requests, replay }
+}
+
+priv fn undo_mark(was_inserting: bool, is_inserting: bool, edited: bool) -> UndoMark {
+    if was_inserting {
+        return if is_inserting { UndoMark.Unchanged } else { UndoMark.Close }
+    }
+    if is_inserting { return .Open }
+    if edited { .OpenAndClose } else { .Unchanged }
+}

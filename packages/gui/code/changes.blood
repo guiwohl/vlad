@@ -1,0 +1,123 @@
+namespace gui.code
+
+@derive(Eq, Show)
+pub enum ChangeRow { Title { area: contract.git.Area, count: u64 }, File(contract.git.Change) }
+
+@derive(Copy, Eq, Show)
+pub enum CommitObstacle { NoMessage, NothingStaged }
+
+@derive(Copy, Eq, Show)
+pub enum Zone { Row, Button }
+
+@derive(Eq, Show)
+pub enum ChangesMessage {
+    MessageTyped(str)
+    CommitConfirmed
+    Pressed { y: f32, zone: Zone }
+    PointerMoved { y: f32 }
+    PointerLeft
+    Rolled { down: f32 }
+    Keyed(gui.text.Keystroke)
+    Focused
+    Blurred
+}
+
+@derive(Eq, Show)
+pub enum ChangesRequest { Ask(contract.git.Command) }
+
+pub struct Changes {
+    priv message: str
+    priv current: u64
+    priv pointed: Option<u64>
+    priv rolling: Rolling
+    priv focus: gui.text.Focus
+}
+
+pub fn Changes.new() -> Changes { Changes { message: "", current: 1, pointed: .None, rolling: Rolling.of(gui.tokens.ROW_HEIGHT), focus: .Elsewhere } }
+
+pub fn Changes.committed(mut changes: Changes) { changes.message = "" }
+
+pub fn Changes.resize(mut changes: Changes, size: ui.Size, snapshot: contract.git.Snapshot) {
+    let height = std.num.max(size.h - COMMIT_HEIGHT, gui.tokens.ROW_HEIGHT)
+    changes.rolling.resize(ui.Size { w: size.w, h: height }, change_rows(snapshot).len())
+}
+
+pub fn change_rows(snapshot: contract.git.Snapshot) -> Vec<ChangeRow> {
+    let .Repository { changes, .. } = snapshot else { return [] }
+    let rows: Vec<ChangeRow> = []
+    for area in [contract.git.Area.Staged, .Unstaged] {
+        let listed = [change.clone() for change in changes if change.area == area]
+        if listed.is_empty() { continue }
+        rows.push(.Title { area, count: listed.len() })
+        for change in listed { rows.push(.File(change.clone())) }
+    }
+    rows
+}
+
+pub fn Changes.commit_obstacle(changes: Changes, snapshot: contract.git.Snapshot) -> Option<CommitObstacle> {
+    if staged_count(snapshot) == 0 { return .Some(.NothingStaged) }
+    if changes.message.trim().is_empty() { .Some(.NoMessage) } else { .None }
+}
+
+priv fn staged_count(snapshot: contract.git.Snapshot) -> u64 {
+    let .Repository { changes, .. } = snapshot else { return 0 }
+    [change.area for change in changes if change.area == .Staged].len()
+}
+
+pub fn Changes.update(mut changes: Changes, snapshot: contract.git.Snapshot, message: ChangesMessage) -> Vec<ChangesRequest> {
+    let rows = change_rows(snapshot)
+    match message {
+        .MessageTyped(text) => { changes.message = text.clone() }
+        .CommitConfirmed => {
+            if changes.commit_obstacle(snapshot) is .None { return [.Ask(.Commit { message: changes.message.trim().clone() })] }
+        }
+        .Pressed { y, zone } => {
+            let .Some(row) = changes.rolling.row_at(y, rows.len()) else { return [] }
+            changes.current = row
+            return if zone == .Button { moved_across(rows, row) } else { asked_difference(rows, row) }
+        }
+        .PointerMoved { y } => { changes.pointed = changes.rolling.row_at(y, rows.len()) }
+        .PointerLeft => { changes.pointed = .None }
+        .Rolled { down } => changes.rolling.roll(down, rows.len())
+        .Focused => { changes.focus = .Text }
+        .Blurred => { changes.focus = .Elsewhere }
+        .Keyed(keystroke) => {
+            if rows.is_empty() { return [] }
+            let row = std.num.min(changes.current, rows.len() - 1)
+            match keystroke.key {
+                .Down => { changes.current = std.num.min(row + 1, rows.len() - 1) }
+                .Up => { changes.current = row - std.num.min(row, 1) }
+                .Space => return moved_across(rows, row)
+                .Enter => return asked_difference(rows, row)
+                _ => {}
+            }
+            changes.rolling.reveal(changes.current, rows.len())
+        }
+    }
+    []
+}
+
+priv fn moved_across(rows: [ChangeRow], row: u64) -> Vec<ChangesRequest> {
+    match rows[row] {
+        .File(change) => [across(change.area, [change.path.clone()])]
+        .Title { area, .. } => {
+            let paths: Vec<contract.Path> = []
+            for other in rows { if other is .File(change) && change.area == area { paths.push(change.path.clone()) } }
+            [across(area, paths)]
+        }
+    }
+}
+
+priv fn across(area: contract.git.Area, move paths: Vec<contract.Path>) -> ChangesRequest {
+    match area {
+        .Staged => .Ask(.Unstage { paths })
+        .Unstaged => .Ask(.Stage { paths })
+    }
+}
+
+priv fn asked_difference(rows: [ChangeRow], row: u64) -> Vec<ChangesRequest> {
+    match rows[row] {
+        .File(change) => [.Ask(.RequestDifference { path: change.path.clone(), area: change.area })]
+        .Title { .. } => []
+    }
+}

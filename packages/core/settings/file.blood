@@ -1,0 +1,43 @@
+namespace core.settings
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    std.sys.Fs.read_text(path)?
+}
+
+pub fn run(errand: Errand, path: str) -> Happening needs { std.sys.Fs } {
+    match errand {
+        .ReadFile => try { .FileRead(read_file(path)?) } catch {
+            std.sys.IoError { kind, .. } => .FileUnreadable("the settings file cannot be read: $kind.")
+            std.Malformed { .. } => .FileUnreadable("the settings file is not text.")
+        }
+        .ChangeFile { asker, change } => change_file(path, asker, change)
+    }
+}
+
+priv fn change_file(path: str, asker: core.Asker, change: Change) -> Happening needs { std.sys.Fs } {
+    try { .FileChanged { asker, text: rewrite(path, change)? } } catch {
+        settings.ChangeError.UnknownSetting { key } => refused(asker, .Missing, settings.ChangeError.UnknownSetting { key })
+        settings.ChangeError.Refused { problem } => refused(asker, .Invalid, settings.ChangeError.Refused { problem })
+        settings.ChangeError.Unreadable { line, reason } => refused(asker, .Failed, settings.ChangeError.Unreadable { line, reason })
+        settings.ChangeError.Unwritable { key, reason } => refused(asker, .Failed, settings.ChangeError.Unwritable { key, reason })
+        std.sys.IoError { kind, .. } => {
+            .ChangeRefused { asker, refusal: core.refusal(.Failed, "The settings file could not be written: $kind.") }
+        }
+        std.Malformed { .. } => .ChangeRefused { asker, refusal: core.refusal(.Failed, "The settings file is not text; correct it first.") }
+    }
+}
+
+priv fn refused(asker: core.Asker, kind: contract.RefusalKind, failure: settings.ChangeError) -> Happening {
+    .ChangeRefused { asker, refusal: core.refusal(kind, failure.message()) }
+}
+
+priv fn rewrite(path: str, change: Change) -> str needs { std.sys.Fs } fails { settings.ChangeError, std.sys.IoError, std.Malformed } {
+    let before = read_file(path)?
+    let after = match change {
+        .Set { key, value } => settings.apply_change(before, key, value)?
+        .Reset { key } => settings.apply_reset(before, key)?
+    }
+    if after != before { std.sys.Fs.write(std.sys.Fs.resolve(path)?, std.bytes.of_str(after))? }
+    after
+}

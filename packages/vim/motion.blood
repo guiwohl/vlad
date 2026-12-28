@@ -1,0 +1,291 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Reach { Exclusive, Inclusive, Linewise }
+
+@derive(Copy) priv struct Target { priv at: u64, priv reach: Reach }
+
+@derive(Copy, Eq) priv enum MarkStyle { ExactPlace, WholeLine }
+
+priv enum Motion {
+    Left
+    Right
+    Up
+    Down
+    DisplayLine(Direction)
+    NextWord(WordSize)
+    PreviousWord(WordSize)
+    NextWordEnd(WordSize)
+    PreviousWordEnd(WordSize)
+    ChangeWordEnd(WordSize)
+    LineStart
+    FirstNonBlank
+    LineEnd
+    LineBelowFirstNonBlank
+    LineAboveFirstNonBlank
+    FirstLine
+    LastLine
+    Column
+    LineContent
+    LastNonBlank
+    SentenceForward
+    SentenceBackward
+    ParagraphForward
+    ParagraphBackward
+    FindCharacter(Find)
+    RepeatFind
+    ReverseFind
+    MatchingPair
+    ScreenTop
+    ScreenMiddle
+    ScreenBottom
+    NextMatch
+    PreviousMatch
+    WordSearch { direction: Direction, bounds: Bounds }
+    SearchFor { pattern: str, direction: Direction }
+    ToMark { name: u32, style: MarkStyle }
+}
+
+@derive(Copy, Eq) priv enum Bounds { WholeWord, AnyPart }
+
+@derive(Copy) priv struct Ground { priv viewport: Viewport, priv from: u64 }
+
+priv fn reach_of(
+    mut memory: Memory, buffer: Buffer, ground: Ground, move motion: Motion, count: Option<u64>,
+) -> Option<Target> fails { Rejection } {
+    let times = count.unwrap_or(1)
+    let from = ground.from
+    let target = match motion {
+        .Left => {
+            let at = from
+            for _ in 0..times {
+                if at == buffer.line_start(from) { break }
+                at = buffer.previous(at)
+            }
+            if at == from { return .None }
+            Target { at, reach: .Exclusive }
+        }
+        .Right => {
+            let at = from
+            for _ in 0..times {
+                if at >= buffer.line_end(from) { break }
+                at = buffer.next(at)
+            }
+            Target { at, reach: .Exclusive }
+        }
+        .Up => return vertical(mut memory, buffer, from, .Backward, times),
+        .Down => return vertical(mut memory, buffer, from, .Forward, times),
+        .DisplayLine(_) => return .None,
+        .NextWord(size) => Target { at: repeated(from, times, |at| next_word_start(buffer, at, size)), reach: .Exclusive },
+        .PreviousWord(size) => {
+            if from == 0 { return .None }
+            Target { at: repeated(from, times, |at| previous_word_start(buffer, at, size)), reach: .Exclusive }
+        }
+        .NextWordEnd(size) => Target { at: repeated(from, times, |at| next_word_end(buffer, at, size)), reach: .Inclusive },
+        .PreviousWordEnd(size) => {
+            if from == 0 { return .None }
+            Target { at: repeated(from, times, |at| previous_word_end(buffer, at, size)), reach: .Inclusive }
+        }
+        .ChangeWordEnd(size) => {
+            let at = word_tail(buffer, from, size)
+            for _ in 1..times { at = next_word_end(buffer, at, size) }
+            Target { at, reach: .Inclusive }
+        }
+        .LineStart => Target { at: buffer.line_start(from), reach: .Exclusive },
+        .FirstNonBlank => Target { at: buffer.first_non_blank(from), reach: .Exclusive },
+        .LineEnd => {
+            if times > 1 && buffer.next_line(from).is_none() { return .None }
+            memory.column = .Some(LAST_COLUMN)
+            let line = lines_away(buffer, from, .Forward, times - 1)
+            Target { at: buffer.on_character(buffer.line_end(line)), reach: .Inclusive }
+        }
+        .LineBelowFirstNonBlank => return line_jump(buffer, from, .Forward, times),
+        .LineAboveFirstNonBlank => return line_jump(buffer, from, .Backward, times),
+        .FirstLine => goto_line(mut memory, buffer, from, count.unwrap_or(1)),
+        .LastLine => goto_line(mut memory, buffer, from, count.unwrap_or(buffer.last_line() + 1)),
+        .Column => Target { at: buffer.at_column(from, times - 1), reach: .Exclusive },
+        .LineContent => return line_content(buffer, from, times),
+        .LastNonBlank => return last_non_blank(buffer, from, times),
+        .SentenceForward => return sentences(buffer, from, .Forward, times),
+        .SentenceBackward => return sentences(buffer, from, .Backward, times),
+        .ParagraphForward => return paragraphs(buffer, from, .Forward, times),
+        .ParagraphBackward => return paragraphs(buffer, from, .Backward, times),
+        .FindCharacter(find) => {
+            memory.find = .Some(find.clone())
+            return found_on_line(buffer, from, find, times, .Fresh)
+        }
+        .RepeatFind => {
+            let .Some(find) = memory.find.clone() else { return .None }
+            return found_on_line(buffer, from, find, times, .Repeated)
+        }
+        .ReverseFind => {
+            let .Some(find) = memory.find.clone() else { return .None }
+            find.direction = opposite(find.direction)
+            return found_on_line(buffer, from, find, times, .Repeated)
+        }
+        .MatchingPair => {
+            if count is .Some(percent) {
+                if percent > 100 { return .None }
+                let line = (percent * (buffer.last_line() + 1) + 99) / 100
+                goto_line(mut memory, buffer, from, line)
+            } else {
+                let .Some(at) = matching_bracket(buffer, from) else { return .None }
+                Target { at, reach: .Inclusive }
+            }
+        }
+        .ScreenTop => screen_line(buffer, ground.viewport.first_line + times - 1),
+        .ScreenMiddle => screen_line(buffer, ground.viewport.first_line + visible_lines(buffer, ground.viewport) / 2),
+        .ScreenBottom => screen_line(buffer, ground.viewport.first_line + visible_lines(buffer, ground.viewport) - std.num.min(times, visible_lines(buffer, ground.viewport))),
+        .ToMark { name, style } => {
+            let .Some(at) = memory.marks.lookup(name) else {
+                fail Rejection.MarkNotSet { name: std.text.from_scalar(name) }
+            }
+            let held = std.num.min(at, buffer.end())
+            match style {
+                .ExactPlace => Target { at: held, reach: .Exclusive },
+                .WholeLine => Target { at: buffer.first_non_blank(held), reach: .Linewise },
+            }
+        }
+        .NextMatch => return repeat_search(memory, buffer, from, times, .Forward)?,
+        .PreviousMatch => return repeat_search(memory, buffer, from, times, .Backward)?,
+        .SearchFor { pattern, direction } => {
+            if !pattern.is_empty() {
+                memory.search = .Some(Searched { pattern: pattern.clone(), direction, smart: .On })
+            } else if memory.search is .Some(_) {
+                set_direction(mut memory, direction)
+            }
+            return repeat_search(memory, buffer, from, times, .Forward)?
+        }
+        .WordSearch { direction, bounds } => return word_search(mut memory, buffer, from, direction, bounds, times)?,
+    }
+    .Some(target)
+}
+
+priv fn paragraphs(buffer: Buffer, from: u64, direction: Direction, count: u64) -> Option<Target> {
+    let at = from
+    for _ in 0..count {
+        let next = match direction {
+            .Forward => paragraph_after(buffer, at),
+            .Backward => paragraph_before(buffer, at),
+        }
+        if next == at { return .None }
+        at = next
+    }
+    .Some(Target { at, reach: .Exclusive })
+}
+
+priv fn repeated(from: u64, times: u64, step: |u64| -> u64) -> u64 {
+    let at = from
+    for _ in 0..times {
+        let next = step(at)
+        if next == at { break }
+        at = next
+    }
+    at
+}
+
+priv fn opposite(direction: Direction) -> Direction {
+    match direction {
+        .Forward => .Backward,
+        .Backward => .Forward,
+    }
+}
+
+priv fn lines_away(buffer: Buffer, from: u64, direction: Direction, count: u64) -> u64 {
+    let at = buffer.line_start(from)
+    for _ in 0..count {
+        match direction {
+            .Forward => {
+                let .Some(next) = buffer.next_line(at) else { break }
+                at = next
+            }
+            .Backward => {
+                if at == 0 { break }
+                at = buffer.line_start(at - 1)
+            }
+        }
+    }
+    at
+}
+
+priv fn vertical(
+    mut memory: Memory, buffer: Buffer, from: u64, direction: Direction, count: u64,
+) -> Option<Target> {
+    let line = lines_away(buffer, from, direction, count)
+    if line == buffer.line_start(from) { return .None }
+    let column = memory.column ?? buffer.column(from)
+    memory.column = .Some(column)
+    .Some(Target { at: buffer.on_character(buffer.at_column(line, column)), reach: .Linewise })
+}
+
+priv fn line_jump(buffer: Buffer, from: u64, direction: Direction, count: u64) -> Option<Target> {
+    let line = lines_away(buffer, from, direction, count)
+    if line == buffer.line_start(from) { return .None }
+    .Some(Target { at: buffer.first_non_blank(line), reach: .Linewise })
+}
+
+priv fn goto_line(mut memory: Memory, buffer: Buffer, from: u64, number: u64) -> Target {
+    let line = buffer.line_offset(std.num.min(std.num.max(number, 1) - 1, buffer.last_line()))
+    let column = memory.column ?? buffer.column(from)
+    memory.column = .Some(column)
+    Target { at: buffer.on_character(buffer.at_column(line, column)), reach: .Linewise }
+}
+
+priv fn found_on_line(buffer: Buffer, from: u64, find: Find, count: u64, again: Again) -> Option<Target> {
+    let .Some(at) = find_on_line(buffer, from, find, count, again) else { return .None }
+    let reach = if find.direction == .Forward { Reach.Inclusive } else { Reach.Exclusive }
+    .Some(Target { at, reach })
+}
+
+priv fn visible_lines(buffer: Buffer, viewport: Viewport) -> u64 {
+    let below = buffer.last_line() + 1 - std.num.min(viewport.first_line, buffer.last_line())
+    std.num.max(std.num.min(viewport.height, below), 1)
+}
+
+priv fn screen_line(buffer: Buffer, line: u64) -> Target {
+    let start = buffer.line_offset(std.num.min(line, buffer.last_line()))
+    Target { at: buffer.first_non_blank(start), reach: .Linewise }
+}
+
+priv fn set_direction(mut memory: Memory, direction: Direction) {
+    let .Some(searched) = memory.search.clone() else { return }
+    searched.direction = direction
+    memory.search = .Some(searched)
+}
+
+priv fn repeat_search(
+    memory: Memory, buffer: Buffer, from: u64, count: u64, sense: Direction,
+) -> Option<Target> fails { Rejection } {
+    let .Some(searched) = memory.search.clone() else { fail Rejection.NoPreviousSearch }
+    let .Some(pattern) = compile_pattern(searched.pattern, case_for(memory.options, searched)) else {
+        fail Rejection.InvalidPattern { pattern: searched.pattern.clone() }
+    }
+    let direction = if sense == .Forward { searched.direction } else { opposite(searched.direction) }
+    let at = from
+    for _ in 0..count {
+        let found = match direction {
+            .Forward => search_forward(buffer, pattern, at, memory.options.wrap_scan),
+            .Backward => search_backward(buffer, pattern, at, memory.options.wrap_scan),
+        }
+        let .Some(next) = found else { fail Rejection.PatternNotFound { pattern: searched.pattern.clone() } }
+        at = next.start
+    }
+    .Some(Target { at: buffer.on_character(at), reach: .Exclusive })
+}
+
+priv fn word_search(
+    mut memory: Memory, buffer: Buffer, from: u64, direction: Direction, bounds: Bounds, count: u64,
+) -> Option<Target> fails { Rejection } {
+    let at = from
+    while at < buffer.line_end(from) && !is_keyword(class_at(buffer, at, .Small)) { at = buffer.next(at) }
+    if at >= buffer.line_end(from) { fail Rejection.NothingThere }
+    let head = word_head(buffer, at, .Small)
+    let word = buffer.slice(head, buffer.next(word_tail(buffer, at, .Small)))
+    let chosen = if class_at(buffer, at, .Small) == .Ideograph { Bounds.AnyPart } else { bounds }
+    let pattern = match chosen {
+        .WholeWord => "\\<${word}\\>",
+        .AnyPart => word,
+    }
+    memory.search = .Some(Searched { pattern, direction, smart: .Off })
+    let start = if direction == .Backward { head } else { from }
+    repeat_search(memory, buffer, start, count, .Forward)?
+}

@@ -1,0 +1,101 @@
+namespace vim
+
+priv const LAST_COLUMN: u64 = 1000000000
+
+@derive(Copy) priv struct Options {
+    priv ignore_case: CaseRule
+    priv smart_case: SmartCase
+    priv wrap_scan: Wrapping
+    priv expand_tab: Indentation
+    priv shift_width: u64
+    priv tab_stop: u64
+    priv text_width: u64
+}
+
+@derive(Copy, Eq) priv enum CaseRule { MatchCase, IgnoreCase }
+
+@derive(Copy, Eq) priv enum SmartCase { Off, On }
+
+@derive(Copy, Eq) priv enum Indentation { Spaces, Tabs }
+
+@derive(Eq) priv struct Searched { priv pattern: str, priv direction: Direction, priv smart: SmartCase }
+
+priv struct Memory {
+    priv find: Option<Find>
+    priv search: Option<Searched>
+    priv marks: Map<u32, u64>
+    priv column: Option<u64>
+    priv substitution: Option<Substitution>
+    priv options: Options
+}
+
+priv fn default_options() -> Options {
+    Options {
+        ignore_case: .MatchCase,
+        smart_case: .Off,
+        wrap_scan: .Wraps,
+        expand_tab: .Spaces,
+        shift_width: 4,
+        tab_stop: 4,
+        text_width: 79,
+    }
+}
+
+priv fn empty_memory() -> Memory {
+    Memory { find: .None, search: .None, marks: Map.new(), column: .None, substitution: .None, options: default_options() }
+}
+
+priv fn case_for(options: Options, searched: Searched) -> Case {
+    if options.ignore_case == .MatchCase { return .Exact }
+    if options.smart_case == .On && searched.smart == .On && has_capital(searched.pattern) { return .Exact }
+    .Folded
+}
+
+priv fn has_capital(pattern: str) -> bool {
+    let escaped = false
+    for scalar in pattern.chars() {
+        if !escaped && std.text.lower_char(scalar) != scalar { return true }
+        escaped = !escaped && scalar == '\\'
+    }
+    false
+}
+
+priv fn indent_width(options: Options, indent: str) -> u64 {
+    let width: u64 = 0
+    for scalar in indent.chars() {
+        if scalar == '\t' {
+            width += options.tab_stop - width % options.tab_stop
+        } else {
+            width += 1
+        }
+    }
+    width
+}
+
+priv fn indent_of_width(options: Options, width: u64) -> str {
+    if options.expand_tab == .Spaces { return std.text.repeat(" ", width) }
+    let tabs = std.text.repeat("\t", width / options.tab_stop)
+    let spaces = std.text.repeat(" ", width % options.tab_stop)
+    "${tabs}${spaces}"
+}
+
+priv fn marked(mut marks: Map<u32, u64>, name: u32, at: u64) { marks.insert(name, at) }
+
+priv fn moved_offset(offset: u64, replacements: [documents.Replacement]) -> u64 {
+    let added: u64 = 0
+    let removed: u64 = 0
+    for replacement in replacements {
+        if replacement.start >= offset { break }
+        if replacement.end > offset { return replacement.start + added - removed }
+        added += replacement.text.len()
+        removed += replacement.end - replacement.start
+    }
+    offset + added - removed
+}
+
+priv fn follow_marks(mut marks: Map<u32, u64>, replacements: [documents.Replacement]) {
+    for name in marks.keys_view().to_vec() {
+        let .Some(offset) = marks.lookup(name) else { continue }
+        marks.insert(name, moved_offset(offset, replacements))
+    }
+}

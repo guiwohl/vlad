@@ -1,0 +1,136 @@
+namespace vim
+
+priv fn act(mut vim: Vim, mut work: Work, move verb: Verb, command: Command) fails { Rejection } {
+    let count = command.count.unwrap_or(1)
+    match verb {
+        .Insert(place) => begin_insert(mut vim, mut work, place, count),
+        .Overtype => begin_overtype(mut vim, count),
+        .ReplaceCharacter(typed) => replace_characters(mut vim, mut work, typed, count)?,
+        .ToggleCharacters => toggle_characters(mut vim, mut work, count)?,
+        .Paste(side) => paste(mut vim, mut work, side, command)?,
+        .Undo => {
+            vim.tracking = .Ignored
+            hand_over(mut vim, mut work, .Undo { count })
+        }
+        .Redo => {
+            vim.tracking = .Ignored
+            hand_over(mut vim, mut work, .Redo { count })
+        }
+        .Repeat => repeat_last_change(mut vim, command)?,
+        .Join(joining) => join_lines(mut vim, mut work, joining, command.count)?,
+        .Visual(shape) => switch_visual(mut vim, shape),
+        .Reselect => reselect(mut vim, work)?,
+        .SwapEnds => swap_visual_ends(mut vim),
+        .CommandLine(prompt) => open_command_line(mut vim, prompt, command),
+        .Record(name) => {
+            vim.tracking = .Ignored
+            vim.recording = .Some(Recording { name, keys: [] })
+        }
+        .Play(name) => play_macro(mut vim, name, count)?,
+        .SetMark(name) => marked(mut vim.memory.marks, name, vim.head),
+        .Page { direction, stride } => page(mut vim, mut work, direction, stride, command.count),
+        .Align(placement) => { work.requests.push(.Scroll(.CursorLine(placement))) }
+        .SaveAndQuit => { work.requests.push(.SaveAndQuit) }
+        .QuitDiscarding => { work.requests.push(.Quit(.Discard)) }
+        .BlockInsert(side) => begin_block_insert(mut vim, mut work, side)?,
+        .Cancel => cancel(mut vim, work),
+        .Add(direction) => add_to_number(mut vim, mut work, direction, count)?,
+        .SubstituteAgain(reapply) => substitute_again(mut vim, mut work, reapply)?,
+    }
+}
+
+priv fn cancel(mut vim: Vim, work: Work) {
+    if vim.state is .Visual(_) {
+        leave_visual(mut vim)
+        vim.head = work.buffer.on_character(vim.head)
+    }
+}
+
+priv fn characters_from(buffer: Buffer, from: u64, count: u64) -> Option<u64> {
+    let end = from
+    for _ in 0..count {
+        if end >= buffer.line_end(from) { return .None }
+        end = buffer.next(end)
+    }
+    .Some(end)
+}
+
+priv fn replace_characters(mut vim: Vim, mut work: Work, typed: str, count: u64) fails { Rejection } {
+    if vim.state is .Visual(_) {
+        replace_selected(mut vim, mut work, typed)
+        return
+    }
+    let from = vim.head
+    let .Some(end) = characters_from(work.buffer, from, count) else { fail Rejection.NothingThere }
+    if typed == "\n" {
+        let indent = work.buffer.indent_of(from)
+        let newline = work.buffer.newline()
+        change(mut vim, mut work, from, end, "${newline}${indent}")
+        vim.head = from + newline.len() + indent.len()
+        return
+    }
+    let written = std.text.repeat(typed, count)
+    change(mut vim, mut work, from, end, written)
+    vim.head = work.buffer.previous(from + written.len())
+}
+
+priv fn toggle_characters(mut vim: Vim, mut work: Work, count: u64) fails { Rejection } {
+    if vim.state is .Visual(_) {
+        operate_selection(mut vim, mut work, .ToggleCase, Command { register: .None, count: .None, action: .OperateSelection(.ToggleCase) })
+        return
+    }
+    let from = vim.head
+    let end = from
+    for _ in 0..count {
+        if end >= work.buffer.line_end(from) { break }
+        end = work.buffer.next(end)
+    }
+    if end == from { fail Rejection.NothingThere }
+    let toggled = toggled_case(work.buffer.slice(from, end))
+    change(mut vim, mut work, from, end, toggled)
+    vim.head = work.buffer.on_character(from + toggled.len())
+}
+
+priv fn toggled_case(content: str) -> str {
+    let toggled = ""
+    for scalar in content.chars() {
+        let upper = std.text.upper_char(scalar)
+        toggled.push_char(if upper == scalar { std.text.lower_char(scalar) } else { upper })
+    }
+    toggled
+}
+
+priv fn join_lines(mut vim: Vim, mut work: Work, joining: Joining, count: Option<u64>) fails { Rejection } {
+    let first = vim.head
+    let last = vim.head
+    let joins = std.num.max(count.unwrap_or(2), 2) - 1
+    if vim.state is .Visual(visual) {
+        first = std.num.min(visual.anchor, vim.head)
+        last = std.num.max(visual.anchor, vim.head)
+        joins = std.num.max(work.buffer.line_number(last) - work.buffer.line_number(first), 1)
+        leave_visual(mut vim)
+    }
+    if work.buffer.next_line(first).is_none() { fail Rejection.NothingThere }
+    for _ in 0..joins {
+        if work.buffer.next_line(first).is_none() { break }
+        vim.head = join_next_line(mut vim, mut work, first, joining)
+    }
+    vim.head = work.buffer.on_character(vim.head)
+}
+
+priv fn join_next_line(mut vim: Vim, mut work: Work, at: u64, joining: Joining) -> u64 {
+    let end = work.buffer.line_end(at)
+    let start = work.buffer.line_start(at)
+    let following = if work.buffer.next_line(at) is .Some(next) { next } else { return end }
+    if joining == .Raw {
+        change(mut vim, mut work, end, following, "")
+        return end
+    }
+    let content = work.buffer.first_non_blank(following)
+    let closes = content < work.buffer.line_end(following) && work.buffer.byte(content) == ')'
+    let spaced = end > start && is_space_byte(work.buffer.byte(end - 1))
+    let empty = content == work.buffer.line_end(following)
+    let between = if closes || spaced || empty || end == start { "" } else { " " }
+    change(mut vim, mut work, end, content, between)
+    end
+}

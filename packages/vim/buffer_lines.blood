@@ -1,0 +1,128 @@
+namespace vim
+
+fn Buffer.line_start(buffer: Buffer, at: u64) -> u64 {
+    let from = std.num.min(at, buffer.end())
+    while from > 0 {
+        let stretch = buffer.before(from)
+        if std.bytes.rfind_byte(stretch, '\n') is .Some(found) {
+            return from - stretch.len() + found + 1
+        }
+        from -= stretch.len()
+    }
+    0
+}
+
+fn Buffer.break_at_or_after(buffer: Buffer, at: u64) -> u64 {
+    let from = at
+    let end = buffer.end()
+    while from < end {
+        let stretch = buffer.from(from)
+        let limit = std.num.min(stretch.len(), end - from)
+        let found = std.bytes.find_byte(stretch, 0, limit, '\n')
+        if found < limit { return from + found }
+        from += limit
+    }
+    end
+}
+
+fn Buffer.line_end(buffer: Buffer, at: u64) -> u64 {
+    let from = std.num.min(at, buffer.end())
+    let end = buffer.break_at_or_after(from)
+    if end < buffer.end() && end > 0 && buffer.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+fn Buffer.next_line(buffer: Buffer, at: u64) -> Option<u64> {
+    let end = buffer.line_end(at)
+    if end >= buffer.end() { return .None }
+    .Some(buffer.next(end))
+}
+
+priv fn line_of_original(text: documents.Text, byte: u64) -> u64 {
+    match try text.position(byte) {
+        .Ok(position) => text.line_of(position),
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn breaks_in(buffer: Buffer, origin: Origin, start: u64, length: u64) -> u64 {
+    match origin {
+        .Original => line_of_original(buffer.text, start + length) - line_of_original(buffer.text, start),
+        .Added => {
+            let added = buffer.added.view_of()
+            std.bytes.count_byte(added[start..start + length], '\n')
+        }
+    }
+}
+
+fn Buffer.line_number(buffer: Buffer, at: u64) -> u64 {
+    let place = std.num.min(at, buffer.end())
+    if place == 0 { return 0 }
+    let piece = buffer.pieces[piece_holding(buffer.pieces, place - 1)]
+    piece.line + breaks_in(buffer, piece.origin, piece.start, place - piece.at)
+}
+
+fn Buffer.last_line(buffer: Buffer) -> u64 { buffer.line_number(buffer.end()) }
+
+fn Buffer.line_offset(buffer: Buffer, line: u64) -> u64 {
+    let wanted = std.num.min(line, buffer.last_line())
+    if wanted == 0 { return 0 }
+    let low: u64 = 0
+    let high = buffer.pieces.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if buffer.pieces[middle].line < wanted { low = middle } else { high = middle }
+    }
+    let piece = buffer.pieces[low]
+    let nth = wanted - piece.line
+    match piece.origin {
+        .Original => {
+            let first = line_of_original(buffer.text, piece.start)
+            let .Some(span) = buffer.text.line_span(first + nth) else { return buffer.end() }
+            piece.at + (span.start().byte() - piece.start)
+        }
+        .Added => {
+            let added = buffer.added.view_of()
+            let found = piece.start
+            for _ in 0..nth {
+                found = std.bytes.find_byte(added, found, piece.start + piece.length, '\n') + 1
+            }
+            piece.at + (found - piece.start)
+        }
+    }
+}
+
+fn Buffer.newline(buffer: Buffer) -> str {
+    if buffer.pieces.is_empty() { return "\n" }
+    let first = buffer.break_at_or_after(0)
+    if first > 0 && first < buffer.end() && buffer.byte(first - 1) == '\r' { "\r\n" } else { "\n" }
+}
+
+fn Buffer.first_non_blank(buffer: Buffer, at: u64) -> u64 {
+    let found = buffer.line_start(at)
+    let end = buffer.line_end(at)
+    while found < end && is_space_byte(buffer.byte(found)) { found += 1 }
+    found
+}
+
+fn Buffer.indent_of(buffer: Buffer, at: u64) -> str {
+    buffer.slice(buffer.line_start(at), buffer.first_non_blank(at))
+}
+
+fn Buffer.is_empty_line(buffer: Buffer, at: u64) -> bool {
+    buffer.line_start(at) == buffer.line_end(at)
+}
+
+fn Buffer.is_blank_line(buffer: Buffer, at: u64) -> bool {
+    buffer.first_non_blank(at) == buffer.line_end(at)
+}
+
+fn Buffer.on_character(buffer: Buffer, at: u64) -> u64 {
+    let end = buffer.line_end(at)
+    if at >= end && end > buffer.line_start(at) { return buffer.previous(end) }
+    std.num.min(at, end)
+}
+
+priv fn is_space_byte(byte: u8) -> bool { byte == ' ' || byte == '\t' }

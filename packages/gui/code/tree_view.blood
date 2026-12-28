@@ -1,0 +1,198 @@
+namespace gui.code
+
+priv const INDENT: f32 = gui.tokens.SPACE_LARGE
+
+pub fn name_field_id(tree_id: ui.Id) -> ui.Id { tree_id.child("rows").child("list").child("naming").child("name") }
+
+pub fn rows_id(list_id: ui.Id) -> ui.Id { list_id.child("rows") }
+
+pub fn show_tree(
+    mut v: ui.View<TreeMessage>, key: str, tree: Tree, files: Option<view contract.tree.Snapshot>, changes: Option<view contract.git.Snapshot>,
+    theme: gui.theme.Theme, motion: gui.tokens.MotionChoice,
+) {
+    v.col(key, ui.Box { h: .Fill }) { mut v =>
+        let .Some(shown) = files else {
+            show_empty(mut v, .View(.Reveal), "Reading files", "They appear here in a moment.", theme)
+            return
+        }
+        let rows = tree.rows(shown)
+        if rows.is_empty() {
+            show_empty(mut v, .File(.Folder), "This folder is empty", "Create the first file to begin.", theme)
+            v.row("first", ui.Box { justify: .Center }) { mut v =>
+                gui.text.word_button(mut v, "new-file", "New file", .Primary, .Available, theme, .Chosen(.NewFile))
+            }
+            return
+        }
+        let marks = change_marks(changes)
+        v.stack("rows", ui.Box { h: .Fill }) { mut v =>
+            v.list("list", ui.Box { h: .Fill }, tree.rolling.window(rows.len())) { mut v =>
+                let window = tree.rolling.window(rows.len())
+                for index in window.first..window.end {
+                    if rows[index].role == .Naming || is_renaming(tree, rows[index]) {
+                        show_naming(mut v, tree, shown, rows[index], theme)
+                    } else {
+                        show_row(mut v, tree, rows[index], index, marks, theme, motion)
+                    }
+                }
+            }
+            if noted_row(tree, rows) is .Some(row) && row < rows.len() && !fits(mut v, rows[row].name, name_room(tree, rows[row].depth)) {
+                show_whole(mut v, rows[row].name, far_edge(tree.rolling, row), theme)
+            }
+        }
+        v.describe(0, if tree.current is .Some(path) { path.text.clone() } else { "" })
+        v.on_input { move event => tree_answer(tree, rows, move event) }
+        if tree.trashing is .Some(path) { show_trash_question(mut v, path, theme) }
+    }
+}
+
+priv fn noted_row(tree: Tree, rows: [TreeRow]) -> Option<u64> {
+    if tree.pointed is .Some(_) || tree.focus != .Text { return tree.pointed }
+    current_row(tree, rows)
+}
+
+priv fn is_renaming(tree: Tree, row: TreeRow) -> bool {
+    match tree.naming {
+        .Some(.Renaming { path }) => path == row.path
+        _ => false
+    }
+}
+
+priv fn tree_answer(tree: Tree, rows: [TreeRow], move event: ui.InputEvent) -> ui.Reply<TreeMessage> {
+    let row = tree.rolling.row_at(event.y, rows.len())
+    match event.kind {
+        .Down { button, .. } => {
+            if button != .Left { return .Pass }
+            if row is .Some(at) && (rows[at].role == .Naming || is_renaming(tree, rows[at])) { return .Pass }
+            .Send(.Pressed { y: event.y })
+        }
+        .Move => if tree.carry is .Some(_) || row != tree.pointed { .Send(.PointerMoved { y: event.y }) } else { .Pass }
+        .Leave => .Send(.PointerLeft)
+        .Up { .. } => .Send(.Released)
+        .Wheel { dy, .. } => .Send(.Rolled { down: dy })
+        .Key { key, .. } => if answers_key(tree, key, event.mods) { .Send(.Keyed(gui.text.Keystroke { key, mods: event.mods })) } else { .Pass }
+        .Text { text } => .Send(.Typed(text))
+        .Focus => .Send(.Focused)
+        .Blur | .Cancel => .Send(.Blurred)
+        _ => .Pass
+    }
+}
+
+priv fn answers_key(tree: Tree, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if mods.cmd || mods.opt || mods.ctrl || mods.shift { return false }
+    match key {
+        .Down | .Up | .Left | .Right | .Home | .End | .PageDown | .PageUp | .Enter | .Space | .Delete => true
+        .F { n } => n == 2
+        .Escape => tree.trashing is .Some(_) || tree.carry is .Some(_)
+        _ => false
+    }
+}
+
+priv fn is_current(tree: Tree, row: TreeRow) -> bool { if tree.current is .Some(path) { path == row.path } else { false } }
+
+priv fn is_carrying(tree: Tree) -> bool { if tree.carry is .Some(carry) { carry.travelled } else { false } }
+
+priv fn row_ground(tree: Tree, row: TreeRow, index: u64, theme: gui.theme.Theme) -> Option<gui.theme.Rgb> {
+    if tree.carry is .Some(carry) && carry.folder is .Some(folder) && folder == row.path { return .Some(theme.selection) }
+    if is_current(tree, row) { return .Some(if tree.focus == .Text && !is_carrying(tree) { theme.selection } else { theme.raised.mix(theme.text, 0.06) }) }
+    if tree.pointed == .Some(index) { return .Some(theme.raised) }
+    .None
+}
+
+priv fn show_row(
+    mut v: ui.View<TreeMessage>, tree: Tree, row: TreeRow, index: u64, marks: Map<str, Mark>, theme: gui.theme.Theme, motion: gui.tokens.MotionChoice,
+) {
+    let plain = ui.Style {
+        radius: gui.tokens.RADIUS_SMALL,
+        bg: if row_ground(tree, row, index, theme) is .Some(color) { .Some(color.ink()) } else { .None },
+        pad: ui.Insets { left: gui.tokens.SPACE_SMALL + row.depth.to_f32() * INDENT, top: 0.0, right: gui.tokens.SPACE_SMALL, bottom: 0.0, specified: true },
+    }
+    let unfolding = tree.turned is .Some(folder) && row.path != folder && is_inside(row.path.text, folder.text)
+    let style = v.style(if unfolding { gui.tokens.moving(plain, .Quick, motion) } else { plain })
+    let quiet = row.git_attention == .Ignored
+    v.row(row.path.text, ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), gap: gui.tokens.SPACE_TIGHT, align: .Center, style }) { mut v =>
+        show_turner(mut v, row.role, theme)
+        icons.show(mut v, "icon", row_icon(row), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+        v.decorative()
+        show_name(mut v, "name", row.name, if quiet { theme.quiet_text } else { theme.text }, name_room(tree, row.depth))
+        v.space()
+        if try_mark(marks, row.path.text) is .Some(mark) { show_mark(mut v, mark, theme) }
+    }
+    let openness: u8 = if row.role == .OpenFolder { ui.EXPANDED } else { 0 }
+    let selection: u8 = if is_current(tree, row) { ui.SELECTED } else { 0 }
+    v.describe(openness | selection, row.name)
+}
+
+priv fn name_room(tree: Tree, depth: u64) -> f32 {
+    let edges = gui.tokens.SPACE_SMALL * 2.0 + depth.to_f32() * INDENT
+    let marks = gui.tokens.ICON_SMALL + gui.tokens.ICON_MEDIUM * 2.0 + gui.tokens.SPACE_TIGHT * 4.0
+    std.num.max(tree.rolling.width - edges - marks, gui.tokens.SPACE_VAST)
+}
+
+priv fn show_turner(mut v: ui.View<TreeMessage>, role: RowRole, theme: gui.theme.Theme) {
+    v.row("turner", ui.Box { w: .Fixed(gui.tokens.ICON_SMALL), h: .Fixed(gui.tokens.ICON_SMALL) }) { mut v =>
+        let name: Option<icons.Name> = match role {
+            .OpenFolder => .Some(.View(.Down))
+            .ClosedFolder => .Some(.View(.Right))
+            .File | .Link | .Naming => .None
+        }
+        if name is .Some(shown) { icons.show(mut v, "icon", shown, gui.tokens.ICON_SMALL, icons.Brush { ink: theme.quiet_text.ink() }) }
+        v.decorative()
+    }
+}
+
+priv fn row_icon(row: TreeRow) -> icons.Name {
+    match row.role {
+        .OpenFolder => .File(.OpenFolder)
+        .ClosedFolder => .File(.Folder)
+        .File | .Link | .Naming => .File(icons.FileIcon.of(row.name))
+    }
+}
+
+priv fn show_naming(mut v: ui.View<TreeMessage>, tree: Tree, files: contract.tree.Snapshot, row: TreeRow, theme: gui.theme.Theme) {
+    let style = v.style(ui.Style {
+        pad: ui.Insets { left: gui.tokens.SPACE_SMALL + row.depth.to_f32() * INDENT, top: 0.0, right: gui.tokens.SPACE_SMALL, bottom: 0.0, specified: true },
+    })
+    let problem = tree.name_problem(files)
+    v.row("naming", ui.Box { h: .Fixed(gui.tokens.ROW_HEIGHT), gap: gui.tokens.SPACE_TIGHT, align: .Center, style }) { mut v =>
+        v.spacer("turner", .Fixed(gui.tokens.ICON_SMALL), .Fixed(gui.tokens.ICON_SMALL))
+        icons.show(mut v, "icon", naming_icon(tree), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+        v.decorative()
+        v.field("name", "Name", tree.name, gui.text.field_spec(mut v, tree.name, theme)) { move text => .NameTyped(text) }
+        v.on_input { move event => naming_key(move event) }
+        if problem is .Some(cause) && cause != .Empty {
+            icons.show(mut v, "problem", .Action(.Warning), gui.tokens.ICON_SMALL, icons.Brush { ink: theme.danger.ink() })
+            gui.parts.words(mut v, "reason", if cause == .Taken { "Name taken" } else { "No slashes" }, .Caption, theme.danger)
+            v.describe_live_polite()
+        }
+    }
+}
+
+priv fn naming_icon(tree: Tree) -> icons.Name {
+    match tree.naming {
+        .Some(.Creating { entry, .. }) => if entry == .Folder { .File(.Folder) } else { .File(icons.FileIcon.of(tree.name)) }
+        _ => .File(icons.FileIcon.of(tree.name))
+    }
+}
+
+priv fn naming_key(move event: ui.InputEvent) -> ui.Reply<TreeMessage> {
+    match event.kind {
+        .Key { key, .. } => match key {
+            .Enter => .Send(.NameConfirmed)
+            .Escape => .Send(.NameAbandoned)
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+priv fn show_trash_question(mut v: ui.View<TreeMessage>, path: contract.Path, theme: gui.theme.Theme) {
+    let style = v.style(ui.Style { bg: .Some(theme.raised.ink()), pad: ui.Insets.all(gui.tokens.SPACE_MEDIUM) })
+    v.col("trash", ui.Box { gap: gui.tokens.SPACE_SMALL, style }) { mut v =>
+        gui.parts.words(mut v, "question", "Move “${name_of(path.text)}” to the trash?", .Label, theme.text)
+        v.describe_live_polite()
+        v.row("answers", ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            gui.text.word_button(mut v, "trash", "Move to trash", .Destructive, .Available, theme, .Chosen(.ConfirmTrash))
+            gui.text.word_button(mut v, "keep", "Keep it", .Quiet, .Available, theme, .Chosen(.KeepFile))
+        }
+    }
+}

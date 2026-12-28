@@ -1,0 +1,83 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Flow { Running, Yielded, Rejected }
+
+priv struct Work {
+    priv buffer: Buffer
+    priv viewport: Viewport
+    priv edits: Vec<Batch>
+    priv requests: Vec<Request>
+    priv flow: Flow
+}
+
+priv fn work_on(text: documents.Text, viewport: Viewport, reached: u64, tab_stop: u64) -> Work from { text } {
+    let buffer = buffer_over(text, tab_stop)
+    if reached > buffer.end() { buffer.terminator = 0 }
+    Work { buffer, viewport, edits: [], requests: [], flow: .Running }
+}
+
+priv fn furthest_reached(vim: Vim, selection: Highlight) -> u64 {
+    if vim.state is .Insert(_) { return u64.MAX }
+    std.num.max(selection.anchor, selection.head)
+}
+
+priv fn reject(mut work: Work, move rejection: Rejection) {
+    work.requests.push(.Rejected(rejection))
+    work.flow = .Rejected
+}
+
+priv fn hand_over(mut vim: Vim, mut work: Work, move request: Request) {
+    work.requests.push(request)
+    vim.adoption = .CaretOnly
+    vim.shown = .None
+    work.flow = .Yielded
+}
+
+priv fn change_all(mut vim: Vim, mut work: Work, move replacements: Vec<documents.Replacement>) {
+    replacements.retain { replacement => replacement.start < replacement.end || !replacement.text.is_empty() }
+    if replacements.is_empty() { return }
+    work.buffer.splice(replacements)
+    follow_marks(mut vim.memory.marks, replacements)
+    work.edits.push(Batch { replacements })
+}
+
+priv fn change(mut vim: Vim, mut work: Work, start: u64, end: u64, content: str) {
+    change_all(mut vim, mut work, [documents.Replacement { start, end, text: content.clone() }])
+}
+
+priv fn highlights(vim: Vim, buffer: Buffer) -> Vec<Highlight> {
+    let head = std.num.min(vim.head, buffer.end())
+    let .Visual(visual) = shown_visual(vim) else { return [Highlight { anchor: head, head }] }
+    let anchor = std.num.min(visual.anchor, buffer.end())
+    match visual.shape {
+        .Charwise => [spanning(anchor, head, buffer.next(anchor), buffer.next(head))],
+        .Linewise => {
+            let first = buffer.line_start(std.num.min(anchor, head))
+            let last = buffer.next(buffer.line_end(std.num.max(anchor, head)))
+            [if anchor <= head { Highlight { anchor: first, head: last } } else { Highlight { anchor: last, head: first } }]
+        }
+        .Blockwise => {
+            let rows: Vec<Highlight> = []
+            for row in block_rows(buffer, vim.memory, anchor, head) {
+                rows.push(Highlight { anchor: row.range.start, head: row.range.end })
+            }
+            if head > anchor { rows.reverse() }
+            rows
+        }
+    }
+}
+
+priv fn shown_visual(vim: Vim) -> State {
+    match vim.state {
+        .Visual(visual) => .Visual(visual),
+        .CommandLine(entry) => match entry.visual {
+            .Some(visual) => .Visual(visual),
+            .None => .Normal,
+        },
+        .Normal | .Insert(_) => .Normal,
+    }
+}
+
+priv fn spanning(anchor: u64, head: u64, past_anchor: u64, past_head: u64) -> Highlight {
+    if anchor <= head { Highlight { anchor, head: past_head } } else { Highlight { anchor: past_anchor, head } }
+}

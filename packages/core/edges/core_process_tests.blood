@@ -1,0 +1,137 @@
+namespace core.edges
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "two clients see each other's changes" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let writer = call_core(trial)?
+        defer hang_up(move writer)
+        let watcher = call_core(trial)?
+        defer hang_up(move watcher)
+        assert organisation_seen(mut watcher)?.spaces.is_empty()
+        assert ask_core(mut writer, create_space("Site"))? == .Done(.SpaceCreated(contract.SpaceId { number: 1 }))
+        assert next_heard(mut watcher)? is .Event { event: .Organisation(.SpaceCreated(space)), .. } && space.name == "Site"
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a killed core comes back with the same organisation" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let before = call_core(trial)?
+        defer hang_up(move before)
+        let _ = ask_core(mut before, create_space("Site"))?
+        await_file(organisation_file(trial))?
+        let _ = end_with(9, mut child)?
+        let next = serve_in(trial)?
+        defer std.sys.IoChild.abort(move next)
+        let after = call_core(trial)?
+        defer hang_up(move after)
+        assert [space.name.clone() for space in organisation_seen(mut after)?.spaces] == ["Site"]
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a core asked to end saves the change it has just made" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let before = call_core(trial)?
+        defer hang_up(move before)
+        let _ = ask_core(mut before, create_space("Site"))?
+        assert end_with(15, mut child)? == .Some(.Code { code: 0 })
+        assert std.sys.Fs.read_text(organisation_file(trial))?.contains("Site")
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a client that stops reading never delays another and then catches up" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let writer = call_core(trial)?
+        defer hang_up(move writer)
+        let sleeper = call_core(trial)?
+        defer hang_up(move sleeper)
+        let _ = ask_core(mut writer, create_space("Site"))?
+        let _ = organisation_seen(mut sleeper)?
+        let slowest: u64 = 0
+        for turn in 0..400 {
+            let asked_at = std.sys.Clock.now()
+            assert ask_core(mut writer, rename_first("$turn${std.text.repeat("x", 20_000)}"))? == .Done(.Nothing)
+            slowest = std.num.max(slowest, std.sys.Clock.now() - asked_at)
+        }
+        assert slowest < 500_000_000
+        let snapshots: u64 = 0
+        let latest = ""
+        while !latest.starts_with("399x") {
+            match next_heard(mut sleeper)? {
+                .Event { event: .Organisation(.Renamed { name, .. }), .. } => latest = name.clone()
+                .Snapshot { state: .Organisation(snapshot), .. } => {
+                    snapshots += 1
+                    latest = snapshot.spaces[0].name.clone()
+                }
+                _ => {}
+            }
+        }
+        assert snapshots == 1
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "an edit of the settings file by hand reaches the clients" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let watcher = call_core(trial)?
+        defer hang_up(move watcher)
+        say(mut watcher, .Subscribe(.Settings))?
+        assert next_heard(mut watcher)? is .Snapshot { .. }
+        std.sys.write_text(settings_file(trial), "[terminal]\nfont_size = 21\n")?
+        assert next_heard(mut watcher)? is .Event { event: .Settings(.Changed(setting)), .. } && setting.value == .Whole(21)
+        let command: contract.Command = .Settings(.Set { key: contract.settings.Key { name: "terminal.font_size" }, value: .Whole(22) })
+        assert ask_core(mut watcher, command)? == .Done(.Nothing)
+        assert std.sys.Fs.read_text(settings_file(trial))? == "[terminal]\nfont_size = 22\n"
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a core started in the background is alone and ends when a client asks" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        assert std.sys.Process.run_status(command_in(trial, []))?.status == .Code { code: 0 }
+        let client = call_core(trial)?
+        defer hang_up(move client)
+        assert std.sys.Process.run_status(command_in(trial, ["serve"]))?.status == .Code { code: 1 }
+        let _ = organisation_seen(mut client)?
+        assert ask_core(mut client, .StopCore(.KeepAndRefuse))? == .Done(.Nothing)
+        let after_reply: Option<contract.CoreMessage> = try next_heard(mut client)
+        assert after_reply.is_none()
+        assert !std.sys.Fs.exists("${trial.folder}/vlad/trial/core.sock")?
+    }
+}

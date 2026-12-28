@@ -1,0 +1,117 @@
+namespace core
+
+priv fn key(name: str) -> contract.settings.Key { contract.settings.Key { name: name.clone() } }
+
+priv fn value_of(process: Core, name: str) -> Option<contract.settings.Value> {
+    let .Some(.Settings(snapshot)) = process.subjects.state(.Settings) else { return .None }
+    for setting in snapshot.settings {
+        if setting.key.name == name { return .Some(setting.value.clone()) }
+    }
+    .None
+}
+
+priv fn changes_in(messages: Vec<contract.CoreMessage>) -> Vec<contract.settings.Setting> {
+    let changes: Vec<contract.settings.Setting> = []
+    for message in messages {
+        if message is .Event { event: .Settings(.Changed(setting)), .. } { changes.push(setting.clone()) }
+    }
+    changes
+}
+
+priv fn problem_lines(messages: Vec<contract.CoreMessage>) -> Vec<u32> {
+    let lines: Vec<u32> = []
+    for message in messages {
+        if message is .Event { event: .Settings(.FileChecked(problems)), .. } {
+            for problem in problems { lines.push(problem.line) }
+        }
+    }
+    lines
+}
+
+priv fn edited(mut process: Core, text: str) -> Vec<contract.CoreMessage> {
+    let _ = process.happened(.Settings(.FileRead(text.clone())), 0)
+    heard(mut process, FIRST)
+}
+
+test "an edit of the file by hand reaches the clients as one change" {
+    let process = watching(.Settings)
+    let changes = changes_in(edited(mut process, "[terminal]\nfont_size = 20\n"))
+    assert changes == [contract.settings.Setting { key: key("terminal.font_size"), value: .Whole(20), source: .Chosen }]
+}
+
+test "a broken value keeps the last valid one and says where it is" {
+    let process = watching(.Settings)
+    let _ = edited(mut process, "[terminal]\nfont_size = 20\n")
+    let messages = edited(mut process, "[terminal]\nfont_size = 900\n")
+    assert changes_in(messages) == [] && problem_lines(messages) == [2]
+    assert value_of(process, "terminal.font_size") == .Some(.Whole(20))
+}
+
+test "a file that cannot be understood keeps every last valid value" {
+    let process = watching(.Settings)
+    let _ = edited(mut process, "[terminal]\nfont_size = 20\n")
+    let messages = edited(mut process, "[terminal]\nfont_size = 20\nbell = \n")
+    assert changes_in(messages) == [] && problem_lines(messages) == [3]
+    assert value_of(process, "terminal.font_size") == .Some(.Whole(20))
+}
+
+test "a key taken out of the file returns to its default" {
+    let process = watching(.Settings)
+    let _ = edited(mut process, "[terminal]\nfont_size = 20\n")
+    let changes = changes_in(edited(mut process, ""))
+    assert changes == [contract.settings.Setting { key: key("terminal.font_size"), value: .Whole(13), source: .Default }]
+}
+
+test "an unknown setting is refused" {
+    let process = watching(.Settings)
+    assert ask(mut process, FIRST, 1, .Settings(.Set { key: key("terminal.nothing"), value: .Whole(1) }), 0).is_empty()
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Missing)
+}
+
+test "a value of another type or outside its limits is refused" {
+    let process = watching(.Settings)
+    for value in [contract.settings.Value.Whole(900), contract.settings.Value.Text("20")] {
+        let _ = greet(mut process, SECOND, .None)
+        let _ = ask(mut process, SECOND, 1, .Settings(.Set { key: key("terminal.font_size"), value: value.clone() }), 0)
+        assert refusal_in(heard(mut process, SECOND)) == .Some(.Invalid)
+        process.disconnect(SECOND)
+    }
+}
+
+test "decimals keep their value through the contract" {
+    let process = watching(.Settings)
+    let requests = ask(mut process, FIRST, 1, .Settings(.Set { key: key("terminal.line_height"), value: .Decimal(1_400) }), 0)
+    let expected: core.settings.Change = .Set { key: "terminal.line_height", value: .Decimal { number: 1.4 } }
+    let asker = Asker { client: contract.ClientId { number: 101 }, request: contract.RequestId { number: 1 } }
+    assert requests == [.Errand(.Settings(.ChangeFile { asker, change: expected }))]
+}
+
+test "a file touched many times is read once" {
+    let process = watching(.Settings)
+    for at in 0..5 { let _ = process.happened(.Settings(.FileTouched), at) }
+    assert process.time_passed(process.next_deadline() ?? 0) == [.Errand(.Settings(.ReadFile))]
+    assert process.next_deadline().is_none()
+}
+
+test "changing a setting keeps comments and unknown keys of the file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text("/config/config.toml", "# mine\n[terminal]\nfont_size = 20 # large\nfuture = 1\n")?
+        let asker = Asker { client: contract.ClientId { number: 1 }, request: contract.RequestId { number: 1 } }
+        let change: core.settings.Change = .Set { key: "terminal.font_size", value: .Whole { number: 22 } }
+        let happening = core.settings.run(.ChangeFile { asker, change }, "/config/config.toml")
+        assert happening is .FileChanged { .. }
+        assert std.sys.Fs.read_text("/config/config.toml")? == "# mine\n[terminal]\nfont_size = 22 # large\nfuture = 1\n"
+    }
+}
+
+test "a settings file that cannot be understood is never rewritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text("/config/config.toml", "bell = \n")?
+        let asker = Asker { client: contract.ClientId { number: 1 }, request: contract.RequestId { number: 1 } }
+        let happening = core.settings.run(.ChangeFile { asker, change: .Reset { key: "terminal.bell" } }, "/config/config.toml")
+        assert happening is .ChangeRefused { .. }
+        assert std.sys.Fs.read_text("/config/config.toml")? == "bell = \n"
+    }
+}

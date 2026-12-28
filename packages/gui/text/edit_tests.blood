@@ -1,0 +1,98 @@
+namespace gui.text
+
+priv struct Edited { priv text: str, priv selections: Vec<contract.document.Selection> }
+
+priv fn caret(byte: u64) -> contract.document.Selection { contract.document.Selection { anchor_byte: byte, head_byte: byte } }
+
+priv fn selected(anchor_byte: u64, head_byte: u64) -> contract.document.Selection { contract.document.Selection { anchor_byte, head_byte } }
+
+priv fn after(text: str, edit: Edit) -> Edited { Edited { text: client.edited(text, edit.replacements), selections: edit.selections.clone() } }
+
+priv const SPACES: Indentation = Indentation { unit: .Spaces, width: 4 }
+
+test "typing replaces every selection and leaves a caret after each" {
+    let done = after("one two", insertion([selected(0, 3), caret(7)], "x"))
+    assert done.text == "x twox"
+    assert done.selections == [caret(1), caret(6)]
+}
+
+test "selections that overlap become one" {
+    assert merged([selected(4, 8), selected(2, 6)]) == [selected(2, 8)]
+    assert merged([selected(6, 2), selected(4, 8)]) == [selected(8, 2)]
+    assert merged([caret(3), caret(3)]) == [caret(3)]
+}
+
+test "erasing takes a whole visible character" {
+    let text = "ae\u{301}"
+    assert after(text, erasure(text, [caret(4)], .Backward, .Character)).text == "a"
+    assert after("ab", erasure("ab", [caret(0)], .Backward, .Character)).text == "ab"
+    assert after("ab", erasure("ab", [caret(0)], .Forward, .Character)).text == "b"
+}
+
+test "erasing a word stops at its start" {
+    assert after("one two", erasure("one two", [caret(7)], .Backward, .Word)).text == "one "
+    assert after("one  two", erasure("one  two", [caret(3)], .Forward, .Word)).text == "one"
+}
+
+test "two carets in one word erase it once" {
+    let done = after("one two", erasure("one two", [caret(5), caret(7)], .Backward, .Word))
+    assert done.text == "one "
+    let forward = after("one two", erasure("one two", [caret(4), caret(5)], .Forward, .Word))
+    assert forward.text == "one "
+}
+
+test "a new line keeps the indentation and deepens it after an opening bracket" {
+    assert after("    a", new_line("    a", [caret(5)], SPACES)).text == "    a\n    "
+    let opened = after("  f {", new_line("  f {", [caret(5)], SPACES))
+    assert opened.text == "  f {\n      "
+    let between = after("f {}", new_line("f {}", [caret(3)], SPACES))
+    assert between.text == "f {\n    \n}"
+    assert between.selections == [caret(8)]
+}
+
+test "a new line in a file with Windows endings uses the same ending" {
+    assert after("a\r\nb", new_line("a\r\nb", [caret(4)], SPACES)).text == "a\r\nb\r\n"
+}
+
+test "Tab at a caret reaches the next stop and over lines indents them all" {
+    assert after("ab", indented("ab", Lines.of("ab"), [caret(2)], SPACES)).text == "ab  "
+    let text = "a\n\nb\nc"
+    let done = after(text, indented(text, Lines.of(text), [selected(0, 5)], SPACES))
+    assert done.text == "    a\n\n    b\nc"
+}
+
+test "Shift Tab removes one level and never more than there is" {
+    let text = "      a\n  b\n\tc"
+    let done = after(text, outdented(text, Lines.of(text), [selected(0, text.len())], SPACES))
+    assert done.text == "  a\nb\nc"
+}
+
+test "commenting marks the lines at their common indentation and undoes itself" {
+    let text = "  a\n\n    b\n"
+    let commented = after(text, comment_toggled(text, Lines.of(text), [selected(0, 9)], "//"))
+    assert commented.text == "  // a\n\n  //   b\n"
+    let back = after(commented.text, comment_toggled(commented.text, Lines.of(commented.text), commented.selections, "//"))
+    assert back.text == text
+}
+
+test "duplicating a last line without a newline still makes two lines" {
+    let done = after("a\nb", duplicated("a\nb", Lines.of("a\nb"), [caret(3)]))
+    assert done.text == "a\nb\nb"
+    assert done.selections == [caret(5)]
+}
+
+test "moving lines carries the selection and stops at the edges" {
+    let text = "a\nb\nc"
+    let down = after(text, lines_moved(text, Lines.of(text), [caret(0)], .Down))
+    assert down.text == "b\na\nc"
+    assert down.selections == [caret(2)]
+    let last = after(text, lines_moved(text, Lines.of(text), [caret(2)], .Down))
+    assert last.text == "a\nc\nb"
+    assert last.selections == [caret(4)]
+    assert after(text, lines_moved(text, Lines.of(text), [caret(0)], .Up)).text == text
+}
+
+test "a selection that ends at the start of a line leaves that line alone" {
+    let text = "a\nb\nc"
+    assert after(text, comment_toggled(text, Lines.of(text), [selected(0, 2)], "#")).text == "# a\nb\nc"
+}

@@ -1,0 +1,76 @@
+namespace vim
+
+priv fn execute(mut vim: Vim, mut work: Work, command: Command) {
+    let done = try run_command(mut vim, mut work, command)
+    if done.err() is .Some(rejection) { reject(mut work, rejection.clone()) }
+}
+
+priv fn run_command(mut vim: Vim, mut work: Work, command: Command) fails { Rejection } {
+    match command.action {
+        .Move(motion) => move_cursor(mut vim, mut work, motion.clone(), command.count)?,
+        .Operate { operator, span } => operate(mut vim, mut work, operator, span.clone(), command)?,
+        .OperateSelection(operator) => operate_selection(mut vim, mut work, operator, command),
+        .OperateSelectedLines(operator) => operate_selected_lines(mut vim, mut work, operator, command),
+        .SelectObject(object) => select_object(mut vim, work, object, command.count.unwrap_or(1))?,
+        .Do(verb) => act(mut vim, mut work, verb.clone(), command)?,
+    }
+}
+
+priv fn keeps_column(motion: Motion) -> bool {
+    match motion {
+        .Up | .Down | .LineEnd | .FirstLine | .LastLine => true,
+        _ => false,
+    }
+}
+
+priv fn is_jump(motion: Motion) -> bool {
+    match motion {
+        .FirstLine | .LastLine | .SearchFor { .. } | .NextMatch | .PreviousMatch | .WordSearch { .. } => true,
+        .SentenceForward | .SentenceBackward => true,
+        .ParagraphForward | .ParagraphBackward | .MatchingPair | .ToMark { .. } => true,
+        .ScreenTop | .ScreenMiddle | .ScreenBottom => true,
+        _ => false,
+    }
+}
+
+priv fn move_cursor(mut vim: Vim, mut work: Work, move motion: Motion, count: Option<u64>) fails { Rejection } {
+    if motion is .DisplayLine(direction) {
+        work.requests.push(.MoveByDisplayLines { direction, count: count.unwrap_or(1) })
+        return
+    }
+    let visual = vim.state is .Visual(_)
+    let jump = is_jump(motion)
+    let keeps = keeps_column(motion)
+    let vertically = motion is .Up || motion is .Down
+    let to_line_end = motion is .LineEnd
+    let past_the_end = motion is .Right
+    let by_word = motion is .NextWord(_)
+    let ground = Ground { viewport: work.viewport, from: vim.head }
+    let found = reach_of(mut vim.memory, work.buffer, ground, move motion, count)?
+    let .Some(target) = found else { fail Rejection.NothingThere }
+    if by_word && !visual && work.buffer.on_character(target.at) == vim.head { fail Rejection.NothingThere }
+    if jump { marked(mut vim.memory.marks, '\'', vim.head) }
+    if !keeps { vim.memory.column = .None }
+    vim.head = if visual && to_line_end {
+        work.buffer.line_end(target.at)
+    } else if visual && vertically {
+        work.buffer.at_column(target.at, vim.memory.column ?? 0)
+    } else if visual && past_the_end {
+        target.at
+    } else {
+        work.buffer.on_character(target.at)
+    }
+}
+
+priv fn page(mut vim: Vim, mut work: Work, direction: Direction, stride: Stride, count: Option<u64>) {
+    let height = std.num.max(work.viewport.height, 1)
+    let lines = match stride {
+        .HalfPage => count.unwrap_or(std.num.max(height / 2, 1)),
+        .FullPage => count.unwrap_or(1) * std.num.max(height, 3) - 2 * count.unwrap_or(1),
+    }
+    let column = vim.memory.column ?? work.buffer.column(vim.head)
+    let line = lines_away(work.buffer, vim.head, direction, std.num.max(lines, 1))
+    vim.memory.column = .Some(column)
+    vim.head = work.buffer.on_character(work.buffer.at_column(line, column))
+    work.requests.push(.Scroll(.Lines { direction, count: std.num.max(lines, 1) }))
+}

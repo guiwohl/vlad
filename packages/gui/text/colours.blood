@@ -1,0 +1,100 @@
+namespace gui.text
+
+priv const LONGEST_COLOURED_LINE: u64 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum Progress { Settled, Behind }
+
+pub struct Colours {
+    priv start: Scanner
+    priv entries: Vec<Option<Scanner>>
+    priv settled: u64
+    priv frontier: u64
+    priv touched_end: u64
+}
+
+pub fn Colours.of(language: Language, lines: Lines) -> Colours {
+    let start = Scanner.of(language)
+    let entries: Vec<Option<Scanner>> = Vec.filled(chunk_count(lines), Option<Scanner>.None)
+    entries[0] = .Some(start)
+    Colours { start, entries, settled: 0, frontier: 0, touched_end: 0 }
+}
+
+pub fn Colours.follow(mut colours: Colours, rechunked: [Rechunked]) {
+    for change in rechunked { splice_entries(mut colours, change) }
+}
+
+pub fn Colours.catch_up(mut colours: Colours, text: str, lines: Lines, most_bytes: u64) -> Progress {
+    let spent: u64 = 0
+    let last = chunk_count(lines) - 1
+    while colours.settled < last {
+        if spent >= most_bytes { return .Behind }
+        let chunk = chunk_range(lines, colours.settled)
+        let leaving = Option.Some(state_after(entry_of(colours, colours.settled), text, lines, chunk))
+        spent += chunk.byte_count
+        let next = colours.settled + 1
+        if next >= colours.touched_end && next <= colours.frontier && colours.entries[next] == leaving {
+            colours.settled = colours.frontier
+            colours.touched_end = 0
+            continue
+        }
+        colours.entries[next] = leaving
+        colours.settled = next
+        colours.frontier = std.num.max(colours.frontier, next)
+    }
+    .Settled
+}
+
+pub fn Colours.spans(colours: Colours, text: str, lines: Lines, first: u64, end: u64) -> Vec<Vec<syntax.Span>> {
+    let coloured: Vec<Vec<syntax.Span>> = []
+    if first >= end { return coloured }
+    let chunk = chunk_of_line(lines, first)
+    let scanner = entry_of(colours, chunk)
+    for line in chunk_range(lines, chunk).first_line..end {
+        let spans: Vec<syntax.Span> = []
+        scan_line(mut scanner, text[lines.start(line)..lines.end(line)], mut spans)
+        if line >= first { coloured.push(spans) }
+    }
+    coloured
+}
+
+priv fn entry_of(colours: Colours, chunk: u64) -> Scanner { colours.entries[chunk] ?? colours.start }
+
+priv fn state_after(entry: Scanner, text: str, lines: Lines, chunk: ChunkRange) -> Scanner {
+    let scanner = entry
+    let spans: Vec<syntax.Span> = []
+    for line in chunk.first_line..chunk.first_line + chunk.line_count {
+        spans.clear()
+        scan_line(mut scanner, text[lines.start(line)..lines.end(line)], mut spans)
+    }
+    scanner
+}
+
+priv fn scan_line(mut scanner: Scanner, line: str, mut spans: Vec<syntax.Span>) {
+    if line.len() > LONGEST_COLOURED_LINE {
+        mark(mut spans, 0, line.len(), .Plain)
+        return
+    }
+    scanner.scan(line, mut spans)
+}
+
+priv fn splice_entries(mut colours: Colours, change: Rechunked) {
+    let first = change.first
+    let removed_end = first + change.removed
+    if change.removed != change.inserted {
+        let kept: Vec<Option<Scanner>> = []
+        for at in 0..first + 1 { kept.push(colours.entries[at]) }
+        for _ in 1..change.inserted { kept.push(.None) }
+        for at in removed_end..colours.entries.len() { kept.push(colours.entries[at]) }
+        colours.entries = kept
+    }
+    colours.touched_end = std.num.max(moved_chunk(colours.touched_end, change), first + change.inserted)
+    colours.frontier = moved_chunk(colours.frontier, change)
+    colours.settled = std.num.min(colours.settled, first)
+}
+
+priv fn moved_chunk(chunk: u64, change: Rechunked) -> u64 {
+    if chunk < change.first { return chunk }
+    if chunk < change.first + change.removed { return change.first }
+    chunk + change.inserted - change.removed
+}

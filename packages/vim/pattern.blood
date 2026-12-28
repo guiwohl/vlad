@@ -1,0 +1,128 @@
+namespace vim
+
+@derive(Copy, Eq) priv enum Case { Exact, Folded }
+
+@derive(Copy, Eq) priv enum Membership { Listed, Excluded }
+
+priv enum Test {
+    Literal(u32)
+    Any
+    Listed { members: Vec<(u32, u32)>, membership: Membership }
+    Digit
+    WordCharacter
+    Space
+}
+
+@derive(Copy, Eq) priv enum Anchor { LineStart, LineEnd, WordStart, WordEnd }
+
+priv enum Step {
+    Consume(Test)
+    Assert(Anchor)
+    Split { other: u64 }
+    Skip { over: u64 }
+    Mark(u64)
+    Again { slot: u64, back: u64 }
+    Accept
+}
+
+priv struct Pattern { priv steps: Vec<Step>, priv case: Case, priv literal: str }
+
+priv const CAPTURE_SLOTS: u64 = 20
+priv const MOST_STEPS: u64 = 200000
+
+priv fn match_end(pattern: Pattern, line: str, at: u64) -> Option<u64> {
+    let .Some(found) = match_at(pattern, line, at) else { return .None }
+    .Some(found.end)
+}
+
+priv struct Found { priv end: u64, priv slots: Vec<u64> }
+
+priv struct Thread { priv step: u64, priv at: u64, priv slots: Vec<u64> }
+
+priv fn match_at(pattern: Pattern, line: str, at: u64) -> Option<Found> {
+    let waiting: Vec<Thread> = [Thread { step: 0, at, slots: Vec.filled(CAPTURE_SLOTS + pattern.steps.len(), u64.MAX) }]
+    waiting[0].slots[0] = at
+    let taken: u64 = 0
+    while (try waiting.pop()).ok() is .Some(thread) {
+        let step = thread.step
+        let here = thread.at
+        let slots = thread.slots.clone()
+        while taken < MOST_STEPS {
+            taken += 1
+            match pattern.steps[step] {
+                .Consume(expected) => {
+                    if here >= line.len() || !fits(expected, std.text.scalar_at(line, here), pattern.case) { break }
+                    here = after_scalar(line, here)
+                    step += 1
+                }
+                .Assert(anchor) => {
+                    if !holds_at(anchor, line, here) { break }
+                    step += 1
+                }
+                .Split { other } => {
+                    waiting.push(Thread { step: step + other, at: here, slots: slots.clone() })
+                    step += 1
+                }
+                .Skip { over } => { step += over }
+                .Mark(slot) => {
+                    slots[slot] = here
+                    step += 1
+                }
+                .Again { slot, back } => {
+                    if slots[slot] == here { step += 1 } else { step -= back }
+                }
+                .Accept => {
+                    slots[1] = here
+                    return .Some(Found { end: here, slots })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn folded(scalar: u32, case: Case) -> u32 {
+    if case == .Exact { return scalar }
+    std.text.lower_char(as_char(scalar))
+}
+
+priv fn is_word_scalar(scalar: u32) -> bool {
+    std.text.is_alphanumeric(as_char(scalar)) || scalar == '_'
+}
+
+priv fn fits(expected: Test, scalar: u32, case: Case) -> bool {
+    match expected {
+        .Literal(wanted) => folded(wanted, case) == folded(scalar, case),
+        .Any => true,
+        .Listed { members, membership } => {
+            let listed = false
+            for member in members {
+                let (low, high) = member
+                if scalar >= low && scalar <= high { listed = true }
+                let lowered = folded(scalar, case)
+                if lowered >= folded(low, case) && lowered <= folded(high, case) { listed = true }
+            }
+            listed == (membership == .Listed)
+        }
+        .Digit => scalar >= '0' && scalar <= '9',
+        .WordCharacter => scalar < 128 && is_word_scalar(scalar),
+        .Space => scalar == ' ' || scalar == '\t',
+    }
+}
+
+priv fn holds_at(anchor: Anchor, line: str, at: u64) -> bool {
+    let before = at > 0 && is_word_scalar(std.text.scalar_at(line, std.text.char_start_before(line, at)))
+    let after = at < line.len() && is_word_scalar(std.text.scalar_at(line, at))
+    match anchor {
+        .LineStart => at == 0,
+        .LineEnd => at == line.len(),
+        .WordStart => !before && after,
+        .WordEnd => before && !after,
+    }
+}
+
+priv fn after_scalar(line: str, at: u64) -> u64 {
+    let next = at + 1
+    while next < line.len() && !line.is_char_boundary(next) { next += 1 }
+    next
+}

@@ -1,0 +1,78 @@
+namespace core.organisation
+
+priv struct Look {
+    place: contract.organisation.ItemPlace
+    name: str
+    icon: contract.organisation.Icon
+    colour: contract.organisation.Colour
+    fold: contract.organisation.Fold
+}
+
+priv fn announced(
+    fact: agents.Fact, before: contract.organisation.Snapshot, after: contract.organisation.Snapshot,
+) -> Vec<contract.organisation.Event> {
+    match fact {
+        .FolderCreated(folder) => [.FolderCreated(created.clone()) for created in after.folders if created.folder == folder_id(folder)]
+        .FolderDeleted(folder) => folder_dissolved(folder_id(folder), before)
+        .SpaceCreated(space) => [.SpaceCreated(created.clone()) for created in after.spaces if created.space == space_id(space)]
+        .SpaceDeleted(space) => [.Deleted(.Space(space_id(space)))]
+        .DirectoryChanged(space) => {
+            [.DirectoryChanged { space: changed.space, directory: changed.directory.clone() }
+                for changed in after.spaces if changed.space == space_id(space)]
+        }
+        .Renamed(node) | .IconChanged(node) | .ColourChanged(node) | .FoldChanged(node) | .NodeMoved(node) => {
+            let .Some(look) = look_of(item_of(node), after) else { return [] }
+            [look_changed(fact, item_of(node), look)]
+        }
+        .TabOpened { tab, .. } => [.TabCreated(created.clone()) for created in after.tabs if created.tab == tab_id(tab)]
+        .TabMoved { tab, .. } => [.TabMoved { tab: moved.tab, place: moved.place } for moved in after.tabs if moved.tab == tab_id(tab)]
+        .TabRenamed(tab) => {
+            [.TabRenamed { tab: renamed.tab, name: renamed.name.clone() } for renamed in after.tabs if renamed.tab == tab_id(tab)]
+        }
+        .TabClosed { tab, .. } => [.TabClosed(tab_id(tab))]
+    }
+}
+
+priv fn look_changed(fact: agents.Fact, item: contract.organisation.Item, look: Look) -> contract.organisation.Event {
+    match fact {
+        .Renamed(_) => .Renamed { item, name: look.name.clone() }
+        .IconChanged(_) => .IconChanged { item, icon: look.icon.clone() }
+        .ColourChanged(_) => .ColourChanged { item, colour: look.colour }
+        .FoldChanged(_) => .FoldChanged { item, fold: look.fold }
+        _ => .Moved { item, place: look.place }
+    }
+}
+
+priv fn look_of(item: contract.organisation.Item, picture: contract.organisation.Snapshot) -> Option<Look> {
+    match item {
+        .Space(space) => pictured_space(picture, space).map { move found =>
+            Look { place: found.place, name: found.name.clone(), icon: found.icon.clone(), colour: found.colour, fold: found.fold }
+        }
+        .Folder(folder) => pictured_folder(picture, folder).map { move found =>
+            Look { place: found.place, name: found.name.clone(), icon: found.icon.clone(), colour: found.colour, fold: found.fold }
+        }
+    }
+}
+
+priv fn folder_dissolved(folder: contract.FolderId, before: contract.organisation.Snapshot) -> Vec<contract.organisation.Event> {
+    let .Some(dissolved) = pictured_folder(before, folder) else { return [] }
+    let events: Vec<contract.organisation.Event> = []
+    for item in content_of(folder, before) {
+        let index = dissolved.place.index + events.len().to_u32()
+        events.push(.Moved { item, place: contract.organisation.ItemPlace { parent: dissolved.place.parent, index } })
+    }
+    events.push(.Deleted(.Folder(folder)))
+    events
+}
+
+priv fn content_of(folder: contract.FolderId, picture: contract.organisation.Snapshot) -> Vec<contract.organisation.Item> {
+    let placed: Vec<(u32, contract.organisation.Item)> = []
+    for space in picture.spaces {
+        if space.place.parent == .Some(folder) { placed.push((space.place.index, .Space(space.space))) }
+    }
+    for inner in picture.folders {
+        if inner.place.parent == .Some(folder) { placed.push((inner.place.index, .Folder(inner.folder))) }
+    }
+    placed.sort_by { left, right => left.0.cmp(right.0) }
+    [item for (_, item) in placed]
+}

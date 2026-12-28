@@ -1,0 +1,228 @@
+namespace core.hub
+
+priv const HERE: ConnectionId = ConnectionId { number: 1 }
+
+priv const THERE: ConnectionId = ConnectionId { number: 2 }
+
+priv const NAMED: contract.Command = .StopCore(.KeepAndRefuse)
+
+priv fn no_state(_subject: contract.Subject) -> Option<contract.State> { .None }
+
+priv fn meters() -> contract.meters.Snapshot {
+    contract.meters.Snapshot { processor: .None, graphics: .None, memory: .None, temperature: .None }
+}
+
+priv fn metered(_subject: contract.Subject) -> Option<contract.State> { .Some(.Meters(meters())) }
+
+priv fn measured() -> contract.Event { .Meters(.Measured(meters())) }
+
+priv fn history(size: u64) -> contract.Event {
+    .Usage(.Measured(contract.usage.ProviderUsage { provider: .Claude, reading: .Unavailable(std.text.repeat("x", size)) }))
+}
+
+priv fn greeting(returning: Option<contract.ClientId>) -> contract.ClientMessage {
+    .Greeting { version: contract.CURRENT, returning }
+}
+
+priv fn said(mut hub: Hub, connection: ConnectionId, message: contract.ClientMessage) -> Option<Asked> {
+    hub.receive(connection, message.encode())
+}
+
+priv fn decoded(frame: [u8]) -> contract.CoreMessage fails { contract.FrameTooLarge, std.Malformed } {
+    contract.CoreMessage.decode(frame[4..])?
+}
+
+priv fn next(mut hub: Hub, connection: ConnectionId) -> Option<contract.CoreMessage> {
+    let .Frame(frame) = hub.next_outgoing(connection, metered) else { return .None }
+    let message: Option<contract.CoreMessage> = try decoded(frame)
+    message
+}
+
+priv fn identified(mut hub: Hub, connection: ConnectionId, returning: Option<contract.ClientId>) -> contract.ClientId {
+    hub.connect(connection)
+    let _ = said(mut hub, connection, greeting(returning))
+    if next(mut hub, connection) is .Some(.Greeting { client, .. }) { client } else { contract.ClientId { number: 0 } }
+}
+
+priv fn asking(request: u64) -> contract.ClientMessage {
+    .Command { request: contract.RequestId { number: request }, command: NAMED }
+}
+
+priv fn reply(client: contract.ClientId, request: u64) -> core.Reply {
+    core.Reply { asker: core.Asker { client, request: contract.RequestId { number: request } }, outcome: .Done(.Nothing) }
+}
+
+priv fn received_reply(request: u64) -> Option<contract.CoreMessage> {
+    .Some(.Reply { request: contract.RequestId { number: request }, outcome: .Done(.Nothing) })
+}
+
+test "a client that greets is given an identity" {
+    let hub = Hub.issuing_after(40)
+    assert identified(mut hub, HERE, .None) == contract.ClientId { number: 41 }
+}
+
+test "two clients never share an identity" {
+    let hub = Hub.issuing_after(40)
+    assert identified(mut hub, HERE, .None) != identified(mut hub, THERE, .None)
+}
+
+test "a returning client keeps the identity the core remembers" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    hub.disconnect(HERE)
+    assert identified(mut hub, THERE, .Some(client)) == client
+}
+
+test "an identity from before a restart is replaced" {
+    let hub = Hub.issuing_after(40)
+    assert identified(mut hub, HERE, .Some(contract.ClientId { number: 7 })) == contract.ClientId { number: 41 }
+}
+
+test "a client that comes back takes over from its abandoned connection" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    assert identified(mut hub, THERE, .Some(client)) == client
+    assert hub.next_outgoing(HERE, no_state) == .Farewell
+}
+
+test "a client of another major version hears our version and is let go" {
+    let hub = Hub.issuing_after(40)
+    hub.connect(HERE)
+    let version = contract.Version { major: contract.CURRENT.major + 1, minor: 0 }
+    let _ = said(mut hub, HERE, .Greeting { version, returning: .None })
+    assert next(mut hub, HERE) is .Some(.Greeting { version: ours, .. }) && ours == contract.CURRENT
+    assert hub.next_outgoing(HERE, no_state) == .Farewell
+}
+
+test "a client that speaks before greeting is let go" {
+    let hub = Hub.issuing_after(40)
+    hub.connect(HERE)
+    assert said(mut hub, HERE, asking(1)).is_none()
+    assert hub.next_outgoing(HERE, no_state) == .Farewell
+}
+
+test "a malformed message ends that client only" {
+    let hub = Hub.issuing_after(40)
+    let _ = identified(mut hub, HERE, .None)
+    let _ = identified(mut hub, THERE, .None)
+    let _ = hub.receive(HERE, [255, 255, 255])
+    assert hub.next_outgoing(HERE, no_state) == .Farewell
+    assert hub.next_outgoing(THERE, no_state) == .NothingYet
+}
+
+test "a repeated request gets the same reply and is not carried out again" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    assert said(mut hub, HERE, asking(1)).is_some()
+    hub.deliver([], [reply(client, 1)])
+    assert next(mut hub, HERE) == received_reply(1)
+    assert said(mut hub, HERE, asking(1)).is_none()
+    assert next(mut hub, HERE) == received_reply(1)
+}
+
+test "a request repeated while underway is carried out once" {
+    let hub = Hub.issuing_after(40)
+    let _ = identified(mut hub, HERE, .None)
+    assert said(mut hub, HERE, asking(1)).is_some()
+    assert said(mut hub, HERE, asking(1)).is_none()
+}
+
+test "a reply finished while the client was away is given when it asks again" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    let _ = said(mut hub, HERE, asking(1))
+    hub.disconnect(HERE)
+    hub.deliver([], [reply(client, 1)])
+    let _ = identified(mut hub, THERE, .Some(client))
+    assert said(mut hub, THERE, asking(1)).is_none()
+    assert next(mut hub, THERE) == received_reply(1)
+}
+
+test "only so many replies are remembered" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    for request in 0..REMEMBERED_REPLIES + 1 {
+        let _ = said(mut hub, HERE, asking(request))
+        hub.deliver([], [reply(client, request)])
+    }
+    assert said(mut hub, HERE, asking(0)).is_some()
+    assert said(mut hub, HERE, asking(REMEMBERED_REPLIES)).is_none()
+}
+
+test "events of a subject reach only the clients that follow it, before the reply" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    let _ = identified(mut hub, THERE, .None)
+    let _ = said(mut hub, HERE, .Subscribe(.Meters))
+    assert next(mut hub, HERE) == .Some(.Snapshot { revision: contract.Revision { number: 0 }, state: .Meters(meters()) })
+    hub.deliver([measured()], [reply(client, 1)])
+    assert next(mut hub, HERE) == .Some(.Event { revision: contract.Revision { number: 1 }, event: measured() })
+    assert next(mut hub, HERE) == received_reply(1)
+    assert next(mut hub, THERE).is_none()
+}
+
+test "a client that stops following a subject hears nothing more of it" {
+    let hub = Hub.issuing_after(40)
+    let _ = identified(mut hub, HERE, .None)
+    let _ = said(mut hub, HERE, .Subscribe(.Meters))
+    hub.deliver([measured()], [])
+    let _ = said(mut hub, HERE, .Unsubscribe(.Meters))
+    hub.deliver([measured()], [])
+    assert next(mut hub, HERE).is_none()
+}
+
+test "subscribing again brings a fresh snapshot at the current revision" {
+    let hub = Hub.issuing_after(40)
+    let _ = identified(mut hub, HERE, .None)
+    let _ = said(mut hub, HERE, .Subscribe(.Meters))
+    let _ = next(mut hub, HERE)
+    hub.deliver([measured()], [])
+    let _ = said(mut hub, HERE, .Subscribe(.Meters))
+    assert next(mut hub, HERE) == .Some(.Snapshot { revision: contract.Revision { number: 1 }, state: .Meters(meters()) })
+    assert next(mut hub, HERE).is_none()
+}
+
+test "a client that stops reading gets one snapshot instead of every event it missed" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    let _ = said(mut hub, HERE, .Subscribe(.Usage))
+    let _ = next(mut hub, HERE)
+    for _ in 0..40 { hub.deliver([history(100_000)], []) }
+    hub.deliver([], [reply(client, 1)])
+    assert next(mut hub, HERE) == .Some(.Snapshot { revision: contract.Revision { number: 40 }, state: .Meters(meters()) })
+    assert next(mut hub, HERE) == received_reply(1)
+    assert next(mut hub, HERE).is_none()
+}
+
+test "replies survive when missed events become a snapshot, and stay after it" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    let _ = said(mut hub, HERE, .Subscribe(.Usage))
+    let _ = next(mut hub, HERE)
+    hub.deliver([history(700_000)], [reply(client, 1)])
+    hub.deliver([history(700_000)], [reply(client, 2)])
+    assert next(mut hub, HERE) is .Some(.Snapshot { .. })
+    assert next(mut hub, HERE) == received_reply(1)
+    assert next(mut hub, HERE) == received_reply(2)
+}
+
+test "a client with too much unread is not listened to until it reads" {
+    let hub = Hub.issuing_after(40)
+    let client = identified(mut hub, HERE, .None)
+    let refusal = core.refusal(.Failed, std.text.repeat("x", PENDING_LIMIT_BYTES))
+    let asker = core.Asker { client, request: contract.RequestId { number: 1 } }
+    hub.deliver([], [core.Reply { asker, outcome: .Refused(refusal) }])
+    assert !hub.is_listening(HERE)
+    let _ = next(mut hub, HERE)
+    assert hub.is_listening(HERE)
+}
+
+test "only so many absent clients are remembered" {
+    let hub = Hub.issuing_after(0)
+    for number in 0..REMEMBERED_CLIENTS + 1 {
+        let _ = identified(mut hub, HERE, .None)
+        hub.disconnect(HERE)
+    }
+    assert identified(mut hub, HERE, .Some(contract.ClientId { number: 1 })) == contract.ClientId { number: REMEMBERED_CLIENTS + 2 }
+    assert identified(mut hub, THERE, .Some(contract.ClientId { number: 2 })) == contract.ClientId { number: 2 }
+}

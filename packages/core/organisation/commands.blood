@@ -1,0 +1,82 @@
+namespace core.organisation
+
+pub fn State.obey(
+    mut state: State, command: contract.organisation.Command, asker: core.Asker, commands: StartCommands, now_ms: u64,
+) -> core.Reaction {
+    let outcome = try { state.carry_out(command, asker, commands, now_ms)? }
+    match move outcome {
+        .Ok(reaction) => reaction
+        .Err(refusal) => core.Reaction.refusing(asker, refusal)
+    }
+}
+
+pub fn State.report(mut state: State, command: contract.agent.Command, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    let .Report { terminal, status } = command
+    if !state.running.contains(tab_in(terminal)) {
+        return core.Reaction.refusing(asker, core.refusal(.Missing, "No tab has that terminal."))
+    }
+    let report: agents.HookReport = match status {
+        .Working => .Working
+        .Waiting => .Waiting
+        .Finished => .Finished
+        .Idle => return core.Reaction.refusing(asker, core.refusal(.Invalid, "An agent reports that it is working, waiting or finished."))
+    }
+    let reaction = state.hear(terminal, .HookReported(report), now_ms)
+    reaction.then(core.Reaction.answering(asker, .Nothing))
+    reaction
+}
+
+priv fn State.carry_out(
+    mut state: State, command: contract.organisation.Command, asker: core.Asker, commands: StartCommands, now_ms: u64,
+) -> core.Reaction fails { contract.Refusal } {
+    if command is .MarkTabSeen(tab) {
+        if !state.running.contains(known_tab(tab)) { fail refusal_of(.UnknownTab(known_tab(tab))) }
+        let seen = state.hear(terminal_of(known_tab(tab)), .Viewed, now_ms)
+        seen.then(core.Reaction.answering(asker, .Nothing))
+        return seen
+    }
+    let facts = apply(mut state, change_of(state, command)?, now_ms)?
+    let reaction = facts.reaction
+    match facts.created {
+        .Some(.TabOpened { tab, .. }) => {
+            state.opening.insert(tab, asker)
+            if launch_of(state.organisation, tab, commands) is .Some(launch) {
+                reaction.requests.push(.Terminal(core.terminals.Request { terminal: terminal_of(tab), action: .Open(launch) }))
+            }
+        }
+        .Some(.SpaceCreated(space)) => reaction.then(core.Reaction.answering(asker, .SpaceCreated(space_id(space))))
+        .Some(.FolderCreated(folder)) => reaction.then(core.Reaction.answering(asker, .FolderCreated(folder_id(folder))))
+        _ => reaction.then(core.Reaction.answering(asker, .Nothing))
+    }
+    reaction
+}
+
+priv fn change_of(state: State, command: contract.organisation.Command) -> agents.Change fails { contract.Refusal } {
+    match command {
+        .CreateSpace { name, directory, place } => {
+            .CreateSpace { profile: profile_of(name, SPACE_ICON)?, directory: directory_of(directory)?, at: place_of(place) }
+        }
+        .CreateFolder { name, place } => .CreateFolder { profile: profile_of(name, FOLDER_ICON)?, at: place_of(place) }
+        .Rename { item, name } => .Rename { node: node_of(item), name: name_of(name, "The name is empty.")? }
+        .Move { item, place } => .Move { node: node_of(item), to: place_of(place) }
+        .Delete { item: .Folder(folder), .. } => .DeleteFolder(agents.FolderId { number: folder.number })
+        .Delete { item: .Space(space), running_tabs } => .DeleteSpace { space: known_space(space), tabs: fate_of(running_tabs) }
+        .SetIcon { item, icon } => .SetIcon { node: node_of(item), icon: name_of(icon.name, "The icon has no name.")? }
+        .SetColour { item, colour } => .SetColour { node: node_of(item), colour: colour_of(colour) }
+        .SetDirectory { space, directory } => .SetDirectory { space: known_space(space), directory: directory_of(directory)? }
+        .SetFold { item, fold } => .SetFold { node: node_of(item), fold: fold_of(fold) }
+        .CreateTab { place, program } => {
+            .OpenTab { space: known_space(place.space), index: place.index.to_u64(), program: launch_program(program)? }
+        }
+        .RenameTab { tab, name } => .RenameTab { tab: known_tab(tab), name: (try agents.Name.from(name)).ok() }
+        .MoveTab { tab, place } => .MoveTab { tab: known_tab(tab), space: known_space(place.space), index: place.index.to_u64() }
+        .CloseTab { tab, ongoing_work } => {
+            .CloseTab { tab: known_tab(tab), status: status_of(state, known_tab(tab)), ongoing_work: work_of(ongoing_work) }
+        }
+        .MarkTabSeen(tab) => fail refusal_of(.UnknownTab(known_tab(tab)))
+    }
+}
+
+priv fn status_of(state: State, tab: agents.TabId) -> agents.Status {
+    if state.running.get_view(tab) is .Some(running) { running.agent.status() } else { .Idle }
+}
