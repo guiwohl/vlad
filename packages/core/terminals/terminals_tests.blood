@@ -44,8 +44,8 @@ priv fn restarted(organisation: agents.Organisation, survivors: core.terminals.S
     let saved = core.terminals.SavedTerminals {
         terminals: [core.terminals.SavedTerminal { terminal: 2, directory: directory.clone(), sizes: [core.terminals.SavedSize { offset: 0, columns: 90, rows: 30 }] }],
     }
-    let requests = process.begin(survivors, saved, 0)
-    (process, [request.clone() for request in requests if request is .Terminal(_)])
+    let requests = [request.clone() for request in process.begin(survivors, saved, 0) if request is .Terminal(_)]
+    (process, requests)
 }
 
 priv fn organisation_with_an_agent() -> agents.Organisation { space_with_a_tab().subjects.organisation.organisation.clone() }
@@ -152,14 +152,51 @@ test "the sizes and the directory of a terminal are kept for the next core" {
 
 test "a terminal that lost its holder is shown as ended" {
     let process = two_at_a_terminal()
-    let _ = process.happened(.TerminalsLost, 0)
-    assert terminal_events_in(heard(mut process, FIRST)) == [.Ended(.Signalled(1))]
+    assert process.happened(.TerminalsLost, 0).is_empty()
+    let messages = heard(mut process, FIRST)
+    assert notices_in(messages) == [.HolderLost]
+    assert terminal_events_in(messages) == [.Ended(.Signalled(1))]
 }
 
-test "an image cannot be pasted yet, and that is said" {
+test "a pasted picture reaches the program as the path of a file" {
     let process = two_at_a_terminal()
-    let _ = ask(mut process, FIRST, 3, at_terminal(.PasteImage { bytes: [1], format: .Png }), 0)
-    assert refusal_in(heard(mut process, FIRST)) == .Some(.Failed)
+    let asker = Asker { client: contract.ClientId { number: 101 }, request: contract.RequestId { number: 3 } }
+    let requests = ask(mut process, FIRST, 3, at_terminal(.PasteImage { bytes: [1], format: .Png }), 0)
+    assert requests == [.Errand(.Pictures(.Save { terminal: terminal(2), asker, bytes: [1], format: .Png }))]
+    assert answer_in(heard(mut process, FIRST)).is_none()
+    let saved: core.pictures.Happening = .Saved { terminal: terminal(2), asker, path: "/run/my pictures/2-1.png" }
+    assert process.happened(.Pictures(saved), 0) == [wish(.Input(std.bytes.of_str("/run/my\\ pictures/2-1.png")))]
+    assert answer_in(heard(mut process, FIRST)) == .Some(.Nothing)
+}
+
+test "the pictures of a terminal go with it" {
+    let process = two_at_a_terminal()
+    assert process.happened(occurred(2, .Gone), 0) == [.Errand(.Pictures(.Forget(terminal(2))))]
+}
+
+test "an ended tab starts again in the same place, blank, and resumes its agent" {
+    let process = two_at_a_terminal()
+    let _ = prints(mut process, 0, "\x1b]7;file://host/work/site\x07old text", 0)
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 0)
+    let _ = heard(mut process, FIRST)
+    let requests = ask(mut process, FIRST, 3, at_terminal(.Restart), 100)
+    let launch = core.terminals.Launch { program: .Command(["claude", "--continue"]), directory: "/work/site", size: core.terminals.SIZE_BEFORE_ATTACHING }
+    assert requests == [wish(.StartAgain(launch))]
+    let messages = heard(mut process, FIRST)
+    assert answer_in(messages) == .Some(.Nothing)
+    let events = terminal_events_in(messages)
+    assert events[events.len() - 1] == .Restarted
+    let seen = terminal_seen(mut process)?
+    assert seen.life == .Running && !std.text.from_utf8_lossy(seen.replay).contains("old text")
+    let _ = process.happened(occurred(2, .Opened { process: 8 }), 100)
+    let _ = prints(mut process, 0, "new", 100)
+    assert terminal_seen(mut process)?.next_output.bytes == seen.next_output.bytes + 3
+}
+
+test "a running tab is not started again" {
+    let process = two_at_a_terminal()
+    assert ask(mut process, FIRST, 3, at_terminal(.Restart), 0).is_empty()
+    assert refusal_in(heard(mut process, FIRST)) == .Some(.Occupied)
 }
 
 test "a size chosen while old output is still being read waits until it has been" {

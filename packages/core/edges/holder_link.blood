@@ -6,9 +6,11 @@ priv const INPUT_PIECE_BYTES: u64 = 524_288
 
 priv const EVENTS_PER_TURN: u64 = 64
 
+priv const STARTED_AGAIN_AFTER_NS: u64 = 5_000_000_000
+
 @derive(Eq, Show) pub struct HolderFailure { pub reason: str }
 
-@derive(Eq, Show) pub struct HolderCommand { pub program: str, pub arguments: Vec<str> }
+@derive(Eq, Show) pub struct HolderCommand { pub arguments: Vec<str> }
 
 @derive(Copy, Eq) priv enum Backlog { Empty, MoreWaiting }
 
@@ -24,6 +26,7 @@ priv linear struct HolderLink {
     complaints: Vec<str>
     backlog: Backlog
     watched: Option<std.sys.Interest>
+    reached_at_ns: u64
 }
 
 pub bundle HolderReach = { std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
@@ -46,6 +49,7 @@ priv fn link_to_holder(locations: Locations, command: HolderCommand, surrounding
         complaints: [],
         backlog: .Empty,
         watched: .None,
+        reached_at_ns: std.sys.Clock.now(),
     }
 }
 
@@ -64,7 +68,8 @@ priv fn reach_or_start(residence: holder.Residence, command: HolderCommand) -> h
 }
 
 priv fn start_holder(command: HolderCommand) needs { std.sys.Process } fails { HolderFailure } {
-    let start = std.sys.Command { args: command.arguments.clone(), cwd: "/", ..std.sys.command(command.program) }
+    let program = own_program() catch { error => fail HolderFailure { reason: "its own program could not be found: $error" } }
+    let start = std.sys.Command { args: command.arguments.clone(), cwd: "/", ..std.sys.command(program) }
     let output = std.sys.Process.run_status(start) catch { error => fail HolderFailure { reason: "the holder could not be started: $error" } }
     if output.status != (std.sys.Exit.Code { code: 0 }) {
         fail HolderFailure { reason: "the holder could not start: ${output.stderr}" }
@@ -111,8 +116,10 @@ priv fn ask_holder(mut link: HolderLink, asked: core.terminals.Request) needs { 
     match asked.action {
         .Open(launch) => open_in_holder(mut link, asked.terminal, launch)
         .StartAgain(launch) => {
-            link.starting_again.push(asked.terminal)
-            tell(mut link, .Close(terminal))
+            if link.connection.is_some() {
+                link.starting_again.push(asked.terminal)
+                tell(mut link, .Close(terminal))
+            }
             open_in_holder(mut link, asked.terminal, launch)
         }
         .Follow(offset) => tell(mut link, .Attach { terminal, offset })
@@ -132,10 +139,8 @@ priv fn ask_holder(mut link: HolderLink, asked: core.terminals.Request) needs { 
 
 priv fn open_in_holder(mut link: HolderLink, opened: contract.TerminalId, launch: core.terminals.Launch) needs { HolderReach } {
     if link.connection.is_none() {
-        let reached = try reach_or_start(link.residence, link.command)
-        match move reached {
-            .Ok(connection) => keep(mut link, move connection)
-            .Err(HolderFailure { reason }) => {
+        reach_again(mut link) catch {
+            HolderFailure { reason } => {
                 link.refused.push(happened_to(opened, .OpeningFailed(reason.clone())))
                 return
             }
@@ -164,6 +169,16 @@ priv fn keep(mut link: HolderLink, move connection: holder.Connection) needs { s
     if move before is .Some(stale) { holder.Connection.close(move stale) }
 }
 
+priv fn reach_again(mut link: HolderLink) needs { HolderReach } fails { HolderFailure } {
+    link.reached_at_ns = std.sys.Clock.now()
+    keep(mut link, reach_or_start(link.residence, link.command)?)
+}
+
+priv fn replace_lost_holder(mut link: HolderLink) needs { HolderReach } {
+    if std.sys.Clock.now() < link.reached_at_ns + STARTED_AGAIN_AFTER_NS { return }
+    reach_again(mut link) catch { HolderFailure { reason } => link.complaints.push(reason.clone()) }
+}
+
 priv fn lose_holder(mut link: HolderLink) needs { std.sys.Net } {
     let lost = std.mem.replace(mut link.connection, .None)
     if move lost is .Some(connection) { holder.Connection.close(move connection) }
@@ -188,6 +203,7 @@ priv fn heard_from_holder(mut link: HolderLink) -> Vec<core.Happening> needs { H
             }
             .Lost => {
                 lose_holder(mut link)
+                replace_lost_holder(mut link)
                 happenings.append_move(std.mem.take(mut link.refused))
                 link.backlog = .Empty
                 break
