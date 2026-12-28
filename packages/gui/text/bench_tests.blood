@@ -1,0 +1,74 @@
+namespace gui.text
+
+priv const FIVE_MEGABYTES: u64 = 5_000_000
+
+priv const FIFTY_MEGABYTES: u64 = 50_000_000
+
+priv const SOURCE_LINE: str = "    let total = order.price * 12; // the price of one\n"
+
+priv struct Bench { priv surface: Surface, priv page: client.WorkingText, priv document: client.Document }
+
+priv fn opened(bytes: u64) -> Bench {
+    let text = std.text.repeat(SOURCE_LINE, bytes / SOURCE_LINE.len())
+    let us = contract.ClientId { number: 1 }
+    let middle = text.len() / 2 / SOURCE_LINE.len() * SOURCE_LINE.len()
+    let content = contract.document.Content.Text(contract.document.EditableText {
+        text, standing: .Saved, selections: [contract.document.ClientSelections { client: us, selections: [caret(middle)] }],
+    })
+    let document = client.Document.from_snapshot(
+        contract.DocumentId { number: 1 }, us, contract.document.Snapshot { path: contract.Path { text: "a.rs" }, content },
+    )
+    let page = page(document)
+    let surface = Surface.open(contract.Path { text: "a.rs" }, page, Options.standard())
+    surface.resize(ui.Size { w: 1200.0, h: 1000.0 }, Cell { width: 8.0, height: 20.0 })
+    while surface.work(page, 100_000_000) == .Behind {}
+    Bench { surface, page, document }
+}
+
+priv fn scroll_and_draw(mut b: std.perf.Bencher, bytes: u64) -> u64 {
+    let bench = opened(bytes)
+    let scene = ui.Scene.open<Message>(4096, 1200.0, 1000.0)
+    let shell = ui.FakeShell {}
+    let reached: u64 = 0
+    while b.step() {
+        let _ = bench.surface.update(bench.page, .Scrolled { across: 0.0, down: 57.0 })
+        scene.invalidate()
+        let _ = scene.step_with(bench, mut shell, ui.OutlineText {}, { bench, mut v => show(mut v, "surface", bench.surface, bench.page, gui.theme.Theme.dark()) })
+        reached = bench.surface.first_visible_line()
+    }
+    reached
+}
+
+priv fn type_letter(mut b: std.perf.Bencher, bytes: u64) -> u64 {
+    let bench = opened(bytes)
+    let at = bench.page.selections()[0].head_byte
+    let typed = [replacing(at, at, "x")]
+    let erased = [replacing(at, at + 1, "")]
+    bench.document.edit(typed) catch { _ => assert false }
+    let after = page(bench.document)
+    let asked: u64 = 0
+    while b.step() {
+        asked = bench.surface.update(bench.page, .Typed("x")).len()
+        bench.surface.follow(after, typed)
+        bench.surface.settle(after)
+        asked += bench.surface.update(after, .Chosen(.Erase { direction: .Backward, reach: .Character })).len()
+        bench.surface.follow(bench.page, erased)
+        bench.surface.settle(bench.page)
+    }
+    asked
+}
+
+pub fn bench_scroll_and_draw_5_megabytes(mut b: std.perf.Bencher) -> u64 { scroll_and_draw(mut b, FIVE_MEGABYTES) }
+
+pub fn bench_scroll_and_draw_50_megabytes(mut b: std.perf.Bencher) -> u64 { scroll_and_draw(mut b, FIFTY_MEGABYTES) }
+
+pub fn bench_type_a_letter_and_back_5_megabytes(mut b: std.perf.Bencher) -> u64 { type_letter(mut b, FIVE_MEGABYTES) }
+
+pub fn bench_type_a_letter_and_back_50_megabytes(mut b: std.perf.Bencher) -> u64 { type_letter(mut b, FIFTY_MEGABYTES) }
+
+pub fn bench_client_edit_50_megabytes(mut b: std.perf.Bencher) -> u64 {
+    let bench = opened(FIFTY_MEGABYTES)
+    let at = bench.page.selections()[0].head_byte
+    while b.step() { bench.document.edit([replacing(at, at, "x")]) catch { _ => assert false } }
+    at
+}
