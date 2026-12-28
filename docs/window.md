@@ -109,7 +109,7 @@ the clipboard is read and four times a second while a notification stays open. N
 
 Pasting takes text first. Without text, the picture goes to the core: into a terminal it is saved and its path
 is pasted; into a Markdown page it is saved in the picture folder and written as a picture. The target is the
-one that had the keyboard when the paste was asked. The limit is one message to the core, 8 MB.
+one that had the keyboard when the paste was asked. The limit is one message to the core, 24 MiB.
 
 The pictures of a page are read by the core too, so they show for a core on another machine.
 

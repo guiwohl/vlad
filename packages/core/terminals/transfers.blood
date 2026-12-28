@@ -1,0 +1,47 @@
+namespace core.terminals
+
+priv const COMMAND_START: [u8; 3] = [0x1B, '_', 'G']
+
+priv const CHUNK_OF_TRANSFER_BYTES: u64 = 4_096
+
+priv const KEYS_OF_THE_MEDIUM: [str; 5] = ["t=", "S=", "O=", "m=", "q="]
+
+@derive(Copy, Eq, Show) pub struct TransferId { pub number: u64 }
+
+@derive(Eq, Show) pub struct Transfer { pub id: TransferId, pub request: vt.KittyTransferRequest }
+
+@derive(Eq) priv struct Awaited { id: TransferId, control: str, purpose: Purpose }
+
+@derive(Copy, Eq) priv enum Purpose { Showing, Asking }
+
+@derive(Eq, Show) pub enum Fetched {
+    Read { bytes: Vec<u8> }
+    Unreadable { error: vt.KittyTransferError }
+}
+
+pub struct Hearing { pub news: Vec<News>, pub shown: u64, pub transfer: Option<Transfer> }
+
+pub struct Completion { pub news: Vec<News>, pub shown_directly: Vec<u8> }
+
+priv fn awaited_transfer(id: TransferId, read: [u8], request: vt.KittyTransferRequest) -> Awaited {
+    let start = (std.bytes.rfind(read, COMMAND_START) ?? 0) + COMMAND_START.len()
+    let end = std.bytes.find_byte(read, std.num.min(start, read.len()), read.len(), ';')
+    let given = std.text.from_utf8_lossy(read[std.num.min(start, read.len())..end])
+    let kept = [part.clone() for part in given.split(",") if !KEYS_OF_THE_MEDIUM.any({ key => part.starts_with(key) })]
+    Awaited { id, control: std.text.join(kept, ","), purpose: if request.is_query { .Asking } else { .Showing } }
+}
+
+priv fn directly(awaited: Awaited, picture: [u8]) -> Vec<u8> {
+    let encoded = std.enc.base64_str(picture, .Standard)
+    let command = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < encoded.len() {
+        let until = std.num.min(from + CHUNK_OF_TRANSFER_BYTES, encoded.len())
+        let more = if until < encoded.len() { 1u32 } else { 0u32 }
+        command.push_str(if from == 0 { "\x1b_G${awaited.control},q=2,m=$more;" } else { "\x1b_Gm=$more;" })
+        command.push_str(encoded[from..until])
+        command.push_str("\x1b\\")
+        from = until
+    }
+    command.into_vec()
+}

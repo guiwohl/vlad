@@ -1,0 +1,154 @@
+namespace gui.agents
+
+priv const CRUMB_PAD: f32 = gui.tokens.SPACE_TIGHT
+
+priv const CHEVRON: f32 = gui.tokens.ICON_SMALL
+
+priv const NARROWEST_CRUMB: f32 = 64.0
+
+priv const ELLIPSIS: str = "…"
+
+struct PlacedCrumb { index: u64, crumb: Crumb, left: f32, width: f32 }
+
+pub fn crumb_key(index: u64) -> str { "crumb $index" }
+
+priv fn furniture(crumb: Crumb) -> f32 {
+    let mark = if crumb.mark is .Some(_) { gui.tokens.ICON_MEDIUM + gui.tokens.SPACE_SMALL } else { 0.0 }
+    let end = if crumb.end == .Unsaved { 2.0 * gui.tokens.SPACE_SMALL } else { 0.0 }
+    2.0 * CRUMB_PAD + mark + end
+}
+
+priv fn crumb_width<Message>(mut v: ui.View<Message>, crumb: Crumb, measure: gui.tokens.Measure) -> f32 {
+    furniture(crumb) + v.measure_text(crumb.label, measure.font(.Body)).ceil()
+}
+
+fn placed_crumbs<Message>(mut v: ui.View<Message>, crumbs: [Crumb], room: f32, measure: gui.tokens.Measure) -> Vec<PlacedCrumb> {
+    let widths: Vec<f32> = []
+    for crumb in crumbs { widths.push(crumb_width(mut v, crumb, measure) + CHEVRON) }
+    let gathered = Crumb { label: ELLIPSIS }
+    let hidden = hidden_crumbs(widths, room + CHEVRON, crumb_width(mut v, gathered, measure) + CHEVRON)
+    let placed: Vec<PlacedCrumb> = []
+    for index in 0..crumbs.len {
+        if index > 0 && index < hidden { continue }
+        let crumb = if index > 0 && index == hidden { Crumb { label: ELLIPSIS, listing: crumbs[index].listing.clone() } } else { crumbs[index].clone() }
+        let width = crumb_width(mut v, crumb, measure)
+        placed.push(PlacedCrumb { index, crumb, left: 0.0, width })
+    }
+    squeeze(mut placed, room)
+    let left: f32 = 0.0
+    for at in 0..placed.len() {
+        placed[at].left = left
+        left += placed[at].width + CHEVRON
+    }
+    placed
+}
+
+priv fn squeeze(mut placed: Vec<PlacedCrumb>, room: f32) {
+    let excess = -room - CHEVRON
+    for held in placed { excess += held.width + CHEVRON }
+    for step in 0..placed.len() {
+        if excess <= 0.0 { return }
+        let at = placed.len() - 1 - step
+        let given = std.num.min<f32>(excess, std.num.max<f32>(placed[at].width - NARROWEST_CRUMB, 0.0))
+        placed[at].width -= given
+        excess -= given
+    }
+}
+
+pub fn left_of_crumb<Message>(mut v: ui.View<Message>, crumbs: [Crumb], room: f32, index: u64, measure: gui.tokens.Measure) -> f32 {
+    let left: f32 = 0.0
+    for held in placed_crumbs(mut v, crumbs, room, measure) { if held.index <= index || held.crumb.label == ELLIPSIS { left = held.left } }
+    left
+}
+
+pub fn show_trail(mut v: ui.View<TrailMessage>, trail: Trail, crumbs: [Crumb], room: f32, look: gui.parts.Look) {
+    let placed = placed_crumbs(mut v, crumbs, room, look.theme.measure)
+    v.row("trail", ui.Box { w: .Hug, h: .Fixed(look.theme.measure.row()), align: .Center }) { mut v =>
+        for at in 0..placed.len() {
+            if at > 0 { chevron(mut v, at, look) }
+            show_crumb(mut v, trail, placed[at], look)
+        }
+    }
+}
+
+priv fn chevron(mut v: ui.View<TrailMessage>, at: u64, look: gui.parts.Look) {
+    v.row("chevron $at", ui.Box { w: .Fixed(CHEVRON), align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        icons.show(mut v, "icon", .View(.Right), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+    }
+}
+
+priv fn show_crumb(mut v: ui.View<TrailMessage>, trail: Trail, placed: PlacedCrumb, look: gui.parts.Look) {
+    let crumb = placed.crumb
+    let theme = look.theme
+    let key = crumb_key(placed.index)
+    let is_open = trail.is_open_at(placed.index)
+    let style = v.style(gui.motion.moving(ui.Style {
+        radius: gui.tokens.RADIUS_SMALL,
+        bg: .Some(if is_open { theme.press_ink() } else { ui.Color.clear() }),
+        hover_bg: if crumb.listing is .None || is_open { .None } else { .Some(theme.hover_ink()) },
+        pressed_bg: .Some(theme.press_ink()),
+        pad: ui.Insets.xy(CRUMB_PAD, 0.0),
+        focus_for: v.scope_id().child(key),
+    }, .Touch, look.motion))
+    v.row(key, ui.Box { w: .Fixed(placed.width), h: .Fixed(theme.measure.row()), align: .Center, gap: gui.tokens.SPACE_SMALL, style }) { mut v =>
+        if crumb.listing is .Some(listing) {
+            v.on_click(TrailMessage.Asked { crumb: placed.index, listing: listing.clone() })
+            v.describe_click_label(spoken(crumb))
+        }
+        if crumb.mark is .Some(mark) { show_mark(mut v, mark, theme) }
+        if renamed(trail, crumb) is .Some(name) { return name_field(mut v, theme, name) }
+        let ink = if crumb.tone == .Leading { theme.text } else { theme.quiet_text }
+        let fitted = gui.parts.fit_words(mut v, crumb.label, .Body, placed.width - furniture(crumb), theme.measure)
+        gui.parts.words(mut v, "name", fitted.shown(crumb.label), .Body, ink, theme.measure)
+        if crumb.end == .Unsaved { unsaved_dot(mut v, theme) }
+    }
+    if crumb.goal is .Some(goal) { v.on_input { move event => crumb_message(event, goal, crumb.label) } }
+}
+
+priv fn spoken(crumb: Crumb) -> str {
+    let unsaved = if crumb.end == .Unsaved { ", unsaved" } else { "" }
+    "${crumb.label}$unsaved, show what is beside it"
+}
+
+priv fn renamed(trail: Trail, crumb: Crumb) -> Option<str> {
+    let .Some(renaming) = trail.renaming else { return .None }
+    if crumb.goal == .Some(.Tab(renaming.tab)) { .Some(renaming.name.clone()) } else { .None }
+}
+
+priv fn crumb_message(event: ui.InputEvent, goal: Goal, label: str) -> ui.Reply<TrailMessage> {
+    match event.kind {
+        .Down { button: .Middle, .. } => .Send(.CloseAsked(goal.clone()))
+        .Down { button: .Left, clicks: 2 } => if goal is .Tab(tab) { .Send(.RenameStarted { tab, name: label.clone() }) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+priv fn name_field(mut v: ui.View<TrailMessage>, theme: gui.theme.Theme, name: str) {
+    let style = v.style(ui.Style {
+        font: theme.measure.font(.Body),
+        color: .Some(theme.text.ink()),
+        bg: .Some(theme.raised.ink()),
+        caret_ink: .Some(theme.accent.ink()),
+        radius: gui.tokens.RADIUS_SMALL,
+        pad: ui.Insets.xy(gui.tokens.SPACE_TIGHT, 0.0),
+    })
+    v.field("name", "Tab name", name, ui.FieldSpec { h: .Fixed(gui.tokens.ICON_LARGE), style }) { move typed => TrailMessage.RenameTyped(typed) }
+    v.on_key(.Enter, ui.Mods {}, TrailMessage.RenameKept)
+    v.on_key(.Escape, ui.Mods {}, TrailMessage.RenameLeft)
+}
+
+fn show_mark<Message>(mut v: ui.View<Message>, mark: TrailMark, theme: gui.theme.Theme) {
+    match mark {
+        .Space { name, icon, colour } => gui.sidebar.space_mark(mut v, "mark", name, icon, colour, gui.tokens.ICON_MEDIUM, theme)
+        .Program { program } => icons.show(mut v, "mark", program_icon(program), gui.tokens.ICON_MEDIUM, icons.Brush { ink: program_ink(program, theme).ink() })
+        .File { name } => icons.show(mut v, "mark", .File(icons.FileIcon.of(name)), gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+        .Symbol { icon } => icons.show(mut v, "mark", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: theme.quiet_text.ink() })
+    }
+}
+
+fn unsaved_dot<Message>(mut v: ui.View<Message>, theme: gui.theme.Theme) {
+    let side = ui.Sizing.Fixed(gui.tokens.SPACE_SMALL)
+    v.rect("unsaved", ui.Box { w: side, h: side, style: v.style(ui.Style { bg: .Some(theme.text.ink()), corners: .Circle }) })
+    v.decorative()
+}

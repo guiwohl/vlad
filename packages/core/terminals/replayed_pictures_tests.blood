@@ -1,0 +1,117 @@
+namespace core.terminals
+
+priv const RED_DOT: str = "\x1b_Ga=t,i=7,q=2,f=24,s=1,v=1;/wAA\x1b\\"
+
+priv const TALL: contract.terminal.Size = contract.terminal.Size { columns: 20, rows: 6 }
+
+priv fn copy_of(mut original: Screen) -> Screen {
+    let copy = Screen.blank(TALL, 100)
+    assert copy.show(original.replay(100)).is_empty()
+    copy
+}
+
+priv fn screen_showing(output: str) -> Screen {
+    let screen = Screen.blank(TALL, 100)
+    let _ = screen.show(std.bytes.of_str(output))
+    screen
+}
+
+priv fn place_of_only(screen: Screen) -> vt.KittyPlacementAnchor {
+    assert screen.emulator.kitty_placement_count() == 1
+    screen.emulator.sink.kitty.placements[0].anchor
+}
+
+test "a picture kept for placeholders is in the replay" {
+    let original = screen_showing("$RED_DOT\x1b_Ga=p,U=1,q=2,i=7,p=3,c=6,r=3\x1b\\")
+    let copy = copy_of(mut original)
+    assert copy.emulator.kitty_image_count() == 1
+    assert copy.emulator.sink.kitty.images[0].id == 7
+    assert copy.emulator.sink.kitty.placements == original.emulator.sink.kitty.placements
+}
+
+test "a picture placed at a cell is back at that cell and the cursor stays where it was" {
+    let original = screen_showing("one\r\ntwo\r\n$RED_DOT\x1b[3;5H\x1b_Ga=p,q=2,i=7,c=2,r=2,C=1,z=-1\x1b\\\x1b[2;3H")
+    let copy = copy_of(mut original)
+    assert place_of_only(copy) is .Absolute { abs_row: 2, col: 4, .. }
+    assert copy.emulator.sink.kitty.placements[0].z_index == -1
+    assert copy.emulator.cursor() == original.emulator.cursor()
+}
+
+test "a picture on a screen that scrolled is back at the row it is seen on" {
+    let original = screen_showing("$RED_DOT${std.text.repeat("line\r\n", 30)}\x1b[4;1H\x1b_Ga=p,q=2,i=7,c=2,r=1,C=1\x1b\\")
+    let copy = copy_of(mut original)
+    let .Absolute { abs_row, .. } = place_of_only(copy) else { assert false }
+    assert abs_row - top_row(copy.emulator) == 3
+}
+
+test "pictures beneath a full-screen program and in it are each back on their own screen" {
+    let original = screen_showing(
+        "$RED_DOT\x1b_Ga=p,q=2,i=7,p=1,c=1,r=1,C=1\x1b\\\x1b[?1049h\x1b[3;3H\x1b_Ga=p,q=2,i=7,p=2,c=1,r=1,C=1\x1b\\",
+    )
+    let copy = copy_of(mut original)
+    let screens = [(placement.placement_id, placement.alt_screen) for placement in copy.emulator.sink.kitty.placements]
+    assert screens == [(1, false), (2, true)]
+}
+
+test "a picture longer than one chunk is whole in the replay" {
+    let pixels = std.enc.base64_str(Vec.filled<u8>(90 * 90 * 3, 200), .Standard)
+    let original = screen_showing("\x1b_Ga=t,i=9,q=2,f=24,s=90,v=90;$pixels\x1b\\")
+    let copy = copy_of(mut original)
+    assert copy.emulator.sink.kitty.images[0].root is .Rgb(bytes) && bytes.len() == 90 * 90 * 3
+}
+
+test "the newest pictures are the ones kept when all of them do not fit" {
+    let large = std.enc.base64_str(Vec.filled<u8>(1_400 * 1_400 * 3, 200), .Standard)
+    let original = screen_showing(RED_DOT)
+    for id in 10u64..13 { let _ = original.show(std.bytes.of_str("\x1b_Ga=t,i=$id,q=2,f=24,s=1400,v=1400;$large\x1b\\")) }
+    let replay = original.replay(100)
+    assert replay.len() <= REPLAY_LIMIT_BYTES + PICTURES_LIMIT_BYTES
+    let copy = copy_of(mut original)
+    assert [image.id for image in copy.emulator.sink.kitty.images] == [7, 11, 12]
+}
+
+test "a replay taken while a picture is still arriving is told to be outdated once the picture is there" {
+    let screen = screen_showing("\x1b_Ga=t,i=9,q=2,f=24,s=1,v=2,m=1;/wAA\x1b\\")
+    let _ = screen.replay(100)
+    assert !screen.take_outdated_replay()
+    let _ = screen.show(std.bytes.of_str("\x1b_Gm=0;/wAA\x1b\\"))
+    assert screen.take_outdated_replay()
+    assert !screen.take_outdated_replay()
+}
+
+priv const TALL_LOOK: contract.terminal.Look = contract.terminal.Look { cell: contract.terminal.Cell { width: 10, height: 20 }, ..PLAIN_LOOK }
+
+priv const INK: contract.terminal.Colour = contract.terminal.Colour { red: 0, green: 0, blue: 0 }
+
+priv const INKS: contract.terminal.Ansi = contract.terminal.Ansi {
+    black: INK, red: INK, green: INK, yellow: INK, blue: INK, magenta: INK, cyan: INK, white: INK,
+}
+
+priv const PLAIN_LOOK: contract.terminal.Look = contract.terminal.Look {
+    cell: contract.terminal.Cell { width: 1, height: 1 }, shade: .Dark, text: INK, background: INK, cursor: INK, normal: INKS, bright: INKS,
+}
+
+priv fn scrolled_away(placing: str) -> vt.KittyPlacement {
+    let original = Screen.blank(TALL, 100)
+    let _ = original.wear(TALL_LOOK)
+    let pixels = std.enc.base64_str(Vec.filled<u8>(40 * 80 * 3, 200), .Standard)
+    let _ = original.show(std.bytes.of_str("\x1b_Ga=t,i=7,q=2,f=24,s=40,v=80;$pixels\x1b\\\x1b_Ga=p,q=2,i=7,C=1$placing\x1b\\"))
+    let _ = original.show(std.bytes.of_str("\x1b[6;1H\r\n\r\n\r\n"))
+    let copy = copy_of(mut original)
+    assert place_of_only(copy) is .Absolute { abs_row, col: 0, .. } && abs_row - top_row(copy.emulator) == 0
+    copy.emulator.sink.kitty.placements[0].clone()
+}
+
+test "the lower part of a picture whose top has scrolled away is kept, at any scale" {
+    let natural = scrolled_away("")
+    assert (natural.src_y, natural.src_h, natural.req_rows) == (60, 20, 0)
+    let stretched = scrolled_away(",c=4,r=6")
+    assert (stretched.src_y, stretched.src_h, stretched.req_cols, stretched.req_rows) == (40, 40, 4, 3)
+    let widened = scrolled_away(",c=8")
+    assert (widened.src_y, widened.src_h, widened.req_cols, widened.req_rows) == (30, 50, 8, 0)
+}
+
+test "a picture that has scrolled away whole is not placed again" {
+    let original = screen_showing("$RED_DOT\x1b_Ga=p,q=2,i=7,c=2,r=2,C=1\x1b\\\x1b[6;1H\r\n\r\n\r\n")
+    assert copy_of(mut original).emulator.kitty_placement_count() == 0
+}

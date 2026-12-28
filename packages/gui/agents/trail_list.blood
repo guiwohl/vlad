@@ -1,0 +1,174 @@
+namespace gui.agents
+
+priv const TICK: f32 = gui.tokens.ICON_SMALL
+
+priv const NARROWEST_LIST: f32 = 184.0
+
+priv const WIDEST_LIST: f32 = 360.0
+
+priv const RISE: f32 = gui.tokens.SPACE_TIGHT
+
+pub fn trail_list_key() -> str { "list" }
+
+fn item_height(item: TrailItem, measure: gui.tokens.Measure) -> f32 { if item == .Separator { gui.tokens.SPACE_SMALL } else { measure.row() } }
+
+pub fn list_height(items: [TrailItem], measure: gui.tokens.Measure) -> f32 {
+    let height: f32 = 0.0
+    for item in items { height += item_height(item, measure) }
+    height
+}
+
+pub fn offset_that_shows(items: [TrailItem], index: u64, room: f32, measure: gui.tokens.Measure) -> f32 {
+    let top: f32 = 0.0
+    for at in 0..std.num.min<u64>(index, items.len) { top += item_height(items[at], measure) }
+    std.num.clamp(top - (room - measure.row()) / 2.0, 0.0, std.num.max<f32>(list_height(items, measure) - room, 0.0))
+}
+
+priv fn list_width(mut v: ui.View<TrailMessage>, items: [TrailItem], measure: gui.tokens.Measure) -> f32 {
+    let widest: f32 = 0.0
+    for item in items {
+        let .Row { row } = item else { continue }
+        let end = match row.end {
+            .Nothing => 0.0
+            .Shortcut { text } => gui.tokens.SPACE_WIDE + v.measure_text(text, measure.font(.Caption))
+            _ => gui.tokens.SPACE_SMALL + gui.tokens.ICON_LARGE
+        }
+        widest = std.num.max<f32>(widest, v.measure_text(row.label, measure.font(.Body)) + end)
+    }
+    let furniture = 2.0 * gui.tokens.SPACE_TIGHT + 4.0 * gui.tokens.SPACE_SMALL + TICK + gui.tokens.ICON_MEDIUM
+    std.num.clamp((widest + furniture).ceil(), NARROWEST_LIST, WIDEST_LIST)
+}
+
+pub fn show_trail_list(mut v: ui.View<TrailMessage>, open: OpenList, items: [TrailItem], left: f32, look: gui.parts.Look) {
+    let window = v.vp()
+    let measure = look.theme.measure
+    let width = list_width(mut v, items, measure)
+    let arrival = gui.motion.travel(mut v, "arrival", 1.0, .Arrive)
+    let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { top: trail_height(measure) } })
+    v.stack("layer", ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(TrailMessage.Used(.Dismiss))
+        v.decorative()
+        let inside = std.num.clamp(left, 0.0, ui.nonneg_f32(window.w - width - gui.tokens.SPACE_SMALL))
+        v.col("place", ui.Box { w: .Hug, pad: ui.Insets { left: inside, top: RISE * (arrival - 1.0) } }) { mut v =>
+            let room = window.h - trail_height(measure) - gui.tokens.SPACE_LARGE - 2.0 * gui.tokens.SPACE_TIGHT
+            show_panel(mut v, open, items, width, std.num.min<f32>(list_height(items, measure), room), look)
+        }
+    }
+}
+
+priv fn show_panel(mut v: ui.View<TrailMessage>, open: OpenList, items: [TrailItem], width: f32, height: f32, look: gui.parts.Look) {
+    let id = v.scope_id().child(trail_list_key())
+    let floating = gui.tokens.floating(ui.Style {
+        bg: .Some(look.theme.raised.ink()),
+        border: .Some(look.theme.border.ink()),
+        border_w: gui.tokens.BORDER_WIDTH,
+        radius: gui.tokens.RADIUS_MEDIUM,
+        pad: ui.Insets.all(gui.tokens.SPACE_TIGHT),
+    })
+    let style = v.style(ui.Style { transition: .Curve(gui.motion.Gesture.Touch.spring()), fade_enter: true, fade_exit: true, ..floating })
+    v.col(trail_list_key(), ui.Box { w: .Fixed(width), style }) { mut v =>
+        v.describe(0, "Breadcrumb")
+        v.scroll("scroll", ui.Box { h: .Fixed(height) }) { mut v =>
+            for at in 0..items.len {
+                match items[at] {
+                    .Separator => separator(mut v, at, look)
+                    .Words { text } => v.row_ix(at, ui.Box { h: .Fixed(look.theme.measure.row()), align: .Center, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
+                        gui.parts.words(mut v, "words", text, .Body, look.theme.quiet_text, look.theme.measure)
+                    }
+                    .Row { row } => show_row(mut v, at, row, if open.highlighted() == .Some(at) { .Some(id) } else { .None }, width, look)
+                }
+            }
+        }
+    }
+    v.on_input { move event => heard(event) }
+}
+
+priv fn heard(event: ui.InputEvent) -> ui.Reply<TrailMessage> {
+    let .Key { key, .. } = event.kind else { return .Pass }
+    if event.mods != (ui.Mods {}) { return .Pass }
+    match key {
+        .Down => .Send(.Used(.Next))
+        .Up => .Send(.Used(.Previous))
+        .Home => .Send(.Used(.First))
+        .End => .Send(.Used(.Last))
+        .Enter | .Space => .Send(.Used(.PickHighlighted))
+        .Escape | .Tab => .Send(.Used(.Dismiss))
+        .Right => .Send(.Entered)
+        .Left => .Send(.Backed)
+        _ => .Pass
+    }
+}
+
+priv fn separator(mut v: ui.View<TrailMessage>, at: u64, look: gui.parts.Look) {
+    v.col_ix(at, ui.Box { h: .Fixed(gui.tokens.SPACE_SMALL), justify: .Center, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
+        v.decorative()
+        v.rect("line", ui.Box { h: .Fixed(gui.tokens.BORDER_WIDTH), style: v.style(ui.Style { bg: .Some(look.theme.hairline().ink()) }) })
+    }
+}
+
+priv fn show_row(mut v: ui.View<TrailMessage>, at: u64, row: TrailRow, focus_owner: Option<ui.Id>, width: f32, look: gui.parts.Look) {
+    let theme = look.theme
+    let id = v.scope_id().index(at)
+    let is_highlighted = focus_owner is .Some(_)
+    let style = v.style(gui.motion.moving(ui.Style {
+        radius: gui.tokens.RADIUS_SMALL,
+        bg: .Some(if is_highlighted { theme.press_ink() } else { ui.Color.clear() }),
+        hover_bg: .Some(theme.press_ink()),
+        pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0),
+        focus_for: focus_owner ?? id,
+    }, .Touch, look.motion))
+    v.row_ix(at, ui.Box { h: .Fixed(theme.measure.row()), align: .Center, gap: gui.tokens.SPACE_SMALL, style }) { mut v =>
+        v.on_click(TrailMessage.Used(.Pick(at)))
+        v.describe(if row.standing == .Chosen { ui.SELECTED } else { 0u8 }, spoken_row(row))
+        if row.standing == .Chosen {
+            icons.show(mut v, "tick", .Action(.Confirm), TICK, icons.Brush { ink: theme.text.ink() })
+        } else {
+            v.spacer("tick", .Fixed(TICK), .Fixed(TICK))
+        }
+        show_mark(mut v, row.mark, theme)
+        let offers_closing = (row.goal is .Tab(_) || row.goal is .Document(_)) && v.hover_within(id)
+        let end = if offers_closing { gui.tokens.ICON_LARGE + gui.tokens.SPACE_SMALL } else { end_width(mut v, row.end, theme.measure) }
+        let room = width - 2.0 * gui.tokens.SPACE_TIGHT - 4.0 * gui.tokens.SPACE_SMALL - TICK - gui.tokens.ICON_MEDIUM - end
+        let fitted = gui.parts.fit_words(mut v, row.label, .Body, room, theme.measure)
+        gui.parts.words(mut v, "label", fitted.shown(row.label), .Body, theme.text, theme.measure)
+        v.space()
+        if offers_closing { close_button(mut v, theme, "Close ${row.label}", TrailMessage.CloseAsked(row.goal.clone()), .Shown) } else { show_end(mut v, row.end, look) }
+    }
+    if row.goal is .Tab(_) || row.goal is .Document(_) {
+        let goal = row.goal.clone()
+        v.on_input { move event => if event.kind is .Down { button: .Middle, .. } { .Send(.CloseAsked(goal.clone())) } else { .Pass } }
+    }
+}
+
+priv fn spoken_row(row: TrailRow) -> str {
+    match row.end {
+        .Status { status } => "${row.label}, ${presenting.spaces.status_word(status)}"
+        .Unsaved => "${row.label}, unsaved"
+        .Inside => "${row.label}, folder"
+        .Nothing | .Shortcut { .. } => row.label.clone()
+    }
+}
+
+priv fn end_width(mut v: ui.View<TrailMessage>, end: TrailEnd, measure: gui.tokens.Measure) -> f32 {
+    match end {
+        .Nothing => 0.0
+        .Shortcut { text } => gui.tokens.SPACE_SMALL + v.measure_text(text, measure.font(.Caption))
+        _ => gui.tokens.SPACE_SMALL + gui.tokens.ICON_MEDIUM
+    }
+}
+
+priv fn show_end(mut v: ui.View<TrailMessage>, end: TrailEnd, look: gui.parts.Look) {
+    let theme = look.theme
+    match end {
+        .Nothing => ()
+        .Unsaved => unsaved_dot(mut v, theme)
+        .Inside => icons.show(mut v, "inside", .View(.Right), gui.tokens.ICON_SMALL, icons.Brush { ink: theme.quiet_text.ink() })
+        .Shortcut { text } => gui.parts.words(mut v, "shortcut", text, .Caption, theme.quiet_text, theme.measure)
+        .Status { status } => {
+            let face = status_face(status, theme)
+            let movement = if status == .Working { gui.tokens.working_movement(look.motion) } else { icons.Movement.Still }
+            icons.show(mut v, "status", .Agent(face.icon), gui.tokens.ICON_MEDIUM, icons.Brush { ink: face.color.ink(), movement })
+        }
+    }
+}

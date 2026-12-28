@@ -1,20 +1,47 @@
 namespace gui.sidebar
 
-priv const NARROW: f32 = 220.0
+priv const NARROWEST_CELL: f32 = 50.0
+
+priv const FEWEST_IN_A_ROW: u64 = 2
 
 fn meters_part(mut v: ui.View<Event>, contents: Contents, width: f32, look: gui.parts.Look) {
-    let lines = presenting.figures.meter_lines(contents.meters, contents.choices.figures)
+    let lines = presenting.figures.joined_meter_lines(contents.meters, contents.choices.figures)
     if lines.is_empty() { return }
-    let cell = (width - 2.0 * gui.tokens.SPACE_MEDIUM - gui.tokens.SPACE_LARGE) / 2.0
-    v.col("meters", ui.Box { gap: gui.tokens.SPACE_TIGHT, pad: ui.Insets.xy(gui.tokens.SPACE_MEDIUM, 0.0) }) { mut v =>
-        for first in 0..(lines.len() + 1) / 2 {
-            v.row_ix(first, ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v =>
-                for at in first * 2..std.num.min(first * 2 + 2, lines.len()) {
-                    if width < look.theme.measure.scaled(NARROW) { stacked_meter(mut v, lines[at], cell, look) } else { wide_meter(mut v, lines[at], cell, look) }
-                }
+    let room = width - 2.0 * CONTENT_MARGIN
+    let columns = columns_in(room, lines.len(), look.theme.measure)
+    let cell = cell_width(room, columns)
+    v.col("meters", ui.Box { gap: gui.tokens.SPACE_SMALL, pad: ui.Insets { left: CONTENT_MARGIN, right: CONTENT_MARGIN, bottom: gui.tokens.SPACE_TIGHT } }) { mut v =>
+        computer_name(mut v, presenting.figures.heaviest_strain(lines), room, look)
+        for first in 0..(lines.len() + columns - 1) / columns {
+            v.row_ix(first, ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+                for at in first * columns..std.num.min(first * columns + columns, lines.len()) { meter(mut v, lines[at], cell, look) }
             }
         }
     }
+}
+
+fn columns_in(room: f32, meters: u64, measure: gui.tokens.Measure) -> u64 {
+    if cell_width(room, meters) >= measure.scaled(NARROWEST_CELL) { meters } else { std.num.min(meters, FEWEST_IN_A_ROW) }
+}
+
+priv fn cell_width(room: f32, columns: u64) -> f32 { (room - gui.tokens.SPACE_SMALL * (columns - 1).to_f32()) / columns.to_f32() }
+
+priv const COMPUTER: str = "This computer"
+
+priv fn computer_name(mut v: ui.View<Event>, strain: Option<presenting.figures.Strain>, room: f32, look: gui.parts.Look) {
+    let warning = if strain is .Some(found) { strain_words(found) } else { "" }
+    let font = look.theme.measure.font(.Caption)
+    let is_roomy = v.measure_text(COMPUTER, font) + v.measure_text(warning, font) + gui.tokens.ICON_SMALL + 3.0 * gui.tokens.SPACE_TIGHT <= room
+    v.row("computer", ui.Box { h: .Fixed(look.theme.measure.line(.Body)), align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        icons.show(mut v, "icon", .Space(.Monitor), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+        if is_roomy { gui.parts.words(mut v, "words", COMPUTER, .Caption, look.theme.quiet_text, look.theme.measure); v.space() }
+        if strain is .Some(found) { gui.parts.words(mut v, "strain", warning, .Caption, strained_ink(found.level, look), look.theme.measure) }
+    }
+}
+
+priv fn strain_words(strain: presenting.figures.Strain) -> str {
+    let .Some(word) = gui.parts.level_word(strain.level) else { return "" }
+    "${strain.meter.name()} ${word.lower()}"
 }
 
 priv fn icon_of(meter: presenting.figures.Meter) -> icons.Name {
@@ -27,69 +54,37 @@ priv fn icon_of(meter: presenting.figures.Meter) -> icons.Name {
     }
 }
 
-priv fn wide_meter(mut v: ui.View<Event>, line: presenting.figures.MeterLine, width: f32, look: gui.parts.Look) {
-    let figure = figure_width(mut v, line, look.theme.measure)
-    let room = width - gui.tokens.ICON_MEDIUM - figure - gui.tokens.SPACE_SMALL - gui.tokens.SPACE_TIGHT
-    explained(mut v, line, width, look) { mut v =>
-        v.row("cell", ui.Box { h: .Fixed(look.theme.measure.row()), align: .Center }) { mut v =>
-            meter_icon(mut v, line, look)
-            v.spacer("after icon", .Fixed(gui.tokens.SPACE_SMALL), .Hug)
-            v.col("level", ui.Box { w: .Fixed(room) }) { mut v => meter_level(mut v, line, room, look) }
-            v.space()
-            meter_figure(mut v, line.figure, figure, look)
-        }
-    }
-}
-
-priv fn figure_width(mut v: ui.View<Event>, line: presenting.figures.MeterLine, measure: gui.tokens.Measure) -> f32 {
-    if line.meter != .Temperature { return measure.scaled(gui.tokens.FIGURE_WIDTH) }
-    let .Measured { text, .. } = line.figure else { return measure.scaled(gui.tokens.FIGURE_WIDTH) }
-    v.measure_text(text, measure.font(.Label)).ceil()
-}
-
-priv fn stacked_meter(mut v: ui.View<Event>, line: presenting.figures.MeterLine, width: f32, look: gui.parts.Look) {
-    explained(mut v, line, width, look) { mut v =>
-        v.col("cell", ui.Box { pad: ui.Insets.xy(0.0, gui.tokens.SPACE_TIGHT), gap: gui.tokens.SPACE_HAIR }) { mut v =>
-            v.row("top", ui.Box { align: .Center }) { mut v =>
-                meter_icon(mut v, line, look)
-                v.space()
-                meter_figure(mut v, line.figure, look.theme.measure.scaled(gui.tokens.FIGURE_WIDTH), look)
-            }
-            meter_level(mut v, line, width, look)
-        }
-    }
-}
-
-priv fn explained(mut v: ui.View<Event>, line: presenting.figures.MeterLine, width: f32, look: gui.parts.Look, body: |mut ui.View<Event>| -> ()) {
+priv fn meter(mut v: ui.View<Event>, line: presenting.figures.MeterLine, width: f32, look: gui.parts.Look) {
     v.stack(line.meter.name(), ui.Box { w: .Fixed(width) }) { mut v =>
         let cell = v.scope_id()
         v.describe(0, line.description)
-        body(mut v)
+        v.col("cell", ui.Box { gap: gui.tokens.SPACE_HAIR }) { mut v =>
+            v.row("top", ui.Box { align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+                icons.show(mut v, "icon", icon_of(line.meter), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+                meter_figure(mut v, line.figure, look)
+            }
+            meter_bar(mut v, line.figure, width, look)
+        }
         gui.parts.hint(mut v, cell, line.description, .Start, look)
     }
 }
 
-priv fn meter_icon(mut v: ui.View<Event>, line: presenting.figures.MeterLine, look: gui.parts.Look) {
-    icons.show(mut v, "icon", icon_of(line.meter), gui.tokens.ICON_MEDIUM, icons.Brush { ink: look.theme.quiet_text.ink() })
+priv fn meter_figure(mut v: ui.View<Event>, figure: presenting.figures.MeterFigure, look: gui.parts.Look) {
+    match figure {
+        .Missing => gui.parts.words(mut v, "text", "–", .Label, look.theme.quiet_text, look.theme.measure),
+        .Measured { text, level, .. } => gui.parts.figure(mut v, "text", text, .Label, strained_ink(level, look), gui.motion.Telling.over(), look),
+    }
 }
 
-priv fn meter_figure(mut v: ui.View<Event>, figure: presenting.figures.MeterFigure, width: f32, look: gui.parts.Look) {
-    v.row("figure", ui.Box { w: .Fixed(width), justify: .End }) { mut v =>
+priv fn meter_bar(mut v: ui.View<Event>, figure: presenting.figures.MeterFigure, width: f32, look: gui.parts.Look) {
+    v.row("level", ui.Box { h: .Fixed(gui.tokens.BAR_HEIGHT_CRITICAL), align: .Center }) { mut v =>
         match figure {
-            .Missing => gui.parts.words(mut v, "text", "–", .Body, look.theme.quiet_text, look.theme.measure),
-            .Measured { text, level, .. } => gui.parts.words(mut v, "text", text, if level == .Ordinary { .Body } else { .Label }, look.theme.text, look.theme.measure),
+            .Missing => gui.parts.level_bar(mut v, "bar", 0.0, .Ordinary, width, gui.motion.Telling.over(), look),
+            .Measured { share, level, .. } => gui.parts.level_bar(mut v, "bar", share, level, width, gui.motion.Telling.over(), look),
         }
     }
 }
 
-priv fn meter_level(mut v: ui.View<Event>, line: presenting.figures.MeterLine, width: f32, look: gui.parts.Look) {
-    let .Measured { share, level, .. } = line.figure else { return gui.parts.level_bar(mut v, "bar", 0.0, .Ordinary, width, gui.motion.Telling.over(), look) }
-    if line.meter != .Temperature {
-        if gui.parts.level_word(level) is .Some(word) { gui.parts.words(mut v, "word", word, .Caption, look.theme.text, look.theme.measure) }
-        return gui.parts.level_bar(mut v, "bar", share, level, width, gui.motion.Telling.over(), look)
-    }
-    v.row("temperature", ui.Box { align: .Center, gap: gui.tokens.SPACE_HAIR }) { mut v =>
-        gui.parts.level_arc(mut v, "gauge", share, level, gui.motion.Telling.over(), look)
-        if gui.parts.level_word(level) is .Some(word) { gui.parts.words(mut v, "word", word, .Caption, look.theme.text, look.theme.measure) }
-    }
+fn strained_ink(level: presenting.figures.Level, look: gui.parts.Look) -> gui.theme.Rgb {
+    if level == .Ordinary { look.theme.text } else { gui.parts.level_ink(level, look.theme) }
 }
