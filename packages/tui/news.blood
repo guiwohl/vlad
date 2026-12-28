@@ -41,7 +41,7 @@ priv fn State.hear(mut state: State, event: contract.Event) {
     match event {
         .Organisation(happened) => state.hear_organisation(happened)
         .Terminal { terminal, event: happened } => state.hear_terminal(terminal, happened)
-        .Document { document, event: happened } => if happened is .ConflictFound { .. } && state.document == .Some(document) { state.panel = .Asking(conflict_dialog(document)) }
+        .Document { document, event: happened } => if happened is .ConflictFound { .. } && state.document == .Some(document) { state.raise(conflict_dialog(document)) }
         .Settings(_) => state.reread_settings()
         .Tree { .. } | .Git { .. } | .Meters(_) | .Usage(_) => ()
     }
@@ -52,7 +52,6 @@ priv fn State.hear_organisation(mut state: State, event: contract.organisation.E
         .TabStatusChanged { tab, status } => state.announce(tab, status)
         .TabClosed(tab) => if state.panel is .Asking(dialog) && dialog.answers[0].consequence == .EndTab(tab) { state.panel = .Closed }
         .DocumentClosed(document) => if state.document == .Some(document) { state.leave_document() }
-        .PathOpened(destination) => state.open_destination(destination)
         _ => ()
     }
 }
@@ -60,19 +59,6 @@ priv fn State.hear_organisation(mut state: State, event: contract.organisation.E
 fn State.leave_document(mut state: State) {
     state.document = .None
     if state.panel == .LastFile { state.panel = .Closed }
-}
-
-priv fn State.open_destination(mut state: State, destination: contract.organisation.Destination) {
-    match destination {
-        .Document(document) => {
-            state.document = .Some(document)
-            if state.place == .Agents { state.panel = .LastFile }
-        }
-        .Space(space) => {
-            state.desk.choose_space(space)
-            state.place = .Editor
-        }
-    }
 }
 
 priv fn State.announce(mut state: State, tab: contract.TabId, status: contract.agent.Status) {
@@ -117,13 +103,15 @@ priv fn State.end_request(mut state: State, request: contract.RequestId, fate: c
     match fate {
         .Answered(.Done(answer)) => state.take_answer(asked, answer)
         .Answered(.Refused(refusal)) => state.take_refusal(asked, refusal)
-        .Unknown => if asked != .Other { state.tell("The connection broke before the core answered. Check the result and try again if needed.") }
+        .Unknown => if asked is .Typing(terminal) {
+            if state.watched_terminal == .Some(terminal) { state.tell("The connection to the core broke. What was typed last may not have arrived.") }
+        } else if asked != .Other { state.tell("The connection broke before the core answered. Check the result and try again if needed.") }
     }
 }
 
 priv fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answer) {
     match (asked, answer) {
-        (.NewTab, .TabCreated { tab, .. }) => state.select_tab(tab)
+        (.NewTab, .TabCreated { tab, .. }) => state.awaited_tab = .Some(tab)
         (.NewSpace, .SpaceCreated(space)) => {
             state.desk.choose_space(space)
             state.cursor = .Some(.Space(space))
@@ -146,7 +134,7 @@ priv fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answe
 priv fn State.take_refusal(mut state: State, asked: Asked, refusal: contract.Refusal) {
     match asked {
         .Closing(tab) => if refusal.kind == .Occupied { state.ask_to_close(tab) } else { state.tell(refusal.explanation) }
-        .Other => if refusal.kind != .Missing && refusal.kind != .Stale { state.tell(refusal.explanation) }
+        .Typing(_) | .Other => if refusal.kind != .Missing && refusal.kind != .Stale { state.tell(refusal.explanation) }
         .NewTab | .NewSpace | .OpenFile | .Files(_) | .Request => state.tell(refusal.explanation)
     }
 }
