@@ -1,0 +1,51 @@
+namespace gui.app
+
+priv fn written(text: str) -> Message { .ClipboardTried { text: text.clone(), from: .ShowTab(id(1)), outcome: .Written } }
+
+test "a copy of the person asks for the clipboard and says from which tab" {
+    provide { client.ByteStream.Memory } {
+        for copy_on_select in [false, true] {
+            let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+            stage.shows_state(.Settings(contract.settings.Snapshot { settings: [setting("terminal.copy_on_select", .Switch(copy_on_select))], problems: [] }))?
+            stage.replays(1, "hello from here")?
+            stage.effects.clear()
+            stage.send(.Typed(.PointerDown { button: .Left, col: 1, row: 0, x_pt: 8.0, y_pt: 4.0, clicks: .Double, mods: vt.KeyMods.none() }))?
+            stage.send(.Typed(.PointerUp { button: .Left, col: 1, row: 0, x_pt: 8.0, y_pt: 4.0, mods: vt.KeyMods.none() }))?
+            assert stage.effects.any({ effect => effect is .CopyForPerson { .. } }) == copy_on_select
+            if !copy_on_select { stage.send(.Pressed(.Copy))? }
+            assert stage.effects.any { effect => effect is .CopyForPerson { text, from } && text == "hello" && from == .ShowTab(id(1)) }
+        }
+    }
+}
+
+test "a program that writes the clipboard is not told as a copy" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+        stage.state.carry_out([ui.terminal.PaneAction.CopyText("hello")])
+        assert stage.state.take_effects() == [.WriteClipboard("hello")]
+    }
+}
+
+test "what was copied is told once it was written, by its first line and how many there are" {
+    provide { client.ByteStream.Memory } {
+        for (text, title, detail) in [
+            ("ls -la", "Copied", "ls -la"), ("one\n", "Copied", "one"), ("\n  first\u{1b}[0m \r\nsecond\nthird\n", "Copied 3 lines", "first[0m"),
+        ] {
+            let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+            stage.send(written(text))?
+            assert stage.state.cards.newest() == .Some(gui.notifications.Card { kind: .Copied, title: title.clone(), detail: detail.clone(), click: .ShowTab(id(1)) })
+        }
+    }
+}
+
+test "a copy of nothing gives no card and a failed one says so until a copy works" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+        for blank in ["", "  \n\t \n"] { stage.send(written(blank))? }
+        assert stage.state.cards.held.is_empty()
+        stage.send(.ClipboardTried { text: "ls", from: .ShowTab(id(1)), outcome: .Refused })?
+        assert stage.state.cards.newest() is .Some(card) && card.kind == .CopyFailed && card.kind.importance() == .Failure
+        stage.send(written("ls"))?
+        assert stage.state.cards.held.len() == 1 && stage.state.cards.newest() is .Some(card) && card.kind == .Copied
+    }
+}
