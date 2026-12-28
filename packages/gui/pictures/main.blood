@@ -1,0 +1,89 @@
+namespace gui.pictures
+
+priv const OUTPUT: str = "build/pictures"
+
+priv const REFERENCES: str = "packages/gui/pictures"
+
+@derive(Copy, Eq)
+enum Request { Compare, Accept }
+
+@derive(Copy, Eq)
+enum Outcome { Matches, Differs }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let .Some(request) = requested(std.os.args()) else {
+            std.sys.Stdio.eprintln("usage: pictures [accept]")
+            return 2
+        }
+        try { photograph_all(request)? } catch {
+            RenderError.NoGraphics => failed("no graphics device draws off screen"),
+            RenderError.NotDrawn => failed("the graphics device returned no picture"),
+            RenderError.NoFont(source) => failed("the font ${source} is not installed"),
+            gui.theme.PaletteError.Malformed { .. } | gui.theme.PaletteError.Missing { .. } | gui.theme.PaletteError.NotAColor { .. } => failed("the sample desktop theme cannot be read"),
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => failed("a reference picture cannot be read"),
+            std.sys.IoError { path, .. } => failed("cannot use ${path}"),
+        }
+    }
+}
+
+priv fn failed(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pictures: $reason")
+    2
+}
+
+fn requested(arguments: [str]) -> Option<Request> {
+    if arguments.len == 0 { return .Some(.Compare) }
+    if arguments.len == 1 && arguments[0] == "accept" { return .Some(.Accept) }
+    .None
+}
+
+priv fn photograph_all(request: Request) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost }
+    fails { RenderError, gui.theme.PaletteError, image.Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(OUTPUT)?
+    let differing: u64 = 0
+    for scene in SCENES {
+        let picture = scene.render()?
+        let encoded = image.png_encode(picture)?
+        std.sys.Fs.write_atomic("$OUTPUT/${scene.name()}.png", encoded)?
+        match request {
+            .Accept => std.sys.Fs.write_atomic(reference(scene), encoded)?,
+            .Compare => if check(scene, picture)? == .Differs { differing = differing + 1 },
+        }
+    }
+    if differing == 0 { 0 } else { 1 }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn reference(scene: Scene) -> str { "$REFERENCES/${scene.name()}.png" }
+
+priv fn check(scene: Scene, picture: image.Image) -> Outcome
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { image.Error, std.sys.IoError }
+{
+    let name = scene.name()
+    if !std.sys.Fs.exists(reference(scene))? {
+        say("$name has no reference")?
+        return .Differs
+    }
+    let expected = image.decode(std.sys.Fs.read(reference(scene))?, image.Caps.default())?
+    match compare(expected, picture)? {
+        .Same => {
+            say("$name matches")?
+            .Matches
+        }
+        .Resized => {
+            say("$name has another size")?
+            .Differs
+        }
+        .Different { pixels } => {
+            let marked = "$OUTPUT/$name-difference.png"
+            std.sys.Fs.write_atomic(marked, image.png_encode(difference(expected, picture))?)?
+            say("$name differs in $pixels pixels, see $marked")?
+            .Differs
+        }
+    }
+}
