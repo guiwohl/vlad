@@ -1,0 +1,62 @@
+namespace core.edges
+
+priv const READY_WITHIN_NS: u64 = 5_000_000_000
+
+priv const LOOKED_FOR_EVERY_NS: u64 = 2_000_000
+
+@derive(Eq, Show) pub enum LaunchError {
+    Location { error: LocationError }
+    NotStarted { error: std.sys.IoError }
+    NotReady { journal: str }
+}
+
+pub fn launch(arguments: [str])
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { LaunchError } {
+    let locations = Locations.from_environment() catch { error => fail .Location(error) }
+    if is_answering(locations) { return }
+    start(arguments) catch { error => fail .NotStarted(error) }
+    let deadline = std.sys.Clock.now() + READY_WITHIN_NS
+    while !is_answering(locations) {
+        if std.sys.Clock.now() >= deadline { fail .NotReady(locations.journal()) }
+        std.sys.Clock.sleep(std.time.nanos(LOOKED_FOR_EVERY_NS))
+    }
+}
+
+pub fn LaunchError.message(error: LaunchError) -> str {
+    match error {
+        .Location(problem) => problem.message()
+        .NotStarted(problem) => "the core could not be started: $problem"
+        .NotReady(journal) => "the core was started but does not answer; its log is $journal."
+    }
+}
+
+priv fn start(arguments: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(std.sys.Command { args: arguments.to_vec(), cwd: "/", ..command }, options)?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: undetached, error }) => {
+            std.sys.IoChild.abort(move undetached)
+            fail error
+        }
+    }
+}
+
+priv fn is_answering(locations: Locations) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let reached = try std.sys.Unix.connect(locations.socket())
+    match move reached {
+        .Ok(socket) => {
+            std.sys.Net.close_quiet(move socket)
+            true
+        }
+        .Err(_) => false
+    }
+}

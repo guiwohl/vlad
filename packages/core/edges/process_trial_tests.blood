@@ -1,0 +1,157 @@
+namespace core.edges
+
+priv const SOON_NS: u64 = 20_000_000_000
+
+priv const BUILD_CLAIM: str = "/tmp/vlad-core-trial-build"
+
+priv const A_MOMENT_NS: u64 = 1_000_000
+
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.SystemEnv }
+
+@derive(Eq, Show) priv enum TrialError {
+    Building { output: str }
+    TooLate { awaited: str }
+    Severed { while_awaiting: str }
+}
+
+priv struct Trial { folder: str, program: str, environment: Vec<str> }
+
+priv linear struct Call { socket: std.os.Fd, reader: contract.FrameReader, last_request: u64 }
+
+priv fn begin_trial(folder: str) -> Trial needs { std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
+    let program = "$folder/core"
+    build_core(program)?
+    let environment: Vec<str> = [
+        "PATH=/usr/bin:/bin",
+        "VLAD_INSTANCE=trial",
+        "XDG_RUNTIME_DIR=$folder",
+        "XDG_STATE_HOME=$folder/state",
+        "XDG_CONFIG_HOME=$folder/config",
+    ]
+    Trial { folder: folder.clone(), program, environment }
+}
+
+priv fn build_core(program: str) needs { std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
+    let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
+    defer std.sys.Fs.Lock.release(move one_at_a_time)
+    let arguments: Vec<str> = ["build", "core.main.main", "--dev", "-o", program.clone()]
+    let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
+    if built.status != (std.sys.Exit.Code { code: 0 }) { fail .Building("${built.stdout}${built.stderr}") }
+}
+
+priv fn organisation_file(trial: Trial) -> str { "${trial.folder}/state/vlad/trial/organisation.json" }
+
+priv fn settings_file(trial: Trial) -> str { "${trial.folder}/config/vlad/trial/config.toml" }
+
+priv fn command_in(trial: Trial, arguments: [str]) -> std.sys.Command {
+    std.sys.Command { args: arguments.to_vec(), env: .Some(trial.environment.clone()), ..std.sys.command(trial.program) }
+}
+
+priv fn serve_in(trial: Trial) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    std.sys.spawn_io(command_in(trial, ["serve"]), options)?
+}
+
+priv fn call_core(trial: Trial) -> Call
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    loop {
+        let reached = try std.sys.Unix.connect("${trial.folder}/vlad/trial/core.sock")
+        match move reached {
+            .Ok(socket) => {
+                let call = Call { socket: move socket, reader: contract.FrameReader.new(), last_request: 0 }
+                greet_core(mut call) catch {
+                    error => {
+                        hang_up(move call)
+                        fail error
+                    }
+                }
+                return call
+            }
+            .Err(_) => {}
+        }
+        if std.sys.Clock.now() > deadline { fail .TooLate("the core's socket") }
+        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
+    }
+}
+
+priv fn greet_core(mut call: Call) needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(call.socket, true)?
+    say(mut call, .Greeting { version: contract.CURRENT, returning: .None })?
+    let _ = next_heard(mut call)?
+}
+
+priv fn hang_up(move call: Call) needs { std.sys.Net } {
+    let Call { socket, .. } = move call
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn say(mut call: Call, message: contract.ClientMessage) needs { std.sys.Net } fails { TrialError, std.sys.IoError } {
+    let frame = contract.frame(message.encode()) catch { contract.FrameTooLarge { .. } => fail .Severed("a frame of a fair size") }
+    std.sys.Net.send(call.socket, frame)?
+}
+
+priv fn next_heard(mut call: Call) -> contract.CoreMessage needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    loop {
+        let waiting = call.reader.next_payload() catch { contract.FrameTooLarge { .. } => fail .Severed("a frame of a fair size") }
+        if waiting is .Some(payload) {
+            let message: Option<contract.CoreMessage> = try contract.CoreMessage.decode(payload)
+            return message ?? fail .Severed("a readable message")
+        }
+        let bytes = std.bytes.Bytes.new()
+        let count = std.sys.Net.recv_upto(call.socket, mut bytes, 65_536) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }
+                if std.sys.Clock.now() > deadline { fail .TooLate("a message from the core") }
+                std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS / 10))
+                continue
+            }
+        }
+        if count == 0 { fail .Severed("a message from the core") }
+        call.reader.receive(bytes.view_of())
+    }
+}
+
+priv fn ask_core(mut call: Call, command: contract.Command) -> contract.Outcome
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    call.last_request += 1
+    let asked = contract.RequestId { number: call.last_request }
+    say(mut call, .Command { request: asked, command: command.clone() })?
+    loop {
+        if next_heard(mut call)? is .Reply { request, outcome } && request == asked { return outcome.clone() }
+    }
+}
+
+priv fn organisation_seen(mut call: Call) -> contract.organisation.Snapshot
+    needs { std.sys.Net, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    say(mut call, .Subscribe(.Organisation))?
+    loop {
+        if next_heard(mut call)? is .Snapshot { state: .Organisation(snapshot), .. } { return snapshot.clone() }
+    }
+}
+
+priv fn create_space(name: str) -> contract.Command {
+    let place = contract.organisation.ItemPlace { parent: .None, index: 0 }
+    .Organisation(.CreateSpace { name: name.clone(), directory: contract.Path { text: "/" }, place })
+}
+
+priv fn rename_first(name: str) -> contract.Command {
+    .Organisation(.Rename { item: .Space(contract.SpaceId { number: 1 }), name: name.clone() })
+}
+
+priv fn await_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while !std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() > deadline { fail .TooLate(path.clone()) }
+        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
+    }
+}
+
+priv fn end_with(signal: i32, mut child: std.sys.IoChild) -> Option<std.sys.Exit>
+    needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Process.kill(child.pid().to_u64(), signal)?
+    child.wait_within(SOON_NS)?
+}

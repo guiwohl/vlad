@@ -1,0 +1,117 @@
+namespace core.edges
+
+priv const LISTEN_BACKLOG: i32 = 64
+
+priv const PRIVATE_SOCKET: u32 = 0o600
+
+@derive(Copy, Eq, Show) pub enum Ending { Stopped, AlreadyRunning }
+
+@derive(Eq, Show) pub enum RunError {
+    Location { error: LocationError }
+    System { error: std.sys.IoError }
+    NoRandomness
+}
+
+pub fn run() -> Ending needs { Host, std.sys.Env, std.sys.Random, std.tasks.Tasks, core.terminals.Terminals } fails { RunError } {
+    let locations = Locations.from_environment() catch { error => fail .Location(error) }
+    let last_identity = random_identity()?
+    let ended = try run_at(locations, last_identity)
+    match move ended {
+        .Ok(ending) => ending
+        .Err(error) => {
+            record(locations, "$error")
+            fail .System(error)
+        }
+    }
+}
+
+pub fn RunError.message(error: RunError) -> str {
+    match error {
+        .Location(problem) => problem.message()
+        .System(problem) => "$problem"
+        .NoRandomness => "the system gave no random bytes."
+    }
+}
+
+priv fn run_at(locations: Locations, last_identity: u64) -> Ending
+    needs { Host, std.tasks.Tasks, core.terminals.Terminals } fails { std.sys.IoError } {
+    prepare_folders(locations)?
+    let .Some(lock) = std.sys.Fs.try_lock_path(locations.claim())? else { return .AlreadyRunning }
+    defer std.sys.Fs.Lock.release(move lock)
+    let server = open_server(locations, last_identity)?
+    let attended = try attend_with_workers(mut server, locations)
+    let saved = try save_rest(server.served, locations)
+    close_server(move server, locations)
+    attended?
+    saved?
+    .Stopped
+}
+
+priv fn open_server(locations: Locations, last_identity: u64) -> Server needs { Host } fails { std.sys.IoError } {
+    let served = core.Core.new(core.Subjects.restore(locations)?, last_identity)
+    let settings = watch_settings(locations.settings())?
+    let poller = std.sys.Poll.open()?
+    let listener = listen(locations.socket())?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
+    Server {
+        served,
+        poller,
+        listener: move listener,
+        signals: move signals,
+        settings,
+        visitors: Vec.new_linear(),
+        next_visitor: FIRST_VISITOR,
+        course: .Serving,
+    }
+}
+
+priv fn attend_with_workers(mut server: Server, locations: Locations)
+    needs { Host, std.tasks.Tasks, core.terminals.Terminals } fails { std.sys.IoError } {
+    let waker = server.poller.waker(std.sys.Token { raw: WORKERS })?
+    let lanes = open_lanes()
+    let results = std.sync.Channel.unbounded<core.Happening>()
+    let attended = scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for lane in 0..core.LANES { workers.push_linear(fork { work(lanes, lane, results, waker, locations) }) }
+        let attended = try attend(mut server, lanes.view_linear(), results)
+        for lane in lanes.view_linear() { lane.close() }
+        for worker in move workers { std.tasks.Task.join_ok(move worker) }
+        attended
+    }
+    for lane in move lanes { std.sync.Channel.release(move lane) }
+    std.sync.Channel.release(move results)
+    std.sys.Waker.release(move waker)
+    attended?
+}
+
+priv fn save_rest(served: core.Core, locations: Locations) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for errand in served.unsaved() {
+        if errand.run(locations) == .StoringOrganisationFailed { fail std.sys.io(.Invalid, locations.organisation()) }
+    }
+}
+
+priv fn listen(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let listener = std.sys.Unix.listen_with_mode(path, LISTEN_BACKLOG, PRIVATE_SOCKET)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+priv fn close_server(move server: Server, locations: Locations) needs { Host } {
+    let Server { poller, listener, signals, settings, visitors, .. } = move server
+    std.sys.Fs.remove(locations.socket()) catch { error => note(locations, "the socket could not be removed: $error") }
+    std.sys.Net.close_quiet(move listener)
+    for visitor in move visitors { close_visitor(move visitor) }
+    stop_watching(settings)
+    std.sys.Poll.close(mut poller) catch { error => note(locations, "the poller could not be closed: $error") }
+    std.sys.Signals.close(move signals) catch { error => note(locations, "the signals could not be released: $error") }
+}
+
+priv fn random_identity() -> u64 needs { std.sys.Random } fails { RunError } {
+    let bytes = std.sys.Random.bytes(7) catch { std.os.Errno { .. } => fail .NoRandomness }
+    let number: u64 = 0
+    for byte in bytes { number = number * 256 + byte.to_u64() }
+    number
+}

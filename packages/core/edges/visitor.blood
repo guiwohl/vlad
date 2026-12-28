@@ -1,0 +1,96 @@
+namespace core.edges
+
+priv const READ_BYTES: u64 = 65_536
+
+@derive(Copy, Eq) priv enum Presence { Present, Gone }
+
+@derive(Copy, Eq) priv enum Hearing { UpToDate, HeldBack }
+
+priv linear struct Visitor {
+    connection: core.hub.ConnectionId
+    socket: std.os.Fd
+    reader: contract.FrameReader
+    unsent: std.bytes.Bytes
+    sent: u64
+    watched: Option<std.sys.Interest>
+    presence: Presence
+    hearing: Hearing
+}
+
+priv fn visitor_at(connection: core.hub.ConnectionId, move socket: std.os.Fd) -> Visitor {
+    Visitor {
+        connection,
+        socket: move socket,
+        reader: contract.FrameReader.new(),
+        unsent: std.bytes.Bytes.new(),
+        sent: 0,
+        watched: .None,
+        presence: .Present,
+        hearing: .UpToDate,
+    }
+}
+
+priv fn hear(mut visitor: Visitor) needs { std.sys.Net } {
+    let heard = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(visitor.socket, mut heard, READ_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { visitor.presence = .Gone }
+            return
+        }
+    }
+    if count == 0 { visitor.presence = .Gone }
+    visitor.reader.receive(heard.view_of())
+}
+
+priv fn absorb(mut visitor: Visitor, mut served: core.Core, now_ms: u64) -> Vec<core.Request> {
+    let requests: Vec<core.Request> = []
+    visitor.hearing = .UpToDate
+    loop {
+        if !served.is_listening(visitor.connection) {
+            visitor.hearing = .HeldBack
+            return requests
+        }
+        let waiting = visitor.reader.next_payload() catch {
+            contract.FrameTooLarge { .. } => {
+                visitor.presence = .Gone
+                return requests
+            }
+        }
+        let .Some(payload) = waiting else { return requests }
+        requests.append_move(served.receive(visitor.connection, payload, now_ms))
+    }
+}
+
+priv fn speak(mut visitor: Visitor, mut served: core.Core) needs { std.sys.Net } {
+    loop {
+        if visitor.sent == visitor.unsent.len() {
+            visitor.unsent.clear()
+            visitor.sent = 0
+            match served.next_outgoing(visitor.connection) {
+                .Frame(frame) => visitor.unsent.push_bytes(frame)
+                .NothingYet => return
+                .Farewell => {
+                    visitor.presence = .Gone
+                    return
+                }
+            }
+        }
+        visitor.sent += std.sys.Net.send_from(visitor.socket, visitor.unsent, visitor.sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { visitor.presence = .Gone }
+                return
+            }
+        }
+    }
+}
+
+priv fn has_unsent(visitor: Visitor) -> bool { visitor.sent < visitor.unsent.len() }
+
+priv fn wanted_interest(visitor: Visitor, served: core.Core) -> Option<std.sys.Interest> {
+    match (served.is_listening(visitor.connection), has_unsent(visitor)) {
+        (true, true) => .Some(std.sys.Interest.of(.Readable).with(.Writable))
+        (true, false) => .Some(std.sys.Interest.of(.Readable))
+        (false, true) => .Some(std.sys.Interest.of(.Writable))
+        (false, false) => .None
+    }
+}

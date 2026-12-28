@@ -1,0 +1,69 @@
+namespace core.edges
+
+@derive(Eq, Show) pub struct Locations {
+    pub runtime: str
+    pub state: str
+    pub configuration: str
+}
+
+@derive(Eq, Show) pub enum LocationError {
+    NotSet { variable: str }
+    NotAFullPath { variable: str, path: str }
+    InvalidInstance { name: str }
+    SocketPathTooLong { path: str }
+}
+
+pub fn Locations.from_environment() -> Locations needs { std.sys.Env } fails { LocationError } {
+    let instance = std.sys.Env.var_non_empty("VLAD_INSTANCE") ?? "default"
+    if !is_instance_name(instance) { fail .InvalidInstance(instance) }
+    let .Some(runtime) = full_path_in("XDG_RUNTIME_DIR")? else { fail .NotSet("XDG_RUNTIME_DIR") }
+    let own_folder = if instance == "default" { "vlad" } else { "vlad/$instance" }
+    let locations = Locations {
+        runtime: "$runtime/vlad/$instance",
+        state: "${folder_or_in_home("XDG_STATE_HOME", ".local/state")?}/$own_folder",
+        configuration: "${folder_or_in_home("XDG_CONFIG_HOME", ".config")?}/$own_folder",
+    }
+    if locations.socket().len() > std.os.UNIX_PATH_MAX { fail .SocketPathTooLong(locations.socket()) }
+    locations
+}
+
+pub fn Locations.socket(locations: Locations) -> str { "${locations.runtime}/core.sock" }
+
+pub fn Locations.claim(locations: Locations) -> str { "${locations.runtime}/core" }
+
+pub fn Locations.organisation(locations: Locations) -> str { "${locations.state}/organisation.json" }
+
+pub fn Locations.journal(locations: Locations) -> str { "${locations.state}/core.log" }
+
+pub fn Locations.settings(locations: Locations) -> str { "${locations.configuration}/config.toml" }
+
+pub fn LocationError.message(error: LocationError) -> str {
+    match error {
+        .NotSet(variable) => "$variable is not set."
+        .NotAFullPath { variable, path } => "$variable is \"$path\", which is not a full path."
+        .InvalidInstance(name) => "VLAD_INSTANCE is \"$name\"; use letters, digits, - and _."
+        .SocketPathTooLong(path) => "$path is too long for a socket."
+    }
+}
+
+priv fn folder_or_in_home(variable: str, usual: str) -> str needs { std.sys.Env } fails { LocationError } {
+    if full_path_in(variable)? is .Some(folder) { return folder }
+    let .Some(home) = full_path_in("HOME")? else { fail .NotSet("HOME") }
+    "$home/$usual"
+}
+
+priv fn full_path_in(variable: str) -> Option<str> needs { std.sys.Env } fails { LocationError } {
+    let .Some(path) = std.sys.Env.var_non_empty(variable) else { return .None }
+    if !path.starts_with("/") { fail .NotAFullPath { variable: variable.clone(), path } }
+    .Some(path)
+}
+
+priv fn is_instance_name(name: str) -> bool {
+    for at in 0..name.len() {
+        let letter = name.byte(at)
+        let is_letter = (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z')
+        let is_digit = letter >= '0' && letter <= '9'
+        if !is_letter && !is_digit && letter != '-' && letter != '_' { return false }
+    }
+    !name.is_empty()
+}
