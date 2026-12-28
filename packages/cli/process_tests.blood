@@ -12,10 +12,30 @@ priv fn built_in(folder: str) -> Trial needs { TrialHost } fails { std.sys.IoErr
     let program = "$folder/program"
     let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
     defer std.sys.Fs.Lock.release(move one_at_a_time)
-    let arguments: Vec<str> = ["build", "cli.main", "--dev", "-o", program.clone()]
-    let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
-    assert built.status == .Code(0)
+    build("cli.main", program)?
     Trial { folder: folder.clone(), program }
+}
+
+priv fn build(entry: str, program: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let arguments: Vec<str> = ["build", entry.clone(), "--dev", "-o", program.clone()]
+    assert std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?.status == .Code(0)
+}
+
+priv const GRAPHICS: [str; 8] = ["wgpu", "wayland", "xkbcommon", "xcb", "vulkan", "freetype", "harfbuzz", "fontconfig"]
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "vlad needs no graphics library and says when the window is not installed" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = built_in(folder.path())?
+        let linked = std.sys.Process.run_status(std.sys.Command { args: [trial.program.clone()], ..std.sys.command("ldd") })?
+        assert linked.status == .Code(0) && linked.stdout.contains("libc.so")
+        for library in GRAPHICS { assert !linked.stdout.contains(library) }
+        let absent = vlad(trial, [], ["PATH=/nowhere"])?
+        assert absent.code == 1 && absent.complained.contains("The window is not installed")
+    }
 }
 
 priv fn vlad(trial: Trial, words: Vec<str>, extra: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
@@ -66,5 +86,30 @@ test "settings work without the core and spaces, tabs and hook reports work with
         let stopped = vlad(trial, ["core", "stop", "--stop-working-agents"], [])?
         assert stopped.code == 0 && stopped.said.contains("The core stopped.")
         assert vlad(trial, ["core", "status"], [])?.code == 3
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "the launcher tells why no window came up, and that one is already open" {
+    provide { TrialHost, std.sys.Unix.Live, std.sys.Net.Live } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = built_in(folder.path())?
+        build("window.main", "${trial.folder}/vlad-window")?
+
+        let refused = vlad(trial, [], [])?
+        assert refused.code == 1 && refused.said == "" && refused.complained.contains("No window could be opened")
+
+        let missing = vlad(trial, ["nowhere.md"], [])?
+        assert missing.code == 2 && missing.complained.contains("There is no file or folder")
+
+        let place = "${folder.path()}/vlad/clitrial/window.sock"
+        let .Some(claim) = std.sys.Fs.try_lock_path(place)? else { assert false }
+        defer std.sys.Fs.Lock.release(move claim)
+        let listener = std.sys.Unix.listen(place, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let second = vlad(trial, [], [])?
+        assert second.code == 0 && second.said == "The window is already open.\n"
     }
 }

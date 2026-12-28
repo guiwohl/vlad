@@ -27,9 +27,11 @@ check: guard lint (test "--skip-tag" "processes") test-processes pictures
 
 build:
     {{blood}} build cli.main -o build/vlad
+    {{blood}} build window.main -o build/vlad-window
 
 install: build
     install -Dm755 build/vlad "$HOME/.local/bin/vlad"
+    install -Dm755 build/vlad-window "$HOME/.local/bin/vlad-window"
 
 clean:
     rm -rf build .blood

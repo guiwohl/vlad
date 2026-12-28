@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- vlad (GUI)      vlad tui      vlad <command>
+ vlad-window     vlad tui      vlad <command>
      │               │               │
      └───────────────┼───────────────┘
                      │  contract, over a Unix socket
@@ -28,6 +28,18 @@ so it almost never needs an update.
 - Stopping the core ends its programs and tells the holder to leave once it holds nothing.
 - An update replaces the core while agents run. A holder with another protocol version keeps serving
   its terminals until they end.
+
+## Two programs
+
+| Program | Holds | Needs |
+|---|---|---|
+| `vlad` | The commands, the core, the holder, the bridge and the terminal interface | The C library only, so it runs on a server |
+| `vlad-window` | The desktop window | wgpu, Wayland and the font libraries |
+
+`vlad` starts `vlad-window`, found beside itself and then on `PATH`, as a process apart from the terminal. The
+prompt returns once the window says it is up. A window that is not installed, or lacks a library, is
+answered in plain words that also name `vlad tui`. The window starts the core with `vlad core start`.
+A test reads the libraries `vlad` is linked to and fails when one of them draws.
 
 ## Who owns what
 
@@ -64,7 +76,8 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
 | `gui` | The desktop interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `icons` |
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `markdown` |
-| `cli` | Commands, and the entry point that starts the rest | all of the above |
+| `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
+| `window` | The entry point of `vlad-window` | `client`, `contract`, `gui` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 
 The table is data: `architecture.toml` holds it and `guard` fails the build when a manifest disagrees.

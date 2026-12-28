@@ -4,8 +4,8 @@ priv const FIRST_SIZE: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
 
 pub struct Visit { pub home_directory: str, pub doorbell: str, pub first_path: Option<contract.Path> }
 
-pub fn run(visit: Visit, start_core: || -> client.CoreStart from { start_core }) -> Opening
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, client.ByteStream, Desktop } fails { WindowError }
+pub fn run(visit: Visit, when_up: () -> (), start_core: || -> client.CoreStart from { start_core }) -> Opening
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Stdio, client.ByteStream, Desktop } fails { WindowError }
 {
     let hung = hang_doorbell(visit.doorbell) catch { problem => fail WindowError.NoDoorbell("$problem") }
     let .Some(doorbell) = move hung else {
@@ -15,23 +15,39 @@ pub fn run(visit: Visit, start_core: || -> client.CoreStart from { start_core })
     defer take_down(move doorbell, visit.doorbell)
     let shell = open_shell(visit.home_directory, FIRST_SIZE, .OnDesktop)?
     shell.state.first_path = visit.first_path.clone()
-    attend(mut shell, doorbell, start_core)
+    attend(mut shell, doorbell, when_up, start_core)
     close_shell(mut shell)
     .Closed
 }
 
-priv fn attend(mut shell: Shell, doorbell: Doorbell, start_core: || -> client.CoreStart from { start_core })
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, client.ByteStream, Desktop }
+priv fn attend(mut shell: Shell, doorbell: Doorbell, when_up: () -> (), start_core: || -> client.CoreStart from { start_core })
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Stdio, client.ByteStream, Desktop }
 {
+    let errands = Errands.none(Helpers.installed())
     let wake = shell.window.watch_fd(doorbell.listener.borrow().raw_fd())
+    let is_up = false
     while shell.is_running() {
         take_turn(mut shell, start_core)
+        if !is_up && shell.framed_at is .Some(_) {
+            is_up = true
+            when_up()
+        }
+        shell.run_errands(mut errands)
         if doorbell.answer() == .Quiet { continue }
         Desktop.raise_window()
         if wake is .Some(watch) { let _ = watch.rearm() }
     }
+    errands.leave()
     if wake is .Some(watch) {
         let ending = watch
         ending.close()
     }
+}
+
+fn Shell.run_errands(mut shell: Shell, mut errands: Errands) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Stdio, Desktop } {
+    for order in std.mem.take(mut shell.orders) {
+        if errands.begin(order, now()) is .Some(message) { shell.tell(message) }
+    }
+    for message in errands.hear(now()) { shell.tell(message) }
+    shell.errands_due = errands.look_again_at(now())
 }
