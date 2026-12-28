@@ -38,7 +38,7 @@
 
 ## Status
 
-All eight stages are built. The findings of an independent review of the interfaces are being fixed.
+All eight stages are built. Two independent reviews were done, and what they found is fixed.
 
 Not proven yet, because no test can or should do it alone:
 
