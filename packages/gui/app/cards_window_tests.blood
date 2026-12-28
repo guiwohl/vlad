@@ -1,0 +1,45 @@
+namespace gui.app
+
+priv fn Room.point(mut room: Room, x: f32, y: f32) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: now().ns })
+}
+
+@tag("processes")
+test "cards spread under the pointer, also over a terminal, fold when it leaves, and a click follows one" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let focused = room.shell.scene.focused()
+            room.says(core, .Notice(.HolderLost))?
+            room.says(core, .Notice(.SettingsUnreadable("Line 3 has no value.")))?
+            let _ = room.rest(500)
+            assert room.shell.scene.focused() == focused && room.shell.state.keyboard_reach() == .Terminal
+            let .Some(folded) = room.shell.scene.rect_of(gui.notifications.room_id(cards_id())) else { assert false }
+            room.point(folded.x + folded.w - 60.0, folded.y + folded.h - 20.0)
+            let _ = room.rest(700)
+            assert room.shell.state.cards.arrangement() == .Spread
+            let .Some(spread) = room.shell.scene.rect_of(gui.notifications.room_id(cards_id())) else { assert false }
+            assert spread.y + 40.0 < folded.y
+            assert room.rest(300) == 0
+            room.point(900.0, 200.0)
+            let _ = room.rest(900)
+            assert room.shell.state.cards.arrangement() == .Folded && room.shell.state.cards.held.len() == 2
+            room.press(ui.Rect.new(folded.x + 90.0, folded.y + folded.h - 30.0, 30.0, 10.0), 0)
+            room.turn(core)?
+            assert room.shell.state.page == .Some(.Settings) && room.shell.state.cards.held.len() == 1
+            close_shell(mut room.shell)
+        }
+    }
+}

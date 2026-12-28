@@ -9,6 +9,26 @@ computer. Vlad reads both and asks no server.
 | Limits of Codex | The latest sessions in `~/.codex/sessions` |
 | Tokens | The sessions in `~/.claude/projects` and `~/.codex/sessions` |
 
+Claude tells its limits only after its hooks are installed. Until a limit of Claude was heard the panel offers
+"Connect Claude", which has the core run `vlad agent hooks install claude`; nothing changes without that press. An agent
+that was already open has to be opened again. A core older than contract 2.2 cannot do it, and the panel shows the command.
+
+## How it fits
+
+The panel never scrolls. `gui.dashboard.arrangement` divides the size it has into cells, and `heights.blood` holds the
+height each part needs. A list shows the rows that fit whole and ends with the sum of the others. When the room is small
+the year and the sessions give way first; below that the limits and the spending become two pages.
+
+| Key | Does |
+|---|---|
+| `L`, `S` | The limits, the spending |
+| `1` to `4` | 24 hours, 7 days, 30 days, all |
+| `H` | Hides or shows the names of the projects |
+| `R` | Reads again |
+
+`dashboard_fit_tests.blood` lays the panel out at every size of window and text and fails when a part needs more room
+than its cell.
+
 ## What counts as one project
 
 A session belongs to the folder it began in, and its subagents belong with it. Every folder and worktree of a git
