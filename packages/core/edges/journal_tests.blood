@@ -1,5 +1,9 @@
 namespace core.edges
 
+const ROUNDS: u64 = 50
+
+const WRITERS: u64 = 4
+
 priv fn trial_locations() -> Locations {
     Locations { instance: "trial", runtime: "/r", state: "/s", configuration: "/c" }
 }
@@ -21,6 +25,27 @@ test "the log keeps one older file and never more" {
         }
         assert std.sys.Fs.read_text("/s/core.log")? == "after 2\n"
         assert std.sys.Fs.read_text("/s/core.older.log")?.starts_with("22")
-        assert std.sys.Fs.list("/s")?.len() == 2
+        let logs: u64 = 0
+        for entry in std.sys.Fs.list("/s")? { if entry.name.ends_with(".log") { logs += 1 } }
+        assert logs == 2
+    }
+}
+
+test "a log that fills up under several writers loses neither the older file nor a line" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-journal")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let locations = Locations { state: folder.path(), ..trial_locations() }
+        for _ in 0..ROUNDS {
+            std.sys.write_text(locations.journal(), std.text.repeat("0", JOURNAL_LIMIT_BYTES))?
+            scope {
+                let writers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for writer in 0..WRITERS { writers.push_linear(fork { record(locations, "writer $writer") }) }
+                for writer in move writers { std.tasks.Task.join_ok(move writer) }
+            }
+            assert std.sys.Fs.stat(locations.older_journal())?.len == JOURNAL_LIMIT_BYTES
+            let written = std.sys.Fs.read_text(locations.journal())?
+            for writer in 0..WRITERS { assert written.contains("writer $writer\n") }
+        }
     }
 }
