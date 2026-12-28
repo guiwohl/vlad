@@ -83,6 +83,18 @@ window says so in one sentence and tries again every 2 s.
 
 A lost core is spoken of only after a second. What is typed in the meantime is kept and sent when it returns.
 
+## Scrolling
+
+Every scrolling place is moved by one momentum (`gui/scrolling`), which the window feeds and asks once a
+frame. A flick on the touchpad glides on and slows down; it ends at the edge, on a key, a click, a moved
+pointer or a gesture the other way, and a second flick the same way adds to it. A notch of a wheel takes
+a short smooth step. "Scroll inertia" turns the glide off, reduced motion turns both off.
+
+The Wayland host tells neither the touchpad from the wheel nor the lifting of the fingers. A first turn
+of whole notches is taken for a wheel, and 30 ms of silence for the release. The terminal moves by whole
+lines, because its pane can not be drawn part of a line further. A program that takes the mouse is told
+at most one notch a frame.
+
 ## Questions
 
 Every question about deleting, closing or ending something follows one rule, kept by the shell (`question.blood`):
