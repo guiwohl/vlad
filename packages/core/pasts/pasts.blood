@@ -1,0 +1,54 @@
+namespace core.pasts
+
+priv const PRIVATE_FOLDER: u32 = 0o700
+
+priv const LONGEST_BYTES: u64 = 1_048_576
+
+@derive(Eq) pub enum Errand {
+    Keep { terminal: contract.TerminalId, past: str }
+    Recall { terminal: contract.TerminalId }
+    Forget { terminal: contract.TerminalId }
+    KeepOnly { terminals: Vec<contract.TerminalId> }
+}
+
+@derive(Eq, Show) pub enum Happening {
+    Recalled { terminal: contract.TerminalId, past: Option<str> }
+    Done
+}
+
+pub fn run(errand: Errand, locations: core.edges.Locations) -> Happening needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = locations.pasts()
+    match errand {
+        .Recall(terminal) => .Recalled { terminal, past: recalled(folder, terminal) }
+        .Keep { terminal, past } => done(try keep(folder, terminal, past), locations)
+        .Forget(terminal) => done(try forget_where(folder) { number => number == terminal.number }, locations)
+        .KeepOnly(terminals) => {
+            done(try forget_where(folder) { number => !terminals.contains(contract.TerminalId { number }) }, locations)
+        }
+    }
+}
+
+priv fn done(outcome: Result<(), std.sys.IoError>, locations: core.edges.Locations) -> Happening needs { std.sys.Fs, std.sys.Stdio } {
+    if outcome is .Err(error) { core.edges.note(locations, "the former output of a terminal could not be kept or removed: $error") }
+    .Done
+}
+
+priv fn recalled(folder: str, terminal: contract.TerminalId) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path_of(folder, terminal), LONGEST_BYTES)
+    .Some(std.text.from_utf8_lossy(read?.view_of()))
+}
+
+priv fn keep(folder: str, terminal: contract.TerminalId, past: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, PRIVATE_FOLDER)? }
+    std.sys.Fs.write(path_of(folder, terminal), std.bytes.of_str(past))?
+}
+
+priv fn forget_where(folder: str, is_unwanted: u64 -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { return }
+    for entry in std.sys.Fs.list(folder)? {
+        let number: Option<u64> = try std.num.parse_u64(entry.name)
+        if number is .Some(known) && is_unwanted(known) { std.sys.Fs.remove("$folder/${entry.name}")? }
+    }
+}
+
+priv fn path_of(folder: str, terminal: contract.TerminalId) -> str { "$folder/${terminal.number}" }

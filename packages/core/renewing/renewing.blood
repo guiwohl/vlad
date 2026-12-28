@@ -1,0 +1,86 @@
+namespace core.renewing
+
+pub const LOOKED_EVERY_MS: u64 = 2_000
+
+pub const QUIET_FOR_MS: u64 = 1_000
+
+pub const QUIET_AWAITED_FOR_MS: u64 = 30_000
+
+@derive(Eq, Show) pub struct Candidate {
+    pub path: str
+    pub identity: str
+    pub length: u64
+    pub modified_ns: i64
+}
+
+@derive(Eq, Show) pub enum Errand {
+    Look { known: Option<Candidate> }
+    Rehearse { candidate: Candidate }
+}
+
+@derive(Eq, Show) pub enum Happening {
+    Seen { candidate: Option<Candidate> }
+    Rehearsed { candidate: Candidate }
+    Unfit { candidate: Candidate, explanation: str }
+}
+
+pub struct State {
+    priv look_at_ms: Option<u64>
+    priv seen: Option<Candidate>
+    priv unfit: Option<Candidate>
+    priv ready: Option<Ready>
+    priv typed_ms: Option<u64>
+}
+
+priv struct Ready { program: str, since_ms: u64 }
+
+pub fn State.unwatched() -> State { State { look_at_ms: .None, seen: .None, unfit: .None, ready: .None, typed_ms: .None } }
+
+pub fn State.begin(mut state: State) { state.look_at_ms = .Some(0) }
+
+pub fn State.heard_typing(mut state: State, now_ms: u64) { state.typed_ms = .Some(now_ms) }
+
+pub fn State.next_deadline(state: State) -> Option<u64> {
+    if state.ready is .Some(ready) { .Some(quiet_at_ms(state, ready)) } else { state.look_at_ms }
+}
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    if state.ready is .Some(ready) {
+        if now_ms < quiet_at_ms(state, ready) { return core.Reaction.none() }
+        let program = ready.program.clone()
+        state.ready = .None
+        state.look_at_ms = .None
+        return core.Reaction.asking(.GiveWay(program))
+    }
+    if state.look_at_ms is .Some(at_ms) && at_ms <= now_ms {
+        state.look_at_ms = .None
+        return core.Reaction.asking(.Errand(.Renewing(.Look(state.seen.clone()))))
+    }
+    core.Reaction.none()
+}
+
+pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
+    match happening {
+        .Seen(candidate) => {
+            let is_settled = candidate.is_some() && candidate == state.seen && candidate != state.unfit
+            state.seen = candidate.clone()
+            if is_settled && candidate is .Some(settled) { return core.Reaction.asking(.Errand(.Renewing(.Rehearse(settled.clone())))) }
+            state.look_at_ms = .Some(now_ms + LOOKED_EVERY_MS)
+            core.Reaction.none()
+        }
+        .Rehearsed(candidate) => {
+            state.ready = .Some(Ready { program: candidate.path.clone(), since_ms: now_ms })
+            core.Reaction.none()
+        }
+        .Unfit { candidate, explanation } => {
+            state.unfit = .Some(candidate.clone())
+            state.look_at_ms = .Some(now_ms + LOOKED_EVERY_MS)
+            core.Reaction.asking(.Note("the new program at ${candidate.path} is not used, and this one goes on: $explanation"))
+        }
+    }
+}
+
+priv fn quiet_at_ms(state: State, ready: Ready) -> u64 {
+    let quiet_ms = if state.typed_ms is .Some(typed) { typed + QUIET_FOR_MS } else { ready.since_ms }
+    std.num.min(std.num.max(quiet_ms, ready.since_ms), ready.since_ms + QUIET_AWAITED_FOR_MS)
+}
