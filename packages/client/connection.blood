@@ -16,6 +16,7 @@ pub struct Connection {
     priv status: Status
     priv failures: u64
     priv us: Option<contract.ClientId>
+    priv core: contract.Version
     priv frames: contract.FrameReader
     priv outgoing: std.VecDeque<Outgoing>
     priv written: u64
@@ -31,6 +32,7 @@ pub fn Connection.new() -> Connection {
         status: .NotStarted,
         failures: 0,
         us: .None,
+        core: contract.CURRENT,
         frames: contract.FrameReader.new(),
         outgoing: std.VecDeque.new(),
         written: 0,
@@ -43,6 +45,8 @@ pub fn Connection.new() -> Connection {
 }
 
 pub fn Connection.status(connection: Connection) -> view Status { connection.status }
+
+pub fn Connection.core_version(connection: Connection) -> contract.Version { connection.core }
 
 pub fn Connection.mirror(connection: Connection) -> view Mirror { connection.mirror }
 
@@ -160,11 +164,12 @@ priv fn enqueue_message(mut connection: Connection, message: contract.ClientMess
 
 priv fn enqueue_request(mut connection: Connection, request: contract.RequestId) {
     if connection.status != .Connected { return }
-    for unanswered in connection.requests.unanswered() {
-        if unanswered.request == request {
-            let bytes = std.bytes.Bytes.from_vec(unanswered.frame.clone())
-            connection.outgoing.push_back(Outgoing { bytes, request: .Some(request) })
-            return
-        }
+    let .Some(at) = connection.requests.unanswered().find_index({ unanswered => unanswered.request == request }) else { return }
+    let asked = connection.requests.unanswered()[at].clone()
+    if !connection.core.covers(asked.since) {
+        let _ = connection.requests.settle(request)
+        connection.changes.push(.CommandEnded { request, fate: .CoreIsOlder })
+        return
     }
+    connection.outgoing.push_back(Outgoing { bytes: std.bytes.Bytes.from_vec(asked.frame.clone()), request: .Some(request) })
 }

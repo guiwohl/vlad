@@ -49,7 +49,9 @@ keeps everything else.
 
 ## Order and identity
 
-- The version stays 1.0 until the first release; the recorded contract may be rewritten until then.
+- An added message raises the minor version. Each side keeps from the other what its version does not know:
+  a client does without the look of its terminals under a 1.0 core, and a 1.0 client is sent at most 8 MiB in a
+  frame, a terminal without its pictures when they do not fit. A changed or removed message raises the major one.
 - The core gives each client an identity that is never reused, even after the core restarts. A client
   that reconnects asks for its old one. If it receives another, it must not resend unanswered commands
   blindly.
