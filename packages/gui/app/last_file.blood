@@ -1,0 +1,108 @@
+namespace gui.app
+
+priv const LAST_FILE_SIZE: gui.parts.PanelSize = gui.parts.PanelSize { widest: 800.0, tallest: 4096.0, clear_of_edges: 64.0 }
+
+fn last_file_id() -> ui.Id { ui.key("window").child("last file").child("place").child("panel") }
+
+fn State.open_file(state: State) -> Option<contract.DocumentId> { if state.panel == .LastFile { state.document } else { .None } }
+
+fn State.minimises_on_escape(state: State) -> bool {
+    state.panel == .LastFile && state.editor.page is .Some(page) && !page.is_in_the_middle()
+}
+
+fn State.last_file_panel(state: State) -> gui.parts.PanelState {
+    let origin = state.origins.of_file(state.document)
+    if state.panel == .LastFile { gui.parts.PanelState.opened_from(origin) } else { gui.parts.PanelState.returned_to(origin) }
+}
+
+pub fn State.place_shown<Shown>(mut state: State, scene: ui.Scene<Shown>) {
+    if !state.shows_document() { return }
+    let .Some(place) = scene.rect_of(state.reading_id()) else { return }
+    let .Some(window) = scene.rect_of(ui.key("window")) else { return }
+    let area = state.reading_size(place, scene.rect_of(last_file_id()), ui.Size { w: window.w, h: window.h })
+    if state.editor.reading_area != area { state.place_reading(area) }
+}
+
+fn State.reading_size(state: State, reading: ui.Rect, panel: Option<ui.Rect>, window: ui.Size) -> ui.Size {
+    let .Some(shown) = panel else { return ui.Size { w: reading.w, h: reading.h } }
+    if state.panel != .LastFile { return ui.Size { w: reading.w, h: reading.h } }
+    natural_size(reading, shown, LAST_FILE_SIZE.within(window))
+}
+
+fn show_last_file(state: State, mut v: ui.View<Message>) {
+    let width = LAST_FILE_SIZE.within(v.vp()).w
+    gui.parts.floating_panel(mut v, "last file", state.last_file_panel(), LAST_FILE_SIZE, state.parts_look(), Message.Dismissed) { mut v, move _ =>
+        show_header(state, mut v, width)
+        v.rect("line", ui.Box { h: .Fixed(gui.tokens.BORDER_WIDTH), style: v.style(ui.Style { bg: .Some(state.theme.hairline().ink()) }) })
+        v.decorative()
+        if !state.shows_prose() { v.spacer("air", .Fill, .Fixed(gui.tokens.SPACE_SMALL)) }
+        show_document(state, mut v)
+    }
+}
+
+priv fn show_header(state: State, mut v: ui.View<Message>, width: f32) {
+    let look = state.parts_look()
+    let measure = state.theme.measure
+    let pad = ui.Insets { left: gui.tokens.SPACE_LARGE, top: 0.0, right: gui.tokens.SPACE_SMALL, bottom: 0.0 }
+    v.row("header", ui.Box { h: .Fixed(measure.control() + gui.tokens.SPACE_MEDIUM), gap: gui.tokens.SPACE_SMALL, align: .Center, pad }) { mut v =>
+        let name = document_name(state)
+        let buttons = if state.shows_prose() { VIEWS.len() + 2 } else { 2 }
+        let room = width - buttons.to_f32() * measure.control() - gui.tokens.SPACE_VAST - 6.0 * gui.tokens.SPACE_SMALL - gui.tokens.ICON_MEDIUM
+        icons.show(mut v, "icon", .File(icons.FileIcon.of(name)), gui.tokens.ICON_MEDIUM, icons.Brush { ink: state.theme.quiet_text.ink() })
+        let shown_name = gui.parts.fit_words(mut v, name, .Label, room, measure).shown(name)
+        gui.parts.words(mut v, "name", shown_name, .Label, state.theme.text, measure)
+        let left = room - v.measure_text(shown_name, measure.font(.Label))
+        if left > gui.tokens.NARROWEST_TAB { gui.parts.words_in(mut v, "folder", state.folder_in_project(), .Caption, state.theme.quiet_text, left, measure) }
+        v.space()
+        if state.shows_prose() { show_view_choice(state, mut v) }
+        gui.parts.icon_button(mut v, "larger", state.preferences.shortcuts.named("Open larger", .SwitchView), .View(.Maximise), .End, look, Message.Pressed(.SwitchView))
+        gui.parts.icon_button(mut v, "minimise", state.preferences.shortcuts.named("Minimise", .LastFile), .View(.Minimise), .End, look, Message.Dismissed)
+    }
+}
+
+fn State.folder_in_project(state: State) -> str {
+    let .Some(document) = state.document else { return "" }
+    let .Some(path) = state.document_path(document) else { return "" }
+    folder_shown(path.text, state.project_root().text)
+}
+
+fn folder_shown(path: str, root: str) -> str {
+    let folder = gui.code.parent_of(path)
+    if folder != root && !folder.starts_with("$root/") { return folder }
+    "${gui.code.name_of(root)}${folder[root.len()..folder.len()]}"
+}
+
+priv const VIEWS: [(str, icons.Name, str, gui.markdown.View); 3] = [
+    ("source", .Format(.Code), "Source", .Source),
+    ("beside", .View(.Split), "Source and page", .Split),
+    ("page", .View(.Show), "Page", .Live),
+]
+
+priv fn position_of(view: gui.markdown.View) -> u64 {
+    match view {
+        .Source => 0
+        .Split => 1
+        .Live | .Reading => 2
+    }
+}
+
+priv fn show_view_choice(state: State, mut v: ui.View<Message>) {
+    let side = state.theme.measure.control()
+    let chosen = position_of(state.page_view())
+    v.stack("views", ui.Box { w: .Fixed(VIEWS.len().to_f32() * side), h: .Fixed(side) }) { mut v =>
+        let left = gui.motion.travel(mut v, "chosen left", chosen.to_f32() * side, .Move)
+        v.row("chosen place", ui.Box { w: .Hug }) { mut v =>
+            v.decorative()
+            v.spacer("before", .Fixed(left), .Fill)
+            let ground = ui.Style { bg: .Some(state.theme.press_ink()), radius: gui.tokens.RADIUS_SMALL }
+            v.rect("chosen", ui.Box { w: .Fixed(side), h: .Fixed(side), style: v.style(ground) })
+        }
+        v.row("options", ui.Box { w: .Hug }) { mut v =>
+            for i in 0..VIEWS.len() {
+                let (key, icon, meaning, view) = VIEWS[i]
+                gui.parts.icon_button(mut v, key, meaning, icon, .End, state.parts_look(), Message.PageShownAs(view))
+                v.describe_radio(i == chosen)
+            }
+        }
+    }
+}
