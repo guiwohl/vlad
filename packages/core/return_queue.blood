@@ -1,0 +1,61 @@
+namespace core
+
+pub const RETURNED_TOGETHER: u64 = 3
+
+pub const BETWEEN_RETURNS_MS: u64 = 700
+
+pub struct ReturnQueue { priv waiting: Vec<contract.TerminalId>, priv next_at_ms: Option<u64> }
+
+pub fn ReturnQueue.empty() -> ReturnQueue { ReturnQueue { waiting: [], next_at_ms: .None } }
+
+pub fn ReturnQueue.deadline(queue: ReturnQueue) -> Option<u64> { queue.next_at_ms }
+
+pub fn Subjects.return_all(mut subjects: Subjects, move terminals: Vec<contract.TerminalId>, now_ms: u64) -> Reaction {
+    subjects.returning.waiting = terminals
+    subjects.return_some(now_ms)
+}
+
+pub fn Subjects.go_on_returning(mut subjects: Subjects, now_ms: u64) -> Reaction {
+    let .Some(at_ms) = subjects.returning.next_at_ms else { return Reaction.none() }
+    if at_ms > now_ms { Reaction.none() } else { subjects.return_some(now_ms) }
+}
+
+priv fn Subjects.return_some(mut subjects: Subjects, now_ms: u64) -> Reaction {
+    let reaction = Reaction.none()
+    for terminal in subjects.take_next() {
+        if subjects.organisation.is_shell(terminal) {
+            reaction.requests.push(.Errand(.Pasts(.Recall(terminal))))
+        } else {
+            reaction.then(subjects.put_back(terminal, .None, now_ms))
+        }
+    }
+    subjects.returning.next_at_ms = if subjects.returning.waiting.is_empty() { .None } else { .Some(now_ms + BETWEEN_RETURNS_MS) }
+    reaction
+}
+
+priv fn Subjects.take_next(mut subjects: Subjects) -> Vec<contract.TerminalId> {
+    let waiting = [terminal for terminal in subjects.returning.waiting if subjects.terminals.is_awaited(terminal)]
+    let ordered = [terminal for terminal in waiting if subjects.terminals.is_viewed(terminal)]
+    ordered.append_move([terminal for terminal in waiting if !subjects.terminals.is_viewed(terminal)])
+    let together = std.num.min(RETURNED_TOGETHER, ordered.len())
+    subjects.returning.waiting = ordered[together..].to_vec()
+    ordered[..together].to_vec()
+}
+
+pub fn Subjects.past_happened(mut subjects: Subjects, happening: core.pasts.Happening, now_ms: u64) -> Reaction {
+    let .Recalled { terminal, past } = happening else { return Reaction.none() }
+    if subjects.terminals.is_awaited(terminal) { subjects.put_back(terminal, past, now_ms) } else { Reaction.none() }
+}
+
+priv fn Subjects.put_back(mut subjects: Subjects, terminal: contract.TerminalId, past: Option<str>, now_ms: u64) -> Reaction {
+    let commands = start_commands(subjects.settings)
+    let .Some(launch) = subjects.organisation.resume(terminal, commands, now_ms) else { return Reaction.none() }
+    launch.directory = subjects.terminals.directory_of(terminal) ?? launch.directory
+    let reaction = subjects.terminals.start_restored(terminal, past)
+    if subjects.organisation.is_shell(terminal) && subjects.terminals.guest_of(terminal) is .Some(guest)
+        && line_back_to(guest, commands) is .Some(line) {
+        subjects.terminals.type_once_ready(terminal, line)
+    }
+    reaction.requests.push(.Terminal(core.terminals.Request { terminal, action: .Open(launch) }))
+    reaction
+}
