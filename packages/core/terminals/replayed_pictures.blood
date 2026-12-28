@@ -1,0 +1,105 @@
+namespace core.terminals
+
+pub const PICTURES_LIMIT_BYTES: u64 = 16_777_216
+
+priv const CHUNK_BYTES: u64 = 4_096
+
+priv const PIXELS_IN_A_CHUNK: u64 = CHUNK_BYTES / 4 * 3
+
+priv const HEADER_ALLOWANCE_BYTES: u64 = 64
+
+priv fn push_pictures(mut replay: std.bytes.Bytes, store: vt.KittyGraphicsStore) {
+    let room = PICTURES_LIMIT_BYTES
+    let newest_first = [store.images.len() - 1 - at for at in 0..store.images.len()]
+    let sent: Vec<u64> = []
+    for at in newest_first {
+        let cost = transmission_bytes(store.images[at])
+        if cost > room { continue }
+        room -= cost
+        sent.push(at)
+    }
+    for at in 0..store.images.len() {
+        if sent.contains(at) { push_transmission(mut replay, store.images[at]) }
+    }
+}
+
+priv fn push_placements(mut replay: std.bytes.Bytes, emulator: vt.Terminal) {
+    let beneath = emulator.modes.screen is .Alternate
+    let here = [placement.clone() for placement in emulator.sink.kitty.placements if placement.alt_screen == beneath]
+    let moored = std.bytes.Bytes.new()
+    for placement in here {
+        if placement.anchor is .Virtual { push_placing(mut replay, placement, ",U=1") }
+        if placement.anchor is .Absolute { abs_row, col, .. } && row_on_screen(emulator, abs_row) is .Some(row) {
+            moored.push_str("\x1b[${row + 1};${col.to_u64() + 1}H")
+            push_placing(mut moored, placement, ",C=1")
+        }
+    }
+    for placement in here {
+        if placement.anchor is .Relative { parent_image_id, parent_placement_id, offset_col, offset_row } {
+            push_placing(mut moored, placement, ",P=$parent_image_id,Q=$parent_placement_id,H=$offset_col,V=$offset_row")
+        }
+    }
+    if moored.is_empty() { return }
+    push_leaving_the_cursor(mut replay, moored, emulator)
+}
+
+priv fn push_leaving_the_cursor(mut replay: std.bytes.Bytes, moored: std.bytes.Bytes, emulator: vt.Terminal) {
+    let cursor = emulator.cursor()
+    let modes = emulator.modes()
+    if cursor.pending_wrap || modes.origin {
+        replay.push_str("\x1b7\x1b[?6l")
+        replay.push_bytes(moored.view_of())
+        replay.push_str("\x1b8")
+        return
+    }
+    replay.push_bytes(moored.view_of())
+    replay.push_str("\x1b[${cursor.row + 1};${cursor.col + 1}H")
+}
+
+priv fn row_on_screen(emulator: vt.Terminal, abs_row: u64) -> Option<u64> {
+    let top: u64 = if emulator.modes.screen is .Alternate { 0 } else { emulator.primary.evicted_rows + emulator.primary.scrollback_len() }
+    if abs_row < top || abs_row - top >= emulator.rows() { return .None }
+    .Some(abs_row - top)
+}
+
+priv fn push_placing(mut replay: std.bytes.Bytes, placement: vt.KittyPlacement, manner: str) {
+    replay.push_str("\x1b_Ga=p,q=2,i=${placement.image_id}$manner")
+    for (key, value) in [
+        ("p", placement.placement_id), ("c", placement.req_cols), ("r", placement.req_rows),
+        ("x", placement.src_x), ("y", placement.src_y), ("w", placement.src_w), ("h", placement.src_h),
+        ("X", placement.cell_x_off), ("Y", placement.cell_y_off),
+    ] { if value != 0 { replay.push_str(",$key=$value") } }
+    if placement.z_index != 0 { replay.push_str(",z=${placement.z_index}") }
+    replay.push_str("\x1b\\")
+}
+
+priv fn push_transmission(mut replay: std.bytes.Bytes, picture: vt.KittyImage) {
+    let (format, pixels) = match picture.root {
+        .Rgb(bytes) => (24u32, bytes.view_of())
+        .Rgba(bytes) => (32u32, bytes.view_of())
+        .Png { bytes, .. } => (100u32, bytes.view_of())
+    }
+    let from: u64 = 0
+    while from < pixels.len() {
+        let until = std.num.min(from + PIXELS_IN_A_CHUNK, pixels.len())
+        let more = if until < pixels.len() { 1u32 } else { 0u32 }
+        if from == 0 {
+            replay.push_str("\x1b_Ga=t,q=2,i=${picture.id},f=$format,s=${picture.width},v=${picture.height},m=$more;")
+        } else {
+            replay.push_str("\x1b_Gm=$more;")
+        }
+        replay.push_str(std.enc.base64_str(pixels[from..until], .Standard))
+        replay.push_str("\x1b\\")
+        from = until
+    }
+}
+
+priv fn transmission_bytes(picture: vt.KittyImage) -> u64 {
+    let length = match picture.root {
+        .Rgb(bytes) => bytes.len()
+        .Rgba(bytes) => bytes.len()
+        .Png { bytes, .. } => bytes.len()
+    }
+    let chunks = length / PIXELS_IN_A_CHUNK + 1
+    chunks * (CHUNK_BYTES + HEADER_ALLOWANCE_BYTES)
+}
