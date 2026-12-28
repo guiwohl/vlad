@@ -1,0 +1,63 @@
+namespace client
+
+priv fn hear_absence(mut connection: Connection, subject: contract.Subject) {
+    if subject is .Document(document) && connection.mirror.document(document) is .Some(held) && !was_left_closed(held) {
+        reopen(mut connection, document)
+        return
+    }
+    if stop_following(mut connection, subject) { connection.changes.push(.Absent(subject)) }
+}
+
+priv fn was_left_closed(document: Document) -> bool { document.continuity == .Closed && !has_edits(document.outbox) }
+
+priv fn reopen(mut connection: Connection, document: contract.DocumentId) {
+    connection.mirror.follow(.Document(document))
+    let reopening = Sender.Reopening(document)
+    if connection.requests.unanswered().any({ unanswered => unanswered.sender == reopening }) { return }
+    let .Some(held) = connection.mirror.document(document) else { return }
+    let path = held.path().to_owned()
+    let request = connection.requests.issue(reopening, .Document(.Open(path))) catch {
+        contract.FrameTooLarge { .. } => {
+            assert false
+            return
+        }
+    }
+    enqueue_request(mut connection, request)
+}
+
+priv fn hear_reopening(
+    mut connection: Connection, document: contract.DocumentId, outcome: contract.Outcome,
+) fails { Breach } {
+    match outcome {
+        .Done(.DocumentOpened(now)) => take_new_number(mut connection, document, now)
+        .Done(_) => fail Breach { explanation: "The core opened a document and did not say which." }
+        .Refused(refusal) => connection.changes.push(.DocumentUnreachable { document, refusal: refusal.clone() })
+    }
+}
+
+priv fn take_new_number(mut connection: Connection, before: contract.DocumentId, now: contract.DocumentId) {
+    if connection.mirror.document(before) is .None { return }
+    if before != now {
+        if connection.mirror.document(now) is .Some(open) && !open.is_settled() {
+            reopen(mut connection, before)
+            return
+        }
+        connection.mirror.renumber(before, now)
+        for leaving in mut connection.departing { if leaving == before { leaving = now } }
+        connection.changes.push(.DocumentRenumbered { before, now })
+    }
+    enqueue_message(mut connection, .Subscribe(.Document(now)))
+}
+
+priv fn is_edit_of_a_missing_document(
+    connection: Connection, document: contract.DocumentId, request: contract.RequestId, outcome: contract.Outcome,
+) -> bool {
+    if !(outcome is .Refused(refusal) && refusal.kind == .Missing) { return false }
+    let .Some(held) = connection.mirror.document(document) else { return false }
+    departed_as(held.outbox, request) && has_departed_edit(held.outbox)
+}
+
+priv fn reopen_with_edit(mut connection: Connection, document: contract.DocumentId, request: contract.RequestId) {
+    let _ = connection.mirror.change_document(document) { mut held => held.recall(request) }
+    reopen(mut connection, document)
+}

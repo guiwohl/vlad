@@ -1,0 +1,57 @@
+namespace client
+
+@derive(Copy, Eq, Show) priv enum Choice { Unneeded, Awaited }
+
+pub fn Document.ask(mut document: Document, action: contract.document.Action) -> Vec<Change> {
+    if document.choice == .Unneeded {
+        document.outbox.waiting.push(.Ask(action.clone()))
+        return []
+    }
+    match action {
+        .ResolveConflict(resolution) => {
+            let changes = choose(mut document, resolution)
+            changes.push(.DocumentActed { document: document.id, action: action.clone(), fate: .Answered(.Done(.Nothing)) })
+            changes
+        }
+        .Close(.Discard) => {
+            let changes = choose(mut document, .TakeDisk)
+            document.outbox.waiting.push(.Ask(action.clone()))
+            changes
+        }
+        .Close(.KeepAndRefuse) => [document.unanswerable(action, .UnsavedText)]
+        .Save | .Undo | .Redo | .PasteImage { .. } => [document.unanswerable(action, .Stale)]
+        .Edit { .. } | .MoveSelections { .. } | .BeginUndoStep | .FinishUndoStep | .ReadImage(_) => {
+            document.outbox.waiting.push(.Ask(action.clone()))
+            []
+        }
+    }
+}
+
+priv fn ask_which_to_keep(mut document: Document, loaded: contract.document.EditableText) -> Vec<Change> {
+    if !has_edits(document.outbox) || loaded.standing is .Conflicted(_) { return [] }
+    document.choice = .Awaited
+    [.Happened(.Document { document: document.id, event: .ConflictFound(loaded.text.clone()) })]
+}
+
+priv fn choose(mut document: Document, resolution: contract.document.Resolution) -> Vec<Change> {
+    document.choice = .Unneeded
+    let changes = if resolution == .TakeDisk { abandon_our_version(mut document) } else { [] }
+    changes.push(.Happened(.Document { document: document.id, event: .ConflictResolved(resolution) }))
+    changes
+}
+
+priv fn abandon_our_version(mut document: Document) -> Vec<Change> {
+    replace_edits(mut document.outbox, [])
+    let change: Vec<contract.document.Replacement> = []
+    let us = document.us
+    update_text(mut document) { mut text =>
+        change = difference(text.shown, text.confirmed)
+        change_shown(mut text, change, .None, us)
+    }
+    text_changed(document.id, move change)
+}
+
+priv fn Document.unanswerable(document: Document, action: contract.document.Action, kind: contract.RefusalKind) -> Change {
+    let refusal = contract.Refusal { kind, explanation: "The file and the text shown here differ. Choose which version to keep first." }
+    .DocumentActed { document: document.id, action: action.clone(), fate: .Answered(.Refused(refusal)) }
+}

@@ -1,7 +1,9 @@
 namespace client
 
+@derive(Copy, Eq, Show) priv enum Purpose { Typed, Restored }
+
 @derive(Eq, Show) priv enum Act {
-    Edit { replacements: Vec<contract.document.Replacement> }
+    Edit { replacements: Vec<contract.document.Replacement>, purpose: Purpose }
     Ask { action: contract.document.Action }
 }
 
@@ -22,7 +24,7 @@ namespace client
 
 priv fn empty_outbox() -> Outbox { Outbox { departed: .None, waiting: [] } }
 
-priv fn is_edit(act: Act) -> bool { act is .Edit(_) }
+priv fn is_edit(act: Act) -> bool { act is .Edit { .. } }
 
 priv fn is_idle(outbox: Outbox) -> bool { outbox.departed.is_none() && outbox.waiting.is_empty() }
 
@@ -59,7 +61,7 @@ priv fn rebase_outbox(
 priv fn withdraw_departed(mut outbox: Outbox, confirmed: str) -> Vec<contract.document.Replacement> {
     match take_departed(mut outbox) {
         .Some(departure) => match departure.act {
-            .Edit(replacements) => rebase_waiting(mut outbox, inverse(confirmed, replacements))
+            .Edit { replacements, .. } => rebase_waiting(mut outbox, inverse(confirmed, replacements))
             .Ask(_) => []
         }
         .None => []
@@ -77,11 +79,54 @@ priv fn rebase_waiting(
 
 priv fn rebased_act(act: Act, mut foreign: Vec<contract.document.Replacement>) -> Act {
     match act {
-        .Edit(replacements) => {
+        .Edit { replacements, purpose } => {
             let moved = rebased(replacements, foreign, .Later)
             foreign = rebased(foreign, replacements, .Earlier)
-            .Edit(moved)
+            .Edit { replacements: moved, purpose }
         }
         .Ask(_) => act.clone()
     }
+}
+
+priv fn departed_replacements(outbox: Outbox) -> Option<Vec<contract.document.Replacement>> {
+    let .Some(departure) = outbox.departed else { return .None }
+    if departure.act is .Edit { replacements, .. } { .Some(replacements.clone()) } else { .None }
+}
+
+priv fn was_restored_elsewhere(
+    mut outbox: Outbox, foreign: [contract.document.Replacement], confirmed_after: str,
+) -> bool {
+    if outbox.departed is .Some(departure) && restores(departure.act, foreign) {
+        let repeated = rebased(foreign, foreign, .Later)
+        let act = Act.Edit { replacements: repeated.clone(), purpose: .Typed }
+        put_back(mut outbox, .Edit { replacements: inverse(confirmed_after, repeated), purpose: .Typed })
+        outbox.departed = .Some(Departure { act, ..departure.clone() })
+        return true
+    }
+    if !has_departed_edit(outbox) && outbox.waiting.get_view(0) is .Some(next) && restores(next, foreign) {
+        outbox.waiting.drop_front(1)
+        return true
+    }
+    false
+}
+
+priv fn restores(act: Act, foreign: [contract.document.Replacement]) -> bool {
+    if act is .Edit { replacements, purpose: .Restored } { replacements.view_of() == foreign } else { false }
+}
+
+priv fn replace_edits(mut outbox: Outbox, move replacements: Vec<contract.document.Replacement>) {
+    let _ = take_departed(mut outbox)
+    outbox.waiting.retain { act => !is_edit(act) }
+    if !replacements.is_empty() { put_back(mut outbox, .Edit { replacements, purpose: .Typed }) }
+}
+
+priv fn waits_apart(outbox: Outbox, change: [contract.document.Replacement]) -> bool {
+    let foreign = change.to_vec()
+    for act in outbox.waiting {
+        if act is .Edit { replacements, .. } {
+            if !are_apart(replacements, foreign) { return false }
+            foreign = rebased(foreign, replacements, .Earlier)
+        }
+    }
+    true
 }

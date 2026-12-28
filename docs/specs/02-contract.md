@@ -57,7 +57,24 @@ keeps everything else.
 - Subscribing again to the same subject asks for a fresh snapshot. An acknowledgement covers
   everything up to its revision.
 - Subscribing to a subject that does not exist is answered with its absence, and the client stops
-  following it.
+  following it. A document that is still shown is the exception: the client opens it again by its path,
+  follows its new number and carries over what the person sees.
+
+## Text that outlives the core
+
+What a person sees on screen is never dropped because the core went away.
+
+- When the returned core holds the text the client last confirmed, waiting edits are sent as they are.
+- When it holds an earlier text of the same document, the client first restores what was lost.
+- When it holds a change made elsewhere that touches nothing typed, both stay.
+- In any other case the person's version stays whole on screen as a conflict, and nothing is sent until
+  the person keeps it or takes the other one. If the core reports a conflict of its own, the person's
+  version is sent and that conflict decides.
+- A document that cannot be opened again stays on screen and can be edited. The client says why, and
+  tries again when it is followed again or the connection returns.
+
+The rules for carrying an edit over another exist twice, in `packages/documents` and
+`packages/client`. Both are tested against `docs/specs/rebasing-cases.txt`.
 - A notice tells every client something no subject carries: dropped input, a lost or older holder, an
   unreadable settings file. The lasting ones are also told to whoever connects later.
 - All ranges in one edit refer to the text before it, sorted and apart. Insertions at one place keep

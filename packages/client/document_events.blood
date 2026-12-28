@@ -2,7 +2,10 @@ namespace client
 
 pub fn Document.absorb(mut document: Document, event: contract.document.Event) -> Absorption {
     let happened = Change.Happened(contract.Event.Document { document: document.id, event: event.clone() })
-    if event is .Closed { return .Absorbed([happened]) }
+    if event is .Closed {
+        document.continuity = .Closed
+        return .Absorbed([happened])
+    }
     let .Text(text) = document.body.clone() else { return .Contradicted }
     match event {
         .Edited { cause, replacements } => return absorb_edit(mut document, move text, cause, replacements)
@@ -23,22 +26,6 @@ pub fn Document.absorb(mut document: Document, event: contract.document.Event) -
     .Absorbed([happened])
 }
 
-pub fn Document.reload(
-    mut document: Document, us: contract.ClientId, snapshot: contract.document.Snapshot,
-) -> Vec<Change> {
-    document.us = us
-    document.path = snapshot.path.clone()
-    let ended = settle_unknown_edit(mut document, snapshot.content)
-    match (document.body.clone(), snapshot.content) {
-        (.Text(held), .Text(loaded)) => reload_text(mut document, held, loaded)
-        _ => {
-            document.body = body_of(snapshot.content, us)
-            ended.append_move(abandon_edits(mut document))
-        }
-    }
-    ended
-}
-
 pub fn Document.settle(
     mut document: Document, request: contract.RequestId, outcome: contract.Outcome,
     revision: contract.Revision, freshness: Freshness,
@@ -47,19 +34,19 @@ pub fn Document.settle(
     let .Some(departure) = document.outbox.departed.clone() else { return [] }
     let overtaken = freshness == .Behind || revision != departure.base
     match (departure.act, outcome) {
-        (.Edit(_), .Done(_)) => {
+        (.Edit { .. }, .Done(_)) => {
             if freshness == .Current { return withdraw_edit(mut document) }
             document.outbox.departed = .Some(Departure { landing: .Landed, ..departure })
             []
         }
-        (.Edit(_), .Refused(refusal)) if refusal.kind == .Stale && overtaken => {
+        (.Edit { .. }, .Refused(refusal)) if refusal.kind == .Stale && overtaken => {
             let _ = take_departed(mut document.outbox)
             put_back(mut document.outbox, departure.act)
             []
         }
-        (.Edit(_), .Refused(_)) => {
+        (.Edit { .. }, .Refused(_)) => {
             let changes = withdraw_edit(mut document)
-            changes.push(document.acted(departure, .Answered(outcome.clone())))
+            changes.push(acted(document, departure, .Answered(outcome.clone())))
             changes
         }
         (.Ask(_), _) => {
@@ -71,7 +58,7 @@ pub fn Document.settle(
                     return []
                 }
             }
-            [document.acted(departure, .Answered(outcome.clone()))]
+            [acted(document, departure, .Answered(outcome.clone()))]
         }
     }
 }
@@ -87,7 +74,7 @@ pub fn Document.lose_track(mut document: Document, request: contract.RequestId) 
         document.report = .Due
         return []
     }
-    [document.acted(departure, .Unknown)]
+    [acted(document, departure, .Unknown)]
 }
 
 pub fn Document.recall(mut document: Document, request: contract.RequestId) {
@@ -108,7 +95,7 @@ pub fn Document.refuse_next(
     document.settle(never_sent, .Refused(refusal.clone()), base, .Current)
 }
 
-priv fn Document.acted(document: Document, departure: Departure, move fate: Fate) -> Change {
+priv fn acted(document: Document, departure: Departure, move fate: Fate) -> Change {
     .DocumentActed { document: document.id, action: action_of(departure.act, departure.base), fate }
 }
 
@@ -121,7 +108,7 @@ priv fn absorb_edit(
     if confirms_departed_edit(document, cause) {
         if departed_replacements(document.outbox) == .Some(replacements.to_vec()) {
             let _ = take_departed(mut document.outbox)
-            text.confirmed = edited(text.confirmed, replacements)
+            confirm(mut document, mut text, replacements)
             text.standing = standing_after_edit(text.standing, cause)
             document.body = .Text(text)
             return .Absorbed([])
@@ -130,8 +117,15 @@ priv fn absorb_edit(
         let .Text(withdrawn) = document.body.clone() else { return .Contradicted }
         text = withdrawn
     }
+    let agreed = edited(text.confirmed, replacements)
+    if was_restored_elsewhere(mut document.outbox, replacements, agreed) {
+        confirm(mut document, mut text, replacements)
+        text.standing = standing_after_edit(text.standing, cause)
+        document.body = .Text(text)
+        return .Absorbed(changes)
+    }
     let shown = rebase_outbox(mut document.outbox, replacements.to_vec())
-    text.confirmed = edited(text.confirmed, replacements)
+    confirm(mut document, mut text, replacements)
     text.standing = standing_after_edit(text.standing, cause)
     change_shown(mut text, shown, author_of(cause), document.us)
     document.body = .Text(text)
@@ -148,9 +142,9 @@ priv fn confirms_departed_edit(document: Document, cause: contract.document.Caus
     }
 }
 
-priv fn departed_replacements(outbox: Outbox) -> Option<Vec<contract.document.Replacement>> {
-    let .Some(departure) = outbox.departed else { return .None }
-    if departure.act is .Edit(replacements) { .Some(replacements.clone()) } else { .None }
+priv fn confirm(mut document: Document, mut text: WorkingText, replacements: [contract.document.Replacement]) {
+    remember(mut document.past, inverse(text.confirmed, replacements))
+    text.confirmed = edited(text.confirmed, replacements)
 }
 
 priv fn author_of(cause: contract.document.Cause) -> Option<contract.ClientId> {
@@ -193,7 +187,7 @@ priv fn shown_selections(outbox: Outbox, selections: [contract.document.Selectio
         shown = moved_selections(shown, replacements, .SomeoneElse)
     }
     for act in outbox.waiting {
-        if act is .Edit(replacements) { shown = moved_selections(shown, replacements, .SomeoneElse) }
+        if act is .Edit { replacements, .. } { shown = moved_selections(shown, replacements, .SomeoneElse) }
     }
     shown
 }
@@ -208,8 +202,9 @@ priv fn take_disk(
     let before = text.shown.clone()
     let own = text.own.clone()
     let others = text.others.clone()
-    let shown = rebase_outbox(mut document.outbox, difference(text.confirmed, disk_text))
-    text.confirmed = disk_text.clone()
+    let change = difference(text.confirmed, disk_text)
+    let shown = rebase_outbox(mut document.outbox, change.clone())
+    confirm(mut document, mut text, change)
     text.shown = edited(before, shown)
     text.own = selections_within(text.shown, own)
     for theirs in mut others { theirs.selections = selections_within(text.shown, theirs.selections) }
@@ -218,62 +213,4 @@ priv fn take_disk(
     let changes = text_changed(document.id, move shown)
     changes.push(happened)
     .Absorbed(changes)
-}
-
-priv fn reload_text(mut document: Document, move held: WorkingText, loaded: contract.document.EditableText) {
-    let shown = rebase_outbox(mut document.outbox, difference(held.confirmed, loaded.text))
-    let had_edits = has_edits(document.outbox)
-    change_shown(mut held, shown, .None, document.us)
-    let text = working_text(loaded, document.us)
-    let theirs = selections_of(loaded.selections, document.us)
-    text.shown = held.shown
-    if had_edits || theirs.is_none() || document.report == .Due {
-        text.own = held.own
-        if !had_edits && !text.own.is_empty() { document.report = .Due }
-    }
-    for other in mut text.others { other.selections = shown_selections(document.outbox, other.selections) }
-    document.body = .Text(text)
-    if departed_landing(document.outbox) == .Some(.Landed) { let _ = withdraw_edit(mut document) }
-}
-
-priv fn departed_landing(outbox: Outbox) -> Option<Landing> {
-    if outbox.departed is .Some(departure) { .Some(departure.landing) } else { .None }
-}
-
-priv fn settle_unknown_edit(mut document: Document, content: contract.document.Content) -> Vec<Change> {
-    let .Some(departure) = document.outbox.departed.clone() else { return [] }
-    if departure.landing != .Unknown { return [] }
-    let (.Text(held), .Text(loaded)) = (document.body.clone(), content.clone()) else { return [] }
-    let .Edit(replacements) = departure.act else { return [] }
-    if loaded.text == edited(held.confirmed, replacements) {
-        document.outbox.departed = .Some(Departure { landing: .Landed, ..departure })
-        return []
-    }
-    if loaded.text == held.confirmed {
-        let _ = take_departed(mut document.outbox)
-        put_back(mut document.outbox, departure.act)
-        return []
-    }
-    let _ = withdraw_edit(mut document)
-    [document.acted(departure, .Unknown)]
-}
-
-priv fn abandon_edits(mut document: Document) -> Vec<Change> {
-    let refusal = contract.Refusal { kind: .Invalid, explanation: "The document no longer holds text that can be edited." }
-    let ended: Vec<Change> = []
-    if has_departed_edit(document.outbox) && take_departed(mut document.outbox) is .Some(departure) {
-        ended.push(document.acted(departure, .Unknown))
-    }
-    let kept: Vec<Act> = []
-    for act in document.outbox.waiting {
-        if is_edit(act) {
-            let action = action_of(act, contract.Revision { number: 0 })
-            ended.push(.DocumentActed { document: document.id, action, fate: .Answered(.Refused(refusal.clone())) })
-        } else {
-            kept.push(act.clone())
-        }
-    }
-    document.outbox.waiting = kept
-    document.report = .UpToDate
-    ended
 }
