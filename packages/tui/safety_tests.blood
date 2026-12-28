@@ -150,3 +150,53 @@ test "typing the core may never have received is told and not sent again" {
         assert !stage.typed(20, "l")
     }
 }
+
+priv const COPY_REQUEST: str = "\u{1b}]52;c;aGVsbG8=\u{7}"
+
+priv fn Stage.program_says(mut stage: Stage, text: str) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let output: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 0 }, bytes: std.bytes.of_str(text) }
+    stage.happens(.Terminal { terminal: terminal_id(20), event: output })?
+}
+
+priv fn Stage.with_talking_program() -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.sample()?
+    stage.replays(20, "")?
+    stage.told.clear()
+    stage.effects.clear()
+    stage
+}
+
+test "the program in the tab in use may write the clipboard" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        stage.program_says(COPY_REQUEST)?
+        assert stage.effects.contains(.WriteClipboard("hello"))
+    }
+}
+
+test "a program writes no clipboard while the person looks elsewhere" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        stage.send(.FocusMoved(.Elsewhere))?
+        stage.program_says(COPY_REQUEST)?
+        assert !stage.effects.contains(.WriteClipboard("hello"))
+    }
+}
+
+test "a program writes no clipboard once the person has turned it off" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        let refused = contract.settings.Setting { key: contract.settings.Key { name: "terminal.programs_may_copy" }, value: .Switch(false), source: .Chosen }
+        stage.holds(.Settings(contract.settings.Snapshot { settings: [refused], problems: [] }))?
+        stage.program_says(COPY_REQUEST)?
+        assert !stage.effects.contains(.WriteClipboard("hello"))
+    }
+}
+
+test "a program that asks what the clipboard holds gets no answer" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_talking_program()?
+        stage.program_says("\u{1b}]52;c;?\u{7}")?
+        assert !stage.told.any({ message => message is .Command { .. } })
+    }
+}
