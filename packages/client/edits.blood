@@ -1,0 +1,133 @@
+namespace client
+
+@derive(Copy, Eq, Show) pub enum Precedence { Earlier, Later }
+
+@derive(Copy, Eq, Show) pub enum UnusableEdit {
+    BeyondEnd { byte: u64, length: u64 }
+    InsideCharacter { byte: u64 }
+    OutOfOrder { byte: u64 }
+}
+
+pub fn require_usable(text: str, replacements: [contract.document.Replacement]) fails { UnusableEdit } {
+    let previous_end: u64 = 0
+    for replacement in replacements {
+        let start = replacement.range.start_byte
+        if start < previous_end { fail .OutOfOrder { byte: start } }
+        require_position(text, start)?
+        if replacement.range.byte_count > text.len() - start { fail .BeyondEnd { byte: start, length: text.len() } }
+        previous_end = end_of(replacement)
+        require_position(text, previous_end)?
+    }
+}
+
+pub fn edited(text: str, replacements: [contract.document.Replacement]) -> str {
+    let result = ""
+    let copied: u64 = 0
+    for replacement in replacements {
+        result.push(text[copied..replacement.range.start_byte])
+        result.push(replacement.text)
+        copied = end_of(replacement)
+    }
+    result.push(text[copied..])
+    result
+}
+
+pub fn inverse(text: str, replacements: [contract.document.Replacement]) -> Vec<contract.document.Replacement> {
+    let undoing: Vec<contract.document.Replacement> = []
+    let removed: u64 = 0
+    let added: u64 = 0
+    for replacement in replacements {
+        let start = replacement.range.start_byte
+        let restored = text[start..end_of(replacement)].clone()
+        undoing.push(replacing(start + added - removed, replacement.text.len(), restored))
+        removed += replacement.range.byte_count
+        added += replacement.text.len()
+    }
+    undoing
+}
+
+pub fn rebased(
+    replacements: [contract.document.Replacement], over: [contract.document.Replacement], precedence: Precedence,
+) -> Vec<contract.document.Replacement> {
+    let result: Vec<contract.document.Replacement> = []
+    for replacement in replacements {
+        if !replacement.text.is_empty() {
+            let start = moved_insertion(replacement.range.start_byte, over, precedence)
+            result.push(replacing(start, 0, replacement.text.clone()))
+        }
+        remove_surviving(mut result, replacement, over)
+    }
+    result
+}
+
+pub fn difference(before: str, after: str) -> Vec<contract.document.Replacement> {
+    if before == after { return [] }
+    let shortest = std.num.min(before.len(), after.len())
+    let start: u64 = 0
+    while start < shortest && before.byte(start) == after.byte(start) { start += 1 }
+    start = before.floor_char_boundary(start)
+    let tail: u64 = 0
+    while tail < shortest - start && before.byte(before.len() - tail - 1) == after.byte(after.len() - tail - 1) { tail += 1 }
+    while !before.is_char_boundary(before.len() - tail) { tail -= 1 }
+    [replacing(start, before.len() - tail - start, after[start..after.len() - tail].clone())]
+}
+
+priv fn require_position(text: str, byte: u64) fails { UnusableEdit } {
+    if byte > text.len() { fail .BeyondEnd { byte, length: text.len() } }
+    if !text.is_char_boundary(byte) { fail .InsideCharacter { byte } }
+}
+
+priv fn end_of(replacement: contract.document.Replacement) -> u64 {
+    replacement.range.start_byte + replacement.range.byte_count
+}
+
+priv fn replacing(start_byte: u64, byte_count: u64, move text: str) -> contract.document.Replacement {
+    contract.document.Replacement { range: contract.document.Range { start_byte, byte_count }, text }
+}
+
+priv fn moved_insertion(byte: u64, over: [contract.document.Replacement], precedence: Precedence) -> u64 {
+    let removed: u64 = 0
+    let added: u64 = 0
+    for other in over {
+        if !comes_first(other.range.start_byte, byte, precedence) { break }
+        if byte < end_of(other) { return other.range.start_byte + added - removed + other.text.len() }
+        removed += other.range.byte_count
+        added += other.text.len()
+    }
+    byte + added - removed
+}
+
+priv fn comes_first(other_byte: u64, byte: u64, precedence: Precedence) -> bool {
+    match precedence {
+        .Earlier => other_byte < byte
+        .Later => other_byte <= byte
+    }
+}
+
+priv fn remove_surviving(
+    mut result: Vec<contract.document.Replacement>, replacement: contract.document.Replacement,
+    over: [contract.document.Replacement],
+) {
+    let start = replacement.range.start_byte
+    let end = end_of(replacement)
+    for other in over {
+        if end_of(other) <= start { continue }
+        if other.range.start_byte >= end { break }
+        remove_piece(mut result, start, other.range.start_byte, over)
+        start = std.num.max(start, end_of(other))
+    }
+    remove_piece(mut result, start, end, over)
+}
+
+priv fn remove_piece(
+    mut result: Vec<contract.document.Replacement>, start: u64, end: u64, over: [contract.document.Replacement],
+) {
+    if start >= end { return }
+    let moved = moved_insertion(start, over, .Later)
+    let last = result.len()
+    if last > 0 && end_of(result[last - 1]) == moved {
+        result[last - 1].range.byte_count += end - start
+        return
+    }
+    result.push(replacing(moved, end - start, ""))
+}
