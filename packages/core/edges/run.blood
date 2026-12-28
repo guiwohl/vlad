@@ -62,12 +62,13 @@ priv fn serve(move server: Server, locations: Locations) needs { Host, std.sys.E
 priv fn open_server(locations: Locations, last_identity: u64, move link: HolderLink) -> Server needs { Host } fails { RunError } {
     let older_holder = look_for_older_holder(locations)
     if older_holder == .StillServing { record(locations, "a holder of another version still runs; its programs are left alone.") }
-    let survivors = survivors_in(mut link, older_holder) catch {
+    let found = survivors_in(mut link) catch {
         failure => {
             hang_up_on_holder(move link)
             fail .Holder(failure)
         }
     }
+    let survivors = core.terminals.Survivors { found, older_holder }
     open_server_with(locations, last_identity, survivors, move link) catch { error => fail .System(error) }
 }
 
@@ -101,16 +102,24 @@ priv fn attend_with_workers(mut server: Server, locations: Locations)
     let waker = server.poller.waker(std.sys.Token { raw: WORKERS })?
     let lanes = open_lanes()
     let results = std.sync.Channel.unbounded<core.Happening>()
+    let wishes = std.sync.Channel.unbounded<()>()
+    let reaches = std.sync.Channel.unbounded<Reach>()
+    let residence = server.link.residence
+    let command = server.link.command.clone()
     let attended = scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for lane in 0..core.LANES { workers.push_linear(fork { work(lanes, lane, results, waker, locations) }) }
-        let attended = try attend(mut server, lanes.view_linear(), results)
+        workers.push_linear(fork { reach_when_asked(wishes, reaches, waker, residence, command) })
+        let attended = try attend(mut server, lanes.view_linear(), results, wishes, reaches)
+        wishes.close()
         for lane in lanes.view_linear() { lane.close() }
         for worker in move workers { std.tasks.Task.join_ok(move worker) }
         attended
     }
     for lane in move lanes { std.sync.Channel.release(move lane) }
     std.sync.Channel.release(move results)
+    std.sync.Channel.release(move wishes)
+    std.sync.Channel.close_drain(move reaches) { move reach => let_go(move reach) }
     std.sys.Waker.release(move waker)
     attended?
 }

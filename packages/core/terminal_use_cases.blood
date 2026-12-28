@@ -52,6 +52,11 @@ priv fn terminal_happened(mut subjects: Subjects, happening: core.terminals.Happ
 
 priv fn Subjects.take_note_of(mut subjects: Subjects, happening: core.terminals.Happening, now_ms: u64) -> Reaction {
     let terminal = happening.terminal
+    let has_tab = subjects.organisation.terminals().contains(terminal)
+    if happening.occurrence == .Gone && has_tab {
+        if subjects.terminals.has_ended(terminal) { return Reaction.none() }
+        return subjects.take_note_of(core.terminals.Happening { terminal, occurrence: .Ended(.Signalled(0)) }, now_ms)
+    }
     let heard = subjects.terminals.happened(happening, now_ms)
     let reaction = subjects.organisation.happened(happening, now_ms)
     reaction.then(subjects.with_signals(terminal, heard, now_ms))
@@ -62,10 +67,31 @@ priv fn Subjects.take_note_of(mut subjects: Subjects, happening: core.terminals.
     reaction
 }
 
-priv fn terminals_lost(mut subjects: Subjects, now_ms: u64) -> Reaction {
+priv fn terminals_found(mut subjects: Subjects, survivors: [core.terminals.Survivor], now_ms: u64) -> Reaction {
+    let reaction = Reaction.none()
+    for survivor in survivors {
+        if !subjects.organisation.terminals().contains(survivor.terminal) {
+            reaction.requests.push(.Terminal(core.terminals.Request { terminal: survivor.terminal, action: .Discard }))
+            continue
+        }
+        let had_ended = subjects.terminals.has_ended(survivor.terminal)
+        reaction.then(subjects.terminals.rejoin(survivor))
+        if had_ended && survivor.process is .Some(process) {
+            let revived = core.terminals.Happening { terminal: survivor.terminal, occurrence: .Opened(process) }
+            reaction.then(subjects.organisation.happened(revived, now_ms))
+        }
+    }
+    let lost = [running for running in subjects.terminals.running() if !survivors.to_vec().any({ found => found.terminal == running })]
+    if !lost.is_empty() { reaction.then(subjects.lose(lost, now_ms)) }
+    reaction
+}
+
+priv fn terminals_lost(mut subjects: Subjects, now_ms: u64) -> Reaction { subjects.lose(subjects.terminals.living(), now_ms) }
+
+priv fn Subjects.lose(mut subjects: Subjects, terminals: [contract.TerminalId], now_ms: u64) -> Reaction {
     let reaction = Reaction.none()
     reaction.notices.push(.HolderLost)
-    for terminal in subjects.terminals.living() {
+    for terminal in terminals {
         subjects.organisation.give_up_resuming(terminal)
         reaction.then(subjects.take_note_of(core.terminals.Happening { terminal, occurrence: .Ended(.Signalled(1)) }, now_ms))
     }

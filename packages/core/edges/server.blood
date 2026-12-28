@@ -41,11 +41,15 @@ priv linear struct Server {
     reception: Reception
 }
 
-priv fn attend(mut server: Server, lanes: [std.sync.Channel<core.Errand>], results: std.sync.Channel<core.Happening>) needs { Host } fails { std.sys.IoError } {
+priv fn attend(
+    mut server: Server, lanes: [std.sync.Channel<core.Errand>], results: std.sync.Channel<core.Happening>,
+    wishes: std.sync.Channel<()>, reaches: std.sync.Channel<Reach>,
+) needs { Host } fails { std.sys.IoError } {
     watch_sources(mut server)?
     perform(mut server, lanes, std.mem.take(mut server.owed))
     let events: Vec<std.sys.PollEvent> = []
     loop {
+        pursue_holder(mut server.link, wishes, reaches)
         take_part(mut server, lanes, results)?
         if has_left(server) { return }
         let _ = std.sys.Poll.wait(mut server.poller, mut events, patience(server))?
@@ -93,6 +97,7 @@ priv fn take_part(mut server: Server, lanes: [std.sync.Channel<core.Errand>], re
     let _ = results.drain(mut finished)
     for happening in finished { perform(mut server, lanes, server.served.happened(happening, now)) }
     for happening in heard_from_holder(mut server.link) { perform(mut server, lanes, server.served.happened(happening, now)) }
+    catch_up_with_holder(mut server.link)
     for at in 0..server.visitors.len_linear() { speak(mut server.visitors[at], mut server.served) }
     see_off(mut server)?
     reopen_when_rested(mut server)?
@@ -119,7 +124,7 @@ priv fn leave(mut server: Server) needs { std.sys.Clock } {
 priv fn has_left(server: Server) -> bool needs { std.sys.Clock } {
     let .Leaving(until_ms) = server.course else { return false }
     if now_ms() >= until_ms { return true }
-    !owes_holder(server.link) && !server.visitors.view_linear().any { visitor => has_unsent(visitor) }
+    !owes_holder(server.link) && server.link.waiting.is_empty() && !server.visitors.view_linear().any { visitor => has_unsent(visitor) }
 }
 
 priv fn heed_signals(mut server: Server) needs { std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
@@ -172,8 +177,9 @@ priv fn patience(server: Server) -> Option<u64> needs { std.sys.Clock } {
     if catches_up || has_more_from_holder(server.link) { return .Some(0) }
     let farewell: Option<u64> = if server.course is .Leaving(until_ms) { .Some(until_ms) } else { .None }
     let reopening: Option<u64> = if server.reception is .Resting { until_ms, .. } { .Some(until_ms) } else { .None }
-    let .Some(deadline_ms) = core.sooner(server.served.next_deadline(), core.sooner(farewell, reopening)) else { return .None }
-    .Some((deadline_ms * NANOSECONDS_IN_A_MILLISECOND).saturating_sub(std.sys.Clock.now()))
+    let deadline_ms = core.sooner(server.served.next_deadline(), core.sooner(farewell, reopening))
+    let deadline_ns = core.sooner(deadline_ms.map { move at => at * NANOSECONDS_IN_A_MILLISECOND }, reaches_again_at_ns(server.link))
+    deadline_ns.map { move at => at.saturating_sub(std.sys.Clock.now()) }
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / NANOSECONDS_IN_A_MILLISECOND }
