@@ -1,0 +1,83 @@
+namespace presenting.figures
+
+@derive(Eq, Show)
+pub enum MeterFigure {
+    Missing,
+    Measured { share: f32, text: str, level: Level },
+}
+
+@derive(Eq, Show)
+pub struct MeterLine { pub meter: Meter, pub figure: MeterFigure, pub description: str }
+
+priv const COLDEST_SHOWN: f32 = 20.0
+
+priv const HOTTEST_SHOWN: f32 = 110.0
+
+priv const GIBIBYTE: u64 = 1_073_741_824
+
+pub fn Meter.name(meter: Meter) -> str {
+    match meter {
+        .Processor => "Processor",
+        .Graphics => "Graphics",
+        .Memory => "Memory",
+        .Temperature => "Temperature",
+    }
+}
+
+pub fn meter_lines(readings: Option<contract.meters.Snapshot>, choices: Choices) -> Vec<MeterLine> {
+    [meter_line(meter, readings, choices) for meter in choices.meters]
+}
+
+priv fn meter_line(meter: Meter, readings: Option<contract.meters.Snapshot>, choices: Choices) -> MeterLine {
+    let .Some(measured) = readings else { return missing(meter, "not measured yet") }
+    match meter {
+        .Processor => fraction_line(meter, measured.processor, choices.meter_levels),
+        .Graphics => fraction_line(meter, measured.graphics, choices.meter_levels),
+        .Memory => memory_line(measured.memory, choices.meter_levels),
+        .Temperature => temperature_line(measured.temperature, choices.temperature_warning),
+    }
+}
+
+priv fn missing(meter: Meter, reason: str) -> MeterLine {
+    MeterLine { meter, figure: .Missing, description: "${meter.name()}, $reason" }
+}
+
+priv fn fraction_line(meter: Meter, reading: Option<contract.Fraction>, levels: Levels) -> MeterLine {
+    let .Some(fraction) = reading else { return missing(meter, "not available on this computer") }
+    let used = percent(fraction)
+    MeterLine { meter, figure: percent_figure(used, levels), description: "${meter.name()} $used% in use" }
+}
+
+priv fn memory_line(reading: Option<contract.meters.Memory>, levels: Levels) -> MeterLine {
+    let .Some(memory) = reading else { return missing(.Memory, "not available on this computer") }
+    if memory.total_bytes == 0 { return missing(.Memory, "not available on this computer") }
+    let used = memory.used_bytes / (memory.total_bytes / 100 + 1)
+    MeterLine {
+        meter: .Memory,
+        figure: percent_figure(used, levels),
+        description: "Memory, ${gigabytes(memory.used_bytes)} of ${gigabytes(memory.total_bytes)} GB in use",
+    }
+}
+
+priv fn temperature_line(reading: Option<contract.meters.Temperature>, warning: u64) -> MeterLine {
+    let .Some(temperature) = reading else { return missing(.Temperature, "not available on this computer") }
+    let degrees = temperature.tenths_of_celsius / 10
+    let share = std.num.clamp((degrees.to_f32() - COLDEST_SHOWN) / (HOTTEST_SHOWN - COLDEST_SHOWN), 0.0, 1.0)
+    let level = if degrees.to_i64() >= warning.to_i64() { Level.High } else { Level.Ordinary }
+    MeterLine {
+        meter: .Temperature,
+        figure: .Measured { share, text: "$degrees°", level },
+        description: "Temperature $degrees °C",
+    }
+}
+
+priv fn percent_figure(used: u64, levels: Levels) -> MeterFigure {
+    .Measured { share: used.to_f32() / 100.0, text: "$used%", level: Level.reached(used, levels.high, levels.critical) }
+}
+
+fn percent(fraction: contract.Fraction) -> u64 { fraction.basis_points.to_u64() / 100 }
+
+priv fn gigabytes(bytes: u64) -> str {
+    let tenths = (bytes * 10 + GIBIBYTE / 2) / GIBIBYTE
+    "${tenths / 10}.${tenths % 10}"
+}

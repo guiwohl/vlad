@@ -1,0 +1,148 @@
+namespace presenting.figures
+
+@derive(Copy, Eq, Show)
+pub enum Pace { Steady, RunningOut, Exhausted }
+
+@derive(Copy, Eq, Show)
+pub enum Freshness { Current, Old }
+
+@derive(Eq, Show)
+pub struct LimitLine {
+    pub name: str,
+    pub share: f32,
+    pub used: str,
+    pub level: Level,
+    pub time_left: str,
+    pub pace: Pace,
+}
+
+@derive(Eq, Show)
+pub enum LimitReading {
+    Waiting,
+    Unavailable { explanation: str },
+    Known { lines: Vec<LimitLine>, age: str, freshness: Freshness },
+}
+
+@derive(Eq, Show)
+pub struct ProviderLimits { pub provider: contract.usage.Provider, pub reading: LimitReading }
+
+priv const SESSION_MILLISECONDS: u64 = 18_000_000
+
+priv const WEEK_MILLISECONDS: u64 = 604_800_000
+
+priv const MISSED_REFRESHES: u64 = 3
+
+pub fn provider_name(provider: contract.usage.Provider) -> str {
+    match provider {
+        .Claude => "Claude",
+        .Codex => "Codex",
+    }
+}
+
+pub fn provider_limits(usage: Option<contract.usage.Snapshot>, choices: Choices, now: contract.Timestamp) -> Vec<ProviderLimits> {
+    [ProviderLimits { provider, reading: limit_reading(usage, provider, choices, now) } for provider in choices.providers]
+}
+
+priv fn limit_reading(usage: Option<contract.usage.Snapshot>, provider: contract.usage.Provider, choices: Choices, now: contract.Timestamp) -> LimitReading {
+    let .Some(known) = usage else { return .Waiting }
+    for held in known.providers {
+        if held.provider != provider { continue }
+        return match held.reading {
+            .Unavailable { explanation } => .Unavailable(explanation.clone()),
+            .Known { windows, measured_at } => known_limits(windows, measured_at, choices, now),
+        }
+    }
+    .Waiting
+}
+
+priv fn known_limits(windows: Vec<contract.usage.WindowUsage>, measured_at: contract.Timestamp, choices: Choices, now: contract.Timestamp) -> LimitReading {
+    let age = now.unix_milliseconds.saturating_sub(measured_at.unix_milliseconds)
+    let missed = age > choices.usage_refreshed_every * MISSED_REFRESHES
+    .Known {
+        lines: [limit_line(window, measured_at, choices.usage_levels, now) for window in windows],
+        age: "${age_text(age)} ago",
+        freshness: if missed { .Old } else { .Current },
+    }
+}
+
+priv fn limit_line(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, levels: Levels, now: contract.Timestamp) -> LimitLine {
+    let used = percent(limit.used)
+    LimitLine {
+        name: window_name(limit.window),
+        share: used.to_f32() / 100.0,
+        used: "$used%",
+        level: Level.reached(used, levels.high, levels.critical),
+        time_left: time_left(limit.resets_at, now),
+        pace: pace(limit, measured_at, now),
+    }
+}
+
+pub fn ProviderLimits.spoken(limits: ProviderLimits) -> ProviderLimits {
+    let .Known { lines, age, freshness } = limits.reading else { return limits.clone() }
+    let spoken = [LimitLine { time_left: spoken_time(line.time_left), ..line.clone() } for line in lines]
+    ProviderLimits { provider: limits.provider, reading: .Known { lines: spoken, age: age.clone(), freshness } }
+}
+
+priv fn spoken_time(time_left: str) -> str {
+    if time_left.is_empty() { return "" }
+    if time_left == "reset" { "has reset" } else { "resets in $time_left" }
+}
+
+pub fn window_name(window: contract.usage.Window) -> str {
+    match window {
+        .Session => "Session",
+        .Week => "Week",
+        .WeekOfModel { model } => "$model week",
+        .Spanning { minutes } => span_name(minutes),
+    }
+}
+
+priv fn span_name(minutes: u64) -> str {
+    if minutes % (24 * 60) == 0 { return "${minutes / (24 * 60)}-day" }
+    if minutes % 60 == 0 { return "${minutes / 60}-hour" }
+    "$minutes-minute"
+}
+
+priv fn time_left(resets_at: Option<contract.Timestamp>, now: contract.Timestamp) -> str {
+    let .Some(reset) = resets_at else { return "" }
+    if reset.unix_milliseconds <= now.unix_milliseconds { return "reset" }
+    time_text(reset.unix_milliseconds - now.unix_milliseconds)
+}
+
+pub fn time_text(milliseconds: u64) -> str {
+    let minutes = milliseconds / 60_000
+    if minutes == 0 { return "<1m" }
+    if minutes < 60 { return "${minutes}m" }
+    let hours = minutes / 60
+    if hours < 24 { return "${hours}h ${minutes % 60}m" }
+    "${hours / 24}d ${hours % 24}h"
+}
+
+pub fn age_text(milliseconds: u64) -> str {
+    let minutes = std.num.max(milliseconds / 60_000, 1)
+    if minutes < 60 { return "${minutes}m" }
+    if minutes < 24 * 60 { return "${minutes / 60}h" }
+    "${minutes / (24 * 60)}d"
+}
+
+pub fn pace(limit: contract.usage.WindowUsage, measured_at: contract.Timestamp, now: contract.Timestamp) -> Pace {
+    let .Some(reset) = limit.resets_at else { return if limit.used.basis_points >= 10_000 { .Exhausted } else { .Steady } }
+    if reset.unix_milliseconds <= now.unix_milliseconds { return .Steady }
+    if limit.used.basis_points >= 10_000 { return .Exhausted }
+    let length = match limit.window {
+        .Session => SESSION_MILLISECONDS,
+        .Week | .WeekOfModel { .. } => WEEK_MILLISECONDS,
+        .Spanning { minutes } => std.num.max(std.u64.saturating_mul(minutes, 60_000), 1),
+    }
+    let remaining = std.num.min(reset.unix_milliseconds.saturating_sub(measured_at.unix_milliseconds), length)
+    let elapsed = std.num.max(length - remaining, length / 10)
+    if limit.used.basis_points.to_u64() * length > elapsed * 10_000 { .RunningOut } else { .Steady }
+}
+
+pub fn Pace.warning(pace: Pace) -> Option<str> {
+    match pace {
+        .Steady => .None,
+        .RunningOut => .Some("Runs out before it resets"),
+        .Exhausted => .Some("Used up until it resets"),
+    }
+}
