@@ -61,7 +61,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 |---|---|---|
 | Last file | at most 800 wide, 64 from the top and the bottom, centred over the terminal, which stays readable around it | its row in Open files, or the breadcrumb |
 | Usage | at most 1280 wide and 93 % of the height, sections scroll when it is smaller | the limit in the sidebar |
-| Settings | 960 by 680 at most | the button of the sidebar |
+| Settings | 960 by 680 at most | the three dots of the sidebar |
 
 Escape, the same shortcut and a click outside all return a panel to where it came from.
 
