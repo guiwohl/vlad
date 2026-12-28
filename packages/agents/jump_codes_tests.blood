@@ -1,0 +1,103 @@
+namespace agents
+
+priv fn tab_numbered(number: u64) -> TabId { TabId { number } }
+
+priv fn given(names: [str]) -> JumpCodes {
+    let codes = JumpCodes.none()
+    for at in 0..names.len() { codes.give(tab_numbered(at + 1), names[at]) }
+    codes
+}
+
+priv fn several(count: u64) -> JumpCodes { given([std.text.join(["Claude"], "") for _ in 0..count]) }
+
+priv fn code_at(codes: JumpCodes, number: u64) -> str {
+    if codes.of(tab_numbered(number)) is .Some(code) { code.as_text().to_owned() } else { "" }
+}
+
+priv fn code(text: str) -> JumpCode fails { NotACode } { JumpCode.from(text)? }
+
+test "a session takes the first free of its initials, its other letters and the alphabet" {
+    let codes = given(["Fix login", "Fix logout", "Fix lint", "fl", "12"])
+    assert [code_at(codes, number) for number in 1..6] == ["f", "l", "i", "a", "b"]
+}
+
+test "letters that begin a code of two are never given alone" {
+    assert code_at(given(["Quiz wax"]), 1) == "u"
+}
+
+test "codes of two begin when the letters are taken, and no code begins another" {
+    let codes = several(126)
+    let texts = [code_at(codes, number) for number in 1..127]
+    assert texts[21].len() == 1 && texts[22] == "qa" && texts[125] == "zz"
+    for one in 0..126 {
+        for other in 0..126 { assert one == other || !texts[other].starts_with(texts[one]) }
+    }
+}
+
+test "a session beyond every code has none" {
+    assert code_at(several(127), 127) == ""
+}
+
+test "a freed code is given again after those unused for longer" {
+    let codes = several(22)
+    let (first, second) = (code_at(codes, 7), code_at(codes, 3))
+    codes.free(tab_numbered(7))
+    codes.free(tab_numbered(3))
+    codes.give(tab_numbered(30), "12")
+    codes.give(tab_numbered(31), "12")
+    assert code_at(codes, 30) == first && code_at(codes, 31) == second
+}
+
+test "a letter never used is given before a freed one" {
+    let codes = given(["a"])
+    codes.free(tab_numbered(1))
+    codes.give(tab_numbered(2), "12")
+    assert code_at(codes, 2) == "b"
+}
+
+test "a chosen free code replaces the old one, which is free again" {
+    let codes = given(["Claude"])
+    codes.choose(tab_numbered(1), code("p")?)
+    codes.give(tab_numbered(2), "Claude")
+    assert code_at(codes, 1) == "p" && code_at(codes, 2) == "c"
+}
+
+test "choosing a taken code exchanges the two" {
+    let codes = given(["Claude", "Server"])
+    codes.choose(tab_numbered(1), code("s")?)
+    assert code_at(codes, 1) == "s" && code_at(codes, 2) == "c"
+}
+
+test "only a letter that begins no pair, or a pair, is a code" {
+    assert code("c")?.as_text() == "c" && code("QA")?.as_text() == "qa"
+    for text in ["", "q", "ca", "qaa", "1", "é", "="] { assert (try JumpCode.from(text)).is_err() }
+}
+
+test "codes come back as they were saved" {
+    let codes = several(24)
+    codes.free(tab_numbered(5))
+    codes.free(tab_numbered(2))
+    let tabs = [(tab_numbered(number), "Claude") for number in 1..25 if number != 5 && number != 2]
+    assert JumpCodes.restore(.Some(codes.to_saved()), tabs).to_saved() == codes.to_saved()
+}
+
+test "without saved codes every session gets one, the same every time" {
+    let tabs: Vec<(TabId, str)> = [(tab_numbered(4), "Claude"), (tab_numbered(9), "Codex")]
+    let restored = JumpCodes.restore(.None, tabs)
+    assert code_at(restored, 4) == "c" && code_at(restored, 9) == "o"
+    assert restored.to_saved() == JumpCodes.restore(.None, tabs).to_saved()
+}
+
+test "a saved code that is no code, is repeated or belongs to nobody is replaced" {
+    let saved = SavedJumpCodes {
+        held: [
+            SavedJumpCode { tab: 1, code: "s" }, SavedJumpCode { tab: 2, code: "s" },
+            SavedJumpCode { tab: 3, code: "ca" }, SavedJumpCode { tab: 77, code: "e" },
+        ],
+        freed: ["s", "?", "b"],
+    }
+    let tabs = [(tab_numbered(number), "Shell") for number in 1..4]
+    let restored = JumpCodes.restore(.Some(saved), tabs)
+    assert [code_at(restored, number) for number in 1..4] == ["s", "h", "e"]
+    assert restored.to_saved().freed == ["b"]
+}
