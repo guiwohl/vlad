@@ -6,7 +6,7 @@ priv const LIMITS: str = "/state/claude-limits"
 
 priv const SESSION_USED: str = r#"{"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":900}}}"#
 
-priv fn places() -> core.usage.Places { core.usage.Places { history: HISTORY, claude_limits: LIMITS } }
+priv fn places() -> core.usage.Places { core.usage.Places { history: HISTORY, claude_limits: LIMITS, limit_trail: "/state/limit-trail" } }
 
 priv const SESSIONS: str = "/home/me/.claude/projects/site"
 
@@ -31,8 +31,8 @@ priv fn read_everything(mut process: Core, mut ledger: core.usage.Ledger, move r
     while !waiting.is_empty() {
         let request = waiting.remove(0) catch { std.NotFound {} => return slices }
         let .Errand(.Usage(errand)) = request else { continue }
-        if errand is .ReadSlice { slices += 1 }
-        waiting.append_move(process.happened(.Usage(errand.run(mut ledger, places())?), 0))
+        if errand is .ReadSlice { .. } { slices += 1 }
+        waiting.append_move(process.happened(.Usage(errand.run(mut ledger, places())), 0))
     }
     slices
 }
@@ -95,7 +95,7 @@ test "the usage is looked at again only while somebody follows it" {
         let _ = started(mut process, mut ledger)?
         assert process.time_passed(900_000).is_empty()
         let _ = say(mut process, FIRST, .Subscribe(.Usage), 900_000)
-        assert process.time_passed(900_000) == [.Errand(.Usage(.Look { providers: [.Claude, .Codex] }))]
+        assert process.time_passed(900_000) == [.Errand(.Usage(.Look { providers: [.Claude, .Codex], depth: .Totals }))]
     }
 }
 
@@ -104,7 +104,7 @@ test "a person who asks for the usage has it looked at now, and only once" {
         let process = watching(.Usage)
         let ledger = core.usage.Ledger.closed()
         let _ = started(mut process, mut ledger)?
-        assert ask(mut process, FIRST, 1, .RefreshUsage, 10) == [.Errand(.Usage(.Look { providers: [.Claude, .Codex] }))]
+        assert ask(mut process, FIRST, 1, .RefreshUsage, 10) == [.Errand(.Usage(.Look { providers: [.Claude, .Codex], depth: .Totals }))]
         assert answer_in(heard(mut process, FIRST)) == .Some(.Nothing)
         assert ask(mut process, FIRST, 2, .RefreshUsage, 20).is_empty()
     }
@@ -170,7 +170,56 @@ test "a limit that is neither by session nor by week is shown with its length" {
     let process = watching(.Usage)
     let window = usage.WindowUsage { window: .Spanning { minutes: 180 }, used: usage.Share { basis_points: 5 }, resets_at: .None }
     let reading = usage.LimitReading { windows: [window], measured_at: usage.Moment { unix_seconds: 1 } }
-    let _ = process.happened(.Usage(.Looked { restored: [], claude: .None, codex: .Some(reading), course: .CaughtUp }), 0)
+    let _ = process.happened(.Usage(.Looked { restored: [], claude: .None, codex: .Some(reading), course: .CaughtUp, offset_minutes: 0, detail: .None }), 0)
     let .Known { windows, .. } = usage_of(mut process).providers[1].reading else { fail std.NotFound {} }
     assert windows[0].window == .Spanning(180)
+}
+
+priv fn detail_of(mut process: Core) -> contract.usage.Detail fails { std.NotFound } {
+    let .Some(.UsageDetail(detail)) = process.subjects.state(.UsageDetail) else { fail std.NotFound {} }
+    detail.clone()
+}
+
+test "the detail is kept only while somebody looks at it, and is asked for at once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        write_session("one.jsonl", spoken("a", 5))?
+        let process = watching(.Usage)
+        let ledger = core.usage.Ledger.closed()
+        let _ = started(mut process, mut ledger)?
+        assert detail_of(mut process)?.spending.is_empty()
+        let wanted = say(mut process, FIRST, .Subscribe(.UsageDetail), 0)
+        assert wanted == [.Errand(.Usage(.Look { providers: [.Claude, .Codex], depth: .Detail }))]
+        let _ = read_everything(mut process, mut ledger, wanted)?
+        let detail = detail_of(mut process)?
+        assert detail.progress == .CaughtUp && detail.spending.len() == 1 && detail.spending[0].tokens.output == 5 && detail.sessions.len() == 1
+        let _ = say(mut process, FIRST, .Unsubscribe(.UsageDetail), 0)
+        assert detail_of(mut process)?.spending.is_empty()
+    }
+}
+
+test "a person who opens the detail while the usage is being read gets it as soon as that ends" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        write_session("one.jsonl", spoken("a", 5))?
+        let process = watching(.Usage)
+        let ledger = core.usage.Ledger.closed()
+        let begun = process.begin(.Absent, core.terminals.SavedTerminals { terminals: [] })
+        let looked = begun.find_index({ request => request is .Errand(.Usage(_)) }) ?? 0
+        let .Errand(.Usage(errand)) = begun[looked] else { fail std.NotFound {} }
+        let _ = say(mut process, FIRST, .Subscribe(.UsageDetail), 0)
+        let _ = process.happened(.Usage(core.usage.Happening.Looked { restored: [], claude: .None, codex: .None, course: .CaughtUp, offset_minutes: 0, detail: .None }), 7)
+        assert errand == .Look { providers: [.Claude, .Codex], depth: .Totals }
+        let _ = read_everything(mut process, mut ledger, process.time_passed(7))?
+        assert detail_of(mut process)?.progress == .CaughtUp && process.time_passed(8).is_empty()
+    }
+}
+
+test "a history that cannot be saved is said, and the detail is told all the same" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(at_home()), std.sys.Clock.Fixed } {
+        write_session("one.jsonl", spoken("a", 5))?
+        std.sys.Fs.make_dir_all(HISTORY)?
+        let process = watching(.UsageDetail)
+        let ledger = core.usage.Ledger.closed()
+        let _ = started(mut process, mut ledger)?
+        assert detail_of(mut process)?.spending.len() == 1 && !ledger.troubles().is_empty()
+    }
 }

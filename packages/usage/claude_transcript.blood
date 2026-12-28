@@ -4,17 +4,53 @@ fn claude_entry(text: [u8]) -> HistoryEntry fails { std.json.Bad } {
     let kind: Option<std.json.Cursor> = .None
     let timestamp: Option<std.json.Cursor> = .None
     let message: Option<std.json.Cursor> = .None
+    let folder: Option<std.json.Cursor> = .None
+    let sidechain: Option<std.json.Cursor> = .None
     let line = std.json.Cursor.new(text)
     while line.next_field()? is .Some(field) {
         if field.key_raw == b"type" { kind = .Some(field.value) }
         if field.key_raw == b"timestamp" { timestamp = .Some(field.value) }
         if field.key_raw == b"message" { message = .Some(field.value) }
+        if field.key_raw == b"cwd" { folder = .Some(field.value) }
+        if field.key_raw == b"isSidechain" { sidechain = .Some(field.value) }
     }
     if !line.at_end() { return .Damaged }
     let .Some(found) = kind else { return .Unrelated }
-    if found.as_str_raw()? != b"assistant" { return .Unrelated }
+    match found.as_str()? {
+        "assistant" => {}
+        "ai-title" => return title_entry(std.json.Cursor.new(text))?
+        "cost-state" => return cost_entry(std.json.Cursor.new(text))?
+        _ => return .Unrelated
+    }
     let .Some(body) = message else { return .Unrelated }
-    assistant_entry(body, timestamp)?
+    let entry = assistant_entry(body, timestamp)?
+    let .Message(told) = entry else { return entry }
+    let counted = told.clone()
+    counted.folder = if folder is .Some(place) { .Some(place.as_str()?) } else { .None }
+    if sidechain is .Some(mark) && mark.as_bool()? { counted.worker = .Subagent }
+    .Message(counted)
+}
+
+priv fn title_entry(line: std.json.Cursor) -> HistoryEntry fails { std.json.Bad } {
+    let .Some(title) = line.opt_str("aiTitle")? else { return .Unrelated }
+    if title.is_empty() { .Unrelated } else { .Titled(title) }
+}
+
+priv const NANODOLLARS_IN_DOLLAR: f64 = 1_000_000_000.0
+
+priv const DEAREST_SESSION: f64 = 1_000_000.0
+
+priv fn cost_entry(line: std.json.Cursor) -> HistoryEntry fails { std.json.Bad } {
+    let .Some(dollars) = line.opt_f64("totalCostUSD")? else { return .Unrelated }
+    if !(dollars > 0.0 && dollars < DEAREST_SESSION) { return .Unrelated }
+    .Costed { nanodollars: (dollars * NANODOLLARS_IN_DOLLAR).round().to_u64(), counting_since: start_of_count(line) }
+}
+
+priv fn start_of_count(line: std.json.Cursor) -> u64 {
+    let written = (try line.opt_field("startTime")).ok() ?? .None
+    let .Some(start) = written else { return 0 }
+    let raw = (try start.raw()).ok() ?? ""
+    std.hash.xxh64(raw, 0)
 }
 
 priv fn assistant_entry(body: std.json.Cursor, timestamp: Option<std.json.Cursor>) -> HistoryEntry fails { std.json.Bad } {
@@ -31,14 +67,18 @@ priv fn assistant_entry(body: std.json.Cursor, timestamp: Option<std.json.Cursor
     let .Some(named) = identity else { return .Damaged }
     let .Some(written) = timestamp else { return .Damaged }
     let .Some(sent_at) = moment_of(written.as_str()?) else { return .Damaged }
-    .Message(CountedMessage { identity: std.hash.xxh64(named.as_str_raw()?, 0), model, sent_at, tokens: claude_tokens(figures)? })
+    .Message(CountedMessage { identity: std.hash.xxh64(named.as_str_raw()?, 0), model, sent_at, tokens: claude_tokens(figures)?, folder: .None, worker: .Main })
 }
 
 priv fn claude_tokens(usage: std.json.Cursor) -> TokenCounts fails { std.json.Bad } {
+    let cache_write = usage.opt_u64("cache_creation_input_tokens")? ?? 0
+    let breakdown = usage.opt_field("cache_creation")?
+    let hour_long = if breakdown is .Some(kinds) { kinds.opt_u64("ephemeral_1h_input_tokens")? ?? 0 } else { 0 }
     TokenCounts {
         input: usage.opt_u64("input_tokens")? ?? 0,
         output: usage.opt_u64("output_tokens")? ?? 0,
         cache_read: usage.opt_u64("cache_read_input_tokens")? ?? 0,
-        cache_write: usage.opt_u64("cache_creation_input_tokens")? ?? 0,
+        cache_write,
+        hour_long_writes: std.num.min(hour_long, cache_write),
     }
 }
