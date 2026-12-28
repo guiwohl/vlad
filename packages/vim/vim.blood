@@ -1,6 +1,7 @@
 namespace vim
 
 priv const MOST_KEYS_PER_PRESS: u64 = 100000
+priv const WORK_PER_KEY: u64 = 1
 
 @derive(Copy) priv struct VisualState { priv shape: Shape, priv anchor: u64 }
 
@@ -31,7 +32,8 @@ pub struct Vim {
     priv last_change: Vec<Key>
     priv recording: Option<Recording>
     priv last_macro: Option<u32>
-    priv last_visual: Option<(VisualState, u64)>
+    priv last_visual: Option<Reselection>
+    priv allowance: u64
     priv resumption: Option<Resumption>
 }
 
@@ -51,6 +53,7 @@ pub fn Vim.new() -> Vim {
         recording: .None,
         last_macro: .None,
         last_visual: .None,
+        allowance: WORK_PER_PRESS,
         resumption: .None,
     }
 }
@@ -58,7 +61,7 @@ pub fn Vim.new() -> Vim {
 pub fn Vim.press(
     mut vim: Vim, move key: Key, text: documents.Text, selection: Highlight, viewport: Viewport,
 ) -> Outcome {
-    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop)
+    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop, vim.allowance)
     adopt_selection(mut vim, work.buffer, selection)
     record_key(mut vim, key)
     vim.queue.push_back(key)
@@ -66,7 +69,7 @@ pub fn Vim.press(
 }
 
 pub fn Vim.resume(mut vim: Vim, text: documents.Text, selection: Highlight, viewport: Viewport) -> Outcome {
-    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop)
+    let work = work_on(text, viewport, furthest_reached(vim, selection), vim.memory.options.tab_stop, vim.allowance)
     adopt_selection(mut vim, work.buffer, selection)
     run(mut vim, mut work)
 }
@@ -119,7 +122,10 @@ priv fn record_key(mut vim: Vim, key: Key) {
 priv fn adopt_selection(mut vim: Vim, buffer: Buffer, selection: Highlight) {
     let adoption = std.mem.replace(mut vim.adoption, .WholeSelection)
     if vim.shown == .Some(selection) {
-        vim.head = std.num.min(vim.head, buffer.end())
+        vim.head = buffer.settled(vim.head)
+        if vim.state is .Visual(visual) {
+            vim.state = .Visual(VisualState { shape: visual.shape, anchor: buffer.settled(visual.anchor) })
+        }
         return
     }
     let anchor = std.num.min(selection.anchor, buffer.end())
@@ -145,15 +151,38 @@ priv fn adopt_selection(mut vim: Vim, buffer: Buffer, selection: Highlight) {
 
 priv fn run(mut vim: Vim, mut work: Work) -> Outcome {
     let inserting = vim.state is .Insert(_)
+    let before = Untouched { head: vim.head, marks: vim.memory.marks.clone() }
     let taken: u64 = 0
-    while work.flow == .Running {
+    while work.flow == .Running && !work.buffer.meter.is_spent() {
         let .Some(key) = vim.queue.pop_front() else { break }
+        work.buffer.meter.charge(WORK_PER_KEY)
         step(mut vim, mut work, key)
         taken += 1
         if taken == MOST_KEYS_PER_PRESS { reject(mut work, .ReplayTooLong) }
+        if work.requests.len() > MOST_REPEATED_REQUESTS { work.buffer.meter.exhaust() }
     }
     if work.flow == .Rejected { vim.queue = std.VecDeque.new() }
-    outcome_of(mut vim, mut work, inserting)
+    let selections = highlights(vim, work.buffer)
+    if !work.buffer.meter.is_spent() { return outcome_of(mut vim, mut work, inserting, move selections) }
+    refuse(mut vim, mut work, before)
+    let untouched = highlights(vim, work.buffer)
+    outcome_of(mut vim, mut work, inserting, move untouched)
+}
+
+priv struct Untouched { priv head: u64, priv marks: Map<u32, u64> }
+
+priv fn refuse(mut vim: Vim, mut work: Work, move before: Untouched) {
+    work.buffer.discard_changes()
+    work.changes = 0
+    work.requests = [.Rejected(.TooCostly)]
+    work.flow = .Rejected
+    vim.queue = std.VecDeque.new()
+    vim.typed = []
+    vim.state = .Normal
+    vim.resumption = .None
+    vim.adoption = .WholeSelection
+    vim.memory.marks = before.marks.clone()
+    vim.head = work.buffer.on_character(work.buffer.settled(before.head))
 }
 
 priv fn step(mut vim: Vim, mut work: Work, move key: Key) {
@@ -164,18 +193,18 @@ priv fn step(mut vim: Vim, mut work: Work, move key: Key) {
     vim.change.push(key.clone())
     let leaving = vim.state is .Insert(_) && key == .Control(.O)
     let resuming = vim.resumption.is_some()
-    let edits = work.edits.len()
+    let changes = work.changes
     match vim.state {
         .Normal | .Visual(_) => command_key(mut vim, mut work, move key),
         .Insert(_) => insert_key(mut vim, mut work, move key),
         .CommandLine(_) => entry_key(mut vim, mut work, move key),
     }
-    let changed = work.edits.len() > edits || vim.state is .Insert(_)
+    let changed = work.changes > changes || vim.state is .Insert(_)
     if changed && vim.tracking == .Watching { vim.tracking = .Changed }
     if leaving && vim.resumption.is_some() {
         if (try vim.change.pop()).ok().is_some() { vim.change.push(.Escape) }
     }
-    if vim.state is .Normal && vim.typed.is_empty() && vim.tracking == .Changed {
+    if vim.state is .Normal && vim.typed.is_empty() && vim.tracking == .Changed && !work.buffer.meter.is_spent() {
         vim.last_change = vim.change.clone()
     }
     if resuming { resume_insert_when_done(mut vim, work) }
@@ -214,13 +243,14 @@ priv fn typed_text(keys: Vec<Key>) -> str {
     text
 }
 
-priv fn outcome_of(mut vim: Vim, mut work: Work, inserting: bool) -> Outcome {
-    let selections = highlights(vim, work.buffer)
+priv fn outcome_of(mut vim: Vim, mut work: Work, inserting: bool, move selections: Vec<Highlight>) -> Outcome {
     vim.shown = if selections.is_empty() { Option.None } else { Option.Some(selections[0]) }
-    let undo_step = undo_mark(inserting, vim.state is .Insert(_), !work.edits.is_empty())
+    let replacements = work.buffer.changes()
+    let edits: Vec<Batch> = []
+    if !replacements.is_empty() { edits.push(Batch { replacements }) }
+    let undo_step = undo_mark(inserting, vim.state is .Insert(_), !edits.is_empty())
     let replay = if vim.queue.is_empty() { Replay.Finished } else { Replay.Waiting }
     let mode = vim.mode()
-    let edits = std.mem.replace(mut work.edits, [])
     let requests = std.mem.replace(mut work.requests, [])
     Outcome { edits, selections, mode, undo_step, requests, replay }
 }
