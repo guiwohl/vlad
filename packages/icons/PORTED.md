@@ -78,7 +78,9 @@ Changes made here:
 | `file.container` | `Containers` |
 | `file.package` | `Package` |
 | `file.difference` | `FileDiff` |
-| `format.heading` | `Heading1` |
+| `format.heading_1` | `Heading1` |
+| `format.heading_2` | `Heading2` |
+| `format.heading_3` | `Heading3` |
 | `format.bold` | `Bold` |
 | `format.italic` | `Italic` |
 | `format.strikethrough` | `Strikethrough` |
