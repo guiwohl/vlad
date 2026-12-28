@@ -32,11 +32,13 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 | Move | selection sliding between rows, switches, disclosure | spring, 180 ms, no overshoot |
 | Arrive | panels, menus | spring, 260 ms, overshoot under 2 % |
 | Leave | the same things going away | 160 ms, always quicker than arriving |
-| Tell | bars, charts and figures reaching their value | 420 ms, staggered by 18 ms, once per opening |
+| Tell | bars, charts and figures reaching their value | spring, 200 ms, staggered by 18 ms over the first five, once per opening |
 
 - Panels grow out of what opened them (a row, a card, a button) and return into it. The finished panel, with its
-  content, is scaled evenly from the height of that row while its centre travels to the middle; opacity and the
-  dimming of the rest, up to 40 % black, follow the same progress. Content is laid out once, at full size.
+  content, is scaled evenly from the height of that row while its centre travels to the middle; the
+  dimming of the rest, up to 40 % black, follows the same progress. The panel is opaque from 35 % of the way, so
+  nothing reads through it. Content is laid out once, at full size.
+- Everything in a panel is at rest at most 450 ms after the key, stagger included.
 - The first moving frame is on screen within one frame of the key.
 - Movements start from the present position and speed, so a second key press reverses them without a jump.
 - Selection is one shape that travels, not two rows that blink.
