@@ -1,0 +1,142 @@
+namespace gui.settings_page
+
+@derive(Eq, Show)
+priv struct Typing { key: str, text: str, refused: Option<str> }
+
+priv struct Choosing { key: str, menu: gui.parts.Menu }
+
+pub struct State {
+    pub place: gui.parts.ScrollPlace,
+    priv section: settings.Section,
+    priv query: str,
+    priv typing: Option<Typing>,
+    priv recording: Option<str>,
+    priv choosing: Option<Choosing>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Nudge { Down, Up }
+
+@derive(Eq, Show)
+pub enum Event {
+    SectionPicked { section: settings.Section },
+    QueryTyped { query: str },
+    Flipped { key: str },
+    OptionPicked { key: str, name: str },
+    OptionsOpened { key: str, at: ui.canvas.Pt },
+    OptionMenu { event: gui.parts.MenuEvent },
+    Nudged { key: str, nudge: Nudge },
+    Typed { key: str, text: str },
+    TypingFinished,
+    TypingAbandoned,
+    Recorder { key: str, event: gui.parts.RecorderEvent },
+    MemberFlipped { key: str, name: str },
+    MemberMoved { key: str, name: str, nudge: Nudge },
+    ResetAsked { key: str },
+    Scrolled { offset: f32 },
+}
+
+@derive(Eq, Show)
+pub enum Request {
+    Change { command: contract.settings.Command },
+    Scroll { offset: f32 },
+}
+
+pub fn State.new() -> State {
+    State { place: gui.parts.ScrollPlace.top(), section: .Appearance, query: "", typing: .None, recording: .None, choosing: .None }
+}
+
+pub fn State.receive(mut state: State, move event: Event, snapshot: contract.settings.Snapshot) -> Vec<Request> {
+    let lines = lines_of(snapshot)
+    match event {
+        .SectionPicked { section } => {
+            state.section = section
+            state.query = ""
+            [.Scroll(0.0)]
+        }
+        .QueryTyped { query } => { state.query = query.clone(); [.Scroll(0.0)] }
+        .Flipped { key } => state.change(lines, key, flipped),
+        .OptionPicked { key, name } => state.change(lines, key, { _ => .Some(.Choice(name.clone())) }),
+        .OptionsOpened { key, at } => state.open_options(lines, key, at),
+        .OptionMenu { event: heard } => state.on_options(lines, heard),
+        .Nudged { key, nudge } => state.change(lines, key, { line => nudged(line, nudge) }),
+        .Typed { key, text } => { state.typing = .Some(Typing { key: key.clone(), text: text.clone(), refused: .None }); [] }
+        .TypingFinished => state.finish_typing(lines),
+        .TypingAbandoned => { state.typing = .None; [] }
+        .Recorder { key, event: heard } => state.on_recorder(lines, key, heard),
+        .MemberFlipped { key, name } => state.change(lines, key, { line => with_member_flipped(line, name) }),
+        .MemberMoved { key, name, nudge } => state.change(lines, key, { line => with_member_moved(line, name, nudge) }),
+        .ResetAsked { key } => {
+            state.typing = .None
+            [.Change(.Reset(contract.settings.Key { name: key.clone() }))]
+        }
+        .Scrolled { offset } => [.Scroll(offset)],
+    }
+}
+
+priv fn line_named(lines: Vec<Line>, key: str) -> Option<Line> {
+    for line in lines { if line.setting.key() == key { return .Some(line.clone()) } }
+    .None
+}
+
+priv fn set(key: str, value: settings.Value) -> Request { .Change(.Set { key: contract.settings.Key { name: key.clone() }, value: sent_value(value) }) }
+
+priv fn State.change(mut state: State, lines: Vec<Line>, key: str, decide: Line -> Option<settings.Value>) -> Vec<Request> {
+    state.typing = .None
+    let .Some(line) = line_named(lines, key) else { return [] }
+    let .Some(value) = decide(line) else { return [] }
+    if value == line.value { return [] }
+    [set(key, value)]
+}
+
+priv fn State.finish_typing(mut state: State, lines: Vec<Line>) -> Vec<Request> {
+    let .Some(typing) = state.typing.clone() else { return [] }
+    let .Some(line) = line_named(lines, typing.key) else { return [] }
+    match try line.setting.parse(typing.text.trim()) {
+        .Ok(value) => {
+            state.typing = .None
+            if value == line.value { [] } else { [set(typing.key, value)] }
+        }
+        .Err(refused) => {
+            state.typing = .Some(Typing { refused: .Some(refusal(refused)), ..typing })
+            []
+        }
+    }
+}
+
+priv fn State.open_options(mut state: State, lines: Vec<Line>, key: str, at: ui.canvas.Pt) -> Vec<Request> {
+    let .Some(line) = line_named(lines, key) else { return [] }
+    let .Choice { options, .. } = line.setting.kind else { return [] }
+    let .Choice { name: chosen } = line.value else { return [] }
+    let items = [gui.parts.MenuItem.Option { label: option.title.clone(), state: if option.name == chosen { .Chosen } else { .Offered } } for option in options]
+    state.choosing = .Some(Choosing { key: key.clone(), menu: gui.parts.Menu.open(at, items) })
+    []
+}
+
+priv fn State.on_options(mut state: State, lines: Vec<Line>, event: gui.parts.MenuEvent) -> Vec<Request> {
+    let .Some(choosing) = state.choosing.clone() else { return [] }
+    let outcome = choosing.menu.on(event)
+    let key = choosing.key.clone()
+    state.choosing = if outcome == .StillOpen { .Some(choosing) } else { .None }
+    let .Picked(index) = outcome else { return [] }
+    let .Some(line) = line_named(lines, key) else { return [] }
+    let .Choice { options, .. } = line.setting.kind else { return [] }
+    let picked = options[index].name.clone()
+    state.change(lines, key, { _ => .Some(.Choice(picked.clone())) })
+}
+
+priv fn State.on_recorder(mut state: State, lines: Vec<Line>, key: str, event: gui.parts.RecorderEvent) -> Vec<Request> {
+    if event == .Begin {
+        state.recording = .Some(key.clone())
+        return []
+    }
+    state.recording = .None
+    match event {
+        .Pressed { text } => {
+            state.typing = .Some(Typing { key: key.clone(), text: text.clone(), refused: .None })
+            state.finish_typing(lines)
+        }
+        .Cleared => state.change(lines, key, { _ => .Some(.KeyChord(.None)) }),
+        .Begin | .Abandoned => [],
+    }
+}

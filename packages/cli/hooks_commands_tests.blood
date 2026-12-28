@@ -1,0 +1,51 @@
+namespace cli
+
+priv const HELD: str = """
+{"model":"x"}
+"""
+
+priv fn at_home(home: str) -> std.sys.EnvMap {
+    std.sys.EnvMap.from_in(.Exact, [("HOME", home.clone())]) catch { std.Malformed { .. } => std.sys.EnvMap.empty_in(.Exact) }
+}
+
+test "install keeps a copy of the settings as they were, and show writes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let home = std.r#test.TempDir.new_in("/tmp", "vlad_hooks")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Fs.make_dir_all("${home.path()}/.claude")?
+        let settings = "${home.path()}/.claude/settings.json"
+        std.sys.write_text(settings, HELD)?
+        provide { std.sys.Env.Fixed(at_home(home.path())) } {
+            let _ = run_hooks(.Show(.Some("claude")))?
+            assert std.sys.Fs.read_text(settings)? == HELD
+            let _ = run_hooks(.Install(.Some("claude")))?
+        }
+        assert std.sys.Fs.read_text("$settings.vlad-backup")? == HELD
+        assert std.sys.Fs.read_text(settings)?.contains("agent report finished")
+    }
+}
+
+test "a settings file that is not JSON is not touched" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let home = std.r#test.TempDir.new_in("/tmp", "vlad_hooks")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Fs.make_dir_all("${home.path()}/.claude")?
+        let settings = "${home.path()}/.claude/settings.json"
+        std.sys.write_text(settings, "{ broken")?
+        provide { std.sys.Env.Fixed(at_home(home.path())) } {
+            assert (try run_hooks(.Install(.Some("claude")))) is .Err(_)
+        }
+        assert std.sys.Fs.read_text(settings)? == "{ broken"
+    }
+}
+
+test "a program that is not set up is skipped unless it is named" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let home = std.r#test.TempDir.new_in("/tmp", "vlad_hooks")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        provide { std.sys.Env.Fixed(at_home(home.path())) } {
+            assert run_hooks(.Install(.None))?.for_people.contains("not set up")
+        }
+        assert !std.sys.Fs.exists("${home.path()}/.codex")?
+    }
+}

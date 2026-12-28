@@ -1,0 +1,46 @@
+namespace cli
+
+priv const STATUS_LINE_BYTES: u64 = 1_048_576
+
+pub fn answer_hook(call: HookCall) needs { Reach, std.sys.Stdio, std.sys.Process } {
+    match call {
+        .Report(status) => report(status)
+        .ForwardStatusLine(chain) => forward_status_line(chain)
+        .Misused(explanation) => std.sys.Stdio.eprintln(explanation)
+    }
+}
+
+priv fn report(status: contract.agent.Status) needs { Reach, std.sys.Stdio } {
+    let .Some(terminal) = terminal_of_this_tab(std.sys.Env.var(TERMINAL_VARIABLE)) else { return }
+    tell_core_quietly(.Agent(.Report { terminal, status }))
+}
+
+priv fn forward_status_line(chain: Option<str>) needs { Reach, std.sys.Stdio, std.sys.Process } {
+    try {
+        let input = std.sys.Stdio.read_all_bytes(STATUS_LINE_BYTES)?
+        if chain is .Some(command) { run_chained(command, input.view_of())? }
+        let document = std.text.from_utf8_lossy(input.view_of())
+        tell_core_quietly(.ReportStatusLine(document))
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("vlad agent usage: ${kind.message()}.")
+    }
+}
+
+priv fn tell_core_quietly(command: contract.Command) needs { Reach, std.sys.Stdio } {
+    let asked = try ask_core(command, PATIENCE_OF_A_HOOK_NS)
+    if asked is .Err(failure) && failure.kind != .CoreUnreachable {
+        std.sys.Stdio.eprintln("vlad agent: ${failure.explanation}")
+    }
+}
+
+priv fn run_chained(command: str, input: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let shell = std.sys.Command { args: ["-c", command.clone()], ..std.sys.command("sh") }
+    let child = std.sys.spawn_io(shell, options)?
+    let written = try std.sys.IoChild.write_all(mut child, input)
+    std.sys.IoChild.close_stdin(mut child)
+    let _ = std.sys.IoChild.wait(move child)?
+    written?
+}

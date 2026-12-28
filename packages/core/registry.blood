@@ -12,6 +12,8 @@ namespace core
     Documents { errand: core.documents.Errand }
     Observing { errand: core.observing.Errand }
     Projects { errand: core.projects.Errand }
+    Meters { errand: core.meters.Errand }
+    Usage { errand: core.usage.Errand }
 }
 
 @derive(Eq, Show) pub enum Happening {
@@ -22,9 +24,12 @@ namespace core
     Documents { happening: core.documents.Happening }
     Observing { happening: core.observing.Happening }
     Projects { happening: core.projects.Happening }
+    Meters { happening: core.meters.Happening }
+    Usage { happening: core.usage.Happening }
+    UsageUnread { explanation: str }
 }
 
-pub const LANES: u64 = 7
+pub const LANES: u64 = 9
 
 pub fn Errand.lane(errand: Errand) -> u64 {
     match errand {
@@ -37,6 +42,8 @@ pub fn Errand.lane(errand: Errand) -> u64 {
             .Git => 5
             .Search => 6
         }
+        .Meters { .. } => 7
+        .Usage { .. } => 8
     }
 }
 
@@ -45,6 +52,8 @@ pub struct Subjects {
     pub settings: core.settings.State
     pub documents: core.documents.State
     pub projects: core.projects.State
+    pub meters: core.meters.State
+    pub usage: core.usage.State
     pub audience: core.hub.Audience
 }
 
@@ -64,6 +73,7 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
         .OpenPath(path) => subjects.documents.open(path, asker, .ShowWhateverIsThere)
         .Tree { space, command: wish } => subjects.projects.obey_tree(space, wish, asker)
         .Git { space, command: wish } => subjects.projects.obey_git(space, wish, asker)
+        .ReportStatusLine(document) => Reaction.asking(.Errand(.Usage(.HearClaude { asker, document: document.clone() })))
         .Terminal { .. } => {
             Reaction.refusing(asker, refusal(.Failed, "This core cannot do that yet."))
         }
@@ -85,6 +95,9 @@ pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u
         .Documents(happened) => subjects.documents.happened(happened, core.documents.Preferences.chosen(subjects.settings), now_ms)
         .Observing(noticed) => subjects.observed(noticed, now_ms)
         .Projects(done) => subjects.project_happened(done, now_ms)
+        .Meters(read) => subjects.meters.happened(read, interval_ms(subjects.settings, "meters.refresh_interval"), now_ms)
+        .Usage(read) => subjects.usage.happened(read, now_ms)
+        .UsageUnread(_) => subjects.usage.unreadable(now_ms)
     }
 }
 
@@ -104,7 +117,9 @@ pub fn Subjects.state(subjects: Subjects, subject: contract.Subject) -> Option<c
             .Some(snapshot) => .Some(.Git { space, snapshot })
             .None => .None
         }
-        .Terminal { .. } | .Meters | .Usage => .None
+        .Meters => .Some(.Meters(subjects.meters.snapshot()))
+        .Usage => .Some(.Usage(subjects.usage.snapshot(core.usage.wanted_providers(subjects.settings))))
+        .Terminal { .. } => .None
     }
 }
 
@@ -126,6 +141,8 @@ pub fn Subjects.restore(locations: core.edges.Locations) -> Subjects needs { std
         settings,
         documents: core.documents.State.of(move recoveries.recovered, started_ms),
         projects: core.projects.State.empty(),
+        meters: core.meters.State.unread(),
+        usage: core.usage.State.unread(),
         audience: core.hub.Audience.nobody(),
     }
 }
@@ -154,18 +171,32 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
             if done.trouble() is .Some(trouble) { core.edges.note(locations, trouble) }
             .Projects(done)
         }
+        .Meters(work) => .Meters(work.run())
+        .Usage(work) => try { .Usage(work.run(mut workshop.ledger, locations.usage_history())?) } catch {
+            error => {
+                core.edges.note(locations, "the usage history could not be kept: $error")
+                .UsageUnread("$error")
+            }
+        }
     }
 }
 
 pub fn Subjects.begin(mut subjects: Subjects) -> Reaction {
     let reaction = subjects.organisation.resume(start_commands(subjects.settings))
     reaction.then(subjects.documents.begin())
+    reaction.then(subjects.usage.begin(core.usage.wanted_providers(subjects.settings)))
     reaction
 }
 
 pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
     let earliest = sooner(subjects.organisation.next_deadline(), subjects.settings.next_deadline())
-    sooner(sooner(earliest, subjects.documents.next_deadline()), subjects.projects.next_deadline())
+    for deadline in [
+        subjects.documents.next_deadline(),
+        subjects.projects.next_deadline(),
+        subjects.meters.next_deadline(),
+        subjects.usage.next_deadline(interval_ms(subjects.settings, "usage.refresh_interval")),
+    ] { earliest = sooner(earliest, deadline) }
+    earliest
 }
 
 pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
@@ -173,6 +204,9 @@ pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     reaction.then(subjects.settings.time_passed(now_ms))
     reaction.then(subjects.documents.time_passed(core.documents.Preferences.chosen(subjects.settings), now_ms))
     reaction.then(subjects.projects.time_passed(now_ms))
+    reaction.then(subjects.meters.time_passed(now_ms))
+    let usage_interval_ms = interval_ms(subjects.settings, "usage.refresh_interval")
+    reaction.then(subjects.usage.time_passed(core.usage.wanted_providers(subjects.settings), usage_interval_ms, now_ms))
     reaction
 }
 

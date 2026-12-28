@@ -1,0 +1,142 @@
+namespace gui.markdown
+
+pub fn Sheet.lay_code(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, lines: [markdown.CodeLine], language: str, frame: Frame,
+) -> Option<f32> needs { Ruler } {
+    let pad = sheet.look.size
+    let top = sheet.top
+    let ground = sheet.drawing.shapes.len()
+    sheet.fill(ui.Rect.new(frame.left, top, frame.width, 0.0), gui.tokens.FRAME_RADIUS, .CodeGround)
+    sheet.top += pad
+    let inside = frame.inset(pad)
+    let text = Frame { width: std.num.max(inside.width - pad, sheet.look.size), ..inside }
+    let first: Option<f32> = .None
+    if opening_fence(document, block, lines) is .Some(fence) && sheet.caret_in(fence) { first = .Some(sheet.lay_source(document, fence, text)) }
+    let baseline = sheet.lay_code_lines(document, block, lines, language, text)
+    if first is .None { first = baseline }
+    if closing_fence(document, block, lines) is .Some(fence) && sheet.caret_in(fence) { let _ = sheet.lay_source(document, fence, text) }
+    sheet.top += pad
+    let place = ui.Rect.new(frame.left, top, frame.width, sheet.top - top)
+    sheet.drawing.shapes[ground] = .Fill { place, radius: gui.tokens.FRAME_RADIUS, ink: .CodeGround }
+    sheet.drawing.spots.push(.Code { place, text: markdown.code_text(document.source(), lines) })
+    first
+}
+
+priv fn Sheet.lay_code_lines(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, lines: [markdown.CodeLine], language: str, frame: Frame,
+) -> Option<f32> needs { Ruler } {
+    let setting = sheet.code_setting()
+    let lexer = syntax.start(language)
+    let first: Option<f32> = .None
+    for i in 0..lines.len() {
+        let passage = sheet.code_passage(document, lines[i], mut lexer)
+        let baseline = sheet.flow(passage, frame, setting, .Mono)
+        if first is .None { first = .Some(baseline) }
+    }
+    if lines.is_empty() { first = .Some(sheet.flow(Passage.at(empty_code_source(block)), frame, setting, .Mono)) }
+    first
+}
+
+priv fn empty_code_source(block: markdown.Block) -> u64 { if block.marks.is_empty() { block.range.start } else { block.marks[0].end } }
+
+priv const LONGEST_COLOURED_LINE: u64 = 4_000
+
+priv const TAB: str = "    "
+
+priv fn Sheet.code_passage(mut sheet: Sheet, document: markdown.Document, line: markdown.CodeLine, mut lexer: syntax.Lexer) -> Passage needs { Ruler } {
+    let text = line.range.text(document.source())
+    let passage = Passage.at(line.range.start)
+    let voice = Voice.code(sheet.look.size)
+    for _ in 0..line.padding { passage.write(mut sheet.measures, " ", voice, line.range.start, .Whole { end: line.range.start }) }
+    if text.len() > LONGEST_COLOURED_LINE {
+        sheet.write_code(mut passage, text, voice, line.range.start)
+        return passage
+    }
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, text, mut spans)
+    let written: u64 = 0
+    for span in spans {
+        if span.start > written { sheet.write_code(mut passage, text[written..span.start], voice, line.range.start + written) }
+        sheet.write_code(mut passage, text[span.start..span.end], Voice { ink: tone_ink(span.tone), ..voice }, line.range.start + span.start)
+        written = span.end
+    }
+    if written < text.len() { sheet.write_code(mut passage, text[written..], voice, line.range.start + written) }
+    passage
+}
+
+priv fn tone_ink(tone: syntax.Tone) -> Ink {
+    match tone {
+        .Plain | .Space | .Variable | .Parameter | .Operator => .Text
+        _ => .Code(tone)
+    }
+}
+
+priv fn Sheet.write_code(mut sheet: Sheet, mut passage: Passage, text: str, voice: Voice, start: u64) needs { Ruler } {
+    loop (from: u64 = 0) {
+        let tab = std.text.find_from(text, "\t", from) ?? text.len()
+        passage.write(mut sheet.measures, text[from..tab], voice, start + from, .Letters)
+        if tab >= text.len() { break }
+        passage.write(mut sheet.measures, TAB, voice, start + tab, .Whole { end: start + tab + 1 })
+        continue(tab + 1)
+    }
+}
+
+pub fn opening_fence(document: markdown.Document, block: markdown.Block, lines: [markdown.CodeLine]) -> Option<markdown.Range> {
+    if block.marks.is_empty() { return .None }
+    let start = block.range.start
+    let end = std.num.min(line_end(document.source(), start), block.range.end)
+    if !lines.is_empty() && lines[0].range.start <= end { return .None }
+    .Some(markdown.Range { start, end })
+}
+
+pub fn closing_fence(document: markdown.Document, block: markdown.Block, lines: [markdown.CodeLine]) -> Option<markdown.Range> {
+    if block.marks.len() < 2 { return .None }
+    let start = line_start(document.source(), block.range.end)
+    if start <= block.range.start || (!lines.is_empty() && start <= lines[lines.len() - 1].range.start) { return .None }
+    .Some(markdown.Range { start: block.marks[block.marks.len() - 1].start, end: block.range.end })
+}
+
+pub fn Sheet.lay_mathematics(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, lines: [markdown.CodeLine], frame: Frame,
+) -> Option<f32> needs { Ruler } {
+    let editing = sheet.caret_in(block.range)
+    let first: Option<f32> = .None
+    if editing {
+        first = sheet.lay_code(document, block, lines, "tex", frame)
+        sheet.top += std.f32.round(sheet.look.size * gui.tokens.PREVIEW_GAP)
+    }
+    try {
+        let formula = fitted_formula(markdown.code_text(document.source(), lines), sheet.look.size, frame.width)?
+        sheet.top += sheet.look.size * gui.tokens.FORMULA_AROUND
+        let left = frame.left + std.num.max((frame.width - formula.width) / 2.0, 0.0)
+        sheet.write_formula(formula, Dot { x: left, y: sheet.top + formula.height }, frame.ink)
+        let place = ui.Rect.new(frame.left, sheet.top, frame.width, formula.height + formula.depth)
+        sheet.drawing.spots.push(.Source { place, source: if lines.is_empty() { block.range.start } else { lines[0].range.start } })
+        sheet.top += formula.height + formula.depth + sheet.look.size * gui.tokens.FORMULA_AROUND
+        first
+    } catch {
+        math.tex.Error.Parse { .. } | math.tex.Error.Layout { .. } => sheet.lay_unreadable(document, block, lines, "tex", "This formula cannot be drawn. Check its commands.", frame, first)
+    }
+}
+
+priv const SMALLEST_FORMULA: f32 = 0.5
+
+priv fn fitted_formula(source: str, size: f32, width: f32) -> math.tex.MathBox fails { math.tex.Error } {
+    let natural = math.tex.typeset(source, math.tex.LayoutOptions.display(size))?
+    if natural.width <= width { return natural }
+    math.tex.typeset(source, math.tex.LayoutOptions.display(size * std.num.max(width / natural.width, SMALLEST_FORMULA)))?
+}
+
+pub fn Sheet.lay_unreadable(
+    mut sheet: Sheet, document: markdown.Document, block: markdown.Block, lines: [markdown.CodeLine], language: str, reason: str,
+    frame: Frame, shown: Option<f32>,
+) -> Option<f32> needs { Ruler } {
+    let first = if shown is .None { sheet.lay_code(document, block, lines, language, frame) } else { shown }
+    let passage = Passage.at(block.range.end)
+    passage.write(mut sheet.measures, reason, Voice { ink: .Callout(.Caution), ..Voice.plain(sheet.look.size * gui.tokens.TABLE_SIZE) }, block.range.end, .Whole { end: block.range.end })
+    sheet.top += sheet.look.size * gui.tokens.LIST_GAP
+    let rows = sheet.drawing.rows.len()
+    let _ = sheet.flow(passage, frame, sheet.prose_setting(), .Prose)
+    sheet.drawing.rows.truncate(rows)
+    first
+}
