@@ -1,0 +1,133 @@
+namespace gui.app
+
+fn Shell.jump_takes(mut shell: Shell, event: ui.engine.HostEvent) -> bool needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    if !shell.state.looks_at_session() { return false }
+    if event.kind == ui.engine.EV_PREEDIT { return shell.state.waiting.is_on() }
+    let committed = if event.kind == ui.engine.EV_COMMIT { shell.composed_text(event) } else { "" }
+    let .Some(press) = press_for_jumping(event, committed) else { return false }
+    let step = shell.state.weigh_for_jumping(press)
+    if step == .Pass { return false }
+    if step == .TypePrefix { shell.give_to_terminal(event) } else { shell.tell(.JumpStepped(step)) }
+    true
+}
+
+fn press_for_jumping(event: ui.engine.HostEvent, committed: str) -> Option<presenting.jumping.Press> {
+    let is_composed = event.kind == ui.engine.EV_COMMIT && event.mods & ui.engine.COMMIT_COMPOSED != 0
+    let key: presenting.jumping.Key = match event.kind {
+        ui.engine.EV_TEXT => .Character(std.text.from_scalar(event.b.to_u32()))
+        ui.engine.EV_COMMIT => if is_composed { .Other } else { .Character(committed.clone()) }
+        ui.engine.EV_KEY => named_key(event)?
+        _ => return .None
+    }
+    .Some(presenting.jumping.Press { key, stroke: if event.mods & ui.engine.MOD_REPEAT != 0 { .Repeated } else { .Fresh } })
+}
+
+priv fn named_key(event: ui.engine.HostEvent) -> Option<presenting.jumping.Key> {
+    if event.a <= 0 { return .None }
+    let held = ui.terminal.mods_from_host(event.mods)
+    if held.ctrl || held.alt || held.super_key { return .Some(.Other) }
+    match event.a {
+        ui.engine.HOST_KEY_TAB => .Some(if held.shift { .Other } else { .Tab })
+        ui.engine.HOST_KEY_ESCAPE => .Some(.Escape)
+        ui.engine.HOST_KEY_SPACE => .Some(.Character(" "))
+        _ => if is_printable(event.a) { .None } else { .Some(.Other) }
+    }
+}
+
+priv fn is_printable(key: i32) -> bool { key > ui.engine.HOST_KEY_SPACE && key != ui.engine.HOST_KEY_BACKSPACE && !(key >= 57_344 && key <= 63_743) }
+
+fn State.weigh_for_jumping(mut state: State, press: presenting.jumping.Press) -> presenting.jumping.Step {
+    if !state.looks_at_session() { return .Pass }
+    let codes = state.jump_codes()
+    state.waiting.press(press, state.preferences.jump_prefix, codes)
+}
+
+fn State.jump(mut state: State, step: presenting.jumping.Step) {
+    match step {
+        .Pass | .Hold | .TypePrefix => ()
+        .Jump(tab) => state.jump_to(.Some(tab), "That session is gone.")
+        .GoBack => state.jump_to(state.visits.before(), "No other session was shown yet.")
+        .GoToNeed => state.jump_to(state.needs.next(state.current_tab_id()), "No other agent needs you.")
+        .Search => {
+            state.seeking = gui.agents.Seeking.new()
+            state.panel = .Seeking
+            state.effects.push(.FocusOn(gui.agents.seeking_field(seeker_id())))
+        }
+    }
+}
+
+priv fn State.jump_to(mut state: State, tab: Option<contract.TabId>, otherwise: str) {
+    let .Some(organisation) = state.organisation() else { return }
+    let .Some(wanted) = tab else { return state.tell(otherwise) }
+    if presenting.spaces.tab_of(organisation, wanted).is_none() { return state.tell(otherwise) }
+    state.select_tab(wanted)
+    for request in state.sidebar.reveal_selection(state.sidebar_contents()) { state.grant_sidebar(request) }
+    if state.is_guided() { state.ask(.Organisation(.CountJump), .Other) }
+}
+
+fn State.jump_codes(state: State) -> Vec<contract.jumping.TabCode> {
+    if state.connection.mirror().jump_codes() is .Some(known) { known.codes.clone() } else { [] }
+}
+
+fn State.letters(state: State) -> Option<Vec<presenting.jumping.Letter>> { state.waiting.letters(state.jump_codes()) }
+
+fn State.offers_guidance(state: State) -> bool { state.waiting.is_on() && state.is_guided() }
+
+priv fn State.is_guided(state: State) -> bool {
+    state.connection.mirror().jump_codes() is .Some(known) && known.guidance == .Offered
+}
+
+fn State.follow_sessions(mut state: State) {
+    let tabs: Vec<contract.organisation.Tab> = if state.organisation() is .Some(organisation) { organisation.tabs.clone() } else { return }
+    state.needs.follow(tabs)
+    if !state.looks_at_session() { state.waiting.end() }
+    if state.view == .Agents { state.visits.show(state.current_tab_id()) }
+}
+
+fn State.looks_at_session(state: State) -> bool {
+    let is_searching = !(state.screen.pane.overlay is .None)
+    state.view == .Agents && state.keyboard == .Work && state.page is .None && state.panel == .Closed
+        && state.trail.renaming is .None && state.watched_terminal is .Some(_) && !is_searching
+}
+
+fn seeker_id() -> ui.Id { gui.parts.curtain_place(ui.key("window").child("curtain")).child("top").child("seeker place").child("seeker") }
+
+fn State.sessions_sought(state: State) -> Vec<presenting.jumping.Session> {
+    let .Some(organisation) = state.organisation() else { return [] }
+    presenting.jumping.sessions_named(organisation, state.seeking.words)
+}
+
+fn State.use_seeking(mut state: State, message: gui.agents.SeekingMessage) {
+    match state.seeking.update(message, state.sessions_sought()) {
+        .Stay => ()
+        .Leave => state.panel = .Closed
+        .Go(tab) => {
+            state.panel = .Closed
+            state.jump_to(.Some(tab), "That session is gone.")
+        }
+    }
+}
+
+fn show_seeker(state: State, mut v: ui.View<Message>, openness: f32) {
+    gui.parts.curtain(mut v, "curtain", openness, state.parts_look(), Message.Dismissed) { mut v =>
+        v.col("top", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.scope("seeker place", { move used: gui.agents.SeekingMessage => Message.SeekingUsed(used) }) { mut v =>
+                gui.agents.show_seeking(mut v, "seeker", state.seeking, state.sessions_sought(), state.jump_codes(), state.parts_look())
+            }
+        }
+    }
+}
+
+fn show_passing_letters(state: State, mut v: ui.View<Message>) {
+    if state.letters() is .None { return }
+    let contents = state.sidebar_contents()
+    if state.sidebar_shown == .Visible && state.sidebar.shows_every_letter(contents) { return }
+    let is_left = state.preferences.sidebar.side == .Left
+    let window = ui.Size { w: v.vp().w, h: v.vp().h }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("passing", ui.Box { h: .Fill, justify: if is_left { .Start } else { .End }, style: over }) { mut v =>
+        v.scope("spaces", { move event: gui.sidebar.Event => Message.SidebarUsed(event) }) { mut v =>
+            gui.sidebar.passing_letters(mut v, "letters", state.sidebar, contents, window, state.parts_look())
+        }
+    }
+}

@@ -1,0 +1,134 @@
+namespace gui.app
+
+priv const SESSIONS: u64 = 100
+
+priv const RECORDING: str = "cat > typed.txt; echo rec$((1 + 1))orded"
+
+priv const FRAME_BUDGET: u64 = 100_000_000
+
+priv struct Lettered { name: str, code: str }
+
+priv fn Shell.lettered(shell: Shell) -> Vec<Lettered> {
+    let .Some(organisation) = shell.state.organisation() else { return [] }
+    let known = shell.state.jump_codes()
+    let found: Vec<Lettered> = []
+    for tab in organisation.tabs {
+        for code in known { if code.tab == tab.tab { found.push(Lettered { name: "${tab.tab.number} ${tab.name}", code: code.code.clone() }) } }
+    }
+    found
+}
+
+priv fn Trial.jumps(mut trial: Trial, code: contract.jumping.TabCode) -> u64
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } fails { TrialError }
+{
+    trial.types("=")
+    trial.until { shell => shell.state.letters() is .Some(_) && !(shell.haste == .Now) }?
+    let framed_at = trial.shell.framed_at
+    let pressed = now().ns
+    trial.types(code.code)
+    trial.until { shell => shell.framed_at != framed_at && shell.state.current_tab_id() == .Some(code.tab) }?
+    now().ns - pressed
+}
+
+priv fn median(times: Vec<u64>) -> u64 {
+    let sorted = times.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+priv fn Trial.jump_about(mut trial: Trial)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, client.ByteStream, Desktop } fails { TrialError, std.sys.IoError, std.Malformed, gui.pictures.RenderError }
+{
+    trial.until { shell => shell.state.jump_codes().len() == SESSIONS && shell.state.terminal_is_open() }?
+    trial.until { shell => screen_shows(shell, "$") }?
+    let codes = trial.shell.state.jump_codes()
+
+    trial.types(RECORDING)
+    trial.strikes(ENTER, 0)
+    trial.types("=")
+    trial.photograph("letters-of-a-hundred")?
+    assert trial.shell.state.letters() is .Some(_)
+    trial.types("=")
+    assert trial.shell.state.letters() is .None
+    trial.shell.tell(.TextPasted("a=b"))
+    trial.types("=")
+    trial.strikes(27, 0)
+    trial.strikes(ENTER, 0)
+    trial.strikes('d', CONTROL)
+    trial.until { shell => screen_shows(shell, "rec2orded") }?
+    assert std.sys.Fs.read_text("${trial.folder}/typed.txt")? == "=a=b\n"
+
+    let times = [trial.jumps(code)? for code in codes]
+    let slowest: u64 = 0
+    for time in times { slowest = std.num.max(slowest, time) }
+    std.sys.Stdio.eprintln("from letter to frame over $SESSIONS sessions: median ${median(times) / 1_000} us, slowest ${slowest / 1_000} us")
+    assert median(times) < FRAME_BUDGET
+    trial.until { shell => screen_shows(shell, "$") }?
+    trial.photograph("after-a-jump")?
+
+    trial.types("=/")
+    trial.until { shell => shell.scene.focused() == gui.agents.seeking_field(seeker_id()) }?
+    trial.types("=")
+    trial.until { shell => shell.state.seeking.words == "=" }?
+    trial.strikes(27, 0)
+    trial.until { shell => shell.state.panel == .Closed }?
+
+    let renamed = trial.shell.state.current_tab_id()
+    trial.strikes('r', CONTROL | SHIFT)
+    trial.until { shell => shell.state.trail.renaming is .Some(_) && shell.field_to_focus is .None }?
+    trial.types("=")
+    trial.until { shell => shell.state.trail.renaming is .Some(renaming) && renaming.name.contains("=") }?
+    trial.strikes(ENTER, 0)
+    trial.until { shell => shell.state.current_tab() is .Some(tab) && renamed == .Some(tab.tab) && tab.name.contains("=") }?
+
+    trial.strikes('q', CONTROL)
+    trial.strikes('p', CONTROL)
+    trial.until { shell => shell.scene.focused() == gui.code.query_id(palette_id()) }?
+    trial.types("notes")
+    trial.until { shell => shell.scene.rect_of(palette_id().child("chosen")) is .Some(_) }?
+    trial.strikes(ENTER, 0)
+    trial.until { shell => page_holds(shell, "Garden") && shell.scene.focused() == shell.state.rendered_id() }?
+    trial.types("x=y")
+    trial.until { shell => page_holds(shell, "x=y") }?
+    trial.strikes('q', CONTROL)
+    trial.until { shell => shell.state.terminal_is_open() }?
+    trial.strikes('e', CONTROL)
+    trial.until { shell => shell.scene.focused() == shell.state.rendered_id() }?
+    trial.types("v=w")
+    trial.until { shell => page_holds(shell, "v=w") }?
+    trial.strikes('s', CONTROL)
+    trial.strikes('e', CONTROL)
+    trial.until { shell => shell.state.terminal_is_open() }?
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "in the window a hundred sessions are reached by letter, = is typed where it belongs, and a new core keeps the letters" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let place = std.r#test.TempDir.new_in("/tmp", "vlad_letters")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.path().clone()
+        let program = built_program(folder)?
+        let environment = surroundings(folder)
+        std.sys.Fs.write_atomic("$folder/notes.md", std.bytes.of_str("Garden\n"))?
+        let is_ready = run_vlad(program, environment, ["space", "add", "garden", folder.clone()])
+        for _ in 0..SESSIONS { is_ready = is_ready && run_vlad(program, environment, ["tab", "open", "garden"]) }
+        provide { client.ByteStream.UnixSocket("$folder/vlad/window/core.sock"), Desktop.Silent } {
+            let trial = Trial { folder: folder.clone(), program: program.clone(), environment: environment.clone(), shell: window_of(folder), step: 100 }
+            let jumped: Option<()> = try trial.jump_about()
+            let before = trial.shell.lettered()
+            close_shell(mut trial.shell)
+            let restarted = run_vlad(program, environment, ["core", "stop", "--stop-working-agents"]) && run_vlad(program, environment, ["core", "start"])
+            let again = Trial { shell: window_of(folder), folder: folder.clone(), program: program.clone(), environment: environment.clone(), step: 200 }
+            let returned: Option<()> = try again.until { shell => shell.state.jump_codes().len() == SESSIONS }
+            let after = again.shell.lettered()
+            close_shell(mut again.shell)
+            let _ = run_vlad(program, environment, ["core", "stop", "--stop-working-agents"])
+            end_holder(folder)
+            assert is_ready && restarted
+            assert jumped is .Some(_) && returned is .Some(_)
+            assert before.len() == SESSIONS
+            for index in 0..before.len() { assert before[index].name == after[index].name && before[index].code == after[index].code }
+        }
+    }
+}

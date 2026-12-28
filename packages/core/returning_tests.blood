@@ -1,0 +1,123 @@
+namespace core
+
+priv const SEEN_SHELL: str = "-zsh"
+
+priv fn a_shell_tab() -> Core {
+    let process = with_a_space()
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
+    let _ = organise(mut process, 2, .CreateTab { place, program: .Shell })
+    let _ = process.happened(occurred(2, .Opened { process: 7 }), 0)
+    process
+}
+
+priv fn seen(seat: core.terminals.Seat, process: u64, words: Vec<str>, conversation: Option<str>) -> core.terminals.Occurrence {
+    .Seen(core.terminals.Sighting {
+        seat, process, program: words[0].clone(), words: words.clone(), directory: .Some("/work/deep"), conversation: conversation.clone(),
+    })
+}
+
+priv fn guest_seen(words: Vec<str>, conversation: Option<str>) -> Happening { occurred(2, seen(.Guest, 42, words, conversation)) }
+
+priv fn shell_seen() -> Happening { occurred(2, seen(.OwnProgram, 7, [SEEN_SHELL], .None)) }
+
+priv fn returned(process: Core) -> Core fails { std.json.Bad, agents.Corruption, std.NotFound } {
+    let organisation: agents.SavedOrganisation = std.json.decode(std.json.encode(process.subjects.organisation.organisation.to_saved()))?
+    let .Some(terminals) = process.subjects.terminals.unsaved() else { fail std.NotFound {} }
+    let again = Core.new(subjects_holding(agents.Organisation.restore(organisation)?, ""), 200)
+    let _ = again.begin(.Absent, core.terminals.restore_terminals(terminals)?)
+    again
+}
+
+priv fn typed_after_returning(process: Core) -> Option<str> fails { std.json.Bad, agents.Corruption, std.NotFound } {
+    let again = returned(process)?
+    let _ = again.happened(.TerminalsFound([]), 0)
+    let _ = again.happened(occurred(2, .Opened { process: 9 }), 0)
+    let _ = prints(mut again, 0, "$ ", 10)
+    typed_in(again.time_passed(10_000))
+}
+
+priv fn typed_in(requests: Vec<Request>) -> Option<str> {
+    for request in requests {
+        if request is .Terminal(asked) && asked.action is .Input(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    }
+    .None
+}
+
+test "an agent typed in a shell comes back with its own conversation" {
+    let process = a_shell_tab()
+    let _ = process.happened(guest_seen(["claude", "--model", "opus"], .Some(TOLD)), 0)
+    assert typed_after_returning(process)? == .Some("claude --resume $TOLD\r")
+    let _ = process.happened(guest_seen(["codex"], .Some(TOLD)), 0)
+    assert typed_after_returning(process)? == .Some("codex resume $TOLD\r")
+}
+
+test "an agent whose conversation is not known offers the ones of its folder" {
+    let process = a_shell_tab()
+    let _ = process.happened(guest_seen(["claude"], .None), 0)
+    assert typed_after_returning(process)? == .Some("claude --resume\r")
+}
+
+test "a shell comes back in the folder it was in" {
+    let process = a_shell_tab()
+    let _ = process.happened(shell_seen(), 0)
+    let again = returned(process)?
+    let folders: Vec<str> = []
+    for request in again.happened(.TerminalsFound([]), 0) {
+        if request is .Terminal(asked) && asked.action is .Open(launch) { folders.push(launch.directory.clone()) }
+    }
+    assert folders == ["/work/deep"] && typed_after_returning(process)?.is_none()
+}
+
+test "the command of any other program is written, and left to the person to run" {
+    let process = a_shell_tab()
+    let _ = process.happened(guest_seen(["vim", "it's here.md"], .None), 0)
+    assert typed_after_returning(process)? == .Some("vim 'it'\\''s here.md'")
+    let _ = process.happened(guest_seen(["vim", "a\rrm -r b"], .None), 0)
+    assert typed_after_returning(process)?.is_none()
+}
+
+test "a conversation told by a hook is the one of the agent in that shell" {
+    let process = a_shell_tab()
+    let _ = ask(mut process, FIRST, 3, reported(.Claude, TOLD), 0)
+    let _ = process.happened(guest_seen(["claude"], .None), 0)
+    assert typed_after_returning(process)? == .Some("claude --resume $TOLD\r")
+}
+
+test "an agent started afresh does not take the conversation of the one before it" {
+    let process = a_shell_tab()
+    let _ = process.happened(guest_seen(["claude"], .Some(TOLD)), 0)
+    let _ = process.happened(occurred(2, seen(.Guest, 43, ["claude"], .None)), 600)
+    assert typed_after_returning(process)? == .Some("claude --resume\r")
+}
+
+test "a conversation another tab has is not taken a second time" {
+    let process = a_shell_tab()
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 1 }
+    let _ = organise(mut process, 3, .CreateTab { place, program: .Agent(.Codex) })
+    let _ = process.happened(occurred(3, seen(.OwnProgram, 8, ["codex"], .Some(TOLD))), 0)
+    let _ = process.happened(guest_seen(["codex"], .Some(TOLD)), 0)
+    assert typed_after_returning(process)? == .Some("codex resume\r")
+}
+
+test "a guest that goes as everything is stopped is remembered, and one the person left is not" {
+    let process = a_shell_tab()
+    let _ = process.happened(guest_seen(["claude"], .Some(TOLD)), 0)
+    let _ = process.happened(shell_seen(), 1_000)
+    assert typed_after_returning(process)? == .Some("claude --resume $TOLD\r")
+    let looks = process.time_passed(1_000 + core.terminals.GUEST_MISSED_FOR_MS)
+    assert looks.any({ request => request is .Errand(.FindForeground { .. }) })
+    let _ = process.happened(shell_seen(), 1_000 + core.terminals.GUEST_MISSED_FOR_MS)
+    assert typed_after_returning(process)?.is_none()
+}
+
+test "nothing is typed for a person who has begun to type" {
+    let process = a_shell_tab()
+    let _ = process.happened(guest_seen(["claude"], .Some(TOLD)), 0)
+    let again = returned(process)?
+    let _ = greet(mut again, FIRST, .None)
+    let _ = again.happened(.TerminalsFound([]), 0)
+    let _ = again.happened(occurred(2, .Opened { process: 9 }), 0)
+    let _ = prints(mut again, 0, "$ ", 10)
+    let _ = ask(mut again, FIRST, 1, at_terminal(.Input([97])), 20)
+    assert typed_in(again.time_passed(10_000)).is_none()
+}

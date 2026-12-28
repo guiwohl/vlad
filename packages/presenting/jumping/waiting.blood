@@ -1,0 +1,79 @@
+namespace presenting.jumping
+
+@derive(Eq, Show) pub enum Key {
+    Character { text: str }
+    Tab
+    Escape
+    Other
+}
+
+@derive(Copy, Eq, Show) pub enum Stroke { Fresh, Repeated }
+
+@derive(Eq, Show) pub struct Press { pub key: Key, pub stroke: Stroke }
+
+@derive(Copy, Eq, Show) pub enum Step {
+    Pass
+    Hold
+    TypePrefix
+    Jump { tab: contract.TabId }
+    GoBack
+    GoToNeed
+    Search
+}
+
+@derive(Copy, Eq, Show) pub enum Standing { Offered, Faded }
+
+@derive(Eq, Show) pub struct Letter { pub tab: contract.TabId, pub code: str, pub standing: Standing }
+
+@derive(Eq, Show) priv enum Phase {
+    Resting
+    Begun { typed: str }
+}
+
+@derive(Eq, Show) pub struct Waiting { priv phase: Phase, priv swallowed: Option<Key> }
+
+pub fn Waiting.new() -> Waiting { Waiting { phase: .Resting, swallowed: .None } }
+
+pub fn Waiting.is_on(waiting: Waiting) -> bool { waiting.phase != .Resting }
+
+pub fn Waiting.end(mut waiting: Waiting) { waiting.phase = .Resting }
+
+pub fn Waiting.press(mut waiting: Waiting, press: Press, prefix: str, codes: [contract.jumping.TabCode]) -> Step {
+    if press.stroke == .Repeated { return if waiting.swallowed == .Some(press.key.clone()) { .Hold } else { .Pass } }
+    let step = waiting.step(press.key, prefix, codes)
+    waiting.swallowed = if step == .Pass { .None } else { .Some(press.key.clone()) }
+    step
+}
+
+pub fn Waiting.letters(waiting: Waiting, codes: [contract.jumping.TabCode]) -> Option<Vec<Letter>> {
+    let .Begun(typed) = waiting.phase else { return .None }
+    .Some([Letter { tab: known.tab, code: known.code.clone(), standing: if known.code.starts_with(typed) { .Offered } else { .Faded } } for known in codes])
+}
+
+priv fn Waiting.step(mut waiting: Waiting, key: Key, prefix: str, codes: [contract.jumping.TabCode]) -> Step {
+    let is_prefix = !prefix.is_empty() && key == .Character(prefix.clone())
+    let .Begun(typed) = waiting.phase.clone() else {
+        if !is_prefix { return .Pass }
+        waiting.phase = .Begun("")
+        return .Hold
+    }
+    waiting.phase = .Resting
+    if typed.is_empty() {
+        if is_prefix { return .TypePrefix }
+        if meaning_of(key) is .Some(step) { return step }
+    }
+    let .Character(text) = key else { return .Hold }
+    let code = "$typed${std.text.ascii_lower_str(text)}"
+    for known in codes { if known.code == code { return .Jump(known.tab) } }
+    if codes.any({ known => known.code.starts_with(code) }) { waiting.phase = .Begun(code) }
+    .Hold
+}
+
+priv fn meaning_of(key: Key) -> Option<Step> {
+    match key {
+        .Tab => .Some(.GoBack)
+        .Character(" ") => .Some(.GoToNeed)
+        .Character("/") => .Some(.Search)
+        .Character(_) | .Escape | .Other => .None
+    }
+}

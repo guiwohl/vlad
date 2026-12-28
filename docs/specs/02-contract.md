@@ -51,7 +51,8 @@ keeps everything else.
 
 ## Order and identity
 
-- An added message raises the minor version. Each side keeps from the other what its version does not know.
+- An added message raises the minor version. Each side keeps from the other what its version does not know:
+  under a 2.0 core a client does without letters to jump by.
   Once a major version is installed somewhere, recorded messages are only added to: a new kind goes at the end of
   its list, and a recorded structure never gains, loses or moves a field. What needs more fields becomes a new
   kind. A changed or removed message raises the major version, which may still change until somebody installs it.

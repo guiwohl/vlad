@@ -143,6 +143,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.go_to_tab_7` | Go to tab 7 | `Alt+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 7. |
 | `keys.go_to_tab_8` | Go to tab 8 | `Alt+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 8. |
 | `keys.go_to_tab_9` | Go to tab 9 | `Alt+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 9. |
+| `keys.jump` | Jump key | `=` | text of at most 1 bytes | In a terminal, shows the letter of every session: press it, then the letter. Twice types it once. Empty turns it off. |
 | `keys.larger_text` | Larger terminal text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text larger. |
 | `keys.smaller_text` | Smaller terminal text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text smaller. |
 | `keys.terminal_copy` | Copy | `Ctrl+Shift+C` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Copies the selection of a terminal. |

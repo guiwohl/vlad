@@ -1,0 +1,47 @@
+namespace core.usage
+
+priv const SESSIONS_INVENTED: u64 = 1_000
+
+priv const REPLIES_IN_EACH: u64 = 60
+
+priv const DAYS_INVENTED: u64 = 30
+
+priv const LONGEST_RESTORING_MS: u64 = 60
+
+priv fn invented_history() -> usage.History {
+    let history = usage.History.starting(usage.UtcOffset { minutes: 0 })
+    for session in 0..SESSIONS_INVENTED {
+        let lines = "{\"type\":\"ai-title\",\"aiTitle\":\"Errand number $session\"}\n"
+        let start = (20_000 + session * DAYS_INVENTED / SESSIONS_INVENTED) * 86_400
+        for reply in 0..REPLIES_IN_EACH {
+            let time = std.time.format_rfc3339(std.time.Timestamp { ns: ((start + reply * 240) * 1_000_000_000).to_i64() })
+            lines.push("{\"type\":\"assistant\",\"cwd\":\"/work/${session % 25}\",\"timestamp\":\"$time\",\"message\":{\"id\":\"$session-$reply\",\"model\":\"model-${reply % 3}\",\"usage\":{\"input_tokens\":3,\"output_tokens\":40}}}\n")
+        }
+        history.absorb(.Claude, "/p/$session.jsonl", lines)
+    }
+    history
+}
+
+priv fn milliseconds_since(began_ns: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - began_ns) / 1_000_000 }
+
+@tag("pace")
+@timeout(ms: 120_000)
+test "a busy month is restored and told without being noticed" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let history = invented_history()
+        let folding = std.sys.Clock.now()
+        history.fold()
+        let folded_ms = milliseconds_since(folding)
+        let saving = std.sys.Clock.now()
+        let saved = history.save()
+        let saved_ms = milliseconds_since(saving)
+        let restoring = std.sys.Clock.now()
+        let restored = usage.History.restore(saved, usage.UtcOffset { minutes: 0 })?
+        let restored_ms = milliseconds_since(restoring)
+        let telling = std.sys.Clock.now()
+        let detail = restored.detail(usage.Moment { unix_seconds: 20_030 * 86_400 })
+        let told_ms = milliseconds_since(telling)
+        std.sys.Stdio.eprintln("fold $folded_ms, save $saved_ms, restore $restored_ms, detail $told_ms ms; ${saved.len()} bytes, ${detail.spending.len()} rows")
+        assert restored_ms <= LONGEST_RESTORING_MS && told_ms <= LONGEST_RESTORING_MS && detail.sessions.len() == SESSIONS_INVENTED
+    }
+}
