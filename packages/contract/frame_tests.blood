@@ -1,0 +1,79 @@
+namespace contract
+
+priv fn frame_of(length_header: [u8], payload: [u8]) -> Vec<u8> {
+    let frame: Vec<u8> = []
+    frame.push_bytes(length_header)
+    frame.push_bytes(payload)
+    frame
+}
+
+priv fn drain(mut reader: FrameReader) -> Vec<Vec<u8>> fails { FrameTooLarge } {
+    let payloads: Vec<Vec<u8>> = []
+    while reader.next_payload()? is .Some(payload) { payloads.push(payload.clone()) }
+    payloads
+}
+
+test "a frame starts with its length in four big-endian bytes" {
+    let payload = Vec.filled<u8>(258, 7)
+    assert frame(payload)? == frame_of(b"\x00\x00\x01\x02", payload)
+}
+
+test "a payload over the limit is refused before it is sent" {
+    let payload = Vec.filled<u8>(MAX_PAYLOAD_BYTES + 1, 0)
+    assert (try frame(payload)) is .Err(_)
+}
+
+test "a payload exactly at the limit travels" {
+    let payload = Vec.filled<u8>(MAX_PAYLOAD_BYTES, 9)
+    let reader = FrameReader.new()
+    reader.receive(frame(payload)?)
+    assert reader.next_payload()? == .Some(payload)
+}
+
+test "an announced length over the limit is refused as soon as it is read" {
+    let reader = FrameReader.new()
+    reader.receive(b"\x00\x80\x00\x01")
+    let refusal = try reader.next_payload()
+    assert refusal is .Err(_)
+}
+
+test "an unfinished frame yields nothing yet" {
+    let reader = FrameReader.new()
+    reader.receive(b"\x00\x00\x00\x02A")
+    assert reader.next_payload()? == .None
+}
+
+test "an announced length reserves no memory before its bytes arrive" {
+    let reader = FrameReader.new()
+    let before = std.perf.heap_bytes()
+    reader.receive(b"\x00\x80\x00\x00")
+    assert reader.next_payload()? == .None
+    assert std.perf.heap_bytes() - before < 4096
+}
+
+test "frames survive any chunking in order" (seed: u64, mut t: std.Tape) {
+    let payloads = t.vec(6) { mut t => t.bytes(40) }
+    let stream: Vec<u8> = []
+    for payload in payloads { stream.append_copy(frame(payload)?) }
+    let reader = FrameReader.new()
+    let received: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < stream.len() {
+        let end = at + t.uint_span(1, stream.len() - at)
+        reader.receive(stream.view_of()[at..end])
+        at = end
+        received.append_move(drain(mut reader)?)
+    }
+    assert received == payloads
+}
+
+test "arbitrary bytes never break the frame reader" (seed: u64, mut t: std.Tape) {
+    let reader = FrameReader.new()
+    let bytes = t.bytes(200)
+    reader.receive(bytes)
+    let total: u64 = 0
+    if (try drain(mut reader)) is .Ok(payloads) {
+        for payload in payloads { total += payload.len() + 4 }
+    }
+    assert total <= bytes.len()
+}
