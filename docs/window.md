@@ -96,6 +96,11 @@ It travels inside the theme, so a view never sees a raw size.
 `gui.app.editor.Page` joins one document of the client, its `gui.text.Surface` and, when chosen, its Vim keys.
 One Vim key press is sent as one change. The core is told where a step to undo begins and ends, so a whole
 insertion is undone at once. Leaving the file in the middle of an insertion ends its step.
+What belongs to the person (registers, macros, the last search and the last change) is a `vim.Recollection`: it is
+taken from the file being left and given to the next. Marks, undo and the selection stay with their file.
+
+Long lines of Markdown source wrap at the edge and code does not, until `editor.wrap` says otherwise. The arrow
+keys, the caret and the scrolling go by the rows seen; a line number stands at the first row of its line.
 
 A Markdown file also has a `gui.markdown.Page`. The view of each file is remembered while the window is open:
 the page, the source, or both, where each follows the scrolling of the other. The text of the client is the

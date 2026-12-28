@@ -25,13 +25,17 @@ Ctrl+Enter from Enter: use the prefix there.
 
 With `editor.vim` on, Vim is asked before the shortcuts it shares, such as Ctrl+W, and Escape belongs to Vim.
 The last line shows the mode, the command being typed and why a command was refused. Matches of a search are
-underlined until `:noh`.
+underlined until `:noh`. What was yanked, recorded, searched and last changed goes along to the next file; marks and
+undo stay with theirs.
 
 ## Mouse and clipboard
 
 Dragging selects text in a terminal or a rendered page. Shift does so in a program that uses the mouse itself.
 Copied text is handed to the terminal (OSC 52), so it arrives on the machine in front of the person, also over
 `ssh`. tmux passes it on only with `set -g set-clipboard on` or `set -g allow-passthrough on`.
+
+A program in the tab in use may write the clipboard the same way (OSC 52), unless `terminal.programs_may_copy` is off.
+It is refused while its tab is hidden or the terminal around `vlad tui` has lost the focus, and it can never read it.
 
 ## Icons and colours of spaces
 
