@@ -1,0 +1,115 @@
+namespace holder
+
+priv const PENDING_INPUT_BYTES: u64 = 8_388_608
+priv const LINUX_PIDFD_OPEN: i64 = 434
+
+@derive(Copy, Eq) priv enum Farewell {
+    NotAsked
+    Asked { kill_at: u64 }
+    Forced
+}
+
+@derive(Copy, Eq) priv enum Reading { Took, Nothing, Finished }
+
+priv linear struct Program {
+    terminal: TerminalId
+    pty: pty.Pty
+    exit_watch: std.os.Fd
+    input: SendQueue
+    watched: Option<std.sys.Interest>
+    farewell: Farewell
+}
+
+priv fn start_program(terminal: TerminalId, command: Command) -> Program
+    needs { pty.PtySys, std.os.Libc, ProcessSys } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions {
+        cwd: command.directory.clone(),
+        env: .Clear([(variable.name.clone(), variable.value.clone()) for variable in command.environment]),
+        size: window_size(command.size),
+    }
+    let started = pty.Pty.spawn(command.program, command.arguments, options)?
+    errdefer { let _ = pty.Pty.kill_and_close(move started) }
+    let exit_watch = watch_exit(started)?
+    Program {
+        terminal,
+        pty: move started,
+        exit_watch: move exit_watch,
+        input: SendQueue.new(),
+        watched: .None,
+        farewell: .NotAsked,
+    }
+}
+
+priv fn watch_exit(started: pty.Pty) -> std.os.Fd needs { std.os.Libc, ProcessSys } fails { std.sys.IoError } {
+    try {
+        std.os.fcntl_nonblocking(output_descriptor(started), true)?
+        let process = started.process_id().raw().to_i64()
+        let raw = ProcessSys.pidfd_open(LINUX_PIDFD_OPEN, process, 0)?
+        std.os.from_raw(raw.to_i32())
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+priv fn output_descriptor(started: pty.Pty) -> i32 { started.wait_handle().as_raw_fd() ?? -1 }
+
+priv fn window_size(size: Size) -> pty.WinSize {
+    pty.WinSize { rows: size.rows, cols: size.columns, xpixel: size.pixel_width, ypixel: size.pixel_height }
+}
+
+priv fn read_output(mut program: Program, mut into: std.bytes.Bytes) -> Reading needs { pty.PtySys, std.os.Libc } {
+    try {
+        if program.pty.read_some(mut into)? == 0 { .Finished } else { .Took }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Nothing } else { .Finished },
+    }
+}
+
+priv fn queue_input(mut program: Program, bytes: [u8]) fails { Refusal } {
+    if program.input.waiting() + bytes.len() > PENDING_INPUT_BYTES { fail .InputFull }
+    program.input.push(bytes)
+}
+
+priv fn write_input(mut program: Program) needs { pty.PtySys, std.os.Libc } fails { Refusal } {
+    while !program.input.is_empty() {
+        let written = program.pty.write_some(program.input.unsent()) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { return }
+                program.input.clear()
+                fail .ProgramEnded
+            },
+        }
+        program.input.mark_sent(written)
+    }
+}
+
+priv fn resize_program(program: Program, size: Size) needs { pty.PtySys } fails { Refusal } {
+    program.pty.resize(window_size(size)) catch { error => fail refusal_of(error) }
+}
+
+priv fn signal_program(mut program: Program, signal: Signal) needs { pty.PtySys } fails { Refusal } {
+    let named: pty.Signal = match signal {
+        .Hangup => .Hangup,
+        .Interrupt => .Interrupt,
+        .Quit => .Quit,
+        .Terminate => .Terminate,
+        .Kill => .Kill,
+    }
+    program.pty.signal(named) catch { error => fail refusal_of(error) }
+}
+
+priv fn refusal_of(error: std.sys.IoError) -> Refusal { .SystemFailure(error.kind.message()) }
+
+priv fn ended_status(mut program: Program) -> Option<EndStatus> needs { pty.PtySys } {
+    match program.pty.try_wait()? {
+        .Exited(code) => .Some(.Exited(code)),
+        .Signaled(signal) => .Some(.Killed(signal)),
+        .Unknown => .Some(.Unknown),
+    }
+}
+
+priv fn bury(move program: Program) needs { pty.PtySys, std.os.Libc } {
+    let Program { pty: finished, exit_watch, .. } = move program
+    std.os.close_quiet(move exit_watch)
+    let _ = pty.Pty.close(move finished)
+}

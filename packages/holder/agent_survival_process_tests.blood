@@ -1,0 +1,63 @@
+namespace holder
+
+priv fn live_as_doomed_core(residence: Residence, witness: std.os.Fd)
+    needs { HolderHost } fails { ConnectionError, std.sys.IoError } {
+    let core = Connection.open(residence, WHILE_TESTING)?
+    defer core.close()
+    let counting = "i=0; while [ $$i -le $LAST_NUMBER ]; do echo $$i; i=$$((i+1)); done; echo counted; read line; echo \"heard $$line\"; read line"
+    core.send(.Open { terminal: AGENT, command: shell(counting) })?
+    let heard = attach_from(mut core, AGENT, 0)?
+    listen_until(mut core, mut heard, "\n2000\r")?
+    let summaries = listing(mut core)?
+    if summaries[0].state is .Running(process) { std.sys.Net.send(witness, "$process")? }
+    std.sys.Clock.sleep(std.time.nanos(WHILE_TESTING))
+}
+
+@derive(Copy) priv struct DoomedCore { process: i32, witnessed: u32 }
+
+priv fn doom_a_core(residence: Residence) -> DoomedCore needs { HolderHost } fails { std.os.Errno, Malformed } {
+    let (ours, witness) = std.os.unix_pair()?
+    defer std.os.close_quiet(move ours)
+    let process = ProcessSys.fork() ?? -1
+    if process == 0 {
+        let _: Option<()> = try live_as_doomed_core(residence, witness)
+        ProcessSys.leave(0)
+    }
+    std.os.close_quiet(move witness)
+    let testimony = std.bytes.Bytes.new()
+    let _ = testimony.read_from_fd(ours, 64)?
+    let program: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(testimony.view_of()))
+    let .Some(witnessed) = program else { fail Malformed {} }
+    DoomedCore { process, witnessed: witnessed.to_u32() }
+}
+
+@tag("processes")
+test "a program outlives its killed core with no byte missing" {
+    provide { HolderHost, TrialSys, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let doomed = doom_a_core(trial.residence)?
+        end_and_collect(doomed.process, 9)?
+
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let summaries = listing(mut core)?
+        assert summaries.len() == 1
+        assert summaries[0].terminal == AGENT
+        assert summaries[0].state == .Running(doomed.witnessed)
+
+        let heard = attach_from(mut core, AGENT, 0)?
+        listen_until(mut core, mut heard, "counted\r\n")?
+        let expected = std.bytes.Bytes.new()
+        for number in 0..=LAST_NUMBER { expected.push_str("$number\r\n") }
+        expected.push_str("counted\r\n")
+        assert heard.text.len() == expected.len()
+        assert heard.text.view_of() == expected.view_of()
+
+        core.send(.Input { terminal: AGENT, bytes: std.bytes.of_str("still here\n") })?
+        listen_until(mut core, mut heard, "heard still here\r\n")?
+        assert heard.text.view_of().ends_with("heard still here\r\n")
+    }
+}

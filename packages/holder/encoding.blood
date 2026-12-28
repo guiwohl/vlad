@@ -1,0 +1,212 @@
+namespace holder
+
+priv const GREETING_MARK: str = "VLHD"
+pub const GREETING_BYTES: u64 = 8
+
+pub fn push_greeting(mut out: std.bytes.Bytes, version: u32) {
+    out.push_str(GREETING_MARK)
+    out.push_u32_le(version)
+}
+
+pub fn push_request(mut out: std.bytes.Bytes, request: Request) fails { FrameTooLarge } {
+    let start = open_frame(mut out)
+    push_request_payload(mut out, request)
+    if out.len() - start - 4 > MAX_FRAME_BYTES {
+        out.truncate(start)
+        fail FrameTooLarge {}
+    }
+    close_frame(mut out, start)
+}
+
+pub fn push_event(mut out: std.bytes.Bytes, event: Event) {
+    if event is .Output { terminal, offset, bytes } {
+        push_output(mut out, terminal, offset, bytes)
+        return
+    }
+    let start = open_frame(mut out)
+    push_event_payload(mut out, event)
+    close_frame(mut out, start)
+}
+
+pub fn push_output(mut out: std.bytes.Bytes, terminal: TerminalId, offset: u64, bytes: [u8]) {
+    let start = open_frame(mut out)
+    out.push_byte(5)
+    push_terminal(mut out, terminal)
+    out.push_u64_le(offset)
+    push_block(mut out, bytes)
+    close_frame(mut out, start)
+}
+
+priv fn open_frame(mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    out.push_u32_le(0)
+    start
+}
+
+priv fn close_frame(mut out: std.bytes.Bytes, start: u64) {
+    let length = out.len() - start - 4
+    out.put_u32_le(start, length.to_u32())
+}
+
+priv fn push_request_payload(mut out: std.bytes.Bytes, request: Request) {
+    match request {
+        .List => out.push_byte(0),
+        .Open { terminal, command } => {
+            out.push_byte(1)
+            push_terminal(mut out, terminal)
+            push_command(mut out, command)
+        },
+        .Input { terminal, bytes } => {
+            out.push_byte(2)
+            push_terminal(mut out, terminal)
+            push_block(mut out, bytes)
+        },
+        .Resize { terminal, size } => {
+            out.push_byte(3)
+            push_terminal(mut out, terminal)
+            push_size(mut out, size)
+        },
+        .Signal { terminal, signal } => {
+            out.push_byte(4)
+            push_terminal(mut out, terminal)
+            out.push_byte(signal_code(signal))
+        },
+        .Close(terminal) => {
+            out.push_byte(5)
+            push_terminal(mut out, terminal)
+        },
+        .Attach { terminal, offset } => {
+            out.push_byte(6)
+            push_terminal(mut out, terminal)
+            out.push_u64_le(offset)
+        },
+    }
+}
+
+priv fn push_event_payload(mut out: std.bytes.Bytes, event: Event) {
+    match event {
+        .Terminals(summaries) => {
+            out.push_byte(0)
+            out.push_u32_le(summaries.len().to_u32())
+            for summary in summaries { push_summary(mut out, summary) }
+        },
+        .Opened { terminal, process } => {
+            out.push_byte(1)
+            push_terminal(mut out, terminal)
+            out.push_u32_le(process)
+        },
+        .Refused { terminal, refusal } => {
+            out.push_byte(2)
+            push_terminal(mut out, terminal)
+            push_refusal(mut out, refusal)
+        },
+        .Attached { terminal, offset } => {
+            out.push_byte(3)
+            push_terminal(mut out, terminal)
+            out.push_u64_le(offset)
+        },
+        .OutputLost { terminal, from, until } => {
+            out.push_byte(4)
+            push_terminal(mut out, terminal)
+            out.push_u64_le(from)
+            out.push_u64_le(until)
+        },
+        .Output { terminal, offset, bytes } => {
+            out.push_byte(5)
+            push_terminal(mut out, terminal)
+            out.push_u64_le(offset)
+            push_block(mut out, bytes)
+        },
+        .Ended { terminal, status } => {
+            out.push_byte(6)
+            push_terminal(mut out, terminal)
+            push_status(mut out, status)
+        },
+        .Closed(terminal) => {
+            out.push_byte(7)
+            push_terminal(mut out, terminal)
+        },
+    }
+}
+
+priv fn push_terminal(mut out: std.bytes.Bytes, terminal: TerminalId) { out.push_u64_le(terminal.number) }
+
+priv fn push_block(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn push_size(mut out: std.bytes.Bytes, size: Size) {
+    out.push_u16_le(size.rows)
+    out.push_u16_le(size.columns)
+    out.push_u16_le(size.pixel_width)
+    out.push_u16_le(size.pixel_height)
+}
+
+priv fn push_command(mut out: std.bytes.Bytes, command: Command) {
+    push_block(mut out, command.program)
+    out.push_u32_le(command.arguments.len().to_u32())
+    for argument in command.arguments { push_block(mut out, argument) }
+    push_block(mut out, command.directory)
+    out.push_u32_le(command.environment.len().to_u32())
+    for variable in command.environment {
+        push_block(mut out, variable.name)
+        push_block(mut out, variable.value)
+    }
+    push_size(mut out, command.size)
+}
+
+priv fn signal_code(signal: Signal) -> u8 {
+    match signal {
+        .Hangup => 0,
+        .Interrupt => 1,
+        .Quit => 2,
+        .Terminate => 3,
+        .Kill => 4,
+    }
+}
+
+priv fn push_status(mut out: std.bytes.Bytes, status: EndStatus) {
+    match status {
+        .Exited(code) => {
+            out.push_byte(0)
+            out.push_u32_le(code)
+        },
+        .Killed(signal) => {
+            out.push_byte(1)
+            out.push_u32_le(signal)
+        },
+        .Unknown => out.push_byte(2),
+    }
+}
+
+priv fn push_summary(mut out: std.bytes.Bytes, summary: TerminalSummary) {
+    push_terminal(mut out, summary.terminal)
+    match summary.state {
+        .Running(process) => {
+            out.push_byte(0)
+            out.push_u32_le(process)
+        },
+        .Ended(status) => {
+            out.push_byte(1)
+            push_status(mut out, status)
+        },
+    }
+    out.push_u64_le(summary.oldest)
+    out.push_u64_le(summary.written)
+}
+
+priv fn push_refusal(mut out: std.bytes.Bytes, refusal: Refusal) {
+    match refusal {
+        .UnknownTerminal => out.push_byte(0),
+        .AlreadyOpen => out.push_byte(1),
+        .TooManyTerminals => out.push_byte(2),
+        .ProgramEnded => out.push_byte(3),
+        .InputFull => out.push_byte(4),
+        .OffsetNotWritten => out.push_byte(5),
+        .SystemFailure(reason) => {
+            out.push_byte(6)
+            push_block(mut out, reason)
+        },
+    }
+}

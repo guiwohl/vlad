@@ -1,0 +1,153 @@
+namespace holder
+
+const FIRST: TerminalId = TerminalId { number: 1 }
+const SECOND: TerminalId = TerminalId { number: 2 }
+
+priv fn roster_with(capacity: u64, terminals: [TerminalId]) -> Roster {
+    let roster = Roster.keeping(capacity)
+    for terminal in terminals { roster.admit(terminal, 100) }
+    roster
+}
+
+priv fn told(mut roster: Roster) -> Vec<Event> fails { Malformed } {
+    let out = std.bytes.Bytes.new()
+    roster.deliver(mut out, 1000000)
+    let queue = FrameQueue.new()
+    queue.receive(out.view_of())
+    let events: Vec<Event> = []
+    while queue.next_frame()? is .Some(frame) { events.push(decode_event(frame)?) }
+    events
+}
+
+test "a core that has not attached is told nothing" {
+    let roster = roster_with(8, [FIRST])
+    roster.record(FIRST, "hello")
+    assert told(mut roster)?.is_empty()
+}
+
+test "an attached core gets the kept output and then what follows" {
+    let roster = roster_with(8, [FIRST])
+    roster.record(FIRST, "abc")
+    roster.attach(FIRST, 1)?
+    assert told(mut roster)? == [.Output { terminal: FIRST, offset: 1, bytes: [98, 99] }]
+    roster.record(FIRST, "d")
+    assert told(mut roster)? == [.Output { terminal: FIRST, offset: 3, bytes: [100] }]
+    assert told(mut roster)?.is_empty()
+}
+
+test "a core that asks for output already gone is told exactly what was lost" {
+    let roster = roster_with(4, [FIRST])
+    roster.record(FIRST, "abcdef")
+    roster.attach(FIRST, 0)?
+    assert told(mut roster)? == [
+        .OutputLost { terminal: FIRST, from: 0, until: 2 },
+        .Output { terminal: FIRST, offset: 2, bytes: [99, 100] },
+        .Output { terminal: FIRST, offset: 4, bytes: [101, 102] },
+    ]
+}
+
+test "a core cannot attach past the end of the output" {
+    let roster = roster_with(8, [FIRST])
+    roster.record(FIRST, "ab")
+    assert (try roster.attach(FIRST, 3)) == .Err(.OffsetNotWritten)
+}
+
+test "attaching to an unknown terminal is refused" {
+    let roster = roster_with(8, [FIRST])
+    assert (try roster.attach(SECOND, 0)) == .Err(.UnknownTerminal)
+}
+
+test "the end is told once and only after every byte" {
+    let roster = roster_with(8, [FIRST])
+    roster.attach(FIRST, 0)?
+    roster.record(FIRST, "z")
+    roster.conclude(FIRST, .Exited(2))
+    assert told(mut roster)? == [
+        .Output { terminal: FIRST, offset: 0, bytes: [122] },
+        .Ended { terminal: FIRST, status: .Exited(2) },
+    ]
+    assert told(mut roster)?.is_empty()
+}
+
+test "a new core can attach to a terminal whose end an old core already heard" {
+    let roster = roster_with(8, [FIRST])
+    roster.attach(FIRST, 0)?
+    roster.conclude(FIRST, .Unknown)
+    assert told(mut roster)? == [.Ended { terminal: FIRST, status: .Unknown }]
+    roster.detach_all()
+    roster.attach(FIRST, 0)?
+    assert told(mut roster)? == [.Ended { terminal: FIRST, status: .Unknown }]
+}
+
+test "a noisy terminal does not starve a quiet one" {
+    let roster = roster_with(OUTPUT_CHUNK_BYTES * 8, [FIRST, SECOND])
+    let noise: Vec<u8> = Vec.filled(OUTPUT_CHUNK_BYTES * 8, 46)
+    roster.record(FIRST, noise)
+    roster.record(SECOND, "quiet")
+    roster.attach(FIRST, 0)?
+    roster.attach(SECOND, 0)?
+    let out = std.bytes.Bytes.new()
+    roster.deliver(mut out, OUTPUT_CHUNK_BYTES * 2)
+    let heard = out.view_of().find(0, out.len(), "quiet")
+    assert heard < out.len()
+}
+
+test "delivery stops near the limit and goes on later without a gap" {
+    let roster = roster_with(OUTPUT_CHUNK_BYTES * 8, [FIRST])
+    let noise: Vec<u8> = Vec.filled(OUTPUT_CHUNK_BYTES * 8, 46)
+    roster.record(FIRST, noise)
+    roster.attach(FIRST, 0)?
+    let out = std.bytes.Bytes.new()
+    roster.deliver(mut out, OUTPUT_CHUNK_BYTES * 2)
+    assert out.len() < OUTPUT_CHUNK_BYTES * 4
+    let next = told(mut roster)?
+    assert next[0] is .Output { offset, .. } && offset == OUTPUT_CHUNK_BYTES * 2
+}
+
+test "a program waits while a working core is far behind" {
+    let roster = roster_with(8, [FIRST])
+    roster.attach(FIRST, 0)?
+    roster.record(FIRST, "abc")
+    assert roster.accepts_output(FIRST, .Working)
+    roster.record(FIRST, "d")
+    assert !roster.accepts_output(FIRST, .Working)
+    let _ = told(mut roster)?
+    assert roster.accepts_output(FIRST, .Working)
+}
+
+test "a program never waits for a core that stopped reading or never attached" {
+    let roster = roster_with(8, [FIRST, SECOND])
+    roster.attach(FIRST, 0)?
+    roster.record(FIRST, "abcdefgh")
+    roster.record(SECOND, "abcdefgh")
+    assert roster.accepts_output(FIRST, .Stalled)
+    assert roster.accepts_output(SECOND, .Working)
+}
+
+test "the list tells what is kept and how each program is" {
+    let roster = roster_with(4, [FIRST, SECOND])
+    roster.record(FIRST, "abcdef")
+    roster.conclude(SECOND, .Killed(9))
+    assert roster.summaries() == [
+        TerminalSummary { terminal: FIRST, state: .Running { process: 100 }, oldest: 2, written: 6 },
+        TerminalSummary { terminal: SECOND, state: .Ended(.Killed(9)), oldest: 0, written: 0 },
+    ]
+}
+
+test "a discarded terminal is forgotten" {
+    let roster = roster_with(4, [FIRST, SECOND])
+    roster.discard(FIRST)
+    assert !roster.contains(FIRST)
+    assert roster.contains(SECOND)
+}
+
+test "occupancy tells running programs from ended ones from none" {
+    let roster = roster_with(4, [])
+    assert roster.occupancy() == .Vacant
+    roster.admit(FIRST, 1)
+    roster.admit(SECOND, 2)
+    roster.conclude(FIRST, .Exited(0))
+    assert roster.occupancy() == .Running
+    roster.conclude(SECOND, .Exited(0))
+    assert roster.occupancy() == .OnlyEnded
+}
