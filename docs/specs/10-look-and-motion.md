@@ -54,7 +54,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - Top of the sidebar: the name of the view with its actions. Then the computer: processor, memory, temperature
   and disk in one row of four, each an icon and a figure over a thin bar. Then the limit that matters most, with
   its bar, a mark where an even pace would be, and one line that says where it is heading.
-- The tree has thin guides for depth, the avatar of each space and the logo of each agent.
+- The tree has faint guides that bend into each child and end at the last one, as the program `tree` draws them, the avatar of each space and the logo of each agent.
 
 An avatar comes from the name alone: trimmed and in lower case it seeds a generator, which picks the hue and the parts
 of the drawing, so the same name is the same avatar on every computer and a new name is a new one. Three tones of one
