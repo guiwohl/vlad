@@ -109,14 +109,15 @@ and the time. There is no kind for usage, limits, processor, memory, disk or tem
 
 | Importance | Stays | Kinds |
 |---|---|---|
+| Brief | 2 s | copied |
 | Quiet | 4 s | committed, picture saved elsewhere |
 | News | 8 s | agent finished, nothing pasted, link not found or refused, font missing, theme unreadable, something refused |
 | Needs you | 20 s | agent waiting, conflict, typing lost, core back, older version, update ready |
-| Failure | 30 s | not saved, file unreachable, settings unreadable, terminals lost |
+| Failure | 30 s | not copied, not saved, file unreachable, settings unreadable, terminals lost |
 
 The bar shows the time left. Time stands still while the stack is spread or the window has no focus. The bar is drawn again
 only when it has moved about a pixel, at most every 24 ms. Without a card nothing is drawn.
-The same thing said twice is one card. News of an agent leaves when its tab is seen, works again or closes.
+The same thing said twice is one card, which stays in place and starts its time again. News of an agent leaves when its tab is seen, works again or closes.
 
 | Message | Where | A click |
 |---|---|---|
@@ -135,6 +136,8 @@ The same thing said twice is one card. News of an agent leaves when its tab is s
 | An address that is neither web nor mail | card | copies the address |
 | Nothing could be pasted | card | where it was meant to go |
 | The clipboard is empty | nothing | |
+| The person copied from a terminal, by the shortcut or by selecting | card once the clipboard was written, or that it failed | the tab |
+| A program wrote the clipboard, or only blanks were copied | nothing | |
 | Typing was lost or may not have arrived | card | the tab |
 | The connection broke before an answer | card | where it was asked |
 | Terminals lost, older holder, older core | card | the spaces |
