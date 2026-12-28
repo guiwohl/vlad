@@ -21,7 +21,9 @@ Subjects: `organisation` (spaces and tabs), `terminal`, `document`, `tree`, `git
 3. A command names the revision it was based on when order matters. The core refuses a stale one or
    rebases it; it never silently overwrites.
 4. Every command is safe to send twice with the same request number.
-5. Frames are length-prefixed and limited to 24 MiB. A malformed frame closes that client only.
+5. Frames are length-prefixed and limited to 24 MiB. A malformed frame closes that client only. From a side
+   with a later minor version, a message nobody here knows is refused or passed over alone, and the
+   connection stays.
 6. A slow client never slows the core. Its queue is bounded; when it fills, pending events become one
    snapshot.
 7. Nothing assumes the same machine: no shared memory, no file descriptors, no paths the client opens
@@ -51,7 +53,9 @@ keeps everything else.
 
 - An added message raises the minor version. Each side keeps from the other what its version does not know:
   a client does without the look of its terminals under a 1.0 core, and a 1.0 client is sent at most 8 MiB in a
-  frame, a terminal without its pictures when they do not fit. A changed or removed message raises the major one.
+  frame, a terminal without its pictures when they do not fit. Since a version is installed, recorded messages are only added
+  to: a new kind goes at the end of its list, and a recorded structure never gains, loses or moves a field. What
+  needs more fields becomes a new kind. A changed or removed message raises the major version.
 - The core gives each client an identity that is never reused, even after the core restarts. A client
   that reconnects asks for its old one. If it receives another, it must not resend unanswered commands
   blindly.
