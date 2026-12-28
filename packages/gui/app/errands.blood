@@ -1,0 +1,155 @@
+namespace gui.app
+
+pub struct Helpers { pub clipboard_reader: str, pub notifier: str }
+
+fn Helpers.of_this_desktop() -> Helpers { Helpers { clipboard_reader: "wl-paste", notifier: "notify-send" } }
+
+@derive(Eq, Show)
+enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews } }
+
+@derive(Copy, Eq, Show)
+priv enum Purpose {
+    ListKinds { target: PictureTarget }
+    ReadPicture { target: PictureTarget, format: contract.ImageFormat }
+    AwaitOpening { tab: contract.TabId }
+}
+
+priv linear struct Errand { purpose: Purpose, child: std.sys.IoChild, heard: std.bytes.Bytes, given_up_at: Option<std.time.Instant> }
+
+linear struct Errands { helpers: Helpers, running: Vec<Errand> }
+
+@derive(Copy, Eq, Show)
+priv enum Progress { Running, Ended, Overflowing, Late, Broken }
+
+priv const PATIENCE_WITH_CLIPBOARD: u64 = 5_000_000_000
+
+priv const LOOK_AT_CLIPBOARD_EVERY: u64 = 10_000_000
+
+priv const LOOK_AT_NEWS_EVERY: u64 = 250_000_000
+
+priv const LARGEST_PICTURE: u64 = contract.MAX_PAYLOAD_BYTES - 1024
+
+priv const OPENED: str = "default"
+
+fn Errands.none(move helpers: Helpers) -> Errands { Errands { helpers, running: Vec.new_linear() } }
+
+fn Errands.begin(mut errands: Errands, order: Order, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio } {
+    match order {
+        .ReadPicture(target) => errands.start(.ListKinds(target), ["--list-types"], now)
+        .Announce(news) => errands.start(.AwaitOpening(news.tab), words_of(news), now)
+    }
+}
+
+fn Errands.look_again_at(errands: Errands, now: std.time.Instant) -> Option<std.time.Instant> {
+    let next: Option<std.time.Instant> = .None
+    for errand in errands.running.view_linear() {
+        let pause = if errand.purpose is .AwaitOpening(_) { LOOK_AT_NEWS_EVERY } else { LOOK_AT_CLIPBOARD_EVERY }
+        next = gui.terminal.earliest(next, .Some(after(now, pause)))
+    }
+    next
+}
+
+fn Errands.hear(mut errands: Errands, now: std.time.Instant) -> Vec<Message> needs { std.sys.Process, std.sys.Stdio } {
+    let messages: Vec<Message> = []
+    let at: u64 = 0
+    while at < errands.running.len_linear() {
+        let progress = listen_to(mut errands.running[at], now)
+        if progress == .Running {
+            at += 1
+            continue
+        }
+        let ended = errands.running.remove(at) catch { std.NotFound {} => return messages }
+        if errands.conclude(move ended, progress, now) is .Some(message) { messages.push(message) }
+    }
+    messages
+}
+
+fn Errands.leave(move errands: Errands) needs { std.sys.Process } {
+    let Errands { running, .. } = move errands
+    for errand in move running {
+        let Errand { purpose, child, .. } = move errand
+        if purpose is .AwaitOpening(_) { let_live(move child) } else { std.sys.IoChild.abort(move child) }
+    }
+}
+
+priv fn let_live(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(std.sys.IoDetachError { child: held, .. }) => std.sys.IoChild.abort(move held)
+    }
+}
+
+fn words_of(news: AgentNews) -> Vec<str> {
+    let words = ["--app-name=Vlad", "--action=$OPENED=Open"].to_vec()
+    if news.sound == .Notify { words.push("--hint=string:sound-name:message-new-instant") }
+    words.push("--")
+    words.push(news.title.clone())
+    words.push(news.text.clone())
+    words
+}
+
+priv fn Errands.start(mut errands: Errands, purpose: Purpose, words: Vec<str>, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio } {
+    let program = if purpose is .AwaitOpening(_) { errands.helpers.notifier.clone() } else { errands.helpers.clipboard_reader.clone() }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let started = try std.sys.spawn_io(std.sys.Command { args: words.clone(), ..std.sys.command(program) }, options)
+    match move started {
+        .Ok(child) => {
+            let given_up_at: Option<std.time.Instant> = if purpose is .AwaitOpening(_) { .None } else { .Some(after(now, PATIENCE_WITH_CLIPBOARD)) }
+            errands.running.push_linear(Errand { purpose, child: move child, heard: std.bytes.Bytes.new(), given_up_at })
+            .None
+        }
+        .Err(error) => not_started(purpose, program, error)
+    }
+}
+
+priv fn not_started(purpose: Purpose, program: str, error: std.sys.IoError) -> Option<Message> needs { std.sys.Stdio } {
+    match purpose {
+        .ListKinds(target) | .ReadPicture { target, .. } => .Some(.PictureFound {
+            target, finding: if error.kind is .NotFound { .NoReader } else { .Unreadable(error.kind.message()) },
+        })
+        .AwaitOpening(_) => {
+            std.sys.Stdio.eprintln("Vlad could not start $program: $error")
+            .None
+        }
+    }
+}
+
+priv fn listen_to(mut errand: Errand, now: std.time.Instant) -> Progress {
+    loop {
+        match (try errand.child.read_stdout_within(mut errand.heard, 0)) {
+            .Ok(0) => break .Ended
+            .Ok(_) => if errand.heard.len() > LARGEST_PICTURE { break .Overflowing }
+            .Err(error) => {
+                if !(error.kind is .TimedOut) { break .Broken }
+                break if errand.given_up_at is .Some(moment) && now >= moment { .Late } else { .Running }
+            }
+        }
+    }
+}
+
+priv fn Errands.conclude(mut errands: Errands, move errand: Errand, progress: Progress, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio } {
+    let Errand { purpose, child, heard, .. } = move errand
+    if progress == .Ended { let _ = try std.sys.IoChild.close_exit(move child) } else { std.sys.IoChild.abort(move child) }
+    match purpose {
+        .AwaitOpening(tab) => if heard.view_of() == std.bytes.of_str("$OPENED\n").view_of() { .Some(.NewsOpened(tab)) } else { .None }
+        .ListKinds(target) => {
+            if refusal_of(progress) is .Some(finding) { return .Some(.PictureFound { target, finding }) }
+            let format = picture_among(std.text.from_utf8_lossy(heard.view_of()))
+            let .Some(found) = format else { return .Some(.PictureFound { target, finding: .Nothing }) }
+            errands.start(.ReadPicture { target, format: found }, ["--type", kind_of(found)], now)
+        }
+        .ReadPicture { target, format } => {
+            if refusal_of(progress) is .Some(finding) { return .Some(.PictureFound { target, finding }) }
+            .Some(.PictureFound { target, finding: if heard.is_empty() { .Nothing } else { .Picture { bytes: heard.view_of().to_vec(), format } } })
+        }
+    }
+}
+
+priv fn refusal_of(progress: Progress) -> Option<PictureFinding> {
+    match progress {
+        .Running | .Ended => .None
+        .Overflowing => .Some(.TooLarge)
+        .Late => .Some(.Unreadable("the program that holds it does not answer"))
+        .Broken => .Some(.Unreadable("reading it was interrupted"))
+    }
+}

@@ -1,0 +1,65 @@
+namespace gui.app
+
+priv fn found() -> PictureFinding { .Picture { bytes: [1, 2, 3], format: .Png } }
+
+test "a picture is pasted into the terminal that asked for it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Agent(.Claude), .Idle), tab(2, 1, .Shell, .Idle)])?
+        stage.replays(1, "ready")?
+        stage.send(.ClipboardHoldsNoText)?
+        assert stage.effects.contains(.ReadPicture(.Terminal(terminal_of(1))))
+        stage.send(.Pressed(.GoToTab(2)))?
+        stage.send(.PictureFound { target: .Terminal(terminal_of(1)), finding: found() })?
+        assert stage.asked(.Terminal { terminal: terminal_of(1), command: .PasteImage { bytes: [1, 2, 3], format: .Png } })
+    }
+}
+
+test "a picture pasted into a page is saved by the core and written where the caret is" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.reads([], "")?
+        stage.send(.ClipboardHoldsNoText)?
+        assert stage.effects.contains(.ReadPicture(.Page(README)))
+        stage.send(.PictureFound { target: .Page(README), finding: found() })?
+        assert stage.acts(README).contains(.PasteImage { bytes: [1, 2, 3], format: .Png })
+        stage.answer(.Done(.ImageSaved(path("assets/read me-1.png"))))?
+        assert stage.text() == "![](<assets/read me-1.png>)"
+    }
+}
+
+test "a picture saved after its page left the screen is not written into another page" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.reads([], "")?
+        stage.send(.PictureFound { target: .Page(README), finding: found() })?
+        stage.state.write_saved_picture(NOTES, path("assets/notes-1.png"))
+        assert stage.text() == "" && stage.state.notice is .Some(_)
+    }
+}
+
+test "a picture that cannot be pasted says what to do" {
+    provide { client.ByteStream.Memory } {
+        for (finding, part) in [(PictureFinding.NoReader, "Install wl-clipboard"), (PictureFinding.TooLarge, "8 MB"), (PictureFinding.Nothing, "nothing to paste")] {
+            let stage = Stage.reads([], "")?
+            stage.send(.PictureFound { target: .Page(README), finding: finding.clone() })?
+            let .Some(notice) = stage.state.notice else { assert false }
+            assert notice.text.contains(part)
+        }
+    }
+}
+
+test "opening a notification shows its tab" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle), tab(2, 1, .Agent(.Claude), .Waiting)])?
+        stage.send(.Pressed(.TurnPage(.Settings)))?
+        stage.send(.NewsOpened(id(2)))?
+        assert stage.state.current_tab_id() == .Some(id(2)) && stage.state.is_on_screen(id(2))
+        assert stage.effects.contains(.RaiseWindow)
+        stage.happens(.TabClosed(id(2)))?
+        stage.send(.NewsOpened(id(2)))?
+        assert stage.state.current_tab_id() == .Some(id(1))
+    }
+}
+
+test "the best picture kind on the clipboard is chosen" {
+    assert picture_among("text/html\nimage/jpeg\nimage/png\n") == .Some(contract.ImageFormat.Png)
+    assert picture_among("text/plain\nUTF8_STRING\n") is .None
+}
