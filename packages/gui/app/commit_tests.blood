@@ -1,0 +1,58 @@
+namespace gui.app
+
+priv fn staged() -> contract.git.Snapshot {
+    .Repository { head: .Branch { name: "main" }, changes: [contract.git.Change { path: path("/work/vlad/a.txt"), area: .Staged, kind: .Modified }] }
+}
+
+priv fn Stage.with_two_projects() -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_files([])?
+    stage.happens(.SpaceCreated(two_spaces().spaces[1].clone()))?
+    stage.shows_state(.Git { space: WORK, snapshot: staged() })?
+    stage
+}
+
+priv fn Stage.goes_to(mut stage: Stage, space: contract.SpaceId) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.state.choose_space(space)
+    stage.send(.Pressed(.SwitchView))?
+    stage.shows_state(.Git { space, snapshot: staged() })?
+}
+
+test "a commit message waits in its space while another space is shown" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_two_projects()?
+        stage.send(.ChangesUsed(.MessageTyped("feat: here")))?
+        stage.goes_to(GARDEN)?
+        assert stage.state.editor.changes.message() == ""
+        stage.goes_to(WORK)?
+        assert stage.state.editor.changes.message() == "feat: here"
+    }
+}
+
+test "a commit clears only the message it was made with" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_two_projects()?
+        stage.send(.ChangesUsed(.MessageTyped("feat: one")))?
+        stage.send(.ChangesUsed(.CommitConfirmed))?
+        stage.send(.ChangesUsed(.MessageTyped("feat: two")))?
+        stage.answer(.Done(.Nothing))?
+        assert stage.state.editor.changes.message() == "feat: two"
+        stage.send(.ChangesUsed(.CommitConfirmed))?
+        stage.answer(.Done(.Nothing))?
+        assert stage.state.editor.changes.message() == ""
+    }
+}
+
+test "a commit that ends while another space is shown clears its own message there" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_two_projects()?
+        stage.send(.ChangesUsed(.MessageTyped("feat: one")))?
+        stage.send(.ChangesUsed(.CommitConfirmed))?
+        let commit = stage.last_request()
+        stage.goes_to(GARDEN)?
+        stage.send(.ChangesUsed(.MessageTyped("feat: one")))?
+        stage.core_says(.Reply { request: commit, outcome: .Done(.Nothing) })?
+        assert stage.state.editor.changes.message() == "feat: one"
+        stage.goes_to(WORK)?
+        assert stage.state.editor.changes.message() == ""
+    }
+}

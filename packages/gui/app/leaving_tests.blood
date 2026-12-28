@@ -1,0 +1,75 @@
+namespace gui.app
+
+priv fn Stage.answers_everything(mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    for message in std.mem.take(mut stage.told) {
+        if message is .Command { request, .. } { stage.core_says(.Reply { request, outcome: .Done(.Nothing) })? }
+    }
+}
+
+priv fn Stage.confirms_typing(mut stage: Stage, letters: str) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let edit: Option<contract.RequestId> = .None
+    for message in stage.told { if message is .Command { request, command: .Document(.Act { action: .Edit { .. }, .. }) } { edit = .Some(request) } }
+    let .Some(request) = edit else { assert false }
+    let replacement = contract.document.Replacement { range: contract.document.Range { start_byte: 0, byte_count: 0 }, text: letters.clone() }
+    let edited: contract.document.Event = .Edited { cause: .Client { client: contract.ClientId { number: 7 }, request }, replacements: [replacement] }
+    stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: .Document { document: NOTES, event: edited } })?
+}
+
+priv fn Stage.with_typing_on_its_way() -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_files([])?
+    stage.holds(NOTES, "bc", .Saved)?
+    stage.answers_everything()?
+    stage.send(.TextUsed(.Typed("a")))?
+    stage.effects.clear()
+    stage
+}
+
+test "a window with nothing on its way to the core closes at once" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, "bc", .Saved)?
+        stage.answers_everything()?
+        stage.send(.WindowClosed)?
+        assert stage.effects.contains(.CloseWindow)
+    }
+}
+
+test "a window closes only after the core has what was typed" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_typing_on_its_way()?
+        stage.send(.WindowClosed)?
+        assert !stage.effects.contains(.CloseWindow)
+        stage.confirms_typing("a")?
+        stage.answers_everything()?
+        stage.send(.TimePassed)?
+        assert stage.effects.contains(.CloseWindow)
+    }
+}
+
+test "typing the core does not confirm in time is asked about before the window closes" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_typing_on_its_way()?
+        stage.send(.WindowClosed)?
+        stage.clock = 2_100
+        stage.send(.TimePassed)?
+        assert stage.state.panel == .Leaving
+        assert !stage.effects.contains(.CloseWindow)
+        stage.send(.LeavingAnswered(.KeepOpen))?
+        assert stage.state.panel == .Closed
+        assert !stage.effects.contains(.CloseWindow)
+        stage.send(.WindowClosed)?
+        stage.clock = 4_300
+        stage.send(.TimePassed)?
+        stage.send(.LeavingAnswered(.CloseAnyway))?
+        assert stage.effects.contains(.CloseWindow)
+    }
+}
+
+test "a window that waits to close wakes when its patience ends" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_typing_on_its_way()?
+        stage.send(.WindowClosed)?
+        let .Some(moment) = stage.state.wakes_at() else { assert false }
+        assert moment <= after_ms(2_000)
+    }
+}

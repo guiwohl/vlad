@@ -12,7 +12,7 @@ priv fn is_free(path: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net
 
 @tag("processes")
 test "a second window finds the first, rings it and finds the place free once it is gone" {
-    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemStdio } {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemStdio, std.sys.Clock.Live } {
         let folder = std.r#test.TempDir.new_in("/tmp", "vlad_doorbell")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let path = folder.join("window.sock")?
@@ -20,14 +20,14 @@ test "a second window finds the first, rings it and finds the place free once it
         let .Some(first) = move hung else { assert false }
         let before = first.answer()
         let free_beside = try is_free(path)
-        let rung = try ring_doorbell(path)
+        let rung = try ring_doorbell(path, .None)
         let after = first.answer()
         let later = first.answer()
         take_down(move first, path)
         assert before == .Quiet
         assert !free_beside?
         rung?
-        assert after == .Rung
+        assert after == .Rung { wanted_path: .None }
         assert later == .Quiet
         assert is_free(path)?
     }
@@ -37,11 +37,38 @@ test "the path a window was opened for is asked for once" {
     provide { client.ByteStream.Memory } {
         let wanted = path("/work/vlad/notes.txt")
         let stage = Stage.empty()
-        stage.state.first_path = .Some(wanted.clone())
+        stage.state.wanted_path = .Some(wanted.clone())
         client.MemoryCore.listen()
         stage.exchange()?
         stage.core_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 7 } })?
         assert stage.asked(.OpenPath(wanted))
-        assert stage.state.first_path is .None
+        assert stage.state.wanted_path is .None
+    }
+}
+
+@tag("processes")
+test "a second window hands its path to the first" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_doorbell")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.join("window.sock")?
+        let hung = hang_doorbell(place)?
+        let .Some(first) = move hung else { assert false }
+        let wanted = path("/work/vlad/a file, é.txt")
+        let rung = try ring_doorbell(place, .Some(wanted.clone()))
+        let after = first.answer()
+        take_down(move first, place)
+        rung?
+        assert after == .Rung { wanted_path: .Some(wanted) }
+    }
+}
+
+test "a path handed over by a second window is opened by the first" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.send(.PathWanted(path("/work/vlad/plan.txt")))?
+        assert stage.asked(.OpenPath(path("/work/vlad/plan.txt")))
+        stage.answer(.Done(.DocumentOpened(PLAN)))?
+        assert stage.state.document == .Some(PLAN)
     }
 }

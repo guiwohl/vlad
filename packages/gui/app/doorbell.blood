@@ -5,14 +5,18 @@ pub enum Opening { Closed, AlreadyOpen }
 
 linear struct Doorbell { claim: std.sys.Fs.Lock, listener: std.os.Fd }
 
-@derive(Copy, Eq, Show)
-enum Knock { Rung, Quiet }
+@derive(Eq, Show)
+enum Knock { Rung { wanted_path: Option<contract.Path> }, Quiet }
 
 priv const PRIVATE_FOLDER: u32 = 0o700
 
 priv const PRIVATE_SOCKET: u32 = 0o600
 
 priv const RINGS_WAITING: i32 = 8
+
+priv const LONGEST_WORDS: u64 = 65_536
+
+priv const PATIENCE_WITH_A_VISITOR: u64 = 50_000_000
 
 fn hang_doorbell(path: str) -> Option<Doorbell> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let folder = gui.code.parent_of(path)
@@ -30,18 +34,38 @@ priv fn make_private_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoEr
     std.sys.Fs.create_dir_mode(path, PRIVATE_FOLDER) catch { problem => if problem.kind != .Exists { fail problem } }
 }
 
-fn ring_doorbell(path: str) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.close_quiet(std.sys.Unix.connect(path)?)
+fn ring_doorbell(path: str, wanted: Option<contract.Path>) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let line = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move line)
+    if wanted is .Some(place) { std.sys.Net.send(line, std.bytes.of_str(place.text).view_of())? }
 }
 
-fn Doorbell.answer(doorbell: Doorbell) -> Knock needs { std.sys.Unix, std.sys.Net } {
-    match (try std.sys.Unix.accept(doorbell.listener)) {
+fn Doorbell.answer(doorbell: Doorbell) -> Knock needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    match move (try std.sys.Unix.accept(doorbell.listener)) {
         .Ok(visitor) => {
+            let words = heard_from(visitor)
             std.sys.Net.close_quiet(move visitor)
-            .Rung
+            .Rung { wanted_path: if words.starts_with("/") { .Some(contract.Path { text: words }) } else { .None } }
         }
         .Err(_) => .Quiet
     }
+}
+
+priv fn heard_from(visitor: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let heard = std.bytes.Bytes.new()
+    if (try std.sys.Net.set_nonblocking(visitor, true)).is_err() { return "" }
+    let deadline = std.sys.Clock.now() + PATIENCE_WITH_A_VISITOR
+    while heard.len() < LONGEST_WORDS && std.sys.Clock.now() < deadline {
+        match (try std.sys.Net.recv_upto(visitor, mut heard, LONGEST_WORDS - heard.len())) {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(problem) => {
+                if problem.kind != .WouldBlock { return "" }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    std.text.from_utf8_lossy(heard.view_of())
 }
 
 fn take_down(move doorbell: Doorbell, path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
