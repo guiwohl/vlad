@@ -6,7 +6,7 @@ const PANEL_READING: ui.Size = ui.Size { w: 798.0, h: 469.0 }
 pub enum Moment {
     Starting, NotStarted, Refused, NoSpace, NoTab, Running, ManyTabs, Renaming, SpacesListed, TabsListed, FolderListed, FilesListed, Ended, Reconnecting,
     Closing, Leaving, NewSpace, LastFile, Editor, EditorEmpty, Late, NoSidebar, Changes, Comparison, Conflict, LostText, NarrowNotice, NarrowLargeNotice, FindingFile,
-    Discarding, Vim, Unshowable, Usage, Settings, Page, PageBeside, PageSearch, LastPage,
+    Discarding, Trashing, Vim, Unshowable, Usage, Settings, Page, PageBeside, PageSearch, LastPage,
     LargeText, LargeEditor, Compact,
 }
 
@@ -59,6 +59,7 @@ pub fn Moment.name(moment: Moment) -> str {
         .NarrowLargeNotice => "narrow-large-notice"
         .FindingFile => "finding-file"
         .Discarding => "discarding"
+        .Trashing => "trashing"
         .Vim => "vim"
         .Unshowable => "unshowable"
         .Usage => "usage"
@@ -76,12 +77,25 @@ pub fn Moment.name(moment: Moment) -> str {
 priv const SESSION: str = "\u{1b}[1mvlad\u{1b}[0m on \u{1b}[35mmain\u{1b}[0m\r\n$ blood test packages/gui\r\n\u{1b}[32mok\u{1b}[0m listed=0 picked=74 executed=74 passed=74 failed=0\r\n$ git status --short\r\n \u{1b}[31mM\u{1b}[0m packages/gui/app/draw.blood\r\n\u{1b}[31m??\u{1b}[0m packages/gui/pictures/window_sheet.blood\r\n$ "
 
 pub fn render(moment: Moment, theme: gui.theme.Theme) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
-    gui.pictures.render(
-        moment.size(),
-        theme,
-        { mut window => staged(moment, theme, window).state },
-        { state, mut v => v.scope("window sheet", { move _: gui.app.Message => gui.pictures.Silent.Nothing }) { mut v => gui.app.draw(state, mut v) } },
-    )?
+    let size = moment.size()
+    let window = ui.Window.open(size.w, size.h, "picture", if theme.appearance == .Dark { .Dark } else { .Light }, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !window.is_open() { fail gui.pictures.RenderError.NoGraphics }
+    defer window.close()
+    gui.pictures.load_picture_fonts(mut window)?
+    let stage = staged(moment, theme, window)
+    let scene = ui.Scene.new<gui.app.Message>(size.w, size.h)
+    scene.prefer(gui.tokens.MotionChoice.Reduced.preference())
+    let _ = scene.step_host_with(stage.state, mut window) { state, mut v => gui.app.draw(state, mut v) }
+    stage.focus_answer(mut scene)
+    let kind = scene.step_host_with(stage.state, mut window) { state, mut v => gui.app.draw(state, mut v) }
+    let _ = window.present_offscreen(mut scene, kind, false)
+    gui.pictures.photograph(window)?
+}
+
+fn Stage.focus_answer(mut stage: Stage, mut scene: ui.Scene<gui.app.Message>) {
+    let answers = stage.state.answers()
+    if answers.is_empty() || scene.focused() == answers[answers.len() - 1] { return }
+    scene.input_with(mut stage.state, ui.Input.Focus { id: answers[answers.len() - 1] }, { state, mut v => gui.app.draw(state, mut v) }, { mut _, move _, move commands => commands })
 }
 
 fn staged(moment: Moment, theme: gui.theme.Theme, window: ui.Window) -> Stage needs { ui.WindowHost } {
@@ -163,13 +177,17 @@ priv fn Stage.act(mut stage: Stage, moment: Moment) needs { client.ByteStream, c
             stage.send(.ReadingPlaced(PANEL_READING))
             stage.open_notes(.Saved)?
         }
-        .Editor | .Changes | .Comparison | .Conflict | .LostText | .NarrowNotice | .NarrowLargeNotice | .FindingFile | .Discarding | .Vim | .Unshowable | .LargeEditor | .FolderListed | .FilesListed => stage.edit(moment)?
+        .Editor | .Changes | .Comparison | .Conflict | .LostText | .NarrowNotice | .NarrowLargeNotice | .FindingFile | .Discarding | .Trashing | .Vim | .Unshowable | .LargeEditor | .FolderListed | .FilesListed => stage.edit(moment)?
         .EditorEmpty => {
             stage.core_says(first(.Organisation(contract.organisation.Snapshot { folders: [], spaces: two_spaces(), tabs: usual_tabs(), documents: [] })))?
             stage.send(.Pressed(.SwitchView))
         }
         .NoSidebar => stage.send(.Pressed(.ToggleSidebar))
-        .Usage => stage.send(.PageTurned(.Usage))
+        .Usage => {
+            stage.send(.PageTurned(.Usage))
+            stage.exchange()
+            stage.core_says(first(.UsageDetail(gui.pictures.usage_samples.detail(60))))?
+        }
         .Settings => {
             stage.core_says(first(.Settings(contract.settings.Snapshot { settings: [], problems: [] })))?
             stage.send(.PageTurned(.Settings))
