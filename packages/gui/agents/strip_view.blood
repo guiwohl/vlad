@@ -1,3 +1,138 @@
 namespace gui.agents
 
-pub fn rename_field(tab: contract.TabId) -> ui.Id { ui.key("strip").child("tabs").child("tab ${tab.number}").child("name") }
+@derive(Copy, Eq)
+pub struct Setting { pub theme: gui.theme.Theme, pub motion: gui.tokens.MotionChoice, pub width: f32 }
+
+pub fn strip_id() -> ui.Id { ui.key("window").child("views").child("agents").child("place").child("strip") }
+
+pub fn tab_id(tab: contract.TabId) -> ui.Id { strip_id().child("tab ${tab.number}") }
+
+pub fn rename_field(tab: contract.TabId) -> ui.Id { tab_id(tab).child("name") }
+
+pub fn tabs_that_fit(width: f32) -> u64 {
+    let room = width - ARROWS - NEW_BUTTON
+    if room < gui.tokens.NARROWEST_TAB { 1 } else { (room / (gui.tokens.NARROWEST_TAB + gui.tokens.SPACE_HAIR)).to_u64() }
+}
+
+pub fn tab_width(width: f32, shown: u64) -> f32 {
+    let room = width - ARROWS - NEW_BUTTON
+    let share = room / shown.to_f32() - gui.tokens.SPACE_HAIR
+    std.num.max<f32>(gui.tokens.NARROWEST_TAB, std.num.min<f32>(gui.tokens.WIDEST_TAB, share))
+}
+
+priv const ARROWS: f32 = 2.0 * gui.tokens.ROW_HEIGHT
+
+priv const NEW_BUTTON: f32 = gui.tokens.ROW_HEIGHT + 2.0 * gui.tokens.SPACE_SMALL
+
+pub fn show_strip(
+    mut v: ui.View<StripMessage>, setting: Setting, strip: Strip, tabs: [contract.organisation.Tab], selected: Option<contract.TabId>,
+) {
+    let shown = strip.range(tabs.len, tabs_that_fit(setting.width))
+    let width = tab_width(setting.width, std.num.max<u64>(1, shown.end - shown.start))
+    let pad = ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0)
+    v.row("strip", ui.Box { h: .Fixed(gui.tokens.STRIP_HEIGHT), gap: gui.tokens.SPACE_HAIR, align: .Center, pad }) { mut v =>
+        if shown.start > 0 { arrow(mut v, setting, "earlier", .View(.Left), "Show earlier tabs", -1) }
+        for i in shown.start..shown.end { show_tab(mut v, setting, strip, tabs[i], selected == .Some(tabs[i].tab), width) }
+        if shown.end < tabs.len { arrow(mut v, setting, "later", .View(.Right), "Show later tabs", 1) }
+        icon_button(mut v, "new", setting.theme, .Action(.Add), "New terminal", StripMessage.NewAsked(.Shell))
+    }
+    v.on_input { move event => if event.kind is .Wheel { dy, .. } { .Send(.Turned(dy)) } else { .Pass } }
+}
+
+priv fn arrow(mut v: ui.View<StripMessage>, setting: Setting, key: str, icon: icons.Name, meaning: str, tabs: i64) {
+    icon_button(mut v, key, setting.theme, icon, meaning, StripMessage.Shifted(tabs))
+}
+
+priv fn show_tab(
+    mut v: ui.View<StripMessage>, setting: Setting, strip: Strip, tab: contract.organisation.Tab, is_selected: bool, width: f32,
+) {
+    let theme = setting.theme
+    let id = tab_id(tab.tab)
+    let is_carried = strip.carried is .Some(carried) && carried.tab == tab.tab
+    let ground: Option<gui.theme.Rgb> = if is_carried { .Some(theme.selection) } else if is_selected { .Some(theme.raised) } else { .None }
+    let shape = ui.Style {
+        bg: if ground is .Some(color) { .Some(color.ink()) } else { .None },
+        hover_bg: .Some(theme.raised.ink()),
+        radius: gui.tokens.RADIUS_SMALL,
+        pad: ui.Insets { left: gui.tokens.SPACE_SMALL, top: 0.0, right: gui.tokens.SPACE_TIGHT, bottom: 0.0 },
+        focus_for: id,
+    }
+    let style = v.style(gui.tokens.moving(shape, .Quick, setting.motion))
+    let size = ui.Box { w: .Fixed(width), h: .Fixed(gui.tokens.ROW_HEIGHT), gap: gui.tokens.SPACE_SMALL, align: .Center, style }
+    v.row("tab ${tab.tab.number}", size) { mut v =>
+        v.on_click(StripMessage.Chosen(tab.tab))
+        v.on_drag { event => drag_message(event, tab.tab) }
+        v.describe(if is_selected { ui.SELECTED } else { 0u8 }, "${tab.name}, ${status_face(tab.status, theme).word}")
+        let words = if is_selected { theme.text } else { theme.quiet_text }
+        icons.show(mut v, "program", program_icon(tab.program), gui.tokens.ICON_SMALL, icons.Brush { ink: words.ink() })
+        if strip.renaming is .Some(renaming) && renaming.tab == tab.tab {
+            name_field(mut v, theme, renaming.name)
+        } else {
+            let name = fitted(mut v, tab.name, .Label, width - TAB_FURNITURE)
+            v.text_box("title", name, .Fill, .Hug, v.style(ui.Style { font: gui.tokens.TextRole.Label.font(), color: .Some(words.ink()) }))
+        }
+        show_status(mut v, setting, tab)
+        close_button(mut v, theme, tab.tab, is_selected || v.hover_within(id))
+    }
+    v.on_input { move event => tab_message(event, tab) }
+}
+
+priv const TAB_FURNITURE: f32 = gui.tokens.SPACE_TIGHT + 4.0 * gui.tokens.SPACE_SMALL + 2.0 * gui.tokens.ICON_SMALL + gui.tokens.ICON_LARGE
+
+priv fn drag_message(event: ui.DragEvent, tab: contract.TabId) -> Option<StripMessage> {
+    match event.kind {
+        .Start => .None
+        .Move => if std.f32.abs(event.dx) < gui.tokens.SPACE_SMALL { .None } else {
+            .Some(.Carried { tab, places: std.f32.round(event.dx / event.rect.w).to_i64() })
+        }
+        .End => .Some(.Dropped)
+        .Cancel => .Some(.PutBack)
+    }
+}
+
+priv fn tab_message(event: ui.InputEvent, tab: contract.organisation.Tab) -> ui.Reply<StripMessage> {
+    match event.kind {
+        .Down { button: .Middle, .. } => .Send(.CloseAsked(tab.tab))
+        .Down { button: .Left, clicks: 2 } => .Send(.RenameStarted { tab: tab.tab, name: tab.name.clone() })
+        _ => .Pass
+    }
+}
+
+priv fn name_field(mut v: ui.View<StripMessage>, theme: gui.theme.Theme, name: str) {
+    let style = v.style(ui.Style {
+        font: gui.tokens.TextRole.Label.font(),
+        color: .Some(theme.text.ink()),
+        bg: .Some(theme.surface.ink()),
+        caret_ink: .Some(theme.accent.ink()),
+        radius: gui.tokens.RADIUS_SMALL,
+        pad: ui.Insets.xy(gui.tokens.SPACE_TIGHT, 0.0),
+    })
+    v.field("name", "Tab name", name, ui.FieldSpec { h: .Fixed(gui.tokens.ICON_LARGE), style }) { move typed => StripMessage.RenameTyped(typed) }
+    v.on_key(.Enter, ui.Mods {}, StripMessage.RenameKept)
+    v.on_key(.Escape, ui.Mods {}, StripMessage.RenameLeft)
+}
+
+priv fn show_status(mut v: ui.View<StripMessage>, setting: Setting, tab: contract.organisation.Tab) {
+    let face = status_face(tab.status, setting.theme)
+    let movement = if tab.status == .Working { gui.tokens.working_movement(setting.motion) } else { icons.Movement.Still }
+    if tab.program == .Shell && tab.status == .Idle {
+        v.spacer("status", .Fixed(gui.tokens.ICON_SMALL), .Fixed(gui.tokens.ICON_SMALL))
+    } else {
+        icons.show(mut v, "status", .Agent(face.icon), gui.tokens.ICON_SMALL, icons.Brush { ink: face.color.ink(), movement })
+    }
+}
+
+priv fn close_button(mut v: ui.View<StripMessage>, theme: gui.theme.Theme, tab: contract.TabId, is_offered: bool) {
+    let style = v.style(ui.Style {
+        opacity: if is_offered { 1.0 } else { 0.0 },
+        hover_bg: .Some(theme.border.ink()),
+        radius: gui.tokens.RADIUS_SMALL,
+        focus_for: v.scope_id().child("close"),
+    })
+    let side = ui.Sizing.Fixed(gui.tokens.ICON_LARGE)
+    v.row("close", ui.Box { w: side, h: side, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(StripMessage.CloseAsked(tab))
+        v.describe_click_label("Close tab")
+        icons.show(mut v, "icon", .Action(.Close), gui.tokens.ICON_SMALL, icons.Brush { ink: theme.quiet_text.ink() })
+    }
+}
