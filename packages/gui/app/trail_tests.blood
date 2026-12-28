@@ -1,0 +1,118 @@
+namespace gui.app
+
+priv fn three_tabs() -> Vec<contract.organisation.Tab> { [tab(1, 0, .Shell, .Idle), tab(2, 1, .Agent(.Claude), .Waiting), tab(3, 2, .Shell, .Idle)] }
+
+priv fn labels(state: State, listing: gui.agents.Listing) -> Vec<str> {
+    [if item is .Row { row } { row.label.clone() } else { "" } for item in state.trail_items(listing)]
+}
+
+priv fn trail_labels(state: State) -> Vec<str> { [crumb.label.clone() for crumb in state.trail_crumbs()] }
+
+priv fn entry(name: str, kind: contract.tree.EntryKind) -> contract.tree.Entry {
+    contract.tree.Entry { name: name.clone(), kind, visibility: .Shown, git_attention: .Considered }
+}
+
+test "the breadcrumb names the space and the tab in use" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(three_tabs())?
+        assert trail_labels(stage.state) == ["vlad", "tab 1"]
+        stage.send(.Pressed(.GoToTab(3)))?
+        assert trail_labels(stage.state) == ["vlad", "tab 3"]
+    }
+}
+
+test "a key opens the tabs, the arrows choose and the keyboard returns to the terminal" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(three_tabs())?
+        stage.replays(1, "hello")?
+        assert stage.state.keyboard_reach() == .Terminal
+        assert stage.state.preferences.shortcuts.action("Ctrl+Shift+B", .Terminal) == .Some(.TurnTrail)
+        stage.send(.Pressed(.TurnTrail))?
+        assert stage.state.keyboard_reach() == .Window && !stage.state.terminal_is_open()
+        assert stage.effects.contains(.FocusOn(trail_list_id()))
+        stage.send(.TrailUsed(.Used(.Next)))?
+        stage.send(.TrailUsed(.Used(.PickHighlighted)))?
+        assert stage.state.current_tab_id() == .Some(id(2))
+        assert stage.state.trail.open is .None && stage.state.keyboard == .Work
+    }
+}
+
+test "the same key closes the list and changes nothing" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(three_tabs())?
+        stage.send(.Pressed(.TurnTrail))?
+        stage.send(.Pressed(.TurnTrail))?
+        assert stage.state.trail.open is .None && stage.state.keyboard == .Work
+        assert stage.state.current_tab_id() == .Some(id(1))
+    }
+}
+
+test "Left goes from the tabs to the spaces and Right comes back" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(three_tabs())?
+        stage.send(.Pressed(.TurnTrail))?
+        stage.send(.TrailUsed(.Backed))?
+        assert stage.state.trail.open is .Some(open) && open.listing == .Spaces
+        stage.send(.TrailUsed(.Entered))?
+        assert stage.state.trail.open is .Some(again) && again.listing == .Tabs
+    }
+}
+
+test "going anywhere else closes the list" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(three_tabs())?
+        stage.send(.Pressed(.TurnTrail))?
+        stage.send(.Pressed(.GoToNeighbour(.Next)))?
+        assert stage.state.trail.open is .None
+    }
+}
+
+test "a tab closes from the list, which stays open" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(three_tabs())?
+        stage.send(.Pressed(.TurnTrail))?
+        stage.send(.TrailUsed(.CloseAsked(.Tab(id(3)))))?
+        assert stage.asked(.Organisation(.CloseTab { tab: id(3), ongoing_work: .KeepAndRefuse }))
+        assert stage.state.trail.open is .Some(_)
+    }
+}
+
+test "the list says what every other tab is doing" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(three_tabs())?
+        let items = stage.state.trail_items(.Tabs)
+        assert items[1] is .Row { row } && row.end == .Status(.Waiting) && row.standing == .Offered
+        assert items[0] is .Row { row: first } && first.end == .Nothing && first.standing == .Chosen
+    }
+}
+
+test "a file is reached by its folders, and each folder lists folders first" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        let top = contract.tree.ExpandedFolder { folder: path("/work/vlad"), entries: [entry("a.txt", .File), entry("docs", .Folder), entry("plan.txt", .File)] }
+        stage.shows_state(.Tree { space: WORK, snapshot: contract.tree.Snapshot { root: path("/work/vlad"), expanded: [top] } })?
+        stage.send(.DocumentChosen(PLAN))?
+        assert trail_labels(stage.state) == ["vlad", "plan.txt"]
+        assert labels(stage.state, .Folder(path("/work/vlad"))) == ["docs", "", "a.txt", "plan.txt"]
+    }
+}
+
+test "a folder that was never read is asked for and says so meanwhile" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        let top = contract.tree.ExpandedFolder { folder: path("/work/vlad"), entries: [entry("docs", .Folder)] }
+        stage.shows_state(.Tree { space: WORK, snapshot: contract.tree.Snapshot { root: path("/work/vlad"), expanded: [top] } })?
+        stage.send(.TrailUsed(.Asked { crumb: 0, listing: .Folder(path("/work/vlad")) }))?
+        stage.send(.TrailUsed(.Used(.First)))?
+        stage.send(.TrailUsed(.Entered))?
+        assert stage.asked(.Tree { space: WORK, command: .Expand(path("/work/vlad/docs")) })
+        assert stage.state.trail_items(.Folder(path("/work/vlad/docs"))) == [.Words("Reading…")]
+        stage.send(.TrailUsed(.Backed))?
+        assert stage.state.trail.open is .Some(open) && open.listing == .Folder(path("/work/vlad"))
+    }
+}
+
+test "the folders between the project and a file are named in order" {
+    assert folders_between("/work/vlad", "/work/vlad/gui/app/draw.blood") == ["/work/vlad/gui", "/work/vlad/gui/app"]
+    assert folders_between("/work/vlad", "/work/vlad/plan.txt").is_empty()
+}
