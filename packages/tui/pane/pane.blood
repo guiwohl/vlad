@@ -1,0 +1,67 @@
+namespace tui.pane
+
+@derive(Copy, Eq, Show)
+enum Bell { Silent, Rang }
+
+struct Heard { answer: Vec<u8>, bell: Bell }
+
+struct Pane { screen: vt.Terminal, search: Option<Search> }
+
+fn Pane.of(size: contract.terminal.Size, history_lines: u64, replay: [u8]) -> Pane {
+    let grid = vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64())
+    let screen = vt.Terminal.with_config(vt.Config { size: grid, scrollback: .Lines(history_lines) })
+    screen.feed(replay)
+    let already_answered: Vec<vt.Event> = []
+    screen.drain_events(mut already_answered)
+    Pane { screen, search: .None }
+}
+
+fn Pane.show_output(mut pane: Pane, bytes: [u8]) -> Heard {
+    pane.screen.feed(bytes)
+    let events: Vec<vt.Event> = []
+    pane.screen.drain_events(mut events)
+    let heard = Heard { answer: [], bell: .Silent }
+    for event in events {
+        if event is .Reply(reply) { heard.answer.append_move(reply.view_of().to_vec()) }
+        if event is .Bell { heard.bell = .Rang }
+    }
+    heard
+}
+
+fn Pane.resize(mut pane: Pane, size: contract.terminal.Size) { pane.screen.resize(size.rows.to_u64(), size.columns.to_u64()) }
+
+fn Pane.key_bytes(mut pane: Pane, press: tui.keys.Press) -> Vec<u8> {
+    pane.screen.scroll(.Bottom)
+    pane.screen.encode_key(press.pane_event(), .Both).view_of().to_vec()
+}
+
+fn Pane.focus_bytes(pane: Pane, attention: tui.pane.Attention) -> Vec<u8> {
+    if !pane.screen.modes().focus_events { return [] }
+    pane.screen.encode_focus(attention == .Here).view_of().to_vec()
+}
+
+@derive(Copy, Eq, Show)
+enum Attention { Here, Elsewhere }
+
+fn Pane.scroll_page(mut pane: Pane, direction: Direction) { pane.screen.scroll(if direction == .Older { .PageUp } else { .PageDown }) }
+
+@derive(Copy, Eq, Show)
+enum Direction { Older, Newer }
+
+fn Pane.lines_above(pane: Pane) -> u64 { pane.screen.viewport_offset() }
+
+fn Pane.follows_mouse(pane: Pane) -> bool { !(pane.screen.modes().mouse_tracking is .None) }
+
+fn Pane.mouse_bytes(pane: Pane, event: vt.MouseEvent) -> Vec<u8> { pane.screen.encode_mouse(event).view_of().to_vec() }
+
+fn Pane.wheel(mut pane: Pane, direction: Direction, lines: u64) -> Vec<u8> {
+    if pane.screen.is_alt_screen() {
+        let key: vt.Key = if direction == .Older { .Up } else { .Down }
+        let one = pane.screen.encode_key(vt.KeyEvent { key }, .Both).view_of().to_vec()
+        let bytes: Vec<u8> = []
+        for _ in 0..lines { bytes.append_move(one.clone()) }
+        return bytes
+    }
+    pane.screen.scroll(.Delta(if direction == .Older { lines.to_i64() } else { -lines.to_i64() }))
+    []
+}

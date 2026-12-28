@@ -1,0 +1,135 @@
+namespace tui
+
+priv const BUILD_CLAIM: str = "/tmp/vlad-tui-trial-build"
+
+priv const PATIENCE_NS: u64 = 20_000_000_000
+
+priv const LEAVES_THE_PAGE: str = "\u{1b}[?1049l"
+
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, pty.PtySys, std.os.Libc }
+
+priv bundle Trying = { std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc, std.sys.Stdio }
+
+@derive(Eq, Show) priv enum TrialError { TooLate { awaited: str } }
+
+priv struct Trial { folder: str, program: str }
+
+priv linear struct Person { line: pty.Pty, screen: vt.Terminal, received: std.bytes.Bytes }
+
+priv fn built_in(folder: str) -> Trial needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let program = "$folder/program"
+    let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
+    defer std.sys.Fs.Lock.release(move one_at_a_time)
+    let arguments: Vec<str> = ["build", "cli.main", "--dev", "-o", program.clone()]
+    let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
+    assert built.status == .Code(0)
+    Trial { folder: folder.clone(), program }
+}
+
+priv fn surroundings(trial: Trial) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin", "HOME=${trial.folder}", "PWD=${trial.folder}", "SHELL=/bin/sh", "TERM=xterm-256color", "LANG=C.UTF-8", "VLAD_INSTANCE=tuitrial",
+        "XDG_RUNTIME_DIR=${trial.folder}", "XDG_STATE_HOME=${trial.folder}/state", "XDG_CONFIG_HOME=${trial.folder}/config",
+    ]
+}
+
+priv fn vlad(trial: Trial, words: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command { args: words.clone(), env: .Some(surroundings(trial)), cwd: trial.folder.clone(), ..std.sys.command(trial.program) }
+    std.sys.Process.run_status(command)?.status == .Code(0)
+}
+
+priv fn stop(trial: Trial) needs { std.sys.Process, std.sys.Stdio } {
+    try { let _ = vlad(trial, ["core", "stop", "--stop-working-agents"])? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the trial core was not stopped: ${kind.message()}")
+    }
+}
+
+priv fn sit_down(trial: Trial, script: str) -> Person needs { Trying } fails { std.sys.IoError } {
+    let words: Vec<str> = ["-i"]
+    words.append_move(surroundings(trial))
+    words.append_move(["/bin/sh", "-c", script.clone()])
+    let options = pty.SpawnOptions { cwd: trial.folder.clone(), ..pty.SpawnOptions.new(pty.WinSize.new(24, 80)) }
+    let line = pty.Pty.spawn("/usr/bin/env", words, options)?
+    Person { line: move line, screen: vt.Terminal.new(24, 80), received: std.bytes.Bytes.new() }
+}
+
+priv fn Person.look(mut person: Person) needs { Trying } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    let _ = person.line.read_within(mut heard, std.time.millis(20)) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return
+        error => fail error
+    }
+    person.received.push_bytes(heard.view_of())
+    person.screen.feed(heard.view_of())
+}
+
+priv fn Person.gives_up(person: Person, awaited: str) needs { std.sys.Stdio } fails { TrialError } {
+    std.sys.Stdio.eprintln("waited for “$awaited” and saw:\n${person.shown()}")
+    fail TrialError.TooLate { awaited: awaited.clone() }
+}
+
+priv fn Person.shown(person: Person) -> str { std.text.join([person.screen.row_text(row) for row in 0..person.screen.rows()], "\n") }
+
+priv fn Person.sees(mut person: Person, words: str) needs { Trying } fails { std.sys.IoError, TrialError } {
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    while !person.shown().contains(words) {
+        if std.sys.Clock.now() > deadline { person.gives_up(words)? }
+        person.look()?
+    }
+}
+
+priv fn Person.leaves(move person: Person) needs { Trying } {
+    let Person { line, .. } = move person
+    let _ = pty.Pty.kill_and_close(move line)
+}
+
+priv fn Person.types(mut person: Person, text: str) needs { Trying } fails { std.sys.IoError } { person.line.write_all(std.bytes.of_str(text))? }
+
+priv fn Person.ends(mut person: Person) -> pty.ExitStatus needs { Trying } fails { std.sys.IoError, TrialError } {
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        person.look()?
+        if person.line.is_eof() && person.line.try_wait() is .Some(status) { return status }
+        if std.sys.Clock.now() > deadline { person.gives_up("the end")? }
+    }
+}
+
+priv fn Person.heard(person: Person) -> str { std.text.from_utf8_lossy(person.received.view_of()) }
+
+priv fn modes_told(heard: str) -> Vec<str> { [line.trim().clone() for line in heard.split("\n") if line.contains("modes=")] }
+
+priv const BETWEEN_MODES: str = "echo modes=$(stty -g); \"$0\" tui; echo; echo modes=$(stty -g)"
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a person works in a real terminal through vlad tui and finds their own terminal as it was" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_tui")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = built_in(folder.path())?
+        defer stop(trial)
+        assert vlad(trial, ["space", "add", "web"])?
+        assert vlad(trial, ["tab", "open", "web"])?
+
+        let person = sit_down(trial, BETWEEN_MODES.replace("$0", trial.program))?
+        defer Person.leaves(move person)
+        person.sees("web")?
+        person.sees("[1 ")?
+        person.types("echo one$((1+1))three\r")?
+        person.sees("one2three")?
+        person.types("\u{0}")?
+        person.sees("D Leave")?
+        person.types("d")?
+        assert person.ends()?.is_success()
+        let modes = modes_told(person.heard())
+        assert modes.len() == 2 && modes[0] == modes[1]
+        assert person.heard().contains(LEAVES_THE_PAGE)
+
+        let interrupted = sit_down(trial, "exec ${trial.program} tui")?
+        defer Person.leaves(move interrupted)
+        interrupted.sees("one2three")?
+        interrupted.line.signal(.Terminate)?
+        let _ = interrupted.ends()?
+        assert interrupted.heard().contains(LEAVES_THE_PAGE)
+    }
+}

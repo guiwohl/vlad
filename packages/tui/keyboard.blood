@@ -1,0 +1,90 @@
+namespace tui
+
+fn State.take_press(mut state: State, press: tui.keys.Press) {
+    let chord = press.chord()
+    if state.keyboard == .AfterPrefix { return state.press_after_prefix(press) }
+    if state.panel != .Closed && state.panel != .LastFile { return state.press_panel(press) }
+    if chord == state.shortcuts.prefix {
+        state.keyboard = .AfterPrefix
+        return
+    }
+    if !state.types_into_pane() && press.text.is_empty() && state.shortcuts.direct(chord, state.shortcut_place()) is .Some(action) { return state.act(action) }
+    if state.focus == .List { return state.press_list(press) }
+    if state.shows_document() { return state.press_document(press) }
+    match state.place {
+        .Agents => state.press_agents(press)
+        .Settings => state.press_settings(press)
+        .Editor => ()
+    }
+}
+
+fn State.shortcut_place(state: State) -> tui.preferences.Place { if state.shows_document() { .Editor } else { state.place } }
+
+fn State.types_into_pane(state: State) -> bool {
+    state.focus == .Main && state.place == .Agents && state.panel == .Closed && state.watched_terminal is .Some(_) && state.ending() is .None
+}
+
+priv fn State.press_after_prefix(mut state: State, press: tui.keys.Press) {
+    state.keyboard = .Direct
+    let chord = press.chord()
+    if chord == state.shortcuts.prefix {
+        if state.types_into_pane() { state.type_into_pane(press) }
+        return
+    }
+    if chord == "Escape" { return }
+    let .Some(action) = state.shortcuts.after_prefix(chord, state.shortcut_place()) else { return state.tell("No shortcut uses $chord.") }
+    state.act(action)
+}
+
+priv fn State.press_agents(mut state: State, press: tui.keys.Press) {
+    let chord = press.chord()
+    if state.current_space() is .None {
+        if chord == "Enter" && state.organisation() is .Some(_) { state.draft_space(.None) }
+        return
+    }
+    let .Some(tab) = state.current_tab() else {
+        match chord {
+            "Enter" | "T" => state.open_tab(.Shell)
+            "C" => state.open_tab(.Agent(.Claude))
+            "X" => state.open_tab(.Agent(.Codex))
+            _ => ()
+        }
+        return
+    }
+    if state.ending() is .None { return state.type_into_pane(press) }
+    match chord {
+        "Enter" => state.restart_program()
+        "W" => state.close_tab(tab)
+        _ => ()
+    }
+}
+
+priv fn State.press_settings(mut state: State, press: tui.keys.Press) {
+    if press.chord() == "Escape" && state.page.editing is .None {
+        state.place = .Agents
+        return
+    }
+    if state.page.press(state.values, press) is .Some(command) { state.ask(.Settings(command.clone()), .Request) }
+}
+
+fn State.take_paste(mut state: State, text: str) {
+    match state.panel {
+        .Drafting(draft) => {
+            let longer = draft.clone()
+            longer.insert(text)
+            state.panel = .Drafting(longer)
+        }
+        .Finding(palette) => {
+            let longer = palette.clone()
+            let request = longer.insert(text)
+            state.panel = .Finding(longer)
+            state.carry_out_finding(request)
+        }
+        .Menu(_) | .Asking(_) => ()
+        .Closed | .LastFile => {
+            if state.focus == .List { return }
+            if state.shows_document() { return state.paste_into_document(text) }
+            if state.place == .Settings { state.page.insert(text) } else { state.paste_into_pane(text) }
+        }
+    }
+}

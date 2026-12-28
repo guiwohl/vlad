@@ -1,0 +1,58 @@
+namespace tui
+
+fn State.draw_document(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
+    let body = state.document_area()
+    if state.standing() is .Conflicted { .. } {
+        let _ = tui.drawing.write(mut grid, area.line(0).after(1), "This file changed on disk while you were editing it. Save to choose.", .Danger)
+    }
+    let .Some(working) = state.document_text() else { return draw_situation(mut grid, body, state.document_situation()) }
+    let .Some(reader) = state.reader else { return }
+    if reader.reading == .Page { return draw_page(mut grid, body, reader) }
+    let selection = selection_of(working)
+    let numbering = state.line_numbers()
+    let tab_width = state.values.count("editor.tab_width")
+    reader.surface.draw(mut grid, body, working.text(), selection, numbering, tab_width)
+    if state.keeps_cursor() { reader.surface.place_cursor(mut grid, body, working.text(), selection.head_byte, numbering, tab_width) }
+    draw_bar(mut grid, area.below(area.height.saturating_sub(1)), reader.surface, working.text(), selection)
+}
+
+priv fn draw_page(mut grid: terminal.Grid, area: tui.drawing.Area, reader: Reader) {
+    let shown = std.num.min(area.height, reader.lines.len().saturating_sub(reader.top))
+    for step in 0..shown { reader.lines[reader.top + step].draw(mut grid, area.line(step).after(PAGE_MARGIN)) }
+}
+
+priv fn draw_bar(mut grid: terminal.Grid, line: tui.drawing.Area, surface: tui.editing.Surface, text: str, selection: contract.document.Selection) {
+    match surface.bar {
+        .Closed => ()
+        .Find { query } => {
+            let rest = tui.drawing.write(mut grid, line, "Find ", .Strong)
+            let room = tui.drawing.write_at_end(mut grid, rest, "${surface.match_standing(text, selection)}   Enter next   Up previous   Esc close", .Quiet)
+            query.draw(mut grid, room)
+        }
+        .GoToLine { number } => {
+            let rest = tui.drawing.write(mut grid, line, "Go to line ", .Strong)
+            let room = tui.drawing.write_at_end(mut grid, rest, "of ${surface.lines.count()}   Enter go   Esc close", .Quiet)
+            number.draw(mut grid, room)
+        }
+    }
+}
+
+priv fn State.document_situation(state: State) -> Situation {
+    let .Some(document) = state.watched_document else {
+        if state.open_documents().is_empty() { return situation("No file is open", "Choose one in the list on the left, or open one by name.", "Enter Go to the list") }
+        return situation("Choose a file", "The open files are in the list on the left.", "Enter Go to the list")
+    }
+    let .Some(held) = state.connection.mirror().document(document) else { return situation("Opening the file", "", "") }
+    match held.body() {
+        .Text(_) => situation("Opening the file", "", "")
+        .Image(bytes) => situation("This file is a picture", "It holds ${size_words(bytes.len())}. The window shows it.", "")
+        .Binary(byte_count) => situation("This file is not text", "It holds ${size_words(byte_count)} of data that only its own program can read.", "")
+        .TooLarge(byte_count) => situation("This file is too large to open here", "It holds ${size_words(byte_count)}. A terminal or its own program can still read it.", "")
+    }
+}
+
+fn size_words(bytes: u64) -> str {
+    if bytes < 1_000 { return "$bytes bytes" }
+    if bytes < 1_000_000 { return "${bytes / 1_000} KB" }
+    "${bytes / 1_000_000}.${bytes / 100_000 % 10} MB"
+}

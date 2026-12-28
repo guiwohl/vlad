@@ -1,0 +1,148 @@
+namespace tui
+
+fn State.learn(mut state: State, change: client.Change) {
+    match change {
+        .StatusChanged => {
+            if state.connection.status() != .Connected { return }
+            state.start_failure = .None
+            state.attach()
+        }
+        .Loaded(subject) => match subject {
+            .Settings => state.reread_settings()
+            .Document(document) => state.adopt_document(document)
+            _ => ()
+        }
+        .TerminalReplayed { terminal, replay } => state.replay_terminal(terminal, replay)
+        .Happened(event) => state.hear(event)
+        .CommandEnded { request, fate } => state.end_request(request, fate)
+        .TextChanged { document, .. } => state.adopt_document(document)
+        .Noticed(notice) => state.pass_on(notice)
+        .Absent(subject) => state.lose(subject)
+        .DocumentRenumbered { before, now } => state.renumber(before, now)
+        .DocumentUnreachable { refusal, .. } => state.tell("This file could not be opened again. ${refusal.explanation}")
+        .TooLarge(_) => state.tell("The core has more to show here than fits in one message.")
+        .DocumentActed { document, action, fate } => state.end_document_act(document, action, fate)
+    }
+}
+
+priv fn State.reread_settings(mut state: State) {
+    let .Some(snapshot) = state.connection.mirror().settings() else { return }
+    state.values = tui.preferences.Values.over_defaults(snapshot.settings)
+    state.shortcuts = tui.preferences.Shortcuts.read(state.values)
+    state.figures = tui.figures.Choices.read(state.values)
+    state.tree.hidden = if state.values.name("files.hidden") == "hidden" { .LeftOut } else { .Listed }
+}
+
+priv fn State.hear(mut state: State, event: contract.Event) {
+    match event {
+        .Organisation(happened) => state.hear_organisation(happened)
+        .Terminal { terminal, event: happened } => state.hear_terminal(terminal, happened)
+        .Document { document, event: happened } => if happened is .ConflictFound { .. } && state.document == .Some(document) { state.panel = .Asking(conflict_dialog(document)) }
+        .Settings(_) => state.reread_settings()
+        .Tree { .. } | .Git { .. } | .Meters(_) | .Usage(_) => ()
+    }
+}
+
+priv fn State.hear_organisation(mut state: State, event: contract.organisation.Event) {
+    match event {
+        .TabStatusChanged { tab, status } => state.announce(tab, status)
+        .TabClosed(tab) => if state.panel is .Asking(dialog) && dialog.answers[0].consequence == .EndTab(tab) { state.panel = .Closed }
+        .DocumentClosed(document) => if state.document == .Some(document) { state.leave_document() }
+        .PathOpened(destination) => state.open_destination(destination)
+        _ => ()
+    }
+}
+
+fn State.leave_document(mut state: State) {
+    state.document = .None
+    if state.panel == .LastFile { state.panel = .Closed }
+}
+
+priv fn State.open_destination(mut state: State, destination: contract.organisation.Destination) {
+    match destination {
+        .Document(document) => {
+            state.document = .Some(document)
+            if state.place == .Agents { state.panel = .LastFile }
+        }
+        .Space(space) => {
+            state.desk.choose_space(space)
+            state.place = .Editor
+        }
+    }
+}
+
+priv fn State.announce(mut state: State, tab: contract.TabId, status: contract.agent.Status) {
+    if state.is_on_screen(tab) { return }
+    let (setting, words) = match status {
+        .Waiting => ("agents.notify_waiting", "is waiting for you")
+        .Finished => ("agents.notify_finished", "has finished")
+        .Working | .Idle => return
+    }
+    if !state.values.toggle(setting) { return }
+    let .Some(organisation) = state.organisation() else { return }
+    let .Some(held) = tui.agents.tab_of(organisation, tab) else { return }
+    state.tell("${held.name} $words")
+}
+
+priv fn State.is_on_screen(state: State, tab: contract.TabId) -> bool {
+    let .Some(current) = state.current_tab() else { return false }
+    state.attention == .Here && state.place == .Agents && current.tab == tab
+}
+
+fn State.notice_seeing(mut state: State) {
+    let .Some(tab) = state.current_tab() else {
+        state.seeing = .None
+        return
+    }
+    let is_seen_by_looking = tab.status == .Finished && state.is_on_screen(tab.tab) && state.values.name("agents.seen_when") == "viewed"
+    if !is_seen_by_looking {
+        state.seeing = .None
+    } else if !(state.seeing is .Some(seeing) && seeing.tab == tab.tab) {
+        state.seeing = .Some(Seeing { tab: tab.tab, since: state.now.instant })
+    }
+}
+
+fn State.mark_seen(mut state: State) {
+    let .Some(tab) = state.current_tab() else { return }
+    state.seeing = .None
+    if tab.status == .Finished { state.organise(.MarkTabSeen(tab.tab), .Other) }
+}
+
+priv fn State.end_request(mut state: State, request: contract.RequestId, fate: client.Fate) {
+    let .Some(asked) = state.asked.remove(request) else { return }
+    match fate {
+        .Answered(.Done(answer)) => state.take_answer(asked, answer)
+        .Answered(.Refused(refusal)) => state.take_refusal(asked, refusal)
+        .Unknown => if asked != .Other { state.tell("The connection broke before the core answered. Check the result and try again if needed.") }
+    }
+}
+
+priv fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answer) {
+    match (asked, answer) {
+        (.NewTab, .TabCreated { tab, .. }) => state.select_tab(tab)
+        (.NewSpace, .SpaceCreated(space)) => {
+            state.desk.choose_space(space)
+            state.cursor = .Some(.Space(space))
+        }
+        (.OpenFile, .DocumentOpened(document)) => {
+            state.document = .Some(document)
+            state.focus = .Main
+        }
+        (.Files(query), .FilesFound(paths)) => {
+            if state.panel is .Finding(palette) {
+                let answered = palette.clone()
+                answered.answer(query, paths)
+                state.panel = .Finding(answered)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn State.take_refusal(mut state: State, asked: Asked, refusal: contract.Refusal) {
+    match asked {
+        .Closing(tab) => if refusal.kind == .Occupied { state.ask_to_close(tab) } else { state.tell(refusal.explanation) }
+        .Other => if refusal.kind != .Missing && refusal.kind != .Stale { state.tell(refusal.explanation) }
+        .NewTab | .NewSpace | .OpenFile | .Files(_) | .Request => state.tell(refusal.explanation)
+    }
+}

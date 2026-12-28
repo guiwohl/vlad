@@ -1,0 +1,161 @@
+namespace tui.files
+
+@derive(Eq, Show)
+enum NamingTarget { Entry { path: contract.Path }, New { folder: contract.Path, entry: contract.tree.NewEntry } }
+
+@derive(Eq, Show)
+struct Naming { target: NamingTarget, name: tui.typing.Entry, refused: Option<NameProblem> }
+
+@derive(Copy, Eq, Show)
+enum NameProblem { Empty, HoldsSlash, Taken }
+
+@derive(Eq, Show)
+enum Spot { Document { document: contract.DocumentId }, Entry { path: contract.Path } }
+
+@derive(Eq, Show)
+struct Tree { current: Option<Spot>, naming: Option<Naming>, hidden: HiddenEntries }
+
+@derive(Eq, Show)
+enum Request {
+    Ask { command: contract.tree.Command }
+    Open { path: contract.Path }
+    Show { document: contract.DocumentId }
+    AskToTrash { path: contract.Path }
+}
+
+fn Tree.new() -> Tree { Tree { current: .None, naming: .None, hidden: .Listed } }
+
+fn NameProblem.explanation(problem: NameProblem) -> str {
+    match problem {
+        .Empty => "Give it a name."
+        .HoldsSlash => "No slashes"
+        .Taken => "Name taken"
+    }
+}
+
+fn Tree.spots(tree: Tree, documents: [contract.organisation.OpenDocument], rows: [Row]) -> Vec<Spot> {
+    let spots: Vec<Spot> = [.Document(held.document) for held in documents]
+    for row in rows { spots.push(.Entry(row.path.clone())) }
+    spots
+}
+
+fn Tree.position(tree: Tree, spots: [Spot]) -> Option<u64> {
+    let .Some(current) = tree.current else { return .None }
+    for index in 0..spots.len() { if spots[index] == current { return .Some(index) } }
+    .None
+}
+
+fn Tree.press(mut tree: Tree, documents: [contract.organisation.OpenDocument], rows: [Row], chord: str) -> Vec<Request> {
+    let spots = tree.spots(documents, rows)
+    if spots.is_empty() { return [] }
+    let at = tree.position(spots)
+    let last = spots.len() - 1
+    match chord {
+        "Down" => tree.current = .Some(spots[if at is .Some(row) { std.num.min(row + 1, last) } else { 0 }].clone())
+        "Up" => tree.current = .Some(spots[(at ?? 0).saturating_sub(1)].clone())
+        "Home" => tree.current = .Some(spots[0].clone())
+        "End" => tree.current = .Some(spots[last].clone())
+        "Enter" | "Right" | "Left" | "F2" | "Delete" => {
+            let .Some(row) = at else { return [] }
+            if row < documents.len() { return if chord == "Enter" { [.Show(documents[row].document)] } else { [] } }
+            return tree.press_entry(rows, row - documents.len(), chord)
+        }
+        _ => {}
+    }
+    []
+}
+
+priv fn Tree.press_entry(mut tree: Tree, rows: [Row], at: u64, chord: str) -> Vec<Request> {
+    let row = rows[at].clone()
+    match chord {
+        "Enter" => activated(row)
+        "Right" => if row.role == .ClosedFolder { activated(row) } else { [] }
+        "Left" => {
+            if row.role == .OpenFolder { return activated(row) }
+            let parent = parent_of(row.path.text)
+            if rows.any({ held => held.path.text == parent }) { tree.current = .Some(.Entry(contract.Path { text: parent })) }
+            []
+        }
+        "F2" => {
+            tree.naming = .Some(Naming { target: .Entry(row.path.clone()), name: tui.typing.Entry.of(row.name), refused: .None })
+            []
+        }
+        _ => [.AskToTrash(row.path)]
+    }
+}
+
+priv fn activated(row: Row) -> Vec<Request> {
+    match row.role {
+        .File | .Link => [.Open(row.path.clone())]
+        .ClosedFolder => [.Ask(.Expand { folder: row.path.clone() })]
+        .OpenFolder => [.Ask(.Collapse { folder: row.path.clone() })]
+    }
+}
+
+fn Tree.start_creating(mut tree: Tree, rows: [Row], root: contract.Path, entry: contract.tree.NewEntry) -> Vec<Request> {
+    let folder = tree.landing_folder(rows, root)
+    tree.naming = .Some(Naming { target: .New { folder: folder.clone(), entry }, name: tui.typing.Entry.of(""), refused: .None })
+    let is_closed = rows.any({ held => held.path == folder && held.role == .ClosedFolder })
+    if is_closed { [.Ask(.Expand { folder })] } else { [] }
+}
+
+priv fn Tree.landing_folder(tree: Tree, rows: [Row], root: contract.Path) -> contract.Path {
+    let .Some(.Entry { path }) = tree.current else { return root.clone() }
+    for row in rows {
+        if row.path != path { continue }
+        return if row.role == .OpenFolder || row.role == .ClosedFolder { path.clone() } else { contract.Path { text: parent_of(path.text) } }
+    }
+    root.clone()
+}
+
+fn Tree.press_name(mut tree: Tree, files: contract.tree.Snapshot, press: tui.keys.Press) -> Vec<Request> {
+    let .Some(naming) = tree.naming.clone() else { return [] }
+    match press.chord() {
+        "Escape" => {
+            tree.naming = .None
+            []
+        }
+        "Enter" => tree.keep_name(files, naming)
+        _ => {
+            let _ = naming.name.press(press)
+            tree.naming = .Some(Naming { refused: .None, ..naming })
+            []
+        }
+    }
+}
+
+priv fn Tree.keep_name(mut tree: Tree, files: contract.tree.Snapshot, naming: Naming) -> Vec<Request> {
+    if name_problem(files, naming) is .Some(problem) {
+        tree.naming = .Some(Naming { target: naming.target.clone(), name: naming.name.clone(), refused: .Some(problem) })
+        return []
+    }
+    let name = naming.name.text.trim().clone()
+    tree.naming = .None
+    match naming.target {
+        .Entry { path } => {
+            if name_of(path.text) == name { return [] }
+            tree.current = .Some(.Entry(child_path(parent_of(path.text), name)))
+            [.Ask(.Rename { path: path.clone(), name })]
+        }
+        .New { folder, entry } => {
+            let path = child_path(folder.text, name)
+            tree.current = .Some(.Entry(path.clone()))
+            [.Ask(.Create { path, entry })]
+        }
+    }
+}
+
+priv fn name_problem(files: contract.tree.Snapshot, naming: Naming) -> Option<NameProblem> {
+    let name = naming.name.text.trim()
+    if name.is_empty() { return .Some(.Empty) }
+    if name.contains("/") { return .Some(.HoldsSlash) }
+    let (folder, own) = match naming.target {
+        .Entry { path } => (parent_of(path.text), name_of(path.text))
+        .New { folder, .. } => (folder.text.clone(), "")
+    }
+    for expanded in files.expanded {
+        if expanded.folder.text != folder { continue }
+        if expanded.entries.any({ entry => entry.name == name && entry.name != own }) { return .Some(.Taken) }
+    }
+    .None
+}

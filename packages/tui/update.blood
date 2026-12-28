@@ -1,0 +1,108 @@
+namespace tui
+
+fn State.update(mut state: State, message: Message, now: Moment) -> Vec<Effect> {
+    state.now = now
+    match message {
+        .CoreChanged(change) => state.learn(change)
+        .CoreStartFailed(explanation) => state.start_failure = .Some(explanation.clone())
+        .Pressed(press) => state.take_press(press)
+        .Pasted(text) => state.take_paste(text)
+        .Pointed(pointer) => state.take_pointer(pointer)
+        .FocusMoved(attention) => state.move_attention(attention)
+        .Resized { columns, rows } => {
+            state.columns = columns
+            state.rows = rows
+        }
+        .TimePassed => state.pass_time()
+    }
+    state.follow_what_is_shown()
+    std.mem.take(mut state.effects)
+}
+
+priv fn State.follow_what_is_shown(mut state: State) {
+    state.hold_selection()
+    state.follow_terminal()
+    state.follow_document()
+    state.follow_space()
+    state.fit_pane()
+    state.fit_reader()
+    state.notice_seeing()
+}
+
+priv fn State.pass_time(mut state: State) {
+    if state.notice is .Some(notice) && state.now.instant >= notice.until { state.notice = .None }
+    if state.seen_at() is .Some(moment) && state.now.instant >= moment { state.mark_seen() }
+}
+
+fn State.ask(mut state: State, command: contract.Command, asked: Asked) {
+    match (try state.connection.request(command)) {
+        .Ok(request) => {
+            let _ = state.asked.insert(request, asked.clone())
+        }
+        .Err(_) => state.tell("That is too large to send at once.")
+    }
+}
+
+fn State.organise(mut state: State, command: contract.organisation.Command, asked: Asked) { state.ask(.Organisation(command.clone()), asked) }
+
+priv const NOTICE_TIME: u64 = 6_000_000_000
+
+fn State.tell(mut state: State, text: str) {
+    state.notice = .Some(Notice { text: text.clone(), until: std.time.Instant { ns: state.now.instant.ns + NOTICE_TIME } })
+}
+
+fn State.act(mut state: State, action: tui.preferences.Action) {
+    match action {
+        .SwitchView => state.switch_view()
+        .GoToTab(position) => state.go_to_tab(position)
+        .NextTab => state.go_to_neighbour(1)
+        .PreviousTab => state.go_to_neighbour(-1)
+        .NewTerminal => state.open_tab(.Shell)
+        .CloseTerminal => if state.current_tab() is .Some(tab) { state.close_tab(tab) }
+        .LastFile => state.turn_last_file()
+        .ToggleSidebar => state.toggle_sidebar()
+        .GoToList => state.go_to_list()
+        .ShowSettings => {
+            state.panel = .Closed
+            state.focus = .Main
+            state.place = .Settings
+        }
+        .Leave => state.effects.push(.Leave)
+        .SearchHistory => state.change_pane({ mut pane => pane.start_search() })
+        .PageUp => state.change_pane({ mut pane => pane.scroll_page(.Older) })
+        .PageDown => state.change_pane({ mut pane => pane.scroll_page(.Newer) })
+        .QuickOpen => state.panel = .Finding(tui.files.Palette.new())
+        .Save | .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll | .Find | .FindNext | .FindPrevious | .GoToLine | .CloseFile | .ChangeView => state.act_on_document(action)
+    }
+}
+
+priv fn State.switch_view(mut state: State) {
+    state.panel = .Closed
+    state.focus = .Main
+    state.place = if state.place == .Agents { .Editor } else { .Agents }
+}
+
+priv fn State.turn_last_file(mut state: State) {
+    if state.place != .Agents { return }
+    if state.document is .None { return state.tell("No file is open") }
+    state.panel = if state.panel == .LastFile { .Closed } else { .LastFile }
+}
+
+priv fn State.toggle_sidebar(mut state: State) {
+    if !state.list_fits() {
+        state.focus = if state.focus == .List { .Main } else { .List }
+        return
+    }
+    state.sidebar = if state.sidebar == .Visible { .Hidden } else { .Visible }
+    state.focus = .Main
+}
+
+priv fn State.go_to_list(mut state: State) {
+    if state.focus == .List {
+        state.focus = .Main
+        return
+    }
+    if state.place == .Settings { state.place = .Agents }
+    state.focus = .List
+    if state.place == .Agents && state.cursor is .None && state.current_tab() is .Some(tab) { state.cursor = .Some(.Tab(tab.tab)) }
+}

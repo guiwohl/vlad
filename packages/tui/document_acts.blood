@@ -1,0 +1,73 @@
+namespace tui
+
+fn State.act_on_document(mut state: State, action: tui.preferences.Action) {
+    let .Some(document) = state.watched_document else { return state.tell("No file is open") }
+    match action {
+        .Save => if state.standing() is .Conflicted { .. } { state.panel = .Asking(conflict_dialog(document)) } else { state.act_in_core(document, .Save) }
+        .Undo => state.act_in_core(document, .Undo)
+        .Redo => state.act_in_core(document, .Redo)
+        .CloseFile => state.act_in_core(document, .Close { unsaved_text: .KeepAndRefuse })
+        .ChangeView => state.change_view()
+        _ => state.act_on_text(action)
+    }
+}
+
+fn State.act_in_core(mut state: State, document: contract.DocumentId, action: contract.document.Action) {
+    if (try state.connection.act(document, action)).is_err() { state.tell("Opening the file") }
+}
+
+priv fn State.change_view(mut state: State) {
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    reader.reading = if reader.reading == .Source && state.shows_markdown() { .Page } else { .Source }
+    state.reader = .Some(reader)
+}
+
+priv fn State.act_on_text(mut state: State, action: tui.preferences.Action) {
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    let requests: Vec<tui.editing.Request> = []
+    let copied = ""
+    if state.document_text() is .Some(working) {
+        let selection = selection_of(working)
+        let text = working.text()
+        reader.reading = .Source
+        match action {
+            .Copy => copied = tui.editing.chosen_text(text, selection)
+            .Cut => {
+                copied = tui.editing.chosen_text(text, selection)
+                if !copied.is_empty() { requests = reader.surface.replace_selection(selection, "") }
+            }
+            .Paste => requests = reader.surface.replace_selection(selection, state.clipboard)
+            .SelectAll => requests = [.Select(contract.document.Selection { anchor_byte: 0, head_byte: text.len() })]
+            .Find => reader.surface.open_find(text, selection)
+            .GoToLine => reader.surface.open_go_to_line()
+            .FindNext => requests = reader.surface.find_again(text, selection, .Forward)
+            .FindPrevious => requests = reader.surface.find_again(text, selection, .Backward)
+            _ => ()
+        }
+    }
+    state.reader = .Some(reader)
+    if !copied.is_empty() {
+        state.clipboard = copied.clone()
+        state.effects.push(.WriteClipboard(copied))
+    }
+    state.carry_out_edits(requests)
+}
+
+fn State.end_document_act(mut state: State, document: contract.DocumentId, action: contract.document.Action, fate: client.Fate) {
+    match fate {
+        .Answered(.Done(_)) => ()
+        .Unknown => state.tell("The connection broke before the core answered. Check the result and try again if needed.")
+        .Answered(.Refused(refusal)) => {
+            if action is .Close { .. } && refusal.kind == .UnsavedText {
+                state.panel = .Asking(unsaved_dialog(document, state.document_name(document)))
+            } else {
+                state.tell(refusal.explanation)
+            }
+        }
+    }
+}
+
+fn State.document_name(state: State, document: contract.DocumentId) -> str {
+    for held in state.open_documents() { if held.document == document { return tui.files.name_of(held.path.text) } }
+    if state.connection.mirror().document(document) is .Some(held) { tui.files.name_of(held.path().text) } else { "" }
+}

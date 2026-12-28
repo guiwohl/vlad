@@ -1,0 +1,114 @@
+namespace tui.agents
+
+@derive(Copy, Eq, Show)
+enum DraftSubject {
+    NewFolder { place: contract.organisation.ItemPlace }
+    NewSpace { place: contract.organisation.ItemPlace }
+    Directory { space: contract.SpaceId }
+    ItemName { item: contract.organisation.Item }
+    TabName { tab: contract.TabId }
+}
+
+@derive(Copy, Eq, Show)
+enum FieldKind { Name, Directory }
+
+@derive(Eq, Show)
+struct Field { kind: FieldKind, entry: tui.typing.Entry }
+
+@derive(Copy, Eq, Show)
+enum DraftProblem { NameMissing, DirectoryMissing, DirectoryNotAbsolute }
+
+@derive(Eq, Show)
+struct Draft { subject: DraftSubject, fields: Vec<Field>, current: u64, refused: Option<DraftProblem> }
+
+fn Draft.new_folder(place: contract.organisation.ItemPlace) -> Draft { drafting(.NewFolder(place), [field(.Name, "")]) }
+
+fn Draft.new_space(place: contract.organisation.ItemPlace, directory: str) -> Draft {
+    drafting(.NewSpace(place), [field(.Name, ""), field(.Directory, directory)])
+}
+
+fn Draft.directory(space: contract.organisation.Space) -> Draft { drafting(.Directory(space.space), [field(.Directory, space.directory.text)]) }
+
+fn Draft.item_name(item: contract.organisation.Item, name: str) -> Draft { drafting(.ItemName(item), [field(.Name, name)]) }
+
+fn Draft.tab_name(tab: contract.organisation.Tab) -> Draft { drafting(.TabName(tab.tab), [field(.Name, tab.name)]) }
+
+priv fn drafting(subject: DraftSubject, move fields: Vec<Field>) -> Draft { Draft { subject, fields, current: 0, refused: .None } }
+
+priv fn field(kind: FieldKind, text: str) -> Field { Field { kind, entry: tui.typing.Entry.of(text) } }
+
+fn Draft.title(draft: Draft) -> str {
+    match draft.subject {
+        .NewFolder(_) => "New folder"
+        .NewSpace(_) => "New space"
+        .Directory(_) => "Change directory"
+        .ItemName(_) | .TabName(_) => "Rename"
+    }
+}
+
+fn Draft.act(draft: Draft) -> str {
+    match draft.subject {
+        .NewFolder(_) => "Create folder"
+        .NewSpace(_) => "Create space"
+        .Directory(_) => "Change directory"
+        .ItemName(_) | .TabName(_) => "Rename"
+    }
+}
+
+fn FieldKind.label(kind: FieldKind) -> str { if kind == .Name { "Name" } else { "Directory" } }
+
+fn DraftProblem.explanation(problem: DraftProblem) -> str {
+    match problem {
+        .NameMissing => "Give it a name."
+        .DirectoryMissing => "Say in which directory its terminals start."
+        .DirectoryNotAbsolute => "Write the whole path, starting with / or ~."
+    }
+}
+
+fn Draft.press(mut draft: Draft, press: tui.keys.Press) {
+    draft.refused = .None
+    let count = draft.fields.len()
+    match press.chord() {
+        "Tab" | "Down" => draft.current = (draft.current + 1) % count
+        "Shift+Tab" | "Up" => draft.current = (draft.current + count - 1) % count
+        _ => { let _ = draft.fields[draft.current].entry.press(press) }
+    }
+}
+
+fn Draft.insert(mut draft: Draft, text: str) { draft.fields[draft.current].entry.insert(text) }
+
+fn Draft.problem(draft: Draft) -> Option<(u64, DraftProblem)> {
+    for index in 0..draft.fields.len() {
+        if field_problem(draft.fields[index]) is .Some(problem) { return .Some((index, problem)) }
+    }
+    .None
+}
+
+priv fn field_problem(field: Field) -> Option<DraftProblem> {
+    let text = field.entry.text.trim()
+    if field.kind == .Name { return if text.is_empty() { .Some(.NameMissing) } else { .None } }
+    if text.is_empty() { return .Some(.DirectoryMissing) }
+    if text.starts_with("/") || text == "~" || text.starts_with("~/") { .None } else { .Some(.DirectoryNotAbsolute) }
+}
+
+fn Draft.refuse(mut draft: Draft, at: u64, problem: DraftProblem) {
+    draft.current = at
+    draft.refused = .Some(problem)
+}
+
+fn Draft.command(draft: Draft, home: str) -> contract.organisation.Command {
+    let first = draft.fields[0].entry.text.trim().clone()
+    match draft.subject {
+        .NewFolder(place) => .CreateFolder { name: first, place }
+        .NewSpace(place) => .CreateSpace { name: first, directory: whole_path(draft.fields[1].entry.text, home), place }
+        .Directory(space) => .SetDirectory { space, directory: whole_path(first, home) }
+        .ItemName(item) => .Rename { item, name: first }
+        .TabName(tab) => .RenameTab { tab, name: first }
+    }
+}
+
+priv fn whole_path(typed: str, home: str) -> contract.Path {
+    let path = typed.trim()
+    if path.starts_with("~") { return contract.Path { text: "$home${path[1..path.len()]}" } }
+    contract.Path { text: path.clone() }
+}

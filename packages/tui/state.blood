@@ -1,0 +1,151 @@
+namespace tui
+
+@derive(Copy, Eq, Show)
+enum Focus { Main, List }
+
+@derive(Copy, Eq, Show)
+enum Keyboard { Direct, AfterPrefix }
+
+@derive(Copy, Eq, Show)
+enum Shown { Visible, Hidden }
+
+@derive(Eq, Show)
+enum Asked {
+    NewTab
+    NewSpace
+    Closing { tab: contract.TabId }
+    OpenFile
+    Files { query: str }
+    Request
+    Other
+}
+
+@derive(Copy, Eq, Show)
+struct Seeing { tab: contract.TabId, since: std.time.Instant }
+
+@derive(Eq, Show)
+struct Notice { text: str, until: std.time.Instant }
+
+struct State {
+    connection: client.Connection
+    values: tui.preferences.Values
+    shortcuts: tui.preferences.Shortcuts
+    figures: tui.figures.Choices
+    home_directory: str
+    now: Moment
+    columns: u64
+    rows: u64
+    place: tui.preferences.Place
+    focus: Focus
+    keyboard: Keyboard
+    sidebar: Shown
+    attention: tui.pane.Attention
+    panel: Panel
+    desk: tui.agents.Desk
+    cursor: Option<tui.agents.Node>
+    pane: Option<tui.pane.Pane>
+    tree: tui.files.Tree
+    document: Option<contract.DocumentId>
+    reader: Option<Reader>
+    page: tui.choices.Page
+    clipboard: str
+    notice: Option<Notice>
+    start_failure: Option<str>
+    seeing: Option<Seeing>
+    asked: Map<contract.RequestId, Asked>
+    early_presses: Vec<tui.keys.Press>
+    fitted: contract.terminal.Size
+    watched_terminal: Option<contract.TerminalId>
+    watched_document: Option<contract.DocumentId>
+    watched_space: Option<contract.SpaceId>
+    effects: Vec<Effect>
+}
+
+fn State.starting(home_directory: str, columns: u64, rows: u64, now: Moment) -> State {
+    let connection = client.Connection.new()
+    for subject in [contract.Subject.Organisation, contract.Subject.Settings, contract.Subject.Meters, contract.Subject.Usage] { connection.follow(subject) }
+    let values = tui.preferences.Values.over_defaults([])
+    State {
+        connection,
+        shortcuts: tui.preferences.Shortcuts.read(values),
+        figures: tui.figures.Choices.read(values),
+        values,
+        home_directory: home_directory.clone(),
+        now,
+        columns,
+        rows,
+        place: .Agents,
+        focus: .Main,
+        keyboard: .Direct,
+        sidebar: .Visible,
+        attention: .Here,
+        panel: .Closed,
+        desk: tui.agents.Desk.new(),
+        cursor: .None,
+        pane: .None,
+        tree: tui.files.Tree.new(),
+        document: .None,
+        reader: .None,
+        page: tui.choices.Page.new(),
+        clipboard: "",
+        notice: .None,
+        start_failure: .None,
+        seeing: .None,
+        asked: Map.new(),
+        early_presses: [],
+        fitted: contract.terminal.Size { columns: contract.terminal.CellCount(80), rows: contract.terminal.CellCount(24) },
+        watched_terminal: .None,
+        watched_document: .None,
+        watched_space: .None,
+        effects: [],
+    }
+}
+
+fn State.organisation(state: State) -> Option<view contract.organisation.Snapshot> { state.connection.mirror().organisation() }
+
+fn State.tabs(state: State) -> Vec<contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation() else { return [] }
+    state.desk.current_tabs(organisation)
+}
+
+fn State.current_tab(state: State) -> Option<contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation() else { return .None }
+    let .Some(tab) = state.desk.current_tab(organisation) else { return .None }
+    tui.agents.tab_of(organisation, tab)
+}
+
+fn State.current_space(state: State) -> Option<contract.SpaceId> {
+    let .Some(organisation) = state.organisation() else { return .None }
+    state.desk.current_space(organisation)
+}
+
+fn State.ending(state: State) -> Option<contract.terminal.Ending> {
+    let .Some(terminal) = state.watched_terminal else { return .None }
+    let .Some(held) = state.connection.mirror().terminal(terminal) else { return .None }
+    if held.life is .Ended(ending) { .Some(ending) } else { .None }
+}
+
+fn State.shows_document(state: State) -> bool { state.place == .Editor || state.panel == .LastFile }
+
+fn State.wakes_at(state: State) -> Option<std.time.Instant> {
+    let notice: Option<std.time.Instant> = if state.notice is .Some(notice) { .Some(notice.until) } else { .None }
+    earliest(earliest(state.connection.wake_at(), notice), earliest(state.seen_at(), state.next_age()))
+}
+
+priv const AGE_STEP: u64 = 60_000_000_000
+
+priv fn State.next_age(state: State) -> Option<std.time.Instant> {
+    if state.connection.mirror().usage() is .None { return .None }
+    .Some(std.time.Instant { ns: (state.now.instant.ns / AGE_STEP + 1) * AGE_STEP })
+}
+
+fn State.seen_at(state: State) -> Option<std.time.Instant> {
+    let .Some(seeing) = state.seeing else { return .None }
+    .Some(std.time.Instant { ns: seeing.since.ns + state.values.milliseconds("agents.seen_after") * 1_000_000 })
+}
+
+fn earliest(one: Option<std.time.Instant>, other: Option<std.time.Instant>) -> Option<std.time.Instant> {
+    let .Some(first) = one else { return other }
+    let .Some(second) = other else { return one }
+    .Some(if first <= second { first } else { second })
+}

@@ -1,0 +1,79 @@
+namespace tui.files
+
+fn entry(name: str, kind: contract.tree.EntryKind) -> contract.tree.Entry {
+    let visibility: contract.tree.Visibility = if name.starts_with(".") { .Hidden } else { .Shown }
+    contract.tree.Entry { name: name.clone(), kind, visibility, git_attention: .Considered }
+}
+
+fn path(text: str) -> contract.Path { contract.Path { text: text.clone() } }
+
+fn site() -> contract.tree.Snapshot {
+    contract.tree.Snapshot {
+        root: path("/site"),
+        expanded: [
+            contract.tree.ExpandedFolder { folder: path("/site"), entries: [entry("pages", .Folder), entry("work", .Folder), entry(".env", .File), entry("read.md", .File)] },
+            contract.tree.ExpandedFolder { folder: path("/site/pages"), entries: [entry("home.md", .File)] },
+        ],
+    }
+}
+
+fn key(chord: str) -> tui.keys.Press { tui.keys.Press { code: 0, modifiers: 0, key: chord.clone(), text: if chord.len() == 1 { chord.clone() } else { "" } } }
+
+fn on(text: str) -> Tree { Tree { current: .Some(.Entry(path(text))), ..Tree.new() } }
+
+fn named(mut tree: Tree, name: str) -> Vec<Request> {
+    for at in 0..name.len() { let _ = tree.press_name(site(), key(name[at..at + 1].clone())) }
+    tree.press_name(site(), key("Enter"))
+}
+
+test "an open folder shows what it holds under it" {
+    let rows = rows_of(site(), .LeftOut)
+    assert ["${row.depth} ${row.name}" for row in rows] == ["0 pages", "1 home.md", "0 work", "0 read.md"]
+}
+
+test "Enter opens a file and turns a folder" {
+    let rows = rows_of(site(), .Listed)
+    let tree = on("/site/read.md")
+    assert tree.press([], rows, "Enter") == [.Open(path("/site/read.md"))]
+    tree = on("/site/pages")
+    assert tree.press([], rows, "Enter") == [.Ask(.Collapse { folder: path("/site/pages") })]
+}
+
+test "Left goes from a file to its folder" {
+    let tree = on("/site/pages/home.md")
+    let _ = tree.press([], rows_of(site(), .Listed), "Left")
+    assert tree == on("/site/pages")
+}
+
+test "a new file lands in the chosen folder, opened first" {
+    let tree = on("/site/work")
+    assert tree.start_creating(rows_of(site(), .Listed), path("/site"), .File) == [.Ask(.Expand { folder: path("/site/work") })]
+    assert named(mut tree, "a.md") == [.Ask(.Create { path: path("/site/work/a.md"), entry: .File })]
+}
+
+test "a taken name is refused and stays to be corrected" {
+    let tree = on("/site/read.md")
+    let _ = tree.start_creating(rows_of(site(), .Listed), path("/site"), .File)
+    assert named(mut tree, "read.md") == []
+    let .Some(naming) = tree.naming else { assert false }
+    assert naming.refused == .Some(.Taken)
+}
+
+test "nothing goes to the trash without a question" {
+    let tree = on("/site/read.md")
+    assert tree.press([], rows_of(site(), .Listed), "Delete") == [.AskToTrash(path("/site/read.md"))]
+}
+
+test "an answer to an older search is ignored" {
+    let palette = Palette.new()
+    let _ = palette.press(key("a"))
+    let _ = palette.press(key("b"))
+    palette.answer("a", [path("/site/a")])
+    assert palette.paths.is_empty() && palette.hint() == "Searching"
+}
+
+test "a folder holding changes is marked" {
+    let marks = change_marks([contract.git.Change { path: path("/site/pages/home.md"), area: .Unstaged, kind: .Modified }])
+    assert marks.get_cloned("/site/pages") == .Some(.Within)
+    assert marks.get_cloned("/site/pages/home.md") == .Some(.Modified)
+}

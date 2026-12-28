@@ -1,0 +1,98 @@
+namespace tui
+
+fn State.press_panel(mut state: State, press: tui.keys.Press) {
+    match state.panel {
+        .Closed | .LastFile => ()
+        .Menu(menu) => state.press_menu(menu.clone(), press.chord())
+        .Drafting(draft) => state.press_draft(draft.clone(), press)
+        .Asking(dialog) => state.press_dialog(dialog.clone(), press.chord())
+        .Finding(palette) => {
+            let next = palette.clone()
+            let request = next.press(press)
+            state.panel = .Finding(next)
+            state.carry_out_finding(request)
+        }
+    }
+}
+
+priv fn State.press_menu(mut state: State, move menu: tui.agents.Menu, chord: str) {
+    match chord {
+        "Escape" => state.panel = .Closed
+        "Up" => {
+            menu.walk(-1)
+            state.panel = .Menu(menu)
+        }
+        "Down" => {
+            menu.walk(1)
+            state.panel = .Menu(menu)
+        }
+        "Enter" => {
+            state.panel = .Closed
+            state.perform(menu.entries[menu.chosen].act, menu.node)
+        }
+        _ => {
+            let .Some(index) = menu.entries.find_index({ entry => entry.key == chord }) else { return }
+            state.panel = .Closed
+            state.perform(menu.entries[index].act, menu.node)
+        }
+    }
+}
+
+priv fn State.press_draft(mut state: State, move draft: tui.agents.Draft, press: tui.keys.Press) {
+    match press.chord() {
+        "Escape" => state.panel = .Closed
+        "Enter" => {
+            if draft.problem() is .Some((at, problem)) {
+                draft.refuse(at, problem)
+                state.panel = .Drafting(draft)
+                return
+            }
+            state.panel = .Closed
+            state.organise(draft.command(state.home_directory), if draft.subject is .NewSpace(_) { .NewSpace } else { .Request })
+        }
+        _ => {
+            draft.press(press)
+            state.panel = .Drafting(draft)
+        }
+    }
+}
+
+priv fn State.press_dialog(mut state: State, move dialog: Dialog, chord: str) {
+    match chord {
+        "Escape" => state.panel = .Closed
+        "Down" | "Right" | "Tab" => {
+            dialog.walk(1)
+            state.panel = .Asking(dialog)
+        }
+        "Up" | "Left" | "Shift+Tab" => {
+            dialog.walk(dialog.answers.len() - 1)
+            state.panel = .Asking(dialog)
+        }
+        "Enter" => {
+            state.panel = .Closed
+            state.carry_out(dialog.answers[dialog.chosen].consequence.clone())
+        }
+        _ => ()
+    }
+}
+
+priv fn State.carry_out(mut state: State, consequence: Consequence) {
+    match consequence {
+        .Nothing => ()
+        .DeleteItem(item) => state.organise(.Delete { item, running_tabs: state.running_tabs_of(item) }, .Request)
+        .EndTab(tab) => state.end_tab(tab, .End)
+        .SaveAndClose(document) => {
+            state.act_in_core(document, .Save)
+            state.act_in_core(document, .Close { unsaved_text: .KeepAndRefuse })
+        }
+        .DiscardAndClose(document) => state.act_in_core(document, .Close { unsaved_text: .Discard })
+        .Resolve { document, resolution } => state.act_in_core(document, .ResolveConflict { resolution })
+        .Trash(path) => state.ask_tree(.Trash { path: path.clone() })
+    }
+}
+
+priv fn State.running_tabs_of(state: State, item: contract.organisation.Item) -> contract.organisation.RunningTabs {
+    let .Space(space) = item else { return .KeepAndRefuse }
+    let .Some(organisation) = state.organisation() else { return .KeepAndRefuse }
+    if tui.agents.tabs_in(organisation, space).is_empty() { .KeepAndRefuse } else { .End }
+}

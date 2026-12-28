@@ -1,0 +1,91 @@
+namespace tui.editing
+
+fn Surface.open_find(mut surface: Surface, text: str, selection: contract.document.Selection) {
+    let chosen = chosen_text(text, selection)
+    let suggested = if chosen.is_empty() || chosen.contains("\n") { surface.query.clone() } else { chosen }
+    surface.bar = .Find(tui.typing.Entry.of(suggested))
+}
+
+fn Surface.open_go_to_line(mut surface: Surface) { surface.bar = .GoToLine(tui.typing.Entry.of("")) }
+
+fn Surface.find_again(mut surface: Surface, text: str, selection: contract.document.Selection, way: Way) -> Vec<Request> {
+    if surface.query.is_empty() {
+        surface.open_find(text, selection)
+        return []
+    }
+    let found = match way {
+        .Forward => next_match(text, surface.query, last_byte(selection), .AnyCase)
+        .Backward => previous_match(text, surface.query, first_byte(selection), .AnyCase)
+    }
+    surface.select_found(found)
+}
+
+priv fn Surface.select_found(mut surface: Surface, found: Option<u64>) -> Vec<Request> {
+    surface.wanted_column = .None
+    let .Some(start) = found else { return [] }
+    [.Select(contract.document.Selection { anchor_byte: start, head_byte: start + surface.query.len() })]
+}
+
+fn Surface.press_bar(mut surface: Surface, text: str, selection: contract.document.Selection, press: tui.keys.Press) -> Vec<Request> {
+    if press.chord() == "Escape" {
+        surface.bar = .Closed
+        return []
+    }
+    match surface.bar {
+        .Closed => []
+        .Find { query } => surface.press_find(text, selection, query.clone(), press)
+        .GoToLine { number } => surface.press_go_to_line(number.clone(), press)
+    }
+}
+
+priv fn Surface.press_find(
+    mut surface: Surface, text: str, selection: contract.document.Selection, move query: tui.typing.Entry, press: tui.keys.Press,
+) -> Vec<Request> {
+    match press.chord() {
+        "Enter" | "Down" | "F3" => return surface.find_again(text, selection, .Forward)
+        "Shift+Enter" | "Up" | "Shift+F3" => return surface.find_again(text, selection, .Backward)
+        _ => {}
+    }
+    let _ = query.press(press)
+    surface.query = query.text.clone()
+    surface.bar = .Find(query)
+    let found = next_match(text, surface.query, first_byte(selection), .AnyCase)
+    surface.select_found(found)
+}
+
+priv fn Surface.press_go_to_line(mut surface: Surface, move number: tui.typing.Entry, press: tui.keys.Press) -> Vec<Request> {
+    if press.chord() != "Enter" {
+        let _ = number.press(press)
+        surface.bar = .GoToLine(number)
+        return []
+    }
+    let wanted: Option<u64> = try std.text.parse_u64(number.text.trim())
+    surface.bar = .Closed
+    let .Some(line) = wanted else { return [] }
+    [.Select(caret(surface.lines.start(std.num.clamp<u64>(line, 1, surface.lines.count()) - 1)))]
+}
+
+fn Surface.insert_in_bar(mut surface: Surface, typed: str) {
+    match surface.bar {
+        .Closed => {}
+        .Find { query } => {
+            let longer = query.clone()
+            longer.insert(typed)
+            surface.query = longer.text.clone()
+            surface.bar = .Find(longer)
+        }
+        .GoToLine { number } => {
+            let longer = number.clone()
+            longer.insert(typed)
+            surface.bar = .GoToLine(longer)
+        }
+    }
+}
+
+fn Surface.match_standing(surface: Surface, text: str, selection: contract.document.Selection) -> str {
+    if surface.query.is_empty() { return "" }
+    let found = matches_in(text, surface.query, 0, text.len(), .AnyCase)
+    if found.is_empty() { return "No matches" }
+    let .Some(index) = found.find_index({ start => start == first_byte(selection) }) else { return "${found.len()}" }
+    "${index + 1} of ${found.len()}"
+}

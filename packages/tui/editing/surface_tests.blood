@@ -1,0 +1,91 @@
+namespace tui.editing
+
+priv const PLAIN: Manner = Manner { tab_width: 4, height: 5, width: 40, indent: .Spaces }
+
+fn key(chord: str) -> tui.keys.Press {
+    let held: u8 = if chord.contains("Shift+") { terminal.MOD_SHIFT } else { 0 }
+    let bare = chord.replace("Shift+", "").replace("Ctrl+", "")
+    tui.keys.Press { code: 0, modifiers: if chord.contains("Ctrl+") { held | terminal.MOD_CTRL } else { held }, key: bare, text: "" }
+}
+
+fn typed(text: str) -> tui.keys.Press { tui.keys.Press { code: 0, modifiers: 0, key: "", text: text.clone() } }
+
+struct Page { text: str, selection: contract.document.Selection, surface: Surface }
+
+fn page(marked: str) -> Page {
+    let at: Option<u64> = try marked.find("|")
+    let text = marked.replace("|", "")
+    Page { selection: caret(at ?? 0), surface: Surface.of(text), text }
+}
+
+fn Page.press(mut page: Page, pressed: tui.keys.Press) {
+    for request in page.surface.press(page.text, page.selection, pressed, PLAIN) {
+        match request {
+            .Select { selection } => page.selection = selection
+            .Edit { replacements } => {
+                for index in 0..replacements.len() {
+                    let change = replacements[replacements.len() - 1 - index].clone()
+                    let end = change.range.start_byte + change.range.byte_count
+                    page.text = "${page.text[..change.range.start_byte]}${change.text}${page.text[end..]}"
+                    page.selection = caret(change.range.start_byte + change.text.len())
+                }
+                page.surface.adopt(page.text)
+            }
+        }
+    }
+}
+
+fn Page.shown(page: Page) -> str { "${page.text[..page.selection.head_byte]}|${page.text[page.selection.head_byte..]}" }
+
+fn after(marked: str, chords: [str]) -> str {
+    let page = page(marked)
+    for chord in chords { page.press(key(chord)) }
+    page.shown()
+}
+
+test "moving down through a short line keeps the column" { assert after("abcd|\nx\nabcd", ["Down", "Down"]) == "abcd\nx\nabcd|" }
+
+test "a new line keeps the indentation" { assert after("  one|", ["Enter"]) == "  one\n  |" }
+
+test "Home goes to the text and then to the margin" {
+    assert after("  one|", ["Home"]) == "  |one"
+    assert after("  one|", ["Home", "Home"]) == "|  one"
+}
+
+test "erasing a word takes the whole word" { assert after("one two|", ["Ctrl+Backspace"]) == "one |" }
+
+test "typing replaces the selection" {
+    let page = page("one| two")
+    for _ in 0..4u64 { page.press(key("Shift+Right")) }
+    page.press(typed("!"))
+    assert page.shown() == "one!|"
+}
+
+test "Tab moves every selected line" {
+    let page = page("|a\nb")
+    page.press(key("Shift+Down"))
+    page.press(key("Tab"))
+    assert page.text == "    a\n    b"
+}
+
+test "searching selects the match as it is typed and Enter goes to the next" {
+    let page = page("|one two one")
+    page.surface.open_find(page.text, page.selection)
+    page.press(typed("one"))
+    assert page.selection == contract.document.Selection { anchor_byte: 0, head_byte: 3 }
+    page.press(key("Enter"))
+    assert page.selection == contract.document.Selection { anchor_byte: 8, head_byte: 11 }
+    assert page.surface.match_standing(page.text, page.selection) == "2 of 2"
+}
+
+test "the caret stays in view" {
+    let page = page("|1\n2\n3\n4\n5\n6\n7")
+    page.surface.reveal(page.text, page.text.len(), PLAIN)
+    assert page.surface.top == 2
+}
+
+test "source shows its numbers and its tabs" {
+    let grid = terminal.new_grid(14, 2)
+    Surface.of("a\n\tb").draw(mut grid, tui.drawing.Area { column: 0, row: 0, width: 14, height: 2 }, "a\n\tb", caret(0), .Absolute, 4)
+    assert tui.drawing.picture(grid) == "  1  a\n  2      b"
+}
