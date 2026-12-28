@@ -13,7 +13,7 @@ A manager for coding agents, with a Markdown editor, for Linux.
 
 ## Install
 
-Version 0.1, built from source. It needs [Blood](https://github.com/anomalyco/blood) 0.0.25,
+Version 0.1, built from source. It needs [Blood](https://github.com/anomalyco/blood) 0.0.26,
 [just](https://just.systems), a C compiler and wgpu-native 29 in `~/.local/wgpu-native`.
 
 ```sh
