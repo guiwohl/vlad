@@ -1,0 +1,43 @@
+namespace usage
+
+fn limits_line(time: str, limit: str, primary: str, secondary: str) -> str {
+    "{\"timestamp\":\"$time\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null,\"rate_limits\":{\"limit_id\":\"$limit\",\"primary\":$primary,\"secondary\":$secondary}}}\n"
+}
+
+test "the latest limits of a session give its reading" {
+    let lines = limits_line("1970-01-01T00:01:00.000Z", "codex", r#"{"used_percent":1.0,"window_minutes":300,"resets_at":900}"#, "null")
+    lines.push(limits_line("1970-01-01T00:02:00.500Z", "codex", r#"{"used_percent":7.0,"window_minutes":300,"resets_at":900}"#, r#"{"used_percent":50,"window_minutes":10080,"resets_at":9000}"#))
+    let expected = LimitReading {
+        windows: [
+            WindowUsage { window: .Session, used: Share { basis_points: 700 }, resets_at: .Some(Moment { unix_seconds: 900 }) },
+            WindowUsage { window: .Week, used: Share { basis_points: 5000 }, resets_at: .Some(Moment { unix_seconds: 9000 }) },
+        ],
+        measured_at: Moment { unix_seconds: 120 },
+    }
+    assert codex_limits(lines) == CodexLimits { latest: .Some(expected), damaged_lines: 0 }
+}
+
+test "a window of another length keeps its length" {
+    let lines = limits_line("1970-01-01T00:01:00Z", "codex", r#"{"used_percent":2,"window_minutes":43200}"#, "null")
+    let expected = LimitReading { windows: [WindowUsage { window: .Spanning { minutes: 43_200 }, used: Share { basis_points: 200 }, resets_at: .None }], measured_at: Moment { unix_seconds: 60 } }
+    assert codex_limits(lines).latest == .Some(expected)
+}
+
+test "limits of a single model do not replace the account limits" {
+    let lines = limits_line("1970-01-01T00:01:00Z", "codex", r#"{"used_percent":2,"window_minutes":300}"#, "null")
+    lines.push(limits_line("1970-01-01T00:02:00Z", "codex_some_model", r#"{"used_percent":99,"window_minutes":300}"#, "null"))
+    let .Some(reading) = codex_limits(lines).latest else {
+        assert false
+        return
+    }
+    assert reading.measured_at == Moment { unix_seconds: 60 }
+}
+
+test "damaged lines are counted and skipped" {
+    let lines = "{\"type\":\"event_msg\",\"payl\nnot json\n\n"
+    lines.push(limits_line("1970-01-01T00:01:00Z", "codex", r#"{"used_percent":2,"window_minutes":300}"#, "null"))
+    lines.push(limits_line("yesterday", "codex", r#"{"used_percent":3,"window_minutes":300}"#, "null"))
+    let limits = codex_limits(lines)
+    assert limits.damaged_lines == 3
+    assert limits.latest.is_some()
+}

@@ -1,0 +1,145 @@
+namespace usage
+
+fn claude_line(time: str, message: str, model: str, output: u64) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"$time\",\"message\":{\"id\":\"$message\",\"model\":\"$model\",\"usage\":{\"input_tokens\":10,\"output_tokens\":$output,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":40}}}\n"
+}
+
+fn codex_model_line(model: str) -> str {
+    "{\"type\":\"turn_context\",\"payload\":{\"model\":\"$model\"}}\n"
+}
+
+fn codex_count_line(time: str, total_input: u64) -> str {
+    "{\"type\":\"event_msg\",\"timestamp\":\"$time\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":$total_input,\"output_tokens\":5},\"last_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":60,\"cache_write_input_tokens\":10,\"output_tokens\":5}}}}\n"
+}
+
+fn in_utc() -> History { History.starting(UtcOffset { minutes: 0 }) }
+
+fn row(day: u32, provider: Provider, model: str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> DailyUsage {
+    DailyUsage { day: Day { days_since_unix_epoch: day }, provider, model: model.clone(), tokens: TokenCounts { input, output, cache_read, cache_write } }
+}
+
+test "tokens are summed by day, provider and model" {
+    let history = in_utc()
+    let lines = claude_line("1970-01-02T10:00:00.000Z", "a", "opus", 1)
+    lines.push(claude_line("1970-01-02T11:00:00.000Z", "b", "opus", 2))
+    lines.push(claude_line("1970-01-02T11:00:00.000Z", "c", "haiku", 4))
+    lines.push(claude_line("1970-01-01T11:00:00.000Z", "d", "opus", 8))
+    history.absorb(.Claude, "one", lines)
+    assert history.daily() == [row(0, .Claude, "opus", 10, 8, 30, 40), row(1, .Claude, "haiku", 10, 4, 30, 40), row(1, .Claude, "opus", 20, 3, 60, 80)]
+}
+
+test "a message repeated across lines and files is counted once" {
+    let history = in_utc()
+    let line = claude_line("1970-01-01T10:00:00Z", "a", "opus", 7)
+    let twice = "${line}${line}"
+    history.absorb(.Claude, "one", twice)
+    history.absorb(.Claude, "two", line)
+    assert history.daily() == [row(0, .Claude, "opus", 10, 7, 30, 40)]
+}
+
+test "a message that grows while it is written counts its largest figures" {
+    let history = in_utc()
+    let lines = claude_line("1970-01-01T10:00:00Z", "a", "opus", 3)
+    lines.push(claude_line("1970-01-01T10:00:01Z", "a", "opus", 90))
+    lines.push(claude_line("1970-01-01T10:00:02Z", "a", "opus", 50))
+    history.absorb(.Claude, "one", lines)
+    assert history.daily() == [row(0, .Claude, "opus", 10, 90, 30, 40)]
+}
+
+test "messages without any tokens add no row" {
+    let history = in_utc()
+    let line = r#"{"type":"assistant","timestamp":"1970-01-01T10:00:00Z","message":{"id":"e","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#
+    let lines = "${line}\n{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n"
+    history.absorb(.Claude, "one", lines)
+    assert history.daily().is_empty()
+    assert history.damaged_lines() == 0
+}
+
+test "the day follows the time zone offset" {
+    let west = History.starting(UtcOffset { minutes: -180 })
+    let east = History.starting(UtcOffset { minutes: 120 })
+    let line = claude_line("1970-01-02T02:00:00Z", "a", "opus", 1)
+    let late = claude_line("1970-01-02T23:00:00Z", "b", "opus", 1)
+    west.absorb(.Claude, "one", line)
+    east.absorb(.Claude, "one", late)
+    assert west.daily() == [row(0, .Claude, "opus", 10, 1, 30, 40)]
+    assert east.daily() == [row(2, .Claude, "opus", 10, 1, 30, 40)]
+}
+
+test "Codex input excludes what was read from or written to the cache" {
+    let history = in_utc()
+    let lines = codex_model_line("astra")
+    lines.push(codex_count_line("1970-01-01T10:00:00Z", 100))
+    history.absorb(.Codex, "one", lines)
+    assert history.daily() == [row(0, .Codex, "astra", 30, 5, 60, 10)]
+}
+
+test "a repeated Codex count is counted once" {
+    let history = in_utc()
+    let lines = codex_model_line("astra")
+    lines.push(codex_count_line("1970-01-01T10:00:00Z", 100))
+    lines.push(codex_count_line("1970-01-01T10:00:09Z", 100))
+    lines.push(codex_count_line("1970-01-01T10:01:00Z", 200))
+    history.absorb(.Codex, "one", lines)
+    history.absorb(.Codex, "copy", lines)
+    assert history.daily() == [row(0, .Codex, "astra", 60, 10, 120, 20)]
+}
+
+test "each Codex file keeps its own model" {
+    let history = in_utc()
+    history.absorb(.Codex, "one", codex_model_line("astra"))
+    history.absorb(.Codex, "two", codex_model_line("sol"))
+    history.absorb(.Codex, "one", codex_count_line("1970-01-01T10:00:00Z", 100))
+    assert history.daily() == [row(0, .Codex, "astra", 30, 5, 60, 10)]
+}
+
+test "a Codex count before any model is named is still counted" {
+    let history = in_utc()
+    history.absorb(.Codex, "one", codex_count_line("1970-01-01T10:00:00Z", 100))
+    assert history.daily() == [row(0, .Codex, "unknown", 30, 5, 60, 10)]
+}
+
+test "damaged history lines are counted and skipped" {
+    let history = in_utc()
+    let lines = "{\"type\":\"assistant\",\"mess\nrubbish\n\n"
+    lines.push(claude_line("noon", "a", "opus", 1))
+    lines.push(r#"{"type":"assistant","timestamp":"1970-01-01T10:00:00Z","message":{"model":"opus","usage":{"input_tokens":1}}}"#)
+    lines.push("\n")
+    lines.push(claude_line("1970-01-01T10:00:00Z", "b", "opus", 1))
+    history.absorb(.Claude, "one", lines)
+    assert history.damaged_lines() == 4
+    assert history.daily() == [row(0, .Claude, "opus", 10, 1, 30, 40)]
+}
+
+test "a line cut short after its figures is not counted" {
+    let history = in_utc()
+    let line = claude_line("1970-01-01T10:00:00Z", "a", "opus", 1)
+    let lines = "${line[0..line.len() - 2]}\n"
+    history.absorb(.Claude, "one", lines)
+    assert history.damaged_lines() == 1
+    assert history.daily().is_empty()
+}
+
+test "reading appended bytes equals reading everything, however they are split" {
+    let claude = claude_line("1970-01-01T10:00:00Z", "a", "opus-é", 3)
+    claude.push("broken\n")
+    claude.push(claude_line("1970-01-02T10:00:00Z", "a", "opus-é", 9))
+    claude.push(claude_line("1970-01-02T10:00:00Z", "b", "opus-é", 2))
+    let codex = codex_model_line("astra")
+    codex.push(codex_count_line("1970-01-01T10:00:00Z", 100))
+    let first = std.bytes.of_str(claude)
+    let second = std.bytes.of_str(codex)
+    let whole = in_utc()
+    whole.absorb(.Claude, "one", first)
+    whole.absorb(.Codex, "two", second)
+    for cut in 0..=first.len() {
+        let other = cut % (second.len() + 1)
+        let split = in_utc()
+        split.absorb(.Claude, "one", first.view_of()[0..cut])
+        split.absorb(.Codex, "two", second.view_of()[0..other])
+        split.absorb(.Claude, "one", first.view_of()[cut..first.len()])
+        split.absorb(.Codex, "two", second.view_of()[other..second.len()])
+        assert split.daily() == whole.daily()
+        assert split.damaged_lines() == whole.damaged_lines()
+    }
+}
