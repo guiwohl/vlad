@@ -97,10 +97,10 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
 | `markdown.view` | View | `live` | one of live, source, split | How a Markdown file opens. |
-| `markdown.reading_width` | Reading width | `72` | a whole number from 40 to 160 in steps of 2 | The longest line of rendered text, in characters. |
+| `markdown.reading_width` | Reading width | `880` | a whole number from 480 to 1600 in steps of 20 | The width of the column of rendered text, in pixels. |
 | `markdown.font` | Text font | `sans-serif` | the name of a font family | The font of rendered text. |
-| `markdown.font_size` | Text size | `15` | a whole number from 9 to 32 | The size of rendered text, in points. |
-| `markdown.line_height` | Line height | `1.6` | a number from 1.0 to 2.4 in steps of 0.05 | The height of a rendered line as a multiple of the text size. |
+| `markdown.font_size` | Text size | `16` | a whole number from 9 to 32 | The size of rendered text, in points. |
+| `markdown.line_height` | Line height | `1.5` | a number from 1.0 to 2.4 in steps of 0.05 | The height of a rendered line as a multiple of the text size. |
 | `markdown.spell_check` | Spell check | `false` | true or false | Underlines misspelled words. |
 | `markdown.continue_lists` | Continue lists | `true` | true or false | Enter starts the next list item or quote line. |
 | `markdown.picture_folder` | Picture folder | `assets` | text of at most 255 bytes | Where pasted pictures are saved, relative to the file. |
