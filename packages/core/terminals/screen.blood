@@ -13,6 +13,8 @@ pub struct Screen {
     priv recent: std.bytes.Bytes
     priv unpacked: u64
     priv size: contract.terminal.Size
+    priv look: Option<contract.terminal.Look>
+    priv cell_question: CellQuestion
     priv replayed_mid_picture: bool
 }
 
@@ -26,10 +28,25 @@ pub struct Screen {
 pub fn Screen.blank(size: contract.terminal.Size, history_lines: u64) -> Screen {
     let grid = vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64())
     let config = vt.Config { size: grid, scrollback: .Lines(history_lines), color_scheme: .Dark }
-    Screen { emulator: vt.Terminal.with_config(config), recent: std.bytes.Bytes.new(), unpacked: 0, size, replayed_mid_picture: false }
+    Screen {
+        emulator: vt.Terminal.with_config(config), recent: std.bytes.Bytes.new(), unpacked: 0, size, look: .None, cell_question: CellQuestion.unasked(),
+        replayed_mid_picture: false,
+    }
 }
 
 pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
+    let news: Vec<News> = []
+    let from: u64 = 0
+    while screen.cell_question.end_in(output, from) is .Some(until) {
+        news.append_move(screen.show_piece(output[from..until]))
+        if screen.cell() is .Some(cell) { news.push(cell_answer(cell)) }
+        from = until
+    }
+    news.append_move(screen.show_piece(output[from..]))
+    news
+}
+
+priv fn Screen.show_piece(mut screen: Screen, output: [u8]) -> Vec<News> {
     screen.emulator.feed(output)
     if is_between_sequences(screen.emulator) {
         screen.recent.clear()
@@ -38,6 +55,10 @@ pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
         if screen.recent.len() > RECENT_LIMIT_BYTES { forget_finished(mut screen) }
     }
     pack_history(mut screen, output.len())
+    screen.news()
+}
+
+priv fn Screen.news(mut screen: Screen) -> Vec<News> {
     let events: Vec<vt.Event> = []
     screen.emulator.drain_events(mut events)
     let news: Vec<News> = []
@@ -47,15 +68,51 @@ pub fn Screen.show(mut screen: Screen, output: [u8]) -> Vec<News> {
     news
 }
 
-pub fn Screen.resize(mut screen: Screen, size: contract.terminal.Size) {
+pub fn Screen.resize(mut screen: Screen, size: contract.terminal.Size) -> Vec<News> {
     screen.size = size
-    screen.emulator.resize(size.rows.to_u64(), size.columns.to_u64())
+    screen.emulator.resize_with_pixels(vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64()), screen.pixels())
+    screen.news()
 }
+
+pub fn Screen.wear(mut screen: Screen, look: contract.terminal.Look) -> Vec<News> {
+    if screen.look == .Some(look) { return [] }
+    screen.look = .Some(look)
+    let palette = screen.emulator.palette.clone()
+    let (normal, bright) = (look.normal, look.bright)
+    palette.base_ansi = [
+        paint(normal.black), paint(normal.red), paint(normal.green), paint(normal.yellow),
+        paint(normal.blue), paint(normal.magenta), paint(normal.cyan), paint(normal.white),
+        paint(bright.black), paint(bright.red), paint(bright.green), paint(bright.yellow),
+        paint(bright.blue), paint(bright.magenta), paint(bright.cyan), paint(bright.white),
+    ]
+    palette.base_fg = paint(look.text)
+    palette.base_bg = paint(look.background)
+    palette.base_cursor = paint(look.cursor)
+    screen.emulator.set_palette(palette)
+    screen.emulator.set_color_scheme(if look.shade == .Dark { .Dark } else { .Light })
+    let size = screen.size
+    screen.resize(size)
+}
+
+pub fn Screen.cell(screen: Screen) -> Option<contract.terminal.Cell> {
+    if screen.look is .Some(look) { .Some(look.cell) } else { .None }
+}
+
+priv fn Screen.pixels(screen: Screen) -> Option<vt.PixelSize> {
+    let cell = screen.cell()?
+    .Some(vt.PixelSize.new(
+        screen.size.columns.to_u32() * cell.width.to_u32(), screen.size.rows.to_u32() * cell.height.to_u32(),
+    ))
+}
+
+priv fn paint(colour: contract.terminal.Colour) -> vt.Rgb { vt.Rgb { r: colour.red, g: colour.green, b: colour.blue } }
 
 pub fn Screen.size(screen: Screen) -> contract.terminal.Size { screen.size }
 
-pub fn Screen.replay_misses_a_picture(screen: Screen) -> bool {
-    screen.replayed_mid_picture && !screen.emulator.kitty_has_pending()
+pub fn Screen.take_outdated_replay(mut screen: Screen) -> bool {
+    if !screen.replayed_mid_picture || screen.emulator.kitty_has_pending() { return false }
+    screen.replayed_mid_picture = false
+    true
 }
 
 pub fn Screen.title(screen: Screen) -> Option<str> {

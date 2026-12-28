@@ -12,6 +12,8 @@ priv fn wish(action: core.terminals.Action) -> Request {
     .Terminal(core.terminals.Request { terminal: terminal(2), action: action.clone() })
 }
 
+priv fn resized(size: contract.terminal.Size) -> core.terminals.Action { .Resize { size, cell: .None } }
+
 priv fn prints(mut process: Core, offset: u64, text: str, now_ms: u64) -> Vec<Request> {
     process.happened(occurred(2, .OutputProduced { offset, bytes: std.bytes.of_str(text) }), now_ms)
 }
@@ -76,9 +78,9 @@ test "everyone at a terminal hears what its program prints" {
 test "a terminal takes the size of whoever last came to it or typed in it" {
     let process = two_at_a_terminal()
     let _ = ask(mut process, FIRST, 3, at_terminal(.Attach(WIDE)), 0)
-    assert ask(mut process, SECOND, 1, at_terminal(.Attach(NARROW)), 0) == [wish(.Resize(NARROW))]
+    assert ask(mut process, SECOND, 1, at_terminal(.Attach(NARROW)), 0) == [wish(resized(NARROW))]
     let typed = ask(mut process, FIRST, 4, at_terminal(.Input([97])), 0)
-    assert typed == [wish(.Resize(WIDE)), wish(.Input([97]))]
+    assert typed == [wish(resized(WIDE)), wish(.Input([97]))]
     assert ask(mut process, SECOND, 2, at_terminal(.Resize(NARROW)), 0).is_empty()
     assert terminal_seen(mut process)?.size == WIDE
 }
@@ -87,12 +89,82 @@ test "someone who left no longer decides the size" {
     let process = two_at_a_terminal()
     let _ = ask(mut process, SECOND, 1, at_terminal(.Attach(NARROW)), 0)
     process.disconnect(SECOND, 0)
-    assert ask(mut process, FIRST, 3, at_terminal(.Resize(WIDE)), 0) == [wish(.Resize(WIDE))]
+    assert ask(mut process, FIRST, 3, at_terminal(.Resize(WIDE)), 0) == [wish(resized(WIDE))]
 }
 
 test "a question a program asks its terminal is answered by the core" {
     let process = two_at_a_terminal()
     assert prints(mut process, 0, "\x1b[6n", 0) == [wish(.Input(std.bytes.of_str("\x1b[1;1R")))]
+}
+
+priv const GREY: contract.terminal.Colour = contract.terminal.Colour { red: 7, green: 8, blue: 9 }
+
+priv const GREYS: contract.terminal.Ansi = contract.terminal.Ansi {
+    black: GREY, red: GREY, green: GREY, yellow: GREY, blue: GREY, magenta: GREY, cyan: GREY, white: GREY,
+}
+
+priv const LIGHT_LOOK: contract.terminal.Look = contract.terminal.Look {
+    cell: contract.terminal.Cell { width: 9, height: 20 },
+    shade: .Light,
+    text: contract.terminal.Colour { red: 1, green: 2, blue: 3 },
+    background: contract.terminal.Colour { red: 250, green: 251, blue: 252 },
+    cursor: contract.terminal.Colour { red: 0, green: 0, blue: 255 },
+    normal: GREYS,
+    bright: GREYS,
+}
+
+priv const LARGER_LOOK: contract.terminal.Look = contract.terminal.Look { cell: contract.terminal.Cell { width: 18, height: 40 }, ..LIGHT_LOOK }
+
+priv fn answered(text: str) -> Request { wish(.Input(std.bytes.of_str(text))) }
+
+test "a program is told the cells and colours of the window that shows it, in the order it asked" {
+    let process = two_at_a_terminal()
+    let _ = ask(mut process, FIRST, 3, .ShowTerminalsAs(LIGHT_LOOK), 0)
+    let _ = ask(mut process, FIRST, 4, at_terminal(.Attach(NARROW)), 0)
+    assert prints(mut process, 0, "\x1b[14t\x1b[1", 0) == [answered("\x1b[4;600;810t")]
+    assert prints(mut process, 8, "6t\x1b]11;?\x1b\\\x1b[c", 0)
+        == [answered("\x1b[6;20;9t"), answered("\x1b]11;rgb:fafa/fbfb/fcfc\x1b\\"), answered("\x1b[?62;22c")]
+}
+
+test "a program learns the pixels of its place, and again when another window takes over" {
+    let process = two_at_a_terminal()
+    let _ = ask(mut process, FIRST, 3, .ShowTerminalsAs(LIGHT_LOOK), 0)
+    let _ = ask(mut process, SECOND, 1, .ShowTerminalsAs(LARGER_LOOK), 0)
+    let first = ask(mut process, FIRST, 4, at_terminal(.Attach(NARROW)), 0)
+    assert first[first.len() - 1] == wish(.Resize { size: NARROW, cell: .Some(LIGHT_LOOK.cell) })
+    let second = ask(mut process, SECOND, 2, at_terminal(.Attach(NARROW)), 0)
+    assert second == [wish(.Resize { size: NARROW, cell: .Some(LARGER_LOOK.cell) })]
+}
+
+test "a program that follows the light is told when the window turns from dark to light" {
+    let process = two_at_a_terminal()
+    let _ = prints(mut process, 0, "\x1b[?2031h", 0)
+    assert ask(mut process, FIRST, 3, .ShowTerminalsAs(LIGHT_LOOK), 0).contains(answered("\x1b[?997;2n"))
+}
+
+test "a terminal nobody watches is asked for again once after a picture, not at every later output" {
+    let process = two_at_a_terminal()
+    let _ = prints(mut process, 0, "\x1b_Ga=t,i=9,q=2,f=24,s=1,v=2,m=1;/wAA\x1b\\", 0)
+    let _ = terminal_seen(mut process)?
+    process.disconnect(FIRST, 0)
+    process.disconnect(SECOND, 0)
+    let printed = ["\x1b_Gm=0;/wAA\x1b\\", "more", "and more"]
+    let renewed = [
+        process.subjects.happened(occurred(2, .OutputProduced { offset: 100, bytes: std.bytes.of_str(text) }), 0).renewed.len()
+        for text in printed
+    ]
+    assert renewed == [1, 0, 0]
+}
+
+test "whoever came while a picture was arriving is shown the terminal again once it is there" {
+    let process = two_at_a_terminal()
+    let _ = prints(mut process, 0, "\x1b_Ga=t,i=9,q=2,f=24,s=1,v=2,m=1;/wAA\x1b\\", 0)
+    let _ = say(mut process, SECOND, .Subscribe(.Terminal(terminal(2))), 0)
+    let _ = heard(mut process, SECOND)
+    let _ = prints(mut process, 40, "\x1b_Gm=0;/wAA\x1b\\", 0)
+    let seen = heard(mut process, SECOND)
+    assert seen[seen.len() - 1] is .Snapshot { state: .Terminal { snapshot, .. }, .. }
+        && std.text.from_utf8_lossy(snapshot.replay).contains("i=9")
 }
 
 test "a restarted core follows a living program from the oldest output kept, and answers nothing twice" {

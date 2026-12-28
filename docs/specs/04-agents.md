@@ -23,12 +23,21 @@ Colour never carries a status alone.
 
 The core keeps one screen per terminal, so a client that arrives, or a core that restarts, shows the
 same text, colours, modes, palette and pictures as before. Kitty pictures are sent again, the newest first
-within 16 MiB. Not repeated: a picture placed at a cell that has scrolled away, the further frames of an
-animation, Sixel pictures, and custom tab stops. A program started again in an ended tab begins on a blank
+within 16 MiB. Of a picture placed at a cell, only the part still on the screen is repeated. Not repeated:
+the further frames of an animation, Sixel pictures, and custom tab stops. A program started again in an ended tab begins on a blank
 screen.
 
 Programs learn that pictures are drawn from `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`, which Claude Code reads
-because it knows only a few terminals by name. A value set by the person is left as it is.
+because it knows only a few terminals by name. A value set by the person is left as it is. The terminal
+interface does not draw pictures: it shows `[picture]` in the place Claude Code keeps for one.
+
+## Questions a program asks its terminal
+
+Only the core answers, so an answer comes once however many clients watch, and in the order asked. Clients
+drop the answers of their own emulator. A window tells the core how it looks (`ShowTerminalsAs`: cell size
+in pixels, colours, light or dark) before it watches a terminal and whenever that changes. A terminal has
+the look of the client whose size it has, or else the latest look told; its program learns the size in
+pixels from the terminal device as well.
 
 A picture pasted into a terminal becomes a private file under `$XDG_RUNTIME_DIR/vlad/<instance>/pictures`
 and its path is typed for the program. The latest 16 of each terminal are kept until its tab closes.

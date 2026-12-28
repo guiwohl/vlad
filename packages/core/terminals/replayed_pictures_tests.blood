@@ -41,7 +41,7 @@ test "a picture on a screen that scrolled is back at the row it is seen on" {
     let original = screen_showing("$RED_DOT${std.text.repeat("line\r\n", 30)}\x1b[4;1H\x1b_Ga=p,q=2,i=7,c=2,r=1,C=1\x1b\\")
     let copy = copy_of(mut original)
     let .Absolute { abs_row, .. } = place_of_only(copy) else { assert false }
-    assert row_on_screen(copy.emulator, abs_row) == .Some(3)
+    assert abs_row - top_row(copy.emulator) == 3
 }
 
 test "pictures beneath a full-screen program and in it are each back on their own screen" {
@@ -73,9 +73,45 @@ test "the newest pictures are the ones kept when all of them do not fit" {
 test "a replay taken while a picture is still arriving is told to be outdated once the picture is there" {
     let screen = screen_showing("\x1b_Ga=t,i=9,q=2,f=24,s=1,v=2,m=1;/wAA\x1b\\")
     let _ = screen.replay(100)
-    assert screen.replay_misses_a_picture() == false
+    assert !screen.take_outdated_replay()
     let _ = screen.show(std.bytes.of_str("\x1b_Gm=0;/wAA\x1b\\"))
-    assert screen.replay_misses_a_picture()
-    let _ = screen.replay(100)
-    assert !screen.replay_misses_a_picture()
+    assert screen.take_outdated_replay()
+    assert !screen.take_outdated_replay()
+}
+
+priv const TALL_LOOK: contract.terminal.Look = contract.terminal.Look { cell: contract.terminal.Cell { width: 10, height: 20 }, ..PLAIN_LOOK }
+
+priv const INK: contract.terminal.Colour = contract.terminal.Colour { red: 0, green: 0, blue: 0 }
+
+priv const INKS: contract.terminal.Ansi = contract.terminal.Ansi {
+    black: INK, red: INK, green: INK, yellow: INK, blue: INK, magenta: INK, cyan: INK, white: INK,
+}
+
+priv const PLAIN_LOOK: contract.terminal.Look = contract.terminal.Look {
+    cell: contract.terminal.Cell { width: 1, height: 1 }, shade: .Dark, text: INK, background: INK, cursor: INK, normal: INKS, bright: INKS,
+}
+
+priv fn scrolled_away(placing: str) -> vt.KittyPlacement {
+    let original = Screen.blank(TALL, 100)
+    let _ = original.wear(TALL_LOOK)
+    let pixels = std.enc.base64_str(Vec.filled<u8>(40 * 80 * 3, 200), .Standard)
+    let _ = original.show(std.bytes.of_str("\x1b_Ga=t,i=7,q=2,f=24,s=40,v=80;$pixels\x1b\\\x1b_Ga=p,q=2,i=7,C=1$placing\x1b\\"))
+    let _ = original.show(std.bytes.of_str("\x1b[6;1H\r\n\r\n\r\n"))
+    let copy = copy_of(mut original)
+    assert place_of_only(copy) is .Absolute { abs_row, col: 0, .. } && abs_row - top_row(copy.emulator) == 0
+    copy.emulator.sink.kitty.placements[0].clone()
+}
+
+test "the lower part of a picture whose top has scrolled away is kept, at any scale" {
+    let natural = scrolled_away("")
+    assert (natural.src_y, natural.src_h, natural.req_rows) == (60, 20, 0)
+    let stretched = scrolled_away(",c=4,r=6")
+    assert (stretched.src_y, stretched.src_h, stretched.req_cols, stretched.req_rows) == (40, 40, 4, 3)
+    let widened = scrolled_away(",c=8")
+    assert (widened.src_y, widened.src_h, widened.req_cols, widened.req_rows) == (30, 50, 8, 0)
+}
+
+test "a picture that has scrolled away whole is not placed again" {
+    let original = screen_showing("$RED_DOT\x1b_Ga=p,q=2,i=7,c=2,r=2,C=1\x1b\\\x1b[6;1H\r\n\r\n\r\n")
+    assert copy_of(mut original).emulator.kitty_placement_count() == 0
 }
