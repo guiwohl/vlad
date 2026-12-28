@@ -1,0 +1,109 @@
+namespace gui.terminal
+
+@derive(Copy, Eq, Show)
+enum Press { Ordinary, OnLink }
+
+priv struct Piece { start_column: u64, end_column: u64, text: str }
+
+pub fn Screen.link_under_pointer(screen: Screen) -> bool { screen.pane.hover is .Some(_) }
+
+pub fn Screen.forget_link(mut screen: Screen) {
+    if screen.pane.hover is .None { return }
+    screen.pane.hover = .None
+    screen.pane.dirty = true
+}
+
+fn Screen.follow_link(mut screen: Screen, input: ui.terminal.PaneInput, now: std.time.Instant, mut actions: Vec<ui.terminal.PaneAction>) -> bool {
+    if input is .PointerUp { button: .Left, .. } { return std.mem.replace(mut screen.press, .Ordinary) == .OnLink }
+    let .PointerDown { button: .Left, col, row, x_pt, y_pt, mods, .. } = input else { return false }
+    screen.press = .Ordinary
+    if !mods.ctrl { return false }
+    screen.pane.handle_input(.PointerMove { col, row, x_pt, y_pt, mods }, now.ns, mut actions)
+    screen.point_at_link(col, row, mods)
+    let .Some(link) = screen.pane.hover else { return false }
+    screen.press = .OnLink
+    actions.push(.OpenLink(link.target.clone()))
+    true
+}
+
+fn Screen.point_at_link(mut screen: Screen, column: u64, row: u64, held: vt.KeyMods) {
+    if !held.ctrl {
+        screen.forget_link()
+        return
+    }
+    if screen.pane.hover is .Some(_) { return }
+    screen.pane.hover = bare_path_at(screen.pane, column, row)
+    if screen.pane.hover is .Some(_) { screen.pane.dirty = true }
+}
+
+priv fn bare_path_at(pane: ui.terminal.PaneState, column: u64, row: u64) -> Option<ui.terminal.HoverLink> {
+    if row >= pane.snap.rows.len() || column >= pane.snap.size.cols { return .None }
+    let .Some(word) = word_at(pane.snap.rows[row].runs, column) else { return .None }
+    if !names_a_file(word.text) { return .None }
+    .Some(ui.terminal.HoverLink {
+        row, start_col: word.start_column, end_col: word.end_column, target: .File { path: word.text.clone(), line: .None, col: .None },
+    })
+}
+
+priv fn word_at(runs: [vt.CellRun], column: u64) -> Option<Piece> {
+    let word = Piece { start_column: 0, end_column: 0, text: "" }
+    for run in runs {
+        for letter in letters_of(run) {
+            if ends_word(letter) || letter.start_column != word.end_column {
+                if holds(word, column) { break }
+                word = Piece { start_column: letter.end_column, end_column: letter.end_column, text: "" }
+            }
+            if ends_word(letter) { continue }
+            if word.text.is_empty() { word.start_column = letter.start_column }
+            word.text.push(letter.text)
+            word.end_column = letter.end_column
+        }
+        if holds(word, column) && word.end_column < run.end_col { break }
+    }
+    while word.text.ends_with(".") {
+        word.text = word.text[..word.text.len() - 1].clone()
+        word.end_column -= 1
+    }
+    if holds(word, column) { .Some(word) } else { .None }
+}
+
+priv fn holds(word: Piece, column: u64) -> bool { !word.text.is_empty() && word.start_column <= column && column < word.end_column }
+
+priv fn letters_of(run: vt.CellRun) -> Vec<Piece> {
+    let letters: Vec<Piece> = []
+    let column = run.start_col
+    let is_hidden = run.style.has_attr(vt.ATTR_HIDDEN)
+    for letter in run.text.chars() {
+        let width = ui.tokens.scalar_width(letter)
+        letters.push(Piece { start_column: column, end_column: column + width, text: if is_hidden { " " } else { std.text.from_scalar(letter) } })
+        column += width
+    }
+    letters
+}
+
+priv const WORD_ENDS: str = " \t\u{a0}\"'`()[]{}<>|,;:=\\*?!"
+
+priv fn ends_word(letter: Piece) -> bool {
+    WORD_ENDS.contains(letter.text) || ("\u{2500}" <= letter.text && letter.text <= "\u{259f}")
+}
+
+priv fn names_a_file(word: str) -> bool {
+    if word.contains("//") || word.ends_with("/") { return false }
+    let parts = word.split("/")
+    if parts.len() < 2 { return false }
+    let first: view str = parts[0]
+    if first.is_empty() { return parts.len() > 2 }
+    if first == "~" || first == "." || first == ".." { return true }
+    has_ending(parts[parts.len() - 1])
+}
+
+priv const LONGEST_ENDING: u64 = 10
+
+priv fn has_ending(name: str) -> bool {
+    let dot: Option<u64> = try name.rfind(".")
+    let .Some(at) = dot else { return false }
+    let ending: view str = name[at + 1..]
+    if at == 0 || ending.len() > LONGEST_ENDING { return false }
+    for letter in ending.chars() { if std.text.is_alphabetic(letter) { return true } }
+    false
+}
