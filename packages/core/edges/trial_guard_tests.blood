@@ -1,0 +1,45 @@
+namespace core.edges
+
+priv const GUARD: str = r#"
+while [ -d "/proc/$1" ] && [ -d "$2" ]; do sleep 0.1; done
+left=some
+while [ -n "$left" ]; do
+    left=
+    for process in /proc/[0-9]*; do
+        if tr '\0' '\n' 2>/dev/null < "$process/environ" | grep -qxF "XDG_RUNTIME_DIR=$2"; then
+            kill -9 "${process#/proc/}" 2>/dev/null && left=some
+        fi
+    done
+    [ -z "$left" ] || sleep 0.05
+done
+"#
+
+priv const START: str = "setsid sh -c \"$$1\" guard \"$$PPID\" \"$$2\" </dev/null >/dev/null 2>&1 &"
+
+priv fn guard_trial(folder: str) needs { std.sys.Process } fails { TrialError, std.sys.IoError } {
+    let arguments: Vec<str> = ["-c", START, "start", GUARD, folder.clone()]
+    let begun = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("sh") })?
+    if begun.status != (std.sys.Exit.Code { code: 0 }) { fail .Building(begun.stderr.clone()) }
+}
+
+priv fn await_absence(path: str) needs { std.sys.Fs, std.sys.Clock } fails { TrialError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() > deadline { fail .TooLate("the end of $path") }
+        std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS))
+    }
+}
+
+@tag("processes")
+@timeout(ms: 60_000)
+test "whatever a trial started ends when its test is gone" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-guard")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dying = "env XDG_RUNTIME_DIR=\"$$2\" setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $$!; sh -c '$START' start \"$$1\" \"$$2\"; true"
+        let arguments: Vec<str> = ["-c", dying, "test", GUARD, folder.path().clone()]
+        let died = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("sh") })?
+        let left = "/proc/${died.stdout.trim()}"
+        await_absence(left)?
+    }
+}

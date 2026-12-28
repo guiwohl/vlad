@@ -8,10 +8,9 @@ priv fn write_project_file(path: str, text: str) needs { std.sys.Fs } fails { st
     std.sys.write_text(place, text)?
 }
 
-priv fn expanded_once(root: str, folder: str) -> Vec<Entry>
+priv fn listed(root: str, folder: str) -> Vec<Entry>
     needs { std.sys.Env, std.sys.Fs } fails { PathRefused, std.sys.IoError } {
-    let tree = Tree.new()
-    tree.expand(Directory.open(root)?, RelativePath.parse(folder)?)?
+    entries_of(Directory.open(root)?, RelativePath.parse(folder)?)?
 }
 
 priv fn names_of(entries: [Entry]) -> Vec<str> { [entry.name.clone() for entry in entries] }
@@ -54,7 +53,6 @@ test "telling the differences turns one listing into the other" (seed: u64, mut 
         match change {
             .EntryAdded { entry, .. } | .EntryChanged { entry, .. } => rebuilt.insert(entry.name.clone(), entry.clone()),
             .EntryRemoved { name, .. } => { let _ = rebuilt.remove(name) },
-            .FolderGone { .. } => assert false,
         }
     }
     let expected = entries_by_name(after)
@@ -70,17 +68,6 @@ priv fn drawn_listing(mut t: std.Tape) -> Vec<Entry> {
     listing
 }
 
-test "a folder is read only when it is expanded" {
-    provide { TreeInMemory } {
-        write_project_file("docs/guide/a.md", "")?
-        let directory = Directory.open("/project")?
-        let tree = Tree.new()
-        assert names_of(tree.expand(directory, RelativePath.directory_itself())?) == ["docs"]
-        assert tree.entries(RelativePath.parse("docs")?) is .None
-        assert names_of(tree.expand(directory, RelativePath.parse("docs")?)?) == ["guide"]
-    }
-}
-
 test "hidden and ignored entries are marked, not left out" {
     provide { TreeInMemory } {
         start_repository()?
@@ -88,7 +75,7 @@ test "hidden and ignored entries are marked, not left out" {
         write_project_file("build/out", "")?
         write_project_file("today.log", "")?
         write_project_file("a.md", "")?
-        let entries = expanded_once("/project", "")?
+        let entries = listed("/project", "")?
         assert names_of(entries) == [".git", "build", ".gitignore", "a.md", "today.log"]
         assert ignored_names_of(entries) == [".git", "build", "today.log"]
         assert entries[2].visibility is .Hidden
@@ -101,7 +88,7 @@ test "everything inside an ignored folder is ignored" {
         start_repository()?
         write_project_file(".gitignore", "build/\n")?
         write_project_file("build/deep/out", "")?
-        let entries = expanded_once("/project", "build/deep")?
+        let entries = listed("/project", "build/deep")?
         assert ignored_names_of(entries) == ["out"]
     }
 }
@@ -113,7 +100,7 @@ test "a folder's own rules override those above it" {
         write_project_file("docs/.gitignore", "!kept.log\n")?
         write_project_file("docs/kept.log", "")?
         write_project_file("docs/other.log", "")?
-        let entries = expanded_once("/project", "docs")?
+        let entries = listed("/project", "docs")?
         assert ignored_names_of(entries) == ["other.log"]
     }
 }
@@ -124,7 +111,7 @@ test "a project inside a larger repository follows the rules above it" {
         write_project_file(".gitignore", "/app/cache\n")?
         write_project_file("app/cache", "")?
         write_project_file("app/main", "")?
-        let entries = expanded_once("/project/app", "")?
+        let entries = listed("/project/app", "")?
         assert ignored_names_of(entries) == ["cache"]
     }
 }
@@ -133,69 +120,7 @@ test "nothing is ignored outside a repository" {
     provide { TreeInMemory } {
         write_project_file(".gitignore", "*\n")?
         write_project_file("a.md", "")?
-        let entries = expanded_once("/project", "")?
+        let entries = listed("/project", "")?
         assert ignored_names_of(entries) == []
-    }
-}
-
-test "a refreshed folder tells only what changed on disk" {
-    provide { TreeInMemory } {
-        write_project_file("docs/a.md", "")?
-        write_project_file("docs/b.md", "")?
-        let directory = Directory.open("/project")?
-        let folder = RelativePath.parse("docs")?
-        let tree = Tree.new()
-        let _ = tree.expand(directory, folder)?
-        std.sys.Fs.remove("/project/docs/a.md")?
-        assert tree.refresh(directory, folder)? == [.EntryRemoved { folder: folder.clone(), name: "a.md" }]
-        assert tree.refresh(directory, folder)? == []
-    }
-}
-
-test "a folder that is not expanded has nothing to refresh" {
-    provide { TreeInMemory } {
-        write_project_file("docs/a.md", "")?
-        let tree = Tree.new()
-        assert tree.refresh(Directory.open("/project")?, RelativePath.parse("docs")?)? == []
-    }
-}
-
-test "a removed folder is no longer expanded, nor is anything in it" {
-    provide { TreeInMemory } {
-        write_project_file("docs/guide/a.md", "")?
-        let directory = Directory.open("/project")?
-        let tree = Tree.new()
-        for folder in ["", "docs", "docs/guide"] { let _ = tree.expand(directory, RelativePath.parse(folder)?)? }
-        std.sys.Fs.remove_tree("/project/docs")?
-        let _ = tree.refresh(directory, RelativePath.directory_itself())?
-        assert tree.expanded_folders().len() == 1
-    }
-}
-
-test "refreshing a folder that vanished says so" {
-    provide { TreeInMemory } {
-        write_project_file("docs/a.md", "")?
-        let directory = Directory.open("/project")?
-        let folder = RelativePath.parse("docs")?
-        let tree = Tree.new()
-        let _ = tree.expand(directory, folder)?
-        std.sys.Fs.remove_tree("/project/docs")?
-        assert tree.refresh(directory, folder)? == [.FolderGone { folder: folder.clone() }]
-        assert tree.expanded_folders().len() == 0
-    }
-}
-
-test "new ignore rules mark the expanded folders below them" {
-    provide { TreeInMemory } {
-        start_repository()?
-        write_project_file("docs/a.log", "")?
-        let directory = Directory.open("/project")?
-        let folder = RelativePath.parse("docs")?
-        let tree = Tree.new()
-        let _ = tree.expand(directory, folder)?
-        write_project_file(".gitignore", "*.log\n")?
-        let changes = tree.refresh_within(directory, RelativePath.directory_itself())?
-        assert changes.len() == 1
-        assert changes[0] is .EntryChanged { entry: Entry { git_attention: .Ignored, .. }, .. }
     }
 }

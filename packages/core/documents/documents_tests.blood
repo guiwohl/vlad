@@ -144,3 +144,46 @@ test "text is saved when nobody looks at it any more and the person asked for th
         assert std.sys.Fs.read_text(NOTE)? == "a one\n"
     }
 }
+
+test "everything between the marks of an undo step is undone at once, whatever the pauses and saves" {
+    provide { std.sys.MemFs } {
+        let process = desk("[editor]\nsave_policy = \"after_delay\"\nsave_delay = \"500ms\"\n", "")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = do_to(mut process, FIRST, acting(document, .BeginUndoStep), 0)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a")), 0)
+        wait_until(mut process, 5_000)
+        assert std.sys.Fs.read_text(NOTE)? == "a\n"
+        let announced: u64 = 3
+        let _ = do_to(mut process, FIRST, acting(document, insertion(announced, 1, "b")), 5_000)
+        let _ = do_to(mut process, FIRST, acting(document, .FinishUndoStep), 5_000)
+        let _ = do_to(mut process, FIRST, acting(document, .Undo), 5_000)
+        assert text_of(mut process, document) == ""
+    }
+}
+
+test "a person who leaves in the middle of an undo step does not keep it open" {
+    provide { std.sys.MemFs } {
+        let process = desk("", "")?
+        let document = open_note(mut process, FIRST, NOTE)
+        let _ = open_note(mut process, SECOND, NOTE)
+        let _ = do_to(mut process, SECOND, acting(document, .BeginUndoStep), 0)
+        let _ = do_to(mut process, SECOND, acting(document, .Close(.KeepAndRefuse)), 0)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a")), 0)
+        wait_until(mut process, 1_000)
+        let _ = do_to(mut process, FIRST, acting(document, insertion(1, 1, "b")), 1_000)
+        let _ = do_to(mut process, FIRST, acting(document, .Undo), 1_000)
+        assert text_of(mut process, document) == "a"
+    }
+}
+
+test "text is saved when the window loses its focus and the person asked for that" {
+    provide { std.sys.MemFs } {
+        for (settings, kept) in [("[editor]\nsave_policy = \"on_focus_loss\"\n", "a one\n"), ("", "one\n")] {
+            let process = desk(settings, "one\n")?
+            let document = open_note(mut process, FIRST, NOTE)
+            let _ = do_to(mut process, FIRST, acting(document, insertion(0, 0, "a ")), 0)
+            assert do_to(mut process, FIRST, .WindowLostFocus, 1) == .Some(.Nothing)
+            assert std.sys.Fs.read_text(NOTE)? == kept
+        }
+    }
+}
