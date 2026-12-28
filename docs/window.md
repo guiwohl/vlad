@@ -133,7 +133,7 @@ the clipboard is read and four times a second while a notification stays open. N
 | Errand | Program |
 |---|---|
 | A picture on the clipboard: first the kinds offered, then the best one | `wl-paste` |
-| A notification; opening it shows its tab | `notify-send` |
+| A notification; opening it shows its tab, at most three open for one tab | `notify-send` |
 
 ## Pictures
 

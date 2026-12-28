@@ -33,6 +33,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal.programs_may_copy` | Programs may copy | `true` | true or false | Programs in a terminal may write the clipboard. They can never read it. |
 | `terminal.shell` | Shell | empty | text of at most 1024 bytes | What a new terminal runs. Empty uses your login shell. |
 | `terminal.bell` | Bell | `visual` | one of none, visual, sound | What happens when a program rings the bell. |
+| `terminal.notifications` | Program notifications | `true` | true or false | Shows on the desktop what a program notifies while the window is not in front. Its tab is marked either way. |
 
 ## Agents
 

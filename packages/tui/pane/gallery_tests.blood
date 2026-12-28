@@ -1,0 +1,71 @@
+namespace tui.pane
+
+priv const RED: str = "\u{1b}_Ga=t,i=7,q=2,f=24,s=1,v=1;/wAA\u{1b}\\"
+
+priv const AT_CELL: str = "\u{1b}[1;3H\u{1b}_Ga=p,q=2,i=7,c=4,r=2,C=1\u{1b}\\"
+
+priv const IN_TEXT: str = "\u{1b}_Ga=p,U=1,q=2,i=7,c=2,r=1\u{1b}\\\u{1b}[3;1H\u{1b}[38;5;7m\u{10EEEE}\u{305}\u{305}\u{10EEEE}\u{1b}[39m"
+
+priv fn open_gallery() -> Gallery {
+    let gallery = Gallery.closed()
+    gallery.open()
+    gallery
+}
+
+priv fn seen_outside(mut gallery: Gallery, mut outside: vt.Terminal, pane: Pane, area: tui.drawing.Area) -> u64 {
+    let sent = gallery.hang(pane, area.height)
+    outside.feed(sent.view_of())
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-kitty", "truecolor", .None, .None), .Dark, 12, 3)
+    pane.draw(mut screen.grid, area, gallery)
+    let count = screen.present(1)
+    outside.feed(screen.out.view_of()[..count])
+    sent.len()
+}
+
+test "pictures of a program are drawn by the outer terminal in the same cells, and sent once" {
+    let gallery = open_gallery()
+    let outside = vt.Terminal.new(3, 12)
+    let pane = pane_showing("$RED$AT_CELL$IN_TEXT")
+    assert seen_outside(mut gallery, mut outside, pane, WHOLE) > 0
+    let runs = [(run.row, run.col, run.src_row, run.width_cols) for run in outside.kitty_viewport_placeholders()]
+    assert runs == [(0, 2, 0, 4), (1, 2, 1, 4), (2, 0, 0, 2)]
+    assert outside.kitty_image_count() == 2
+    assert seen_outside(mut gallery, mut outside, pane, WHOLE) == 0
+}
+
+test "a picture stays inside the pane" {
+    let gallery = open_gallery()
+    let outside = vt.Terminal.new(3, 12)
+    let narrow = tui.drawing.Area { column: 6, row: 1, width: 4, height: 1 }
+    let _ = seen_outside(mut gallery, mut outside, pane_showing("$RED$AT_CELL"), narrow)
+    let runs = [(run.row, run.col, run.width_cols) for run in outside.kitty_viewport_placeholders()]
+    assert runs == [(1, 8, 2)]
+}
+
+test "a picture beneath text leaves the text" {
+    let gallery = open_gallery()
+    let outside = vt.Terminal.new(3, 12)
+    let _ = seen_outside(mut gallery, mut outside, pane_showing("abc$RED\u{1b}[1;1H\u{1b}_Ga=p,q=2,i=7,c=5,r=1,C=1,z=-1\u{1b}\\"), WHOLE)
+    assert outside.row_text(0).starts_with("abc")
+    assert [(run.col, run.width_cols) for run in outside.kitty_viewport_placeholders()] == [(3, 2)]
+}
+
+test "the outer terminal forgets pictures the program removed and those of a pane that was left" {
+    let gallery = open_gallery()
+    let outside = vt.Terminal.new(3, 12)
+    let pane = pane_showing("$RED$AT_CELL")
+    let _ = seen_outside(mut gallery, mut outside, pane, WHOLE)
+    assert outside.kitty_image_count() == 1
+    let _ = pane.show_output(bytes_of("\u{1b}_Ga=d,d=I,i=7,q=2\u{1b}\\").view_of())
+    let _ = seen_outside(mut gallery, mut outside, pane, WHOLE)
+    assert outside.kitty_image_count() == 0
+    let _ = seen_outside(mut gallery, mut outside, pane_showing("$RED$AT_CELL"), WHOLE)
+    assert outside.kitty_image_count() == 1
+    gallery.empty()
+    outside.feed(gallery.take_down().view_of())
+    assert outside.kitty_image_count() == 0
+}
+
+test "a picture at a cell is named where it cannot be drawn" {
+    assert seen(pane_showing("$RED\u{1b}[1;2H\u{1b}_Ga=p,q=2,i=7,c=10,r=2,C=1\u{1b}\\")) == " [picture]\n\n"
+}

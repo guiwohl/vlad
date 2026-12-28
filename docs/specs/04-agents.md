@@ -19,6 +19,11 @@ Status is decided by the core from, in order: what the agent reports through its
 (`vlad agent report`), terminal notifications and titles, then the foreground process and its output.
 Colour never carries a status alone.
 
+A notification of any other program (OSC 9, 777 or 99) marks its tab as finished until the tab is viewed. Its
+words, cut to one line, reach the desktop while the window is not in front, unless `terminal.notifications` is
+off; the terminal interface tells them in its message line. A client older than contract 2.2 shows the mark once
+it connects again.
+
 ## What a terminal shows again
 
 The core keeps one screen per terminal, so a client that arrives, or a core that restarts, shows the
@@ -29,7 +34,7 @@ screen.
 
 Programs learn that pictures are drawn from `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`, which Claude Code reads
 because it knows only a few terminals by name. A value set by the person is left as it is. The terminal
-interface does not draw pictures: it shows `[picture]` in the place Claude Code keeps for one.
+interface passes pictures on to an outer terminal that can draw them, and shows `[picture]` in any other.
 
 A picture named by file, temporary file or shared memory is read by the core, at most 11 MiB, and travels
 to clients as bytes. While it is read, what the program wrote after it waits. Only regular files are read,

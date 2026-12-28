@@ -54,4 +54,15 @@ The terminal gets back its screen, cursor and modes on exit, and also when vlad 
 
 ## Left to the window
 
-Pictures, folding of code, and the source beside its page.
+Folding of code, and the source beside its page.
+
+## Pictures
+
+At its start vlad asks the outer terminal, with the Kitty protocol, whether it draws pictures. When it says yes,
+and shows true colours, the pictures of a program are sent to it once and hung in the cells of the pane, so they
+scroll, are covered and are cut together with the text. They are removed when the program removes them, when
+another tab is shown and when vlad leaves.
+
+`[picture]` stands in their place in tmux and screen, in terminals that do not answer, in WezTerm, Konsole and
+iTerm2, which do not hang pictures in cells, and for a picture of which the program shows only a part.
+
