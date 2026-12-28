@@ -21,7 +21,7 @@ Colour never carries a status alone.
 
 A notification of any other program (OSC 9, 777 or 99) marks its tab as finished until the tab is viewed. Its
 words, cut to one line, reach the desktop while the window is not in front, unless `terminal.notifications` is
-off; the terminal interface tells them in its message line. A client older than contract 2.1 shows the mark once
+off; the terminal interface tells them in its message line. A client older than contract 2.2 shows the mark once
 it connects again.
 
 ## What a terminal shows again
