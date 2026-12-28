@@ -1,0 +1,94 @@
+namespace tui
+
+priv const FROZEN: i32 = 19
+
+priv const THAWED: i32 = 18
+
+priv const KILLED: i32 = 9
+
+priv bundle CoreHost = { TrialHost, std.sys.Unix.Live, std.sys.Net.Live }
+
+priv fn core_process(trial: Trial) -> u64 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Unix.connect("${trial.folder}/vlad/tuitrial/core.sock")?
+    let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
+    std.sys.Net.close_quiet(move socket)
+    let .Some(found) = peer else { assert false }
+    let .Some(process) = found.pid() else { assert false }
+    process.to_u64()
+}
+
+priv fn Person.opens_notes(mut person: Person) needs { Trying } fails { std.sys.IoError, TrialError } {
+    person.sees("[1 ")?
+    person.types("\u{0}q")?
+    person.sees("Editor")?
+    person.types("\u{10}")?
+    person.sees("Open a file by name")?
+    person.types("notes")?
+    person.sees("notes.txt")?
+    person.types("\r")?
+    person.sees("first line")?
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "typing is neither lost nor sent twice when the core stops answering or dies" {
+    provide { CoreHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_lost")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = built_in(folder.path())?
+        defer stop(trial)
+        let site = "${trial.folder}/site"
+        std.sys.Fs.make_dir_all(site)?
+        std.sys.write_text("$site/notes.txt", "first line\n")?
+        assert vlad(trial, ["space", "add", "web", site.clone()])?
+        assert vlad(trial, ["tab", "open", "web"])?
+        let core = core_process(trial)?
+        defer { let _ = try std.sys.Process.kill(core, THAWED) }
+
+        let writer = sit_down(trial, "exec ${trial.program} tui")?
+        defer Person.leaves(move writer)
+        writer.opens_notes()?
+        std.sys.Process.kill(core, FROZEN)?
+        writer.types("unsaved ")?
+        writer.sees("unsaved first line")?
+        writer.types("\u{0}d")?
+        writer.sees("Leave before everything has arrived?")?
+        writer.types("\r")?
+        std.sys.Process.kill(core, THAWED)?
+        writer.types("\u{0}d")?
+        assert writer.ends()?.is_success()
+        assert std.sys.Fs.read_text("$site/notes.txt")? == "first line\n"
+
+        let reader = sit_down(trial, "exec ${trial.program} tui")?
+        defer Person.leaves(move reader)
+        reader.opens_notes()?
+        reader.sees("unsaved first line")?
+        std.sys.Process.kill(core, FROZEN)?
+        reader.types("again ")?
+        reader.sees("again ")?
+        std.sys.Process.kill(core, KILLED)?
+        reader.sees("Choose which text stays.")?
+        reader.types("\u{1b}[A\u{1b}[A\r")?
+        reader.has_lost("Choose which text stays.")?
+        assert reader.shown().contains("again unsaved first line")
+        reader.types("\u{0}d")?
+        assert reader.ends()?.is_success()
+
+        let typist = sit_down(trial, "exec ${trial.program} tui")?
+        defer Person.leaves(move typist)
+        typist.sees("[1 ")?
+        typist.types("echo be$((1+1))fore\r")?
+        typist.sees("be2fore")?
+        let second_core = core_process(trial)?
+        assert second_core != core
+        std.sys.Process.kill(second_core, FROZEN)?
+        typist.types("echo lo$((1+1))st\r")?
+        std.sys.Clock.sleep(std.time.millis(300))
+        std.sys.Process.kill(second_core, KILLED)?
+        typist.sees("may not have arrived")?
+        typist.types("echo af$((1+1))ter\r")?
+        typist.sees("af2ter")?
+        assert !typist.shown().contains("lo2st")
+        assert typist.shown().contains("be2fore")
+    }
+}
