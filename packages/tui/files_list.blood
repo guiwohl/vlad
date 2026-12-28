@@ -1,0 +1,80 @@
+namespace tui
+
+fn State.follow_space(mut state: State) {
+    let wanted = if state.place == .Editor { state.current_space() } else { state.watched_space }
+    if wanted == state.watched_space { return }
+    if state.watched_space is .Some(old) {
+        state.connection.unfollow(.Tree(old))
+        state.connection.unfollow(.Git(old))
+    }
+    state.watched_space = wanted
+    let .Some(space) = wanted else { return }
+    state.connection.follow(.Tree(space))
+    state.connection.follow(.Git(space))
+}
+
+fn State.files(state: State) -> Option<view contract.tree.Snapshot> {
+    let .Some(space) = state.watched_space else { return .None }
+    state.connection.mirror().tree(space)
+}
+
+fn State.open_documents(state: State) -> Vec<contract.organisation.OpenDocument> {
+    if state.organisation() is .Some(organisation) { organisation.documents.clone() } else { [] }
+}
+
+fn State.file_rows(state: State) -> Vec<tui.files.Row> {
+    if state.files() is .Some(files) { tui.files.rows_of(files, state.tree.hidden) } else { [] }
+}
+
+fn State.press_files(mut state: State, press: tui.keys.Press) {
+    let chord = press.chord()
+    let tree = state.tree.clone()
+    let rows = state.file_rows()
+    let requests: Vec<tui.files.Request> = []
+    if tree.naming is .Some(_) {
+        if state.files() is .Some(files) { requests = tree.press_name(files, press) }
+    } else if chord == "Escape" {
+        state.focus = .Main
+    } else if chord == "N" || chord == "F" {
+        if state.files() is .Some(files) { requests = tree.start_creating(rows, files.root, if chord == "N" { .File } else { .Folder }) }
+    } else {
+        requests = tree.press(state.open_documents(), rows, chord)
+    }
+    state.tree = tree
+    for request in requests { state.carry_out_file_request(request) }
+}
+
+fn State.carry_out_file_request(mut state: State, request: tui.files.Request) {
+    match request {
+        .Ask(command) => state.ask_tree(command)
+        .Open(path) => state.open_file(path)
+        .Show(document) => {
+            state.document = .Some(document)
+            state.focus = .Main
+        }
+        .AskToTrash(path) => state.panel = .Asking(trash_dialog(path))
+    }
+}
+
+fn State.ask_tree(mut state: State, command: contract.tree.Command) {
+    let .Some(space) = state.watched_space else { return }
+    state.ask(.Tree { space, command: command.clone() }, .Request)
+}
+
+fn State.open_file(mut state: State, path: contract.Path) { state.ask(.Document(.Open { path: path.clone() }), .OpenFile) }
+
+fn State.carry_out_finding(mut state: State, request: tui.files.PaletteRequest) {
+    match request {
+        .Nothing => ()
+        .Close => state.panel = .Closed
+        .Open(path) => {
+            state.panel = .Closed
+            state.open_file(path)
+        }
+        .Ask(query) => {
+            let .Some(space) = state.current_space() else { return }
+            let command: contract.tree.Command = .FindFiles { query: query.clone(), limit: tui.files.MOST_FILES }
+            state.ask(.Tree { space, command }, .Files(query.clone()))
+        }
+    }
+}

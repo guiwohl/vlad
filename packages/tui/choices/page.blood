@@ -1,0 +1,92 @@
+namespace tui.choices
+
+@derive(Eq, Show)
+struct Editing { entry: tui.typing.Entry, problem: Option<str> }
+
+struct Page { catalogue: Vec<settings.Setting>, chosen: u64, editing: Option<Editing> }
+
+priv const ROWS_PER_PAGE: u64 = 10
+
+fn Page.new() -> Page { Page { catalogue: settings.catalogue(), chosen: 0, editing: .None } }
+
+fn Page.press(mut page: Page, values: tui.preferences.Values, press: tui.keys.Press) -> Option<contract.settings.Command> {
+    if page.editing is .Some(_) { return page.press_editing(press) }
+    let last = page.catalogue.len() - 1
+    match press.chord() {
+        "Up" => page.chosen = page.chosen.saturating_sub(1)
+        "Down" => page.chosen = std.num.min(page.chosen + 1, last)
+        "PageUp" => page.chosen = page.chosen.saturating_sub(ROWS_PER_PAGE)
+        "PageDown" => page.chosen = std.num.min(page.chosen + ROWS_PER_PAGE, last)
+        "Home" => page.chosen = 0
+        "End" => page.chosen = last
+        "Left" => return page.stepped(values, -1)
+        "Right" => return page.stepped(values, 1)
+        "Enter" | "Space" => return page.activate(values)
+        "Backspace" | "Delete" => return .Some(.Reset { key: contract.settings.Key { name: page.setting().key() } })
+        _ => {}
+    }
+    .None
+}
+
+fn Page.setting(page: Page) -> settings.Setting { page.catalogue[page.chosen].clone() }
+
+fn Page.insert(mut page: Page, text: str) {
+    let .Some(editing) = page.editing.clone() else { return }
+    editing.entry.insert(text)
+    page.editing = .Some(Editing { entry: editing.entry, problem: .None })
+}
+
+priv fn Page.activate(mut page: Page, values: tui.preferences.Values) -> Option<contract.settings.Command> {
+    let setting = page.setting()
+    if setting.kind is .Toggle { .. } | .Choice { .. } { return page.stepped(values, 1) }
+    page.editing = .Some(Editing { entry: tui.typing.Entry.of(values.of(setting.key()).text()), problem: .None })
+    .None
+}
+
+priv fn Page.press_editing(mut page: Page, press: tui.keys.Press) -> Option<contract.settings.Command> {
+    let .Some(editing) = page.editing.clone() else { return .None }
+    match press.chord() {
+        "Escape" => page.editing = .None
+        "Enter" => {
+            let setting = page.setting()
+            let value = setting.parse(editing.entry.text) catch {
+                problem => {
+                    page.editing = .Some(Editing { entry: editing.entry, problem: .Some(problem.message()) })
+                    return .None
+                }
+            }
+            page.editing = .None
+            return .Some(set(setting, value))
+        }
+        _ => {
+            let _ = editing.entry.press(press)
+            page.editing = .Some(Editing { entry: editing.entry, problem: .None })
+        }
+    }
+    .None
+}
+
+priv fn set(setting: settings.Setting, value: settings.Value) -> contract.settings.Command {
+    .Set { key: contract.settings.Key { name: setting.key() }, value: contract_value(value) }
+}
+
+priv fn Page.stepped(page: Page, values: tui.preferences.Values, steps: i64) -> Option<contract.settings.Command> {
+    let setting = page.setting()
+    let .Some(next) = neighbour(setting.kind, values.of(setting.key()), steps) else { return .None }
+    if (try setting.check(next)).is_err() { return .None }
+    .Some(set(setting, next))
+}
+
+priv fn neighbour(kind: settings.Kind, value: settings.Value, steps: i64) -> Option<settings.Value> {
+    match (kind, value) {
+        (.Toggle { .. }, .Toggle { on }) => .Some(.Toggle { on: !on })
+        (.Whole { step, .. }, .Whole { number }) => .Some(.Whole { number: number + step * steps })
+        (.Decimal { step, .. }, .Decimal { number }) => .Some(.Decimal { number: ((number + step * steps.to_f64()) * 1000.0).round() / 1000.0 })
+        (.Choice { options, .. }, .Choice { name }) => {
+            let .Some(at) = options.find_index({ option => option.name == name }) else { return .None }
+            let count = options.len().to_i64()
+            .Some(.Choice { name: options[((at.to_i64() + steps + count) % count).to_u64()].name.clone() })
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,136 @@
+namespace tui.editing
+
+@derive(Eq, Show)
+enum Bar { Closed, Find { query: tui.typing.Entry }, GoToLine { number: tui.typing.Entry } }
+
+@derive(Eq, Show)
+enum Request {
+    Edit { replacements: Vec<contract.document.Replacement> }
+    Select { selection: contract.document.Selection }
+}
+
+@derive(Copy, Eq, Show)
+enum Indent { Spaces, Tabs }
+
+@derive(Copy, Eq, Show)
+priv enum Stretch { Move, Extend }
+
+@derive(Copy, Eq, Show)
+struct Manner { tab_width: u64, height: u64, width: u64, indent: Indent }
+
+struct Surface { lines: Lines, top: u64, left: u64, wanted_column: Option<u64>, bar: Bar, query: str }
+
+fn Surface.of(text: str) -> Surface { Surface { lines: Lines.of(text), top: 0, left: 0, wanted_column: .None, bar: .Closed, query: "" } }
+
+fn Surface.adopt(mut surface: Surface, text: str) {
+    surface.lines = Lines.of(text)
+    surface.top = std.num.min(surface.top, surface.lines.count() - 1)
+}
+
+fn caret(byte: u64) -> contract.document.Selection { contract.document.Selection { anchor_byte: byte, head_byte: byte } }
+
+fn first_byte(selection: contract.document.Selection) -> u64 { std.num.min(selection.anchor_byte, selection.head_byte) }
+
+fn last_byte(selection: contract.document.Selection) -> u64 { std.num.max(selection.anchor_byte, selection.head_byte) }
+
+fn chosen_text(text: str, selection: contract.document.Selection) -> str { text[first_byte(selection)..last_byte(selection)].clone() }
+
+fn Surface.press(mut surface: Surface, text: str, selection: contract.document.Selection, press: tui.keys.Press, manner: Manner) -> Vec<Request> {
+    if surface.bar != .Closed { return surface.press_bar(text, selection, press) }
+    if !press.text.is_empty() { return surface.replace_selection(selection, press.text) }
+    let stretch: Stretch = if press.holds(terminal.MOD_SHIFT) { .Extend } else { .Move }
+    let chord = press.chord().replace("Shift+", "")
+    match chord {
+        "Left" => surface.move_along(text, selection, .Backward, .Character, stretch)
+        "Right" => surface.move_along(text, selection, .Forward, .Character, stretch)
+        "Ctrl+Left" => surface.move_along(text, selection, .Backward, .Word, stretch)
+        "Ctrl+Right" => surface.move_along(text, selection, .Forward, .Word, stretch)
+        "Home" => surface.move_along(text, selection, .Backward, .Line, stretch)
+        "End" => surface.move_along(text, selection, .Forward, .Line, stretch)
+        "Ctrl+Home" => surface.move_along(text, selection, .Backward, .Whole, stretch)
+        "Ctrl+End" => surface.move_along(text, selection, .Forward, .Whole, stretch)
+        "Up" => surface.move_down(text, selection, -1, stretch, manner)
+        "Down" => surface.move_down(text, selection, 1, stretch, manner)
+        "PageUp" => surface.move_down(text, selection, 1 - manner.height.to_i64(), stretch, manner)
+        "PageDown" => surface.move_down(text, selection, manner.height.to_i64() - 1, stretch, manner)
+        "Backspace" => surface.erase(text, selection, .Backward, .Character)
+        "Delete" => surface.erase(text, selection, .Forward, .Character)
+        "Ctrl+Backspace" => surface.erase(text, selection, .Backward, .Word)
+        "Ctrl+Delete" => surface.erase(text, selection, .Forward, .Word)
+        "Enter" => surface.break_line(text, selection)
+        "Tab" => surface.shift_lines(text, selection, if stretch == .Extend { .Outward } else { .Inward }, manner)
+        _ => []
+    }
+}
+
+fn Surface.replace_selection(mut surface: Surface, selection: contract.document.Selection, typed: str) -> Vec<Request> {
+    surface.wanted_column = .None
+    [.Edit([replacing(first_byte(selection), last_byte(selection), typed)])]
+}
+
+fn replacing(start: u64, end: u64, text: str) -> contract.document.Replacement {
+    contract.document.Replacement { range: contract.document.Range { start_byte: start, byte_count: end - start }, text: text.clone() }
+}
+
+priv fn Surface.move_along(mut surface: Surface, text: str, selection: contract.document.Selection, way: Way, reach: Reach, stretch: Stretch) -> Vec<Request> {
+    surface.wanted_column = .None
+    if stretch == .Move && reach == .Character && selection.anchor_byte != selection.head_byte {
+        return [.Select(caret(if way == .Backward { first_byte(selection) } else { last_byte(selection) }))]
+    }
+    let head = moved_along(text, surface.lines, selection.head_byte, way, reach)
+    [.Select(contract.document.Selection { anchor_byte: if stretch == .Extend { selection.anchor_byte } else { head }, head_byte: head })]
+}
+
+priv fn Surface.move_down(mut surface: Surface, text: str, selection: contract.document.Selection, steps: i64, stretch: Stretch, manner: Manner) -> Vec<Request> {
+    let line = surface.lines.line_at(selection.head_byte)
+    let start = surface.lines.start(line)
+    let column = surface.wanted_column ?? column_at(text[start..surface.lines.end(line)].clone(), selection.head_byte - start, manner.tab_width)
+    surface.wanted_column = .Some(column)
+    let last = surface.lines.count().to_i64() - 1
+    let target = std.num.clamp<i64>(line.to_i64() + steps, 0, last).to_u64()
+    let target_start = surface.lines.start(target)
+    let head = target_start + byte_at(text[target_start..surface.lines.end(target)].clone(), column, manner.tab_width)
+    [.Select(contract.document.Selection { anchor_byte: if stretch == .Extend { selection.anchor_byte } else { head }, head_byte: head })]
+}
+
+priv fn Surface.erase(mut surface: Surface, text: str, selection: contract.document.Selection, way: Way, reach: Reach) -> Vec<Request> {
+    if selection.anchor_byte != selection.head_byte { return surface.replace_selection(selection, "") }
+    let head = moved_along(text, surface.lines, selection.head_byte, way, reach)
+    if head == selection.head_byte { return [] }
+    surface.replace_selection(contract.document.Selection { anchor_byte: selection.head_byte, head_byte: head }, "")
+}
+
+priv fn Surface.break_line(mut surface: Surface, text: str, selection: contract.document.Selection) -> Vec<Request> {
+    let start = surface.lines.start(surface.lines.line_at(first_byte(selection)))
+    let before = text[start..first_byte(selection)].clone()
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    surface.replace_selection(selection, "$ending${before[..indentation_length(before)]}")
+}
+
+@derive(Copy, Eq, Show)
+priv enum Nesting { Inward, Outward }
+
+priv fn Surface.shift_lines(mut surface: Surface, text: str, selection: contract.document.Selection, nesting: Nesting, manner: Manner) -> Vec<Request> {
+    let first = surface.lines.line_at(first_byte(selection))
+    let last = surface.lines.line_at(last_byte(selection))
+    let level = if manner.indent == .Tabs { "\t" } else { std.text.repeat(" ", manner.tab_width) }
+    if nesting == .Inward && first == last { return surface.replace_selection(selection, level) }
+    let replacements: Vec<contract.document.Replacement> = []
+    for line in first..last + 1 {
+        let start = surface.lines.start(line)
+        let content = text[start..surface.lines.end(line)].clone()
+        if nesting == .Inward {
+            if !content.trim().is_empty() { replacements.push(replacing(start, start, level)) }
+        } else {
+            let removed = if content.starts_with("\t") { 1u64 } else { std.num.min(leading_spaces(content), manner.tab_width) }
+            if removed > 0 { replacements.push(replacing(start, start + removed, "")) }
+        }
+    }
+    if replacements.is_empty() { [] } else { [.Edit(replacements)] }
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let length: u64 = 0
+    while length < line.len() && line.byte(length) == ' ' { length += 1 }
+    length
+}

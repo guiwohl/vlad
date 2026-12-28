@@ -12,10 +12,30 @@ priv fn built_in(folder: str) -> Trial needs { TrialHost } fails { std.sys.IoErr
     let program = "$folder/program"
     let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
     defer std.sys.Fs.Lock.release(move one_at_a_time)
-    let arguments: Vec<str> = ["build", "cli.main", "--dev", "-o", program.clone()]
-    let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
-    assert built.status == .Code(0)
+    build("cli.main", program)?
     Trial { folder: folder.clone(), program }
+}
+
+priv fn build(entry: str, program: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let arguments: Vec<str> = ["build", entry.clone(), "--dev", "-o", program.clone()]
+    assert std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?.status == .Code(0)
+}
+
+priv const GRAPHICS: [str; 8] = ["wgpu", "wayland", "xkbcommon", "xcb", "vulkan", "freetype", "harfbuzz", "fontconfig"]
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "vlad needs no graphics library and says when the window is not installed" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = built_in(folder.path())?
+        let linked = std.sys.Process.run_status(std.sys.Command { args: [trial.program.clone()], ..std.sys.command("ldd") })?
+        assert linked.status == .Code(0) && linked.stdout.contains("libc.so")
+        for library in GRAPHICS { assert !linked.stdout.contains(library) }
+        let absent = vlad(trial, [], ["PATH=/nowhere"])?
+        assert absent.code == 1 && absent.complained.contains("The window is not installed")
+    }
 }
 
 priv fn vlad(trial: Trial, words: Vec<str>, extra: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
@@ -76,6 +96,7 @@ test "the launcher tells why no window came up, and that one is already open" {
         let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let trial = built_in(folder.path())?
+        build("window.main", "${trial.folder}/vlad-window")?
 
         let refused = vlad(trial, [], [])?
         assert refused.code == 1 && refused.said == "" && refused.complained.contains("No window could be opened")

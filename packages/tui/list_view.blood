@@ -1,0 +1,90 @@
+namespace tui
+
+priv const FOOT_LINES: u64 = 2
+
+fn State.draw_list(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
+    tui.drawing.wipe(mut grid, area)
+    let edge = if area.column == 0 { area.column + area.width } else { area.column - 1 }
+    if edge < state.columns { tui.drawing.separate_columns(mut grid, tui.drawing.Area { column: edge, row: 0, width: 1, height: state.rows }) }
+    if state.place == .Editor { state.draw_files(mut grid, area) } else { state.draw_agents(mut grid, area) }
+    if state.focus != .List { return }
+    let foot = area.below(area.height.saturating_sub(FOOT_LINES))
+    tui.drawing.separate(mut grid, foot.line(0))
+    let words = if state.place == .Editor { "N file  F folder  Esc back" } else { "Space menu  N space  Esc back" }
+    let _ = tui.drawing.write(mut grid, foot.line(1), words, .Quiet)
+}
+
+fn State.list_body(state: State, area: tui.drawing.Area) -> tui.drawing.Area { if state.focus == .List { area.above(FOOT_LINES) } else { area } }
+
+priv fn State.rows_area(state: State, area: tui.drawing.Area) -> tui.drawing.Area {
+    let taken = state.figure_lines(area.width).len()
+    state.list_body(area).below(if taken == 0 { 0 } else { taken + 1 })
+}
+
+priv fn State.draw_agents(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
+    let figures = state.figure_lines(area.width)
+    for index in 0..figures.len() { figures[index].draw(mut grid, area.line(index)) }
+    if !figures.is_empty() { tui.drawing.separate(mut grid, area.line(figures.len())) }
+    let rows = state.agent_rows()
+    let body = state.rows_area(area)
+    let first = state.first_agent_row(rows, body)
+    for step in 0..std.num.min(body.height, rows.len() - first) { state.draw_row(mut grid, body.line(step), rows[first + step]) }
+}
+
+priv fn State.agent_rows(state: State) -> Vec<tui.agents.Row> {
+    if state.organisation() is .Some(organisation) { tui.agents.rows_of(organisation) } else { [] }
+}
+
+priv fn State.shown_node(state: State) -> Option<tui.agents.Node> {
+    if state.focus == .List { return state.cursor }
+    state.current_tab().map { move tab => tui.agents.Node.Tab(tab.tab) }
+}
+
+priv fn State.first_agent_row(state: State, rows: Vec<tui.agents.Row>, body: tui.drawing.Area) -> u64 {
+    let chosen = state.shown_node().and_then({ move node => tui.agents.position_of(rows, node) }) ?? 0
+    tui.drawing.first_shown(chosen, rows.len(), body.height)
+}
+
+fn State.node_at(state: State, area: tui.drawing.Area, row: u64) -> Option<tui.agents.Node> {
+    let body = state.rows_area(area)
+    if !body.contains(area.column, row) { return .None }
+    let rows = state.agent_rows()
+    let at = state.first_agent_row(rows, body) + row - body.row
+    if at < rows.len() { .Some(rows[at].node()) } else { .None }
+}
+
+priv fn State.draw_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, row: tui.agents.Row) {
+    let place = line.after(1 + row.depth * 2)
+    match row.subject {
+        .Folder { folder, attention } => {
+            let rest = if folder.fold == .Collapsed { tui.drawing.write_at_end(mut grid, place, attention_marks(attention), .Waiting) } else { place }
+            let _ = tui.drawing.write(mut grid, rest, "${fold_mark(folder.fold)} ${folder.name}/", .Plain)
+        }
+        .Space { space, attention } => {
+            let rest = if space.fold == .Collapsed { tui.drawing.write_at_end(mut grid, place, attention_marks(attention), .Waiting) } else { place }
+            let _ = tui.drawing.write(mut grid, rest, "${fold_mark(space.fold)} ${space.name}", .Strong)
+        }
+        .Tab(tab) => state.draw_tab_row(mut grid, line, place, tab)
+    }
+    if state.focus == .List && state.cursor == .Some(row.node()) { tui.drawing.highlight(mut grid, line) }
+}
+
+priv fn State.draw_tab_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, place: tui.drawing.Area, tab: contract.organisation.Tab) {
+    let ink = status_ink(tab.status)
+    let is_current = state.current_tab().map({ move current => current.tab }) == .Some(tab.tab)
+    if is_current { let _ = tui.drawing.write(mut grid, line, ">", .Accent) }
+    let word = if tab.status == .Idle { "" } else { tui.agents.status_word(tab.status) }
+    let rest = tui.drawing.write_at_end(mut grid, place, word, ink)
+    let mark = status_mark(tab.status)
+    let name = tui.drawing.write(mut grid, rest, if mark.is_empty() { "· " } else { "$mark " }, ink)
+    let _ = tui.drawing.write(mut grid, name, tab.name, if is_current { .Strong } else { .Plain })
+}
+
+fn fold_mark(fold: contract.organisation.Fold) -> str { if fold == .Expanded { "▾" } else { "▸" } }
+
+priv fn State.draw_files(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
+    let entries = state.file_entries()
+    let body = state.list_body(area)
+    let first = state.first_file_row(entries, body)
+    for step in 0..std.num.min(body.height, entries.len() - first) { state.draw_entry(mut grid, body.line(step), entries[first + step]) }
+}

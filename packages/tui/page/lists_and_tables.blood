@@ -1,0 +1,94 @@
+namespace tui.page
+
+priv const COLUMN_GAP: u64 = 3
+
+priv const NARROWEST_COLUMN: u64 = 4
+
+priv fn lay_list(
+    mut sheet: Sheet, numbering: markdown.Numbering, spacing: markdown.Spacing, items: [markdown.ListItem], margin: Margin,
+) {
+    let number: u64 = if numbering is .Ordered(first) { first } else { 0 }
+    let continued = margin.continued()
+    let is_first = true
+    for item in items {
+        if !is_first && spacing == .Loose { sheet.lines.push(Line { spans: margin.rest.clone() }) }
+        let mark = if numbering is .Bullet { "• " } else { "$number. " }
+        if item.task is .Some(task) { mark = if task.state == .Done { "[x] " } else { "[ ] " } }
+        let marked = (if is_first { margin } else { continued }).marked(mark, tui.drawing.Ink.Quiet.style())
+        if item.blocks.is_empty() { sheet.lines.push(Line { spans: marked.first.clone() }) }
+        lay_blocks(mut sheet, item.blocks, marked, spacing)
+        number += 1
+        is_first = false
+    }
+}
+
+priv fn lay_table(
+    mut sheet: Sheet, alignments: [markdown.Alignment], header: markdown.TableRow, rows: [markdown.TableRow], margin: Margin,
+) {
+    let strong = tui.drawing.Ink.Strong.style()
+    let plain = tui.drawing.Ink.Plain.style()
+    let widths = column_widths(sheet, alignments.len(), header, rows, sheet.room(margin))
+    lay_row(mut sheet, alignments, header, widths, strong, margin)
+    let line = std.text.join([std.text.repeat("─", width) for width in widths], "─┼─")
+    sheet.lay_spans([span(line, tui.drawing.Ink.Quiet.style())], margin)
+    for row in rows { lay_row(mut sheet, alignments, row, widths, plain, margin) }
+}
+
+priv fn column_widths(sheet: Sheet, columns: u64, header: markdown.TableRow, rows: [markdown.TableRow], room: u64) -> Vec<u64> {
+    let widths: Vec<u64> = Vec.filled(columns, NARROWEST_COLUMN)
+    widen(mut widths, sheet, header)
+    for row in rows { widen(mut widths, sheet, row) }
+    let available = room.saturating_sub(COLUMN_GAP * columns.saturating_sub(1))
+    loop {
+        let total: u64 = 0
+        let widest: u64 = 0
+        for column in 0..columns {
+            total += widths[column]
+            if widths[column] > widths[widest] { widest = column }
+        }
+        if columns == 0 || total <= available || widths[widest] <= NARROWEST_COLUMN { return widths }
+        widths[widest] -= 1
+    }
+}
+
+priv fn widen(mut widths: Vec<u64>, sheet: Sheet, row: markdown.TableRow) {
+    for column in 0..std.num.min(widths.len(), row.cells.len()) {
+        let cell = Line { spans: spans_of(sheet.document, row.cells[column].inlines, tui.drawing.Ink.Plain.style()) }
+        widths[column] = std.num.max(widths[column], cell.width())
+    }
+}
+
+priv fn lay_row(
+    mut sheet: Sheet, alignments: [markdown.Alignment], row: markdown.TableRow, widths: [u64], style: terminal.Style, margin: Margin,
+) {
+    let cells: Vec<Vec<Line>> = []
+    let height: u64 = 1
+    for column in 0..widths.len() {
+        let spans = if column < row.cells.len() { spans_of(sheet.document, row.cells[column].inlines, style) } else { [] }
+        let lines = wrap(spans, widths[column])
+        height = std.num.max(height, lines.len())
+        cells.push(lines)
+    }
+    for step in 0..height {
+        let line = Line { spans: margin.rest.clone() }
+        for column in 0..widths.len() {
+            if column > 0 { line.add(" │ ", tui.drawing.Ink.Quiet.style()) }
+            let held = if step < cells[column].len() { cells[column][step].clone() } else { Line { spans: [] } }
+            add_aligned(mut line, held, widths[column], alignments[column])
+        }
+        sheet.lines.push(line)
+    }
+}
+
+priv fn add_aligned(mut line: Line, cell: Line, width: u64, alignment: markdown.Alignment) {
+    let spare = width.saturating_sub(cell.width())
+    let before = match alignment {
+        .Unset | .Left => 0u64
+        .Center => spare / 2
+        .Right => spare
+    }
+    let plain = tui.drawing.Ink.Plain.style()
+    line.add(std.text.repeat(" ", before), plain)
+    for part in cell.spans { line.add(part.text, part.style) }
+    line.add(std.text.repeat(" ", spare - before), plain)
+}

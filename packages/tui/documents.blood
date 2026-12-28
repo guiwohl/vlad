@@ -1,0 +1,140 @@
+namespace tui
+
+priv const PIXELS_PER_READING_COLUMN: u64 = 11
+
+priv const PAGE_MARGIN: u64 = 2
+
+fn State.follow_document(mut state: State) {
+    if state.document == state.watched_document { return }
+    if state.watched_document is .Some(old) { state.connection.unfollow(.Document(old)) }
+    state.watched_document = state.document
+    state.reader = .None
+    if state.document is .Some(document) { state.connection.follow(.Document(document)) }
+}
+
+fn State.adopt_document(mut state: State, document: contract.DocumentId) {
+    if state.watched_document != .Some(document) { return }
+    let .Some(held) = state.connection.mirror().document(document) else { return }
+    let .Text(working) = held.body() else { return }
+    let is_page = is_markdown(held.path().text) && state.values.name("markdown.view") != "source"
+    let reader = std.mem.replace(mut state.reader, .None) ?? Reader.of(document, "", if is_page { .Page } else { .Source })
+    reader.adopt(working.text())
+    state.reader = .Some(reader)
+}
+
+fn State.document_text(state: State) -> Option<view client.WorkingText> {
+    let .Some(document) = state.watched_document else { return .None }
+    let .Some(held) = state.connection.mirror().document(document) else { return .None }
+    if held.body() is .Text(text) { .Some(text) } else { .None }
+}
+
+fn State.standing(state: State) -> contract.document.Standing {
+    let .Some(document) = state.watched_document else { return .Saved }
+    if state.connection.mirror().document(document) is .Some(held) { held.standing() } else { .Saved }
+}
+
+fn selection_of(text: client.WorkingText) -> contract.document.Selection {
+    let own = text.selections()
+    if own.len() == 0 { tui.editing.caret(0) } else { own[own.len() - 1] }
+}
+
+fn State.document_area(state: State) -> tui.drawing.Area {
+    let area = state.layout().main
+    if state.standing() is .Conflicted { .. } { area = area.below(1) }
+    if state.reader is .Some(reader) && reader.surface.bar != .Closed { area = area.above(1) }
+    area
+}
+
+fn State.line_numbers(state: State) -> tui.editing.Numbering {
+    match state.values.name("editor.line_numbers") {
+        "off" => .Off
+        "relative" => .Relative
+        _ => .Absolute
+    }
+}
+
+fn State.manner(state: State, reader: Reader) -> tui.editing.Manner {
+    let area = state.document_area()
+    tui.editing.Manner {
+        tab_width: state.values.count("editor.tab_width"),
+        height: area.height,
+        width: area.width.saturating_sub(reader.surface.gutter(state.line_numbers())),
+        indent: if state.values.name("editor.indentation") == "tabs" { .Tabs } else { .Spaces },
+    }
+}
+
+fn State.fit_reader(mut state: State) {
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    let width = std.num.min(state.values.count("markdown.reading_width") / PIXELS_PER_READING_COLUMN, state.document_area().width.saturating_sub(PAGE_MARGIN * 2))
+    let manner = state.manner(reader)
+    if state.document_text() is .Some(working) {
+        reader.lay_out(working.text(), width)
+        let head = selection_of(working).head_byte
+        if head != reader.revealed { reader.surface.reveal(working.text(), head, manner) }
+        reader.revealed = head
+    }
+    state.reader = .Some(reader)
+}
+
+fn State.press_document(mut state: State, press: tui.keys.Press) {
+    let chord = press.chord()
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else {
+        if chord == "Escape" { state.panel = .Closed } else if chord == "Enter" && state.place == .Editor { state.focus = .List }
+        return
+    }
+    if chord == "Escape" && reader.surface.bar == .Closed {
+        state.leave_reader(mut reader)
+    } else if reader.reading == .Page {
+        reader.press_page(chord, state.document_area().height)
+    } else {
+        let requests = state.surface_requests(mut reader, press)
+        state.reader = .Some(reader)
+        return state.carry_out_edits(requests)
+    }
+    state.reader = .Some(reader)
+}
+
+priv fn State.leave_reader(mut state: State, mut reader: Reader) {
+    if state.panel == .LastFile {
+        state.panel = .Closed
+    } else if reader.reading == .Source && state.shows_markdown() {
+        reader.reading = .Page
+    } else {
+        state.focus = .List
+    }
+}
+
+fn State.shows_markdown(state: State) -> bool {
+    let .Some(document) = state.watched_document else { return false }
+    state.connection.mirror().document(document) is .Some(held) && is_markdown(held.path().text)
+}
+
+priv fn State.surface_requests(state: State, mut reader: Reader, press: tui.keys.Press) -> Vec<tui.editing.Request> {
+    let manner = state.manner(reader)
+    let .Some(working) = state.document_text() else { return [] }
+    reader.surface.press(working.text(), selection_of(working), press, manner)
+}
+
+fn State.carry_out_edits(mut state: State, requests: [tui.editing.Request]) {
+    let .Some(document) = state.watched_document else { return }
+    for request in requests {
+        let outcome: Option<()> = match request {
+            .Edit(replacements) => try state.connection.edit(document, replacements)
+            .Select(selection) => try state.connection.select(document, [selection])
+        }
+        if outcome is .None { state.tell("The file changed meanwhile. Try again.") }
+        if request is .Edit(_) { state.adopt_document(document) }
+    }
+}
+
+fn State.paste_into_document(mut state: State, text: str) {
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    let requests: Vec<tui.editing.Request> = []
+    if reader.surface.bar != .Closed {
+        reader.surface.insert_in_bar(text)
+    } else if reader.reading == .Source && state.document_text() is .Some(working) {
+        requests = reader.surface.replace_selection(selection_of(working), text)
+    }
+    state.reader = .Some(reader)
+    state.carry_out_edits(requests)
+}

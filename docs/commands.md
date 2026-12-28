@@ -1,6 +1,7 @@
 # Commands
 
-`vlad` is the only program. It starts every part and offers every action to people, scripts and agents.
+`vlad` starts every part and offers every action to people, scripts and agents. The window is a program of its
+own, `vlad-window`, which `vlad` starts; a machine without it, such as a server, can use everything else.
 Run `vlad --help`, or `--help` after any command, for the full list of arguments.
 
 | Command | Does |

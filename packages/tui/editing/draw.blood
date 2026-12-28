@@ -1,0 +1,76 @@
+namespace tui.editing
+
+@derive(Copy, Eq, Show)
+enum Numbering { Off, Absolute, Relative }
+
+fn Surface.gutter(surface: Surface, numbering: Numbering) -> u64 {
+    if numbering == .Off { 0 } else { std.num.max("${surface.lines.count()}".len(), 3) + 2 }
+}
+
+fn Surface.reveal(mut surface: Surface, text: str, head: u64, manner: Manner) {
+    let line = surface.lines.line_at(head)
+    if line < surface.top { surface.top = line }
+    if manner.height > 0 && line >= surface.top + manner.height { surface.top = line + 1 - manner.height }
+    let start = surface.lines.start(line)
+    let column = column_at(text[start..surface.lines.end(line)].clone(), head - start, manner.tab_width)
+    if column < surface.left { surface.left = column }
+    if manner.width > 0 && column >= surface.left + manner.width { surface.left = column + 1 - manner.width }
+}
+
+fn Surface.roll(mut surface: Surface, lines: i64) {
+    surface.top = std.num.clamp<i64>(surface.top.to_i64() + lines, 0, surface.lines.count().to_i64() - 1).to_u64()
+}
+
+fn Surface.byte_under(surface: Surface, text: str, row: u64, column: u64, tab_width: u64) -> u64 {
+    let line = std.num.min(surface.top + row, surface.lines.count() - 1)
+    let start = surface.lines.start(line)
+    start + byte_at(text[start..surface.lines.end(line)].clone(), surface.left + column, tab_width)
+}
+
+fn Surface.draw(
+    surface: Surface, mut grid: terminal.Grid, area: tui.drawing.Area, text: str, selection: contract.document.Selection,
+    numbering: Numbering, tab_width: u64,
+) {
+    let gutter = surface.gutter(numbering)
+    let current = surface.lines.line_at(selection.head_byte)
+    for row in 0..std.num.min(area.height, surface.lines.count() - surface.top) {
+        let line = surface.top + row
+        let start = surface.lines.start(line)
+        let content = text[start..surface.lines.end(line)].clone().replace("\r", "")
+        let place = area.line(row).after(gutter)
+        draw_number(mut grid, area.line(row).before(area.width.saturating_sub(gutter)), line, current, numbering)
+        terminal.put_str_clipped(mut grid, place.column, place.row, place.width, expanded(content, surface.left, place.width, tab_width), tui.drawing.Ink.Plain.style())
+        surface.draw_selection(mut grid, place, content, start, selection, tab_width)
+    }
+}
+
+priv fn draw_number(mut grid: terminal.Grid, area: tui.drawing.Area, line: u64, current: u64, numbering: Numbering) {
+    if area.width == 0 { return }
+    let distance = if line > current { line - current } else { current - line }
+    let shown = if numbering == .Relative && distance > 0 { distance } else { line + 1 }
+    let ink = if line == current { tui.drawing.Ink.Strong } else { tui.drawing.Ink.Quiet }
+    let _ = tui.drawing.write_at_end(mut grid, area.before(2), "$shown", ink)
+}
+
+priv fn Surface.draw_selection(
+    surface: Surface, mut grid: terminal.Grid, place: tui.drawing.Area, content: str, start: u64,
+    selection: contract.document.Selection, tab_width: u64,
+) {
+    let first = std.num.max(first_byte(selection), start)
+    let last = std.num.min(last_byte(selection), start + content.len())
+    if first >= last { return }
+    let from = column_at(content, first - start, tab_width).saturating_sub(surface.left)
+    let to = std.num.min(column_at(content, last - start, tab_width).saturating_sub(surface.left), place.width)
+    if to > from { tui.drawing.highlight(mut grid, tui.drawing.Area { column: place.column + from, width: to - from, ..place }) }
+}
+
+fn Surface.place_cursor(
+    surface: Surface, mut grid: terminal.Grid, area: tui.drawing.Area, text: str, head: u64, numbering: Numbering, tab_width: u64,
+) {
+    let line = surface.lines.line_at(head)
+    let place = area.after(surface.gutter(numbering))
+    let start = surface.lines.start(line)
+    let column = column_at(text[start..surface.lines.end(line)].clone(), head - start, tab_width)
+    if line < surface.top || line - surface.top >= area.height || column < surface.left || column - surface.left >= place.width { return }
+    terminal.set_cursor(mut grid, place.column + column - surface.left, area.row + line - surface.top, true)
+}

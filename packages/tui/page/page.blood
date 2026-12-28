@@ -1,0 +1,144 @@
+namespace tui.page
+
+struct Sheet { document: view markdown.Document, lines: Vec<Line>, width: u64 }
+
+@derive(Eq)
+struct Margin { first: Vec<Span>, rest: Vec<Span> }
+
+fn lay_out(document: markdown.Document, width: u64) -> Vec<Line> {
+    let sheet = Sheet { document, lines: [], width }
+    lay_blocks(mut sheet, document.blocks(), Margin { first: [], rest: [] }, .Loose)
+    sheet.lines.clone()
+}
+
+priv fn lay_blocks(mut sheet: Sheet, blocks: [markdown.Block], margin: Margin, spacing: markdown.Spacing) {
+    let continued = margin.continued()
+    let is_first = true
+    for block in blocks {
+        if block.content is .Definition { .. } { continue }
+        if !is_first && spacing == .Loose { sheet.lines.push(Line { spans: margin.rest.clone() }) }
+        lay_block(mut sheet, block, if is_first { margin } else { continued })
+        is_first = false
+    }
+}
+
+priv fn lay_block(mut sheet: Sheet, block: markdown.Block, margin: Margin) {
+    let quiet = tui.drawing.Ink.Quiet.style()
+    match block.content {
+        .Paragraph { inlines } => sheet.lay_words(inlines, tui.drawing.Ink.Plain.style(), margin)
+        .Heading { level, inlines } => lay_heading(mut sheet, level, inlines, margin)
+        .Quote { blocks } => lay_blocks(mut sheet, blocks, margin.barred(), .Loose)
+        .Callout { kind, blocks } => {
+            let barred = margin.barred()
+            sheet.lay_spans([span(callout_title(kind), callout_ink(kind).style())], barred)
+            lay_blocks(mut sheet, blocks, barred.continued(), .Loose)
+        }
+        .List { numbering, spacing, items } => lay_list(mut sheet, numbering, spacing, items, margin)
+        .Table { alignments, header, rows } => lay_table(mut sheet, alignments, header, rows, margin)
+        .Code { lines, .. } => lay_code(mut sheet, lines, tui.drawing.Ink.Plain.style(), margin)
+        .Mermaid { lines } => lay_code(mut sheet, lines, quiet, margin)
+        .Mathematics { lines } => lay_code(mut sheet, lines, tui.drawing.Ink.Plain.style(), margin)
+        .Html { lines } => lay_code(mut sheet, lines, quiet, margin)
+        .FrontMatter { lines } => lay_code(mut sheet, lines, quiet, margin)
+        .Rule => sheet.lay_spans([span(std.text.repeat("─", sheet.room(margin)), quiet)], margin)
+        .Footnote { label, blocks } => {
+            let mark = "[${label.text(sheet.document.source())}] "
+            lay_blocks(mut sheet, blocks, margin.marked(mark, quiet), .Loose)
+        }
+        .Definition { .. } => {}
+    }
+}
+
+fn Margin.continued(margin: Margin) -> Margin { Margin { first: margin.rest.clone(), rest: margin.rest.clone() } }
+
+fn Margin.width(margin: Margin) -> u64 { Line { spans: margin.rest.clone() }.width() }
+
+fn Margin.marked(margin: Margin, mark: str, style: terminal.Style) -> Margin {
+    let marked = margin.clone()
+    marked.first.push(span(mark, style))
+    marked.rest.push(span(std.text.repeat(" ", tui.drawing.width_of(mark)), tui.drawing.Ink.Plain.style()))
+    marked
+}
+
+fn Margin.barred(margin: Margin) -> Margin {
+    let barred = margin.clone()
+    let bar = span("▎ ", tui.drawing.Ink.Quiet.style())
+    barred.first.push(bar.clone())
+    barred.rest.push(bar)
+    barred
+}
+
+fn Sheet.room(sheet: Sheet, margin: Margin) -> u64 { std.num.max(sheet.width.saturating_sub(margin.width()), 8) }
+
+fn Sheet.lay_words(mut sheet: Sheet, inlines: [markdown.Inline], style: terminal.Style, margin: Margin) {
+    let spans = spans_of(sheet.document, inlines, style)
+    sheet.lay_spans(spans, margin)
+}
+
+fn Sheet.lay_spans(mut sheet: Sheet, spans: [Span], margin: Margin) {
+    let is_first = true
+    for line in wrap(spans, sheet.room(margin)) {
+        let whole = Line { spans: if is_first { margin.first.clone() } else { margin.rest.clone() } }
+        for part in line.spans { whole.spans.push(part.clone()) }
+        sheet.lines.push(whole)
+        is_first = false
+    }
+}
+
+priv fn lay_heading(mut sheet: Sheet, level: u64, inlines: [markdown.Inline], margin: Margin) {
+    sheet.lay_words(inlines, if level <= 2 { tui.drawing.Ink.Accent.style() } else { tui.drawing.Ink.Strong.style() }, margin)
+    if level > 2 { return }
+    let line = std.text.repeat(if level == 1 { "━" } else { "─" }, sheet.room(margin))
+    sheet.lay_spans([span(line, tui.drawing.Ink.Quiet.style())], margin.continued())
+}
+
+priv fn lay_code(mut sheet: Sheet, lines: [markdown.CodeLine], style: terminal.Style, margin: Margin) {
+    let own = margin.barred()
+    for line in lines {
+        let text = "${std.text.repeat(" ", line.padding)}${line.range.text(sheet.document.source())}".replace("\t", "    ")
+        for part in cut_apart(text, sheet.room(own)) {
+            let whole = Line { spans: own.rest.clone() }
+            whole.add(part, style)
+            sheet.lines.push(whole)
+        }
+    }
+}
+
+priv fn cut_apart(text: str, width: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let taken = tui.drawing.width_of(text[at..next])
+        if used + taken > width {
+            parts.push(text[start..at].clone())
+            start = at
+            used = 0
+        }
+        used += taken
+        at = next
+    }
+    parts.push(text[start..].clone())
+    parts
+}
+
+priv fn callout_title(kind: markdown.CalloutKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Tip => "Tip"
+        .Important => "Important"
+        .Warning => "Warning"
+        .Caution => "Caution"
+    }
+}
+
+priv fn callout_ink(kind: markdown.CalloutKind) -> tui.drawing.Ink {
+    match kind {
+        .Note | .Important => .Accent
+        .Tip => .Finished
+        .Warning => .Waiting
+        .Caution => .Danger
+    }
+}

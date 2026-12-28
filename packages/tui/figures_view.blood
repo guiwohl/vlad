@@ -1,0 +1,73 @@
+namespace tui
+
+fn State.figure_lines(state: State, width: u64) -> Vec<tui.page.Line> {
+    let lines: Vec<tui.page.Line> = []
+    for section in state.values.items("sidebar.sections") {
+        if section == "meters" { lines.append_move(state.meter_lines(width)) }
+        if section == "usage" { lines.append_move(state.usage_lines(width)) }
+    }
+    lines
+}
+
+priv fn State.meter_lines(state: State, width: u64) -> Vec<tui.page.Line> {
+    let readings: Option<contract.meters.Snapshot> = if state.connection.mirror().meters() is .Some(measured) { .Some(measured.to_owned()) } else { .None }
+    let figures = tui.figures.meter_lines(readings, state.figures)
+    let half = (width.saturating_sub(3)) / 2
+    let lines: Vec<tui.page.Line> = []
+    for index in 0..figures.len() {
+        let (text, ink): (str, tui.drawing.Ink) = match figures[index].figure {
+            .Missing => ("—", .Quiet)
+            .Measured { text, level, .. } => (marked(text, level), level_ink(level))
+        }
+        let line = if index % 2 == 0 { tui.page.Line { spans: [] } } else { lines.pop() ?? tui.page.Line { spans: [] } }
+        line.add(" ", tui.drawing.Ink.Plain.style())
+        add_figure(mut line, figures[index].meter.name(), text, ink, half)
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn add_figure(mut line: tui.page.Line, name: str, text: str, ink: tui.drawing.Ink, width: u64) {
+    let used = tui.drawing.width_of(name) + tui.drawing.width_of(text)
+    line.add(name, tui.drawing.Ink.Quiet.style())
+    line.add(std.text.repeat(" ", std.num.max(width.saturating_sub(used), 1)), tui.drawing.Ink.Plain.style())
+    line.add(text, ink.style())
+}
+
+priv fn State.usage_lines(state: State, width: u64) -> Vec<tui.page.Line> {
+    let usage: Option<contract.usage.Snapshot> = if state.connection.mirror().usage() is .Some(measured) { .Some(measured.to_owned()) } else { .None }
+    let lines: Vec<tui.page.Line> = []
+    for limits in tui.figures.provider_limits(usage, state.figures, state.now.wall) {
+        let provider = tui.figures.provider_name(limits.provider)
+        match limits.reading {
+            .Waiting => ()
+            .Unavailable { explanation } => lines.push(noted(" $provider: $explanation"))
+            .Known { lines: windows, age, freshness } => {
+                for window in windows { add_limit(mut lines, provider, window, width.saturating_sub(2)) }
+                if freshness == .Old { lines.push(noted(" $provider, $age")) }
+            }
+        }
+    }
+    lines
+}
+
+priv fn add_limit(mut lines: Vec<tui.page.Line>, provider: str, limit: tui.figures.LimitLine, width: u64) {
+    let line = tui.page.Line { spans: [] }
+    line.add(" ", tui.drawing.Ink.Plain.style())
+    let text = if limit.time_left.is_empty() { marked(limit.used, limit.level) } else { "${marked(limit.used, limit.level)} ${limit.time_left}" }
+    add_figure(mut line, "$provider ${limit.name}", text, level_ink(limit.level), width)
+    lines.push(line)
+    if limit.pace.warning() is .Some(warning) { lines.push(noted("   $warning")) }
+}
+
+priv fn noted(words: str) -> tui.page.Line { tui.page.Line { spans: [tui.page.span(words, tui.drawing.Ink.Quiet.style())] } }
+
+priv fn marked(text: str, level: tui.figures.Level) -> str { if level == .Ordinary { text.clone() } else { "!$text" } }
+
+priv fn level_ink(level: tui.figures.Level) -> tui.drawing.Ink {
+    match level {
+        .Ordinary => .Plain
+        .High => .Waiting
+        .Critical => .Danger
+    }
+}

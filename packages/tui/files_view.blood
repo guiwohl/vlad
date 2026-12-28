@@ -1,0 +1,98 @@
+namespace tui
+
+@derive(Eq, Show)
+enum FileEntry {
+    Title { words: str }
+    Document { document: contract.organisation.OpenDocument }
+    File { row: tui.files.Row, mark: Option<tui.files.Mark> }
+    Naming { depth: u64 }
+}
+
+fn State.file_entries(state: State) -> Vec<FileEntry> {
+    let entries: Vec<FileEntry> = []
+    let documents = state.open_documents()
+    if !documents.is_empty() { entries.push(.Title("Open files")) }
+    for document in documents { entries.push(.Document(document.clone())) }
+    let .Some(files) = state.files() else {
+        entries.push(.Title(if state.watched_space is .None { "Make a space to see its files" } else { "Reading files" }))
+        return entries
+    }
+    entries.push(.Title(tui.files.name_of(files.root.text)))
+    let marks = state.file_marks()
+    let creating_in: Option<str> = if state.tree.naming is .Some(naming) && naming.target is .New { folder, .. } { .Some(folder.text.clone()) } else { .None }
+    if creating_in == .Some(files.root.text.clone()) { entries.push(.Naming { depth: 0 }) }
+    let rows = state.file_rows()
+    if rows.is_empty() { entries.push(.Title("This folder is empty")) }
+    for row in rows {
+        let mark: Option<tui.files.Mark> = marks.get_cloned(row.path.text)
+        entries.push(.File { row: row.clone(), mark })
+        if creating_in == .Some(row.path.text.clone()) { entries.push(.Naming { depth: row.depth + 1 }) }
+    }
+    entries
+}
+
+priv fn State.file_marks(state: State) -> Map<str, tui.files.Mark> {
+    let .Some(space) = state.watched_space else { return Map.new() }
+    if state.connection.mirror().git(space) is .Some(.Repository { changes, .. }) { tui.files.change_marks(changes) } else { Map.new() }
+}
+
+priv fn FileEntry.spot(entry: FileEntry) -> Option<tui.files.Spot> {
+    match entry {
+        .Title(_) | .Naming { .. } => .None
+        .Document(document) => .Some(.Document(document.document))
+        .File { row, .. } => .Some(.Entry(row.path.clone()))
+    }
+}
+
+fn State.first_file_row(state: State, entries: [FileEntry], body: tui.drawing.Area) -> u64 {
+    let chosen: u64 = 0
+    for index in 0..entries.len() {
+        if entries[index] is .Naming { .. } || (state.tree.current is .Some(_) && entries[index].spot() == state.tree.current) { chosen = index }
+    }
+    tui.drawing.first_shown(chosen, entries.len(), body.height)
+}
+
+fn State.spot_at(state: State, area: tui.drawing.Area, row: u64) -> Option<tui.files.Spot> {
+    let body = state.list_body(area)
+    if !body.contains(area.column, row) { return .None }
+    let entries = state.file_entries()
+    let at = state.first_file_row(entries, body) + row - body.row
+    if at < entries.len() { entries[at].spot() } else { .None }
+}
+
+fn State.draw_entry(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, entry: FileEntry) {
+    match entry {
+        .Title(words) => {
+            let _ = tui.drawing.write(mut grid, line.after(1), words, .Quiet)
+        }
+        .Document(held) => {
+            if state.document == .Some(held.document) { let _ = tui.drawing.write(mut grid, line, ">", .Accent) }
+            let _ = tui.drawing.write(mut grid, line.after(3), tui.files.name_of(held.path.text), .Plain)
+        }
+        .Naming { depth } => state.draw_naming(mut grid, line.after(1 + depth * 2))
+        .File { row, mark } => {
+            let is_renamed = state.tree.naming is .Some(naming) && naming.target == .Entry(row.path.clone())
+            if is_renamed { return state.draw_naming(mut grid, line.after(1 + row.depth * 2)) }
+            draw_file(mut grid, line, row, mark)
+        }
+    }
+    if state.focus == .List && entry.spot() is .Some(spot) && state.tree.current == .Some(spot) { tui.drawing.highlight(mut grid, line) }
+}
+
+priv fn draw_file(mut grid: terminal.Grid, line: tui.drawing.Area, row: tui.files.Row, mark: Option<tui.files.Mark>) {
+    let place = line.after(1 + row.depth * 2)
+    let rest = if mark is .Some(shown) { tui.drawing.write_at_end(mut grid, place, "${shown.letter()} ", .Waiting) } else { place }
+    let lead = match row.role {
+        .OpenFolder => "▾ "
+        .ClosedFolder => "▸ "
+        .File => "  "
+        .Link => "→ "
+    }
+    let _ = tui.drawing.write(mut grid, rest, "$lead${row.name}", if row.git_attention == .Ignored { .Quiet } else { .Plain })
+}
+
+priv fn State.draw_naming(state: State, mut grid: terminal.Grid, line: tui.drawing.Area) {
+    let .Some(naming) = state.tree.naming else { return }
+    let rest = if naming.refused is .Some(problem) { tui.drawing.write_at_end(mut grid, line, problem.explanation(), .Danger) } else { line }
+    naming.name.draw(mut grid, rest.after(2))
+}

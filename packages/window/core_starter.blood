@@ -1,0 +1,48 @@
+namespace window
+
+priv const START_THE_CORE: [str; 2] = ["core", "start"]
+
+@derive(Copy) priv enum Reach { ThisMachine, Elsewhere }
+
+linear struct CoreStarter { reach: Reach, program: Option<str>, running: Vec<std.sys.IoChild> }
+
+fn CoreStarter.for_place(place: client.CorePlace) -> CoreStarter needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let reach: Reach = if place is .ThisMachine(_) { .ThisMachine } else { .Elsewhere }
+    CoreStarter { reach, program: client.installed_program(client.MAIN_PROGRAM), running: Vec.new_linear() }
+}
+
+fn CoreStarter.advance(mut starter: CoreStarter) -> client.CoreStart needs { std.sys.Process } {
+    if starter.reach is .Elsewhere { return .Started }
+    if starter.running.len_linear() == 0 { return starter.begin() }
+    let ended = try starter.running[0].try_wait()
+    if ended is .Ok(.None) { return .Started }
+    let child = starter.running.remove(0) catch { std.NotFound {} => return .Started }
+    let output = try std.sys.IoChild.close(move child)
+    match output {
+        .Ok(said) => if said.status == .Code(0) { .Started } else { .Failed(said.stderr.trim()) }
+        .Err(error) => .Failed("The start of the core was interrupted: $error.")
+    }
+}
+
+priv fn CoreStarter.begin(mut starter: CoreStarter) -> client.CoreStart needs { std.sys.Process } {
+    let .Some(program) = starter.program else { return .Failed("vlad was found neither beside vlad-window nor on PATH.") }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let started = try std.sys.spawn_io(std.sys.Command { args: START_THE_CORE.to_vec(), ..std.sys.command(program) }, options)
+    match move started {
+        .Ok(child) => {
+            starter.running.push_linear(move child)
+            .Started
+        }
+        .Err(error) => .Failed("$program could not be started: $error.")
+    }
+}
+
+fn CoreStarter.release(move starter: CoreStarter) needs { std.sys.Process } {
+    let CoreStarter { running, .. } = move starter
+    for child in move running {
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => ()
+            .Err(std.sys.IoDetachError { child: held, .. }) => std.sys.IoChild.abort(move held)
+        }
+    }
+}

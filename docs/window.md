@@ -44,11 +44,11 @@ its path to the core and ends. The window that is open then asks Hyprland to foc
 
 ## Starting
 
-`vlad` starts `vlad window` as a process of its own and returns when the first frame is on screen. A window that
-ends before that hands its message and exit code to the terminal.
+`vlad` starts `vlad-window` as a process apart and returns when the first frame is on screen. A window that ends
+before that has its message and kind of failure told by `vlad`. See [two programs](specs/01-architecture.md#two-programs).
 
-The window never waits for the core. `Launch.advance` starts it once, then only looks whether it listens; the
-window draws "Starting" meanwhile and tells when five seconds passed without an answer.
+The window never waits for the core. `CoreStarter` runs `vlad core start` and only looks whether it ended; the
+window draws "Starting" meanwhile and shows what a failed start said.
 
 ## The desktop
 

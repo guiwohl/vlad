@@ -1,0 +1,87 @@
+namespace tui
+
+priv const LINES_PER_NOTCH: i64 = 3
+
+fn State.take_pointer(mut state: State, pointer: Pointer) {
+    if state.panel != .Closed && state.panel != .LastFile { return }
+    let layout = state.layout()
+    if layout.list is .Some(area) && area.contains(pointer.column, pointer.row) { return state.point_at_list(area, pointer) }
+    if layout.header.contains(pointer.column, pointer.row) {
+        if pointer.act == .Pressed && state.tab_under(layout.header, pointer.column) is .Some(tab) { state.select_tab(tab) }
+        return
+    }
+    if !layout.main.contains(pointer.column, pointer.row) { return }
+    if pointer.act == .Pressed { state.focus = .Main }
+    if state.shows_document() { return state.point_at_document(pointer) }
+    if state.place == .Agents { state.point_at_pane(layout.main, pointer) }
+}
+
+priv fn State.point_at_list(mut state: State, area: tui.drawing.Area, pointer: Pointer) {
+    let step: i64 = match pointer.act {
+        .WheelUp => -1
+        .WheelDown => 1
+        .Pressed => return state.press_row(area, pointer.row)
+        .Released | .Dragged => return
+    }
+    state.press_list(tui.keys.Press { code: 0, modifiers: 0, key: if step < 0 { "Up" } else { "Down" }, text: "" })
+}
+
+priv fn State.press_row(mut state: State, area: tui.drawing.Area, row: u64) {
+    state.focus = .List
+    if state.place == .Editor {
+        let .Some(spot) = state.spot_at(area, row) else { return }
+        state.tree.current = .Some(spot)
+    } else {
+        let .Some(node) = state.node_at(area, row) else { return }
+        state.cursor = .Some(node)
+    }
+    state.press_list(tui.keys.Press { code: terminal.KEY_ENTER, modifiers: 0, key: "Enter", text: "" })
+}
+
+priv fn State.point_at_document(mut state: State, pointer: Pointer) {
+    let area = state.document_area()
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    let requests: Vec<tui.editing.Request> = []
+    match pointer.act {
+        .WheelUp => reader.roll(-LINES_PER_NOTCH, area.height)
+        .WheelDown => reader.roll(LINES_PER_NOTCH, area.height)
+        .Pressed | .Dragged => if reader.reading == .Source && area.contains(pointer.column, pointer.row) && state.document_text() is .Some(working) {
+            let column = (pointer.column - area.column).saturating_sub(reader.surface.gutter(state.line_numbers()))
+            let head = reader.surface.byte_under(working.text(), pointer.row - area.row, column, state.values.count("editor.tab_width"))
+            let anchor = if pointer.act == .Pressed { head } else { selection_of(working).anchor_byte }
+            requests = [.Select(contract.document.Selection { anchor_byte: anchor, head_byte: head })]
+        }
+        .Released => ()
+    }
+    state.reader = .Some(reader)
+    state.carry_out_edits(requests)
+}
+
+priv fn State.point_at_pane(mut state: State, area: tui.drawing.Area, pointer: Pointer) {
+    let .Some(pane) = std.mem.replace(mut state.pane, .None) else { return }
+    let bytes: Vec<u8> = []
+    if pane.follows_mouse() {
+        bytes = pane.mouse_bytes(pane_pointer(area, pointer))
+    } else if pointer.act == .WheelUp || pointer.act == .WheelDown {
+        bytes = pane.wheel(if pointer.act == .WheelUp { .Older } else { .Newer }, LINES_PER_NOTCH.to_u64())
+    }
+    state.pane = .Some(pane)
+    state.send_input(bytes)
+}
+
+priv fn pane_pointer(area: tui.drawing.Area, pointer: Pointer) -> vt.MouseEvent {
+    let pressed: vt.MouseButton = match pointer.button {
+        0 => .Left
+        1 => .Middle
+        2 => .Right
+        _ => .None
+    }
+    let (button, action): (vt.MouseButton, vt.MouseAction) = match pointer.act {
+        .Pressed => (pressed, .Press)
+        .Released => (pressed, .Release)
+        .Dragged => (pressed, .Move)
+        .WheelUp => (.WheelUp, .Press)
+        .WheelDown => (.WheelDown, .Press)
+    }
+    vt.MouseEvent { button, action, mods: vt.KeyMods.from_ui_bits(pointer.modifiers), col: pointer.column - area.column, row: pointer.row - area.row }
+}
