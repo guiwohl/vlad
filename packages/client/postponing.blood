@@ -1,0 +1,37 @@
+namespace client
+
+@derive(Eq, Show) priv enum Postponed {
+    Answer { document: contract.DocumentId, action: contract.document.Action }
+    TakeBack { document: contract.DocumentId, too_large: contract.FrameTooLarge }
+}
+
+priv fn do_postponed(mut connection: Connection) {
+    for postponed in std.mem.take(mut connection.postponed) {
+        match postponed {
+            .Answer { document, action } => {
+                let changes = connection.mirror.change_document(document) { mut held => held.ask(action) } ?? []
+                connection.changes.append_move(changes)
+                dispatch(mut connection, document)
+            }
+            .TakeBack { document, too_large } => {
+                if connection.mirror.current_revision(.Document(document)) is .Some(base) {
+                    refuse_oversized(mut connection, document, base, too_large)
+                    dispatch(mut connection, document)
+                }
+            }
+        }
+    }
+}
+
+priv fn is_to_be_taken_back(connection: Connection, document: contract.DocumentId) -> bool {
+    connection.postponed.any({ postponed => postponed is .TakeBack { document: oversized, .. } && oversized == document })
+}
+
+priv fn refuse_oversized(
+    mut connection: Connection, document: contract.DocumentId, base: contract.Revision, too_large: contract.FrameTooLarge,
+) {
+    let explanation = "This is too large to send at once: ${too_large.payload_bytes} bytes of at most ${contract.MAX_PAYLOAD_BYTES}."
+    let refusal = contract.Refusal { kind: .Invalid, explanation }
+    let ended = connection.mirror.change_document(document) { mut held => held.refuse_next(base, refusal) } ?? []
+    connection.changes.append_move(ended)
+}

@@ -1,0 +1,67 @@
+namespace client
+
+priv fn core_confirms(request: contract.RequestId, replacement: contract.document.Replacement) needs { MemoryCore } fails { contract.FrameTooLarge } {
+    core_message(.Event { revision: later_revision(), event: .Document { document: NOTES, event: edited_by(US, request, replacement) } })?
+}
+
+test "typed text is safe only once the core confirms it" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        assert connection.is_settled()
+        connection.edit(NOTES, [typed(2, "c")])?
+        assert !connection.is_settled()
+        let _ = connection.step(NOON) { => already_started() }
+        assert !connection.has_unsent_bytes()
+        assert !connection.is_settled()
+        core_confirms(FIRST_REQUEST, typed(2, "c"))?
+        let _ = connection.step(NOON) { => already_started() }
+        assert connection.is_settled()
+    }
+}
+
+test "text typed into any document holds the leaving back" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        connection.follow(.Document(NOTES_AGAIN))
+        notes_arrive(NOTES_AGAIN, "cd")?
+        let _ = connection.step(NOON) { => already_started() }
+        connection.edit(NOTES_AGAIN, [typed(0, "x")])?
+        connection.unfollow(.Document(NOTES_AGAIN))
+        assert !connection.is_settled()
+    }
+}
+
+test "unsaved text a lost core had confirmed is not safe until a core shows that it has it" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        connection.edit(NOTES, [typed(2, "c")])?
+        let _ = connection.step(NOON) { => already_started() }
+        core_confirms(FIRST_REQUEST, typed(2, "c"))?
+        let _ = connection.step(NOON) { => already_started() }
+        MemoryCore.cut()
+        let _ = connection.step(NOON) { => already_started() }
+        assert !connection.is_settled()
+    }
+}
+
+test "a lost core holds nobody back when nothing was typed, even after a click in the text" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        connection.select(NOTES, [caret(1)])?
+        let _ = connection.step(NOON) { => already_started() }
+        MemoryCore.cut()
+        let _ = connection.step(NOON) { => already_started() }
+        assert connection.is_settled()
+    }
+}
+
+test "typed text stays when the core finds the document too large to send" {
+    provide { ByteStream.Memory } {
+        let connection = open_notes("ab")?
+        connection.edit(NOTES, [typed(2, "c")])?
+        core_message(.TooLarge(.Document(NOTES)))?
+        assert connection.step(NOON) { => already_started() } == [.TooLarge(.Document(NOTES))]
+        assert shown_text(connection) == "abc"
+        assert !connection.is_settled()
+    }
+}
