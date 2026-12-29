@@ -1,0 +1,83 @@
+namespace holder
+
+priv const BUILT_IN: str = "build/holder-trial"
+
+priv const BUILD_CLAIM: str = "/tmp/vlad-holder-trial-build"
+
+priv const SIGNALS_TOLD: str = "for s in HUP INT QUIT TERM CONT TSTP WINCH USR1 USR2; do trap \"echo signal $$s\" $$s; done; "
+
+priv const LAST_COUNTED: u64 = 1500
+
+priv bundle RenewalTrial = { HolderHost, TrialSys, std.sys.SystemProcess }
+
+priv fn built_program() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
+    defer std.sys.Fs.Lock.release(move one_at_a_time)
+    let program = "$BUILT_IN/holder"
+    if is_up_to_date(program)? { return program }
+    std.sys.Fs.make_dir_all(BUILT_IN)?
+    std.sys.write_text("$BUILT_IN/begun", "")?
+    let arguments: Vec<str> = ["build", "workbench.lone_core.main", "--dev", "-o", program.clone()]
+    let built = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("blood") })?
+    assert built.status == .Code(0)
+    program
+}
+
+priv fn is_up_to_date(program: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(program)? { return false }
+    let arguments: Vec<str> = ["packages", "-newer", "$BUILT_IN/begun", "-print", "-quit"]
+    let changed = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("find") })?
+    changed.status == .Code(0) && changed.stdout.is_empty()
+}
+
+priv fn installed_in(folder: std.r#test.TempDir, name: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let place = "${folder.path()}/$name"
+    let copying: Vec<str> = [built_program()?, place.clone()]
+    let copied = std.sys.Process.run_status(std.sys.Command { args: copying, ..std.sys.command("cp") })?
+    assert copied.status == .Code(0)
+    place
+}
+
+priv fn runs(process: i32, program: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    edition_of("/proc/$process/exe")? == edition_of(program)?
+}
+
+priv fn await_renewal(process: i32, program: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + WHILE_TESTING
+    while !runs(process, program)? && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.nanos(1_000_000)) }
+    assert runs(process, program)?
+}
+
+priv fn counted_to(last: u64) -> std.bytes.Bytes {
+    let expected = std.bytes.Bytes.new()
+    for number in 0..=last { expected.push_str("$number\r\n") }
+    expected.push_str("counted\r\n")
+    expected
+}
+
+@tag("processes")
+@timeout(ms: 300_000)
+test "a program that counts misses no number and gets no signal while its holder is renewed" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let successor = installed_in(folder, "successor")?
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let counting = "${SIGNALS_TOLD}i=0; while [ $$i -le $LAST_COUNTED ]; do echo $$i; i=$$((i+1)); sleep 0.001; done; echo counted; read line; echo \"heard $$line\"; read line"
+        let heard = opened(mut core, AGENT, shell(counting))?
+        listen_until(mut core, mut heard, "\n100\r")?
+        let before = listing(mut core)?
+        core.send(.Renew(successor.clone()))?
+        await_renewal(trial.holder, successor)?
+        listen_until(mut core, mut heard, "counted\r\n")?
+        assert heard.text.view_of() == counted_to(LAST_COUNTED).view_of()
+        core.send(.Input { terminal: AGENT, bytes: std.bytes.of_str("still here\n") })?
+        listen_until(mut core, mut heard, "heard still here\r\n")?
+        assert heard.text.view_of().ends_with("heard still here\r\n")
+        assert listing(mut core)?[0].state == before[0].state
+    }
+}

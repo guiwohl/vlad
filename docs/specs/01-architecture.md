@@ -75,7 +75,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `cursor_request` | Whether a program has asked for a cursor shape, read from its output | nothing of ours |
 | `project` | Files, watching and git of one directory | nothing of ours |
 | `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | nothing of ours |
-| `holder` | The holder process and its protocol | nothing of ours |
+| `holder` | The holder process and its protocol | `renewal` |
 | `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `project`, `renewal` |
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |

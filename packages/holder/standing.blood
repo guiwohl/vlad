@@ -1,0 +1,63 @@
+namespace holder
+
+@derive(Eq, Show) pub enum Standing {
+    Same
+    Renewable
+    Refused { explanation: str }
+    TooOld
+    Absent
+}
+
+@derive(Copy, Eq) priv struct Edition { file: std.sys.FileId, changed_ns: i64 }
+
+pub fn standing_of_holder(residence: Residence, program: str) -> Standing
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(process) = process_listening_at(residence.socket_path()) else { return .Absent }
+    let wanted = edition_of(program)?
+    if edition_of("/proc/$process/exe")? == wanted { return .Same }
+    let written = std.sys.Fs.read_text(residence.standing_path()) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .TooOld,
+    }
+    standing_told(written, process, wanted)
+}
+
+priv fn standing_told(written: str, process: u32, wanted: Edition) -> Standing {
+    let lines = written.lines()
+    if lines.len() < 3 || lines[0] != "$process" { return .TooOld }
+    if lines[1] == name_of(wanted) { .Refused(lines[2].clone()) } else { .Renewable }
+}
+
+priv fn written_standing(process: u32, refused: Option<(Edition, str)>) -> str {
+    let .Some((edition, explanation)) = refused else { return "$process\n-\n-\n" }
+    "$process\n${name_of(edition)}\n${explanation.replace("\n", " ")}\n"
+}
+
+priv fn name_of(edition: Edition) -> str {
+    "${edition.file.dev}-${edition.file.low}-${edition.file.high}-${edition.changed_ns}"
+}
+
+priv fn edition_of(path: str) -> Edition needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move opened)
+    let there = std.sys.Fs.stat_fd(opened)?
+    let .Some(file) = there.file_id() else { fail std.sys.io(.Invalid, path) }
+    Edition { file, changed_ns: there.changed.ns }
+}
+
+priv fn process_listening_at(path: str) -> Option<u32> needs { std.os.Libc } {
+    let reached = try std.os.unix_connect_nonblocking(path)
+    match move reached {
+        .Ok(socket) => {
+            let peer: Option<std.os.UnixPeer> = try std.os.unix_peer(socket)
+            std.os.close_quiet(move socket)
+            peer?.pid().map { move process => process.to_u32() }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn tell_standing(residence: Residence, refused: Option<(Edition, str)>) needs { std.sys.Fs, std.os.Libc } {
+    std.sys.Fs.write_atomic(residence.standing_path(), std.bytes.of_str(written_standing(std.os.current_pid(), refused))) catch {
+        error => log_failure("tell that it can be renewed", "$error"),
+    }
+}

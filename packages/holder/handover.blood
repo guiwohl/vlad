@@ -1,0 +1,112 @@
+namespace holder
+
+priv const HANDOVER_MARK: str = "VLHO"
+
+pub const HANDOVER_VERSION: u32 = 1
+
+priv const HEADING_BYTES: u64 = 16
+
+@derive(Eq, Show) pub enum Unreadable {
+    NotAHandover
+    OtherVersion { version: u32 }
+    Damaged
+    MissingDescriptor { descriptor: i32 }
+    SystemFailure { reason: str }
+}
+
+@derive(Eq) priv struct Handover {
+    folder: str
+    limits: Limits
+    lock: i32
+    listener: i32
+    stay: Stay
+    alone_since: Option<u64>
+    core: Option<HandedCore>
+    greeters: Vec<HandedGreeter>
+    terminals: Vec<HandedTerminal>
+    programs: Vec<HandedProgram>
+}
+
+@derive(Eq) priv struct HandedCore { socket: i32, unsent: Vec<u8> }
+
+@derive(Eq) priv struct HandedGreeter { socket: i32, heard: Vec<u8> }
+
+@derive(Copy, Eq) priv struct HandedTerminal {
+    terminal: TerminalId
+    state: ProgramState
+    delivery: Delivery
+    written: u64
+    kept: u64
+}
+
+@derive(Eq) priv struct HandedProgram {
+    terminal: TerminalId
+    process: i32
+    master: i32
+    exit_watch: i32
+    ended: Option<EndStatus>
+    farewell: Farewell
+    unwritten: Vec<u8>
+}
+
+priv struct Inheritance { handover: Handover, roster: Roster }
+
+priv fn descriptors_in(handover: Handover) -> Vec<i32> {
+    let descriptors: Vec<i32> = [handover.lock, handover.listener]
+    if handover.core is .Some(core) { descriptors.push(core.socket) }
+    for greeter in handover.greeters { descriptors.push(greeter.socket) }
+    for program in handover.programs {
+        descriptors.push(program.master)
+        descriptors.push(program.exit_watch)
+    }
+    descriptors
+}
+
+priv fn write_handover(file: std.os.Fd, handover: Handover, roster: Roster) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let facts = std.bytes.Bytes.new()
+    push_facts(mut facts, handover)
+    let heading = std.bytes.Bytes.new()
+    heading.push_str(HANDOVER_MARK)
+    heading.push_u32_le(HANDOVER_VERSION)
+    heading.push_u64_le(facts.len())
+    std.sys.Fs.write_all(file, heading.view_of())?
+    std.sys.Fs.write_all(file, facts.view_of())?
+    for held in roster.held { std.sys.Fs.write_all(file, held.ring.kept.view_of())? }
+}
+
+priv fn read_handover(file: std.os.Fd) -> Inheritance needs { std.sys.Fs } fails { Unreadable } {
+    let facts_length = read_heading(read_part(file, 0, HEADING_BYTES)?)?
+    let there = std.sys.Fs.stat_fd(file) catch { error => fail .SystemFailure("$error") }
+    if facts_length > there.len - HEADING_BYTES { fail .Damaged }
+    let facts = read_part(file, HEADING_BYTES, facts_length)?
+    let .Some(handover) = facts_in(facts.view_of()) else { fail .Damaged }
+    let roster = Roster.keeping(handover.limits.retained_bytes)
+    let at = HEADING_BYTES + facts_length
+    for told in handover.terminals {
+        if told.kept > there.len - at { fail .Damaged }
+        if !roster.readmit(told, read_part(file, at, told.kept)?) { fail .Damaged }
+        at += told.kept
+    }
+    if at != there.len || !handover.programs.view_of().all({ program => roster.contains(program.terminal) }) { fail .Damaged }
+    Inheritance { handover, roster }
+}
+
+priv fn read_heading(heading: std.bytes.Bytes) -> u64 fails { Unreadable } {
+    let reader = std.bytes.Reader.new(heading.view_of())
+    let mark = reader.take(HANDOVER_MARK.len()) ?? []
+    if !std.bytes.eq(mark, HANDOVER_MARK) { fail .NotAHandover }
+    let version = reader.u32_le() ?? 0
+    if version != HANDOVER_VERSION { fail .OtherVersion(version) }
+    reader.u64_le() ?? 0
+}
+
+priv fn read_part(file: std.os.Fd, from: u64, length: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Unreadable } {
+    let part = std.bytes.Bytes.with_capacity(length)
+    while part.len() < length {
+        let count = std.sys.Fs.read_at(file, from + part.len(), length - part.len(), mut part) catch {
+            error => fail .SystemFailure("$error"),
+        }
+        if count == 0 { fail .Damaged }
+    }
+    part
+}

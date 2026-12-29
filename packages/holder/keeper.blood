@@ -20,7 +20,8 @@ priv linear struct Keeper {
     seat: CoreSeat
     seat_watched: Option<std.sys.Interest>
     greeters: Vec<Greeter>
-    listener: std.os.Fd
+    claim: Claim
+    succession: Succession
     reception: Reception
     poller: std.sys.Poller
     alone_since: Option<u64>
@@ -28,34 +29,38 @@ priv linear struct Keeper {
     scratch: std.bytes.Bytes
 }
 
-priv fn keep(move listener: std.os.Fd, limits: Limits) needs { HolderHost } fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open() catch {
-        error => {
-            std.os.close_quiet(move listener)
-            fail error
-        },
-    }
-    let keeper = Keeper {
+priv fn new_keeper(move claim: Claim, move poller: std.sys.Poller, limits: Limits, own_arguments: [str]) -> Keeper needs { std.sys.Clock } {
+    Keeper {
         limits,
         roster: Roster.keeping(limits.retained_bytes),
         programs: Vec.new_linear(),
         seat: empty_seat(),
         seat_watched: .None,
         greeters: Vec.new_linear(),
-        listener: move listener,
+        claim: move claim,
+        succession: succession_with(own_arguments),
         reception: .Open,
         poller,
         alone_since: .Some(std.sys.Clock.now()),
         stay: .UntilLeftAlone,
         scratch: std.bytes.Bytes.new(),
     }
+}
+
+priv fn keep_terminals(move keeper: Keeper) -> i32 needs { HolderHost } {
+    tell_standing(keeper.claim.residence, .None)
     let attended = try attend(mut keeper)
     dismiss(move keeper)
-    attended?
+    if attended is .Err(error) {
+        log_failure("keep terminals", "$error")
+        return 1
+    }
+    0
 }
 
 priv fn attend(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
     watch_listener(mut keeper)?
+    watch_what_was_taken_over(mut keeper)?
     let events: Vec<std.sys.PollEvent> = []
     loop {
         let now = std.sys.Clock.now()
@@ -63,6 +68,7 @@ priv fn attend(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError 
         enforce_farewells(mut keeper, now)
         converse(mut keeper, now)?
         if may_leave_now(keeper) { return }
+        give_way_when_quiet(mut keeper)
         note_company(mut keeper, now)
         let departure = keeper.limits.departure(keeper.roster.occupancy(), keeper.alone_since)
         if departure is .Some(at) && now >= at { return }
@@ -70,6 +76,11 @@ priv fn attend(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError 
         let _ = std.sys.Poll.wait(mut keeper.poller, mut events, patience_left(keeper, departure, now))?
         for event in events { react(mut keeper, event)? }
     }
+}
+
+priv fn watch_what_was_taken_over(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
+    for at in 0..keeper.programs.len_linear() { watch_exit_of(mut keeper.poller, keeper.programs[at])? }
+    for at in 0..keeper.greeters.len_linear() { watch_greeter(mut keeper.poller, keeper.greeters[at])? }
 }
 
 priv fn may_leave_now(keeper: Keeper) -> bool {
@@ -138,7 +149,7 @@ priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
 
 priv fn welcome(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
     if keeper.greeters.len_linear() == MAX_GREETERS { dismiss_greeter(mut keeper, 0)? }
-    let socket = std.os.unix_accept(keeper.listener) catch {
+    let socket = std.os.unix_accept(keeper.claim.listener) catch {
         std.os.Errno { code } => {
             if code != std.os.EAGAIN { rest(mut keeper, "${std.sys.io_of(code, "")}")? }
             return
@@ -149,14 +160,18 @@ priv fn welcome(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError
         std.os.close_quiet(move socket)
         return
     }
-    let descriptor = socket.borrow().raw_fd()
     keeper.greeters.push_linear(Greeter { socket: move socket, incoming: FrameQueue.new() })
-    std.sys.Poll.register(mut keeper.poller, descriptor, token_of(.Greeter, descriptor), readable())?
+    watch_greeter(mut keeper.poller, keeper.greeters[keeper.greeters.len_linear() - 1])?
+}
+
+priv fn watch_greeter(mut poller: std.sys.Poller, greeter: Greeter) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let descriptor = greeter.socket.borrow().raw_fd()
+    std.sys.Poll.register(mut poller, descriptor, token_of(.Greeter, descriptor), readable())?
 }
 
 priv fn rest(mut keeper: Keeper, reason: str) needs { HolderHost } fails { std.sys.IoError } {
     if keeper.reception == .Open { log_failure("accept a core", reason) }
-    std.sys.Poll.deregister(mut keeper.poller, keeper.listener.borrow().raw_fd())?
+    std.sys.Poll.deregister(mut keeper.poller, keeper.claim.listener.borrow().raw_fd())?
     keeper.reception = .Resting(std.sys.Clock.now() + RESTS_FOR_NS)
 }
 
@@ -168,7 +183,7 @@ priv fn reopen_when_rested(mut keeper: Keeper, now: u64) needs { HolderHost } fa
 }
 
 priv fn watch_listener(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
-    let listener = keeper.listener.borrow().raw_fd()
+    let listener = keeper.claim.listener.borrow().raw_fd()
     std.sys.Poll.register(mut keeper.poller, listener, token_of(.Listener, listener), readable())?
 }
 
@@ -281,7 +296,7 @@ priv fn renew_watches(mut keeper: Keeper, now: u64) needs { HolderHost } fails {
     let pace = keeper.limits.pace(keeper.seat.waiting_since, now)
     for at in 0..keeper.programs.len_linear() {
         let wanted = output_interest(keeper.programs[at], keeper.roster, pace)
-        let descriptor = output_descriptor(keeper.programs[at].pty)
+        let descriptor = keeper.programs[at].pty.descriptor()
         renew_watch(mut keeper.poller, token_of(.Output, descriptor), descriptor, mut keeper.programs[at].watched, wanted)?
     }
     if keeper.seat.socket is .Some(socket) {
@@ -292,7 +307,7 @@ priv fn renew_watches(mut keeper: Keeper, now: u64) needs { HolderHost } fails {
 }
 
 priv fn output_interest(program: Program, roster: Roster, pace: CorePace) -> Option<std.sys.Interest> {
-    if program.pty.is_eof() { return .None }
+    if program.pty.is_read_out { return .None }
     interest_in(roster.accepts_output(program.terminal, pace), !program.input.is_empty())
 }
 
@@ -325,7 +340,7 @@ priv fn renew_watch(
 }
 
 priv fn dismiss(move keeper: Keeper) needs { HolderHost } {
-    let Keeper { programs, seat, greeters, listener, poller, .. } = move keeper
+    let Keeper { programs, seat, greeters, claim, poller, .. } = move keeper
     for program in move programs { bury(move program) }
     vacate_seat(mut seat)
     let CoreSeat { socket, .. } = move seat
@@ -334,6 +349,6 @@ priv fn dismiss(move keeper: Keeper) needs { HolderHost } {
         let Greeter { socket: open, .. } = move greeter
         std.os.close_quiet(move open)
     }
-    std.os.close_quiet(move listener)
+    give_up_claim(move claim)
     std.sys.Poll.close(mut poller) catch { error => log_failure("close the poller", "$error") }
 }

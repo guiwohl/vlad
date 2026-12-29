@@ -174,7 +174,7 @@ flowchart TD
 
 - An interface never uses the core's code. It knows only the contract.
 - The plain rules cannot touch a file, a clock, a process or the network: the compiler refuses it. So they are tested alone.
-- The holder uses none of our other packages, so it has few reasons to change.
+- The holder uses only `renewal`, the small package that changes a program in its place, so it has few reasons to change.
 
 The drawing leaves out the smaller arrows. The complete list is [architecture.toml](../architecture.toml), and the build
 fails when a package goes beyond it. What each package does: [Packages](specs/01-architecture.md#packages).

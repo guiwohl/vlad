@@ -1,0 +1,87 @@
+namespace holder
+
+priv const READ_DESCRIPTOR_FLAGS: i32 = 1
+
+pub fn rehearse_taking_over(descriptor: i32) -> u8 needs { HolderHost } {
+    let file = std.os.from_raw(descriptor)
+    defer std.os.close_quiet(move file)
+    try {
+        let inheritance = read_handover(file)?
+        for held in descriptors_in(inheritance.handover) { require_open(held)? }
+        std.os.write_raw_all(1, UNDERSTOOD)?
+    } catch {
+        std.os.Errno { code } => return not_understood("${std.sys.io_of(code, "")}"),
+        problem => return not_understood("$problem"),
+    }
+    0
+}
+
+priv fn not_understood(reason: str) -> u8 needs { std.os.Libc } {
+    log_failure("understand the handover", reason)
+    1
+}
+
+priv fn require_open(descriptor: i32) needs { std.os.Libc } fails { Unreadable } {
+    let _ = std.os.Libc.fcntl(descriptor, READ_DESCRIPTOR_FLAGS, 0) catch { std.os.Errno { .. } => fail .MissingDescriptor(descriptor) }
+}
+
+pub fn take_over(descriptor: i32, own_arguments: [str]) -> u8 needs { HolderHost } {
+    settle_signals()
+    renewal.keep_nothing_when_executing() catch { error => log_failure("keep its descriptors to itself", "$error") }
+    let file = std.os.from_raw(descriptor)
+    let read = try read_handover(file)
+    std.os.close_quiet(move file)
+    match move read {
+        .Ok(inheritance) => take_up(move inheritance, own_arguments).to_u8()
+        .Err(problem) => not_understood("$problem")
+    }
+}
+
+priv fn take_up(move inheritance: Inheritance, own_arguments: [str]) -> i32 needs { HolderHost } {
+    let Inheritance { handover, roster } = move inheritance
+    let claim = Claim {
+        residence: Residence { folder: handover.folder.clone() },
+        lock: std.os.from_raw(handover.lock),
+        listener: std.os.from_raw(handover.listener),
+    }
+    let poller = std.sys.Poll.open() catch {
+        error => {
+            give_up_claim(move claim)
+            log_failure("take over", "$error")
+            return 1
+        },
+    }
+    let keeper = new_keeper(move claim, move poller, handover.limits, own_arguments)
+    keeper.roster = roster
+    keeper.alone_since = handover.alone_since
+    keeper.stay = handover.stay
+    for handed in handover.programs { keeper.programs.push_linear(program_from(handed)) }
+    for handed in handover.greeters { keeper.greeters.push_linear(greeter_from(handed)) }
+    if handover.core is .Some(core) { reseat_core(mut keeper.seat, core) }
+    keep_terminals(move keeper)
+}
+
+priv fn program_from(handed: HandedProgram) -> Program {
+    let input = SendQueue.new()
+    input.push(handed.unwritten)
+    Program {
+        terminal: handed.terminal,
+        pty: PseudoTerminal { master: std.os.from_raw(handed.master), process: handed.process, ended: handed.ended, is_read_out: false },
+        exit_watch: std.os.from_raw(handed.exit_watch),
+        input,
+        watched: .None,
+        farewell: handed.farewell,
+    }
+}
+
+priv fn greeter_from(handed: HandedGreeter) -> Greeter {
+    let incoming = FrameQueue.new()
+    incoming.receive(handed.heard)
+    Greeter { socket: std.os.from_raw(handed.socket), incoming }
+}
+
+priv fn reseat_core(mut seat: CoreSeat, handed: HandedCore) needs { std.sys.Net } {
+    let before = std.mem.replace(mut seat.socket, .Some(std.os.from_raw(handed.socket)))
+    close_socket(move before)
+    seat.outgoing.push(handed.unsent)
+}
