@@ -1,0 +1,110 @@
+namespace gui.sidebar
+
+@derive(Copy, Eq, Show)
+enum Shape { Label, Heading, Session, Closed, Empty }
+
+@derive(Copy, Eq, Show)
+enum Gap { First, Joined, Labelled, Apart, Named, Ruled }
+
+@derive(Eq, Show)
+struct Placing { shape: Shape, gap: Gap, path: Vec<str> }
+
+priv struct Shelf { folder: Option<presenting.spaces.Node>, path: Vec<str> }
+
+@derive(Copy)
+priv struct Trace { above: Option<Shape>, inside: Option<presenting.spaces.Node>, labelled: Option<presenting.spaces.Node> }
+
+priv struct Dealer { placings: Vec<Placing>, trace: Trace }
+
+fn placings_of(rows: Vec<presenting.spaces.Row>) -> Vec<Placing> {
+    let dealer = Dealer { placings: [], trace: Trace { above: .None, inside: .None, labelled: .None } }
+    dealer.deal(rows, 0, rows.len(), Shelf { folder: .None, path: [] })
+    dealer.placings
+}
+
+priv fn Dealer.deal(mut dealer: Dealer, rows: Vec<presenting.spaces.Row>, start: u64, end: u64, shelf: Shelf) {
+    let at = start
+    while at < end {
+        let below = end_of_block(rows, at, end)
+        let shape = shape_of(rows[at], below - at - 1)
+        dealer.place(rows[at], shape, shelf)
+        let seen = dealer.trace
+        dealer.deal(rows, at + 1, below, shelf_under(rows[at], shelf))
+        if shape == .Closed { dealer.trace = seen }
+        at = below
+    }
+}
+
+priv fn end_of_block(rows: Vec<presenting.spaces.Row>, holder: u64, end: u64) -> u64 {
+    let at = holder + 1
+    while at < end && rows[at].depth > rows[holder].depth { at += 1 }
+    at
+}
+
+priv fn shape_of(row: presenting.spaces.Row, held: u64) -> Shape {
+    let .Some(fold) = row.fold() else { return .Session }
+    if fold == .Collapsed { return .Closed }
+    if held == 0 { return .Empty }
+    if row.subject is .Folder { .. } { .Label } else { .Heading }
+}
+
+priv fn shelf_under(row: presenting.spaces.Row, shelf: Shelf) -> Shelf {
+    if !(row.subject is .Folder { .. }) { return shelf.clone() }
+    let path = shelf.path.clone()
+    path.push(row.name())
+    Shelf { folder: .Some(row.node()), path }
+}
+
+priv fn Dealer.place(mut dealer: Dealer, row: presenting.spaces.Row, shape: Shape, shelf: Shelf) {
+    let trace = dealer.trace
+    dealer.placings.push(Placing { shape, gap: gap_before(shape, shelf, trace), path: path_said(shape, shelf, trace) })
+    dealer.trace = match shape {
+        .Label => Trace { above: .Some(shape), inside: .Some(row.node()), labelled: .Some(row.node()) },
+        .Session => Trace { above: .Some(shape), ..trace },
+        .Heading | .Closed | .Empty => Trace { above: .Some(shape), inside: shelf.folder, ..trace },
+    }
+}
+
+priv fn gap_before(shape: Shape, shelf: Shelf, trace: Trace) -> Gap {
+    let .Some(above) = trace.above else { return .First }
+    if above == .Label { return .Labelled }
+    if shape == .Session { return .Joined }
+    if shape == .Label { return .Named }
+    if shelf.folder != trace.inside { return .Ruled }
+    if shape != .Heading && (above == .Closed || above == .Empty) { .Joined } else { .Apart }
+}
+
+priv fn path_said(shape: Shape, shelf: Shelf, trace: Trace) -> Vec<str> {
+    match shape {
+        .Session => [],
+        .Label => shelf.path.clone(),
+        .Heading | .Closed | .Empty => if shelf.folder == trace.labelled { [] } else { shelf.path.clone() },
+    }
+}
+
+fn Placing.unfolded(placing: Placing) -> f32 {
+    match placing.shape {
+        .Label | .Heading => 1.0,
+        .Session | .Closed | .Empty => 0.0,
+    }
+}
+
+priv const HALF_GAP: f32 = gui.tokens.SPACE_TIGHT / 2.0
+
+fn Gap.above(gap: Gap) -> f32 {
+    match gap {
+        .First | .Joined => HALF_GAP,
+        .Labelled => gui.tokens.SPACE_SMALL - HALF_GAP,
+        .Apart => gui.tokens.SPACE_LARGE - HALF_GAP,
+        .Named | .Ruled => gui.tokens.SPACE_WIDE - HALF_GAP,
+    }
+}
+
+fn card_room(row: presenting.spaces.Row, unfolded: f32, above: f32, measure: gui.tokens.Measure) -> Room {
+    let opened = match row.subject {
+        .Folder { .. } => measure.row(),
+        .Space { .. } => measure.card_heading(),
+        .Tab(_) => measure.card(),
+    }
+    Room { above, body: gui.motion.between(measure.card(), opened, unfolded), below: HALF_GAP }
+}

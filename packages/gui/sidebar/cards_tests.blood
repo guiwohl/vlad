@@ -63,7 +63,7 @@ test "the avatar and the name of a space keep their place across when it folds" 
         let stage = Stage { state: State.new(), contents: Contents { organisation: .Some(organisation), ..carded_contents()? }, requests: [] }
         let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
         let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
-        let .Some(avatar) = scene.rect_of(card_part(space(10), "icon")) else { fail std.NotFound {} }
+        let .Some(avatar) = scene.rect_of(card_part(space(10), "mark")) else { fail std.NotFound {} }
         let .Some(name) = scene.rect_of(card_part(space(10), "lines")) else { fail std.NotFound {} }
         lefts.push((avatar.x, name.x))
     }
@@ -78,4 +78,104 @@ test "the name of a card can be typed where the keyboard is sent" {
     let _ = perform(mut stage.state, stage.contents, .Rename)
     let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
     assert scene.rect_of(FocusTarget.RenameField.id(stage.state, sidebar_id(), over_id())).is_some()
+}
+
+priv fn dropped(contents: Contents, node: presenting.spaces.Node, to: TreePoint) -> Vec<Request> fails { std.NotFound } {
+    let state = State.new()
+    let _ = state.receive(.Tree(.Pressed(on_card(contents, node, 0.5)?)), contents)
+    let _ = state.receive(.Tree(.PointerMoved(to)), contents)
+    state.receive(release_at(to), contents)
+}
+
+priv fn ending_in_a_nested_folder() -> Contents fails { ChoiceError } {
+    let organisation = sample_organisation()
+    organisation.spaces.truncate(2)
+    organisation.tabs.truncate(3)
+    Contents { organisation: .Some(organisation), ..carded_contents()? }
+}
+
+priv fn moved_first_space(parent: Option<u64>, index: u32) -> Vec<Request> {
+    [.Organise(.Move { item: .Space(contract.SpaceId { number: 10 }), place: item_place(parent, index) })]
+}
+
+test "a space dropped on a section joins the folder of that section" {
+    let contents = ending_in_a_nested_folder()?
+    assert dropped(contents, space(10), on_card(contents, tab(22), 0.5)?)? == moved_first_space(.Some(2), 1)
+}
+
+test "a space dropped below the last card leaves every folder" {
+    let contents = ending_in_a_nested_folder()?
+    let under = TreePoint { x: 100.0, y: 4000.0, width: 260.0 }
+    assert dropped(contents, space(10), under)? == moved_first_space(.None, 1)
+}
+
+test "a session dropped on a space without sessions lands inside its card" {
+    let organisation = sample_organisation()
+    organisation.tabs.truncate(3)
+    let contents = Contents { organisation: .Some(organisation.clone()), ..carded_contents()? }
+    let rows = presenting.spaces.rows_of(organisation)
+    let arrangement = contents.arrangement(rows)
+    let at = ui.canvas.Pt.new(100.0, arrangement.body(7).top + 10.0)
+    let .Some(found) = landing(organisation, rows, tab(20), at, arrangement) else { assert false }
+    assert found.mark == .Inside { row: 7 }
+}
+
+test "a click at the start of a card without sessions goes to its space, for no arrow stands there" {
+    let contents = Contents { organisation: .Some(contract.organisation.Snapshot { tabs: [], ..sample_organisation() }), ..carded_contents()? }
+    let state = State.new()
+    let at = TreePoint { x: 20.0, ..on_card(contents, space(10), 0.5)? }
+    let _ = state.receive(.Tree(.Pressed(at)), contents)
+    assert state.receive(release_at(at), contents) == [Request.SelectSpace(contract.SpaceId { number: 10 })]
+}
+
+priv fn drawn(state: State, contents: Contents) -> ui.Scene<Event> {
+    let scene = ui.Scene.open<Event>(4096, 1000.0, 1000.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(Stage { state: state.clone(), contents: contents.clone(), requests: [] }, mut shell, ui.OutlineText {}, draw_stage)
+    scene
+}
+
+test "every card has the same left edge and width, however deep its folder is" {
+    let scene = drawn(State.new(), carded_contents()?)
+    let edges: Vec<(f32, f32)> = []
+    for node in [tab(20), tab(22), tab(23), space(10), folder(2)] {
+        let .Some(row) = scene.rect_of(FocusTarget.Tree.id(State.new(), sidebar_id(), over_id()).child("rows").child(row_key(node)).child("row")) else { fail std.NotFound {} }
+        edges.push((row.x, row.w))
+    }
+    assert edges.all { edge => edge == edges[0] }
+}
+
+test "the name of a heading and the place of its fold hint stay where they are under the pointer" {
+    let contents = carded_contents()?
+    let pointed = State.new()
+    let _ = pointed.receive(.Tree(.PointerMoved(on_card(contents, space(10), 0.5)?)), contents)
+    let words = card_part(space(10), "lines").child("title").child("words")
+    let resting = drawn(State.new(), contents)
+    let hovered = drawn(pointed, contents)
+    for part in ["name", "fold hint"] {
+        assert resting.rect_of(words.child(part)).is_some()
+        assert resting.rect_of(words.child(part)) == hovered.rect_of(words.child(part))
+    }
+}
+
+test "the keyboard guides from the moment it comes to the tree until the pointer moves" {
+    let stage = Stage { state: State.new(), contents: carded_contents()?, requests: [] }
+    let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    assert !stage.state.is_guided_by_keyboard()
+    scene.input_with(mut stage, .Focus { id: FocusTarget.Tree.id(stage.state, sidebar_id(), over_id()) }, draw_stage, hear)
+    assert stage.state.is_guided_by_keyboard()
+    let _ = stage.state.receive(.Tree(.PointerMoved(on_card(stage.contents, space(10), 0.5)?)), stage.contents)
+    assert !stage.state.is_guided_by_keyboard()
+}
+
+test "a press leaves the pointer in charge although it gives the tree the keyboard" {
+    let stage = Stage { state: State.new(), contents: carded_contents()?, requests: [] }
+    let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    let .Some(tree) = scene.rect_of(FocusTarget.Tree.id(stage.state, sidebar_id(), over_id())) else { fail std.NotFound {} }
+    scene.input_with(mut stage, .Down { x: tree.x + 100.0, y: tree.y + 60.0 }, draw_stage, hear)
+    assert !stage.state.is_guided_by_keyboard()
 }

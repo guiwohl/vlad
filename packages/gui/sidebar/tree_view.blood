@@ -15,9 +15,14 @@ fn tree_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32
         v.stack("tree", ui.Box { h: .Fixed(arrangement.total()) }) { mut v =>
             v.describe(0, "Spaces")
             let chosen = rows.find_index { row => leads(row, contents) }
-            selection_band(mut v, rows, chosen, arrangement, look)
+            selection_band(mut v, chosen, arrangement, look)
             let cursor_node = cursor.map { move at => rows[at].node() }
-            v.col("rows", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0), style: v.style(ui.Style { snap_children: true }) }) { mut v => moving_rows(mut v, organisation, cursor_node, tree, state, contents, width, look) }
+            v.col("rows", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0), style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+                match contents.choices.items {
+                    .Lines => moving_rows(mut v, organisation, cursor_node, tree, state, contents, width, look),
+                    .Cards => moving_cards(mut v, organisation, cursor_node, tree, state, contents, width, look),
+                }
+            }
             landing_mark(mut v, state, organisation, rows, arrangement, look)
         }
         let listening = if state.surface is .Nothing { TreeListening.Everything } else { TreeListening.PointerOnly }
@@ -25,14 +30,9 @@ fn tree_part(mut v: ui.View<Event>, state: State, contents: Contents, width: f32
     }
 }
 
-priv fn selection_band(mut v: ui.View<Event>, rows: Vec<presenting.spaces.Row>, chosen: Option<u64>, arrangement: Arrangement, look: gui.parts.Look) {
-    let resting = chosen.map({ move at => body_inset(rows[at].depth, arrangement.items) }) ?? LIST_MARGIN
-    let (key, left) = match arrangement.items {
-        .Lines => ("band", resting),
-        .Cards => ("band of cards", gui.motion.travel(mut v, "selection left", resting, .Move)),
-    }
-    v.col("selection", ui.Box { pad: ui.Insets { left, right: LIST_MARGIN } }) { mut v =>
-        gui.parts.travelling_selection(mut v, key, chosen.map { move at => arrangement.body(at) }, .Open, look)
+priv fn selection_band(mut v: ui.View<Event>, chosen: Option<u64>, arrangement: Arrangement, look: gui.parts.Look) {
+    v.col("selection", ui.Box { pad: ui.Insets.xy(LIST_MARGIN, 0.0) }) { mut v =>
+        gui.parts.travelling_selection(mut v, "band", chosen.map { move at => arrangement.body(at) }, .Open, look)
     }
 }
 
@@ -41,31 +41,21 @@ priv fn moving_rows(mut v: ui.View<Event>, organisation: contract.organisation.S
     let lines: Vec<TreeLine> = []
     for row in rows {
         let unfolded = if contents.letters is .Some(_) { fold_goal(row) } else { unfolded_share(mut v, row) }
-        lines.push(TreeLine { depth: row.depth, unfolded, room: room_of(row, unfolded, contents.choices.items, look.theme.measure) })
+        lines.push(TreeLine { depth: row.depth, unfolded, room: line_room(look.theme.measure) })
     }
     let heights = heights_shown(lines)
     let shown = [i for i in 0..rows.len() if heights[i] > 0.0]
-    let guides = if contents.choices.items == .Lines { presenting.spaces.guides_of([rows[i].depth for i in shown]) } else { [] }
+    let guides = presenting.spaces.guides_of([rows[i].depth for i in shown])
     let shares = GuideShares {}
     for at in 0..shown.len() {
         let i = shown[at]
         let owner: Option<ui.Id> = if cursor == .Some(rows[i].node()) { .Some(tree) } else { .None }
         let clip_children = heights[i] < lines[i].room.height()
-        match contents.choices.items {
-            .Lines => {
-                let above = shares.enter(lines[i])
-                v.stack(row_key(rows[i].node()), ui.Box { h: .Fixed(heights[i]), style: v.style(ui.Style { clip_children }) }) { mut v =>
-                    if rows[i].depth > 0 { guide_lines(mut v, guides[at], above, if rows[i].subject is .Tab(_) && contents.letters is .None { REACH_OF_ICON } else { REACH_OF_ARROW }, look) }
-                    tree_row(mut v, rows[i], lines[i], owner, state, contents, width - 2.0 * LIST_MARGIN, look)
-                }
-            }
-            .Cards => {
-                let left = body_inset(rows[i].depth, .Cards) - LIST_MARGIN
-                let style = v.style(ui.Style { clip_children, pad: ui.Insets { left, top: lines[i].room.above } })
-                v.stack(row_key(rows[i].node()), ui.Box { h: .Fixed(heights[i]), style }) { mut v =>
-                    card_row(mut v, rows[i], lines[i], owner, state, contents, width - 2.0 * LIST_MARGIN - left, look)
-                }
-            }
+        let above = shares.enter(lines[i])
+        v.stack(row_key(rows[i].node()), ui.Box { h: .Fixed(heights[i]), style: v.style(ui.Style { clip_children }) }) { mut v =>
+            let stem = if at + 1 < shown.len() && rows[shown[at + 1]].depth > rows[i].depth { shares.below() } else { 0.0 }
+            if rows[i].depth > 0 || stem > 0.0 { guide_lines(mut v, guides[at], above, stem, if rows[i].subject is .Tab(_) && contents.letters is .None { REACH_OF_ICON } else { REACH_OF_ARROW }, look) }
+            tree_row(mut v, rows[i], lines[i], owner, state, contents, width - 2.0 * LIST_MARGIN, look)
         }
     }
 }
@@ -81,8 +71,9 @@ priv fn landing_mark(mut v: ui.View<Event>, state: State, organisation: contract
     match found.mark {
         .Line { before_row, depth } => {
             let half = gui.tokens.LINE_STRONG / 2.0
-            let top = std.num.clamp(arrangement.top(before_row) - half, 0.0, arrangement.total() - gui.tokens.LINE_STRONG)
-            let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: row_inset(depth), top, right: CONTENT_MARGIN } })
+            let company = if before_row < rows.len() && rows[before_row].depth == depth { Company.Below } else { Company.Above }
+            let top = std.num.clamp(arrangement.seam(before_row, company) - half, 0.0, arrangement.total() - gui.tokens.LINE_STRONG)
+            let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: row_inset(depth, arrangement.items), top, right: CONTENT_MARGIN } })
             let line = v.style(ui.Style { bg: .Some(look.theme.accent.ink()), corners: .Capsule })
             v.col("landing", ui.Box { style: place }) { mut v =>
                 v.decorative()
@@ -91,7 +82,7 @@ priv fn landing_mark(mut v: ui.View<Event>, state: State, organisation: contract
         }
         .Inside { row } => {
             let body = arrangement.body(row)
-            let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: body_inset(rows[row].depth, arrangement.items), top: body.top, right: LIST_MARGIN } })
+            let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: LIST_MARGIN, top: body.top, right: LIST_MARGIN } })
             let frame = v.style(ui.Style { border: .Some(look.theme.accent.ink()), border_w: gui.tokens.LINE_STRONG, radius: gui.tokens.RADIUS_SMALL })
             v.col("landing", ui.Box { style: place }) { mut v =>
                 v.decorative()
@@ -155,15 +146,15 @@ priv fn tree_row(mut v: ui.View<Event>, row: presenting.spaces.Row, line: TreeLi
         v.describe(if is_selected(row, contents) { ui.SELECTED } else { 0 }, description(row))
         if row.depth > 0 { v.spacer("inset", .Fixed(row.depth.to_f32() * gui.tokens.INDENT), .Hug) }
         v.row("content", ui.Box { h: .Fill, align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
-            let room = width + 2.0 * LIST_MARGIN - CONTENT_MARGIN - row_inset(row.depth) - gui.tokens.ICON_SMALL - gui.tokens.ICON_MEDIUM - 2.0 * gui.tokens.SPACE_TIGHT - gui.tokens.SPACE_HAIR
+            let room = width + 2.0 * LIST_MARGIN - CONTENT_MARGIN - row_inset(row.depth, .Lines) - gui.tokens.ICON_SMALL - gui.tokens.ICON_MEDIUM - 2.0 * gui.tokens.SPACE_TIGHT - gui.tokens.SPACE_HAIR
             match row.subject {
                 .Folder { folder, attention } => {
-                    fold_mark(mut v, unfolded, look)
+                    fold_mark_over_stem(mut v, unfolded, look)
                     icons.show(mut v, "icon", folder_icon(folder, unfolded), gui.tokens.ICON_MEDIUM, icons.Brush { ink: space_ink(folder.colour, look.theme).ink() })
                     holder_name(mut v, row, state, attention, unfolded, room, look)
                 }
                 .Space { space, attention } => {
-                    fold_mark(mut v, unfolded, look)
+                    fold_mark_over_stem(mut v, unfolded, look)
                     space_mark(mut v, "icon", space.name, contents.space_avatars, gui.tokens.ICON_MEDIUM, look.theme)
                     holder_name(mut v, row, state, attention, unfolded, room, look)
                 }
@@ -197,6 +188,10 @@ priv const QUARTER_TURN: f32 = 90.0
 
 priv fn fold_mark(mut v: ui.View<Event>, unfolded: f32, look: gui.parts.Look) {
     icons.show(mut v, "fold", .View(.Right), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink(), turned_degrees: QUARTER_TURN * ui.clamp01(unfolded) })
+}
+
+priv fn fold_mark_over_stem(mut v: ui.View<Event>, unfolded: f32, look: gui.parts.Look) {
+    v.row("arrow", ui.Box { w: .Fixed(gui.tokens.ICON_SMALL), pad: ui.Insets { left: gui.tokens.BORDER_WIDTH / 2.0 } }) { mut v => fold_mark(mut v, unfolded, look) }
 }
 
 priv fn holder_name(mut v: ui.View<Event>, row: presenting.spaces.Row, state: State, attention: presenting.spaces.Attention, unfolded: f32, room: f32, look: gui.parts.Look) {

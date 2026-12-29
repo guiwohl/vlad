@@ -7,6 +7,9 @@ pub enum Grip {
     Carrying { node: presenting.spaces.Node, at: TreePoint },
 }
 
+@derive(Copy, Eq, Show)
+priv enum Guidance { Pointer, Keyboard }
+
 pub enum Surface {
     Nothing,
     Menu { menu: gui.parts.Menu, node: presenting.spaces.Node, acts: Vec<Option<Act>> },
@@ -21,6 +24,7 @@ pub struct State {
     priv cursor: Option<presenting.spaces.Node>,
     priv hovered: Option<presenting.spaces.Node>,
     priv grip: Grip,
+    priv guidance: Guidance,
     priv surface: Surface,
     priv dragged_width: Option<f32>,
     priv refreshes: u64,
@@ -35,10 +39,14 @@ pub const WIDEST: f32 = 600.0
 priv const WIDTH_STEP: f32 = 10.0
 
 pub fn State.new() -> State {
-    State { tree_place: gui.parts.ScrollPlace.top(), cursor: .None, hovered: .None, grip: .Resting, surface: .Nothing, dragged_width: .None, refreshes: 0 }
+    State { tree_place: gui.parts.ScrollPlace.top(), cursor: .None, hovered: .None, grip: .Resting, guidance: .Pointer, surface: .Nothing, dragged_width: .None, refreshes: 0 }
 }
 
 pub fn State.width(state: State, choices: Choices) -> f32 { state.dragged_width ?? choices.width }
+
+pub fn State.is_renaming(state: State) -> bool { state.surface is .Renaming { .. } }
+
+pub fn State.stands_over_the_window(state: State) -> bool { !(state.surface is .Nothing) && !state.is_renaming() }
 
 pub fn State.is_confirming(state: State) -> bool { state.surface is .Confirming { .. } }
 
@@ -64,6 +72,8 @@ pub fn State.receive(mut state: State, move event: Event, contents: Contents) ->
     }
 }
 
+fn State.is_guided_by_keyboard(state: State) -> bool { state.guidance == .Keyboard }
+
 fn accepted_width(width: f32) -> f32 { (std.num.clamp(width, NARROWEST, WIDEST) / WIDTH_STEP).round() * WIDTH_STEP }
 
 priv fn State.settle_width(mut state: State) -> Vec<Request> {
@@ -76,9 +86,9 @@ priv fn State.on_tree(mut state: State, event: TreeEvent, contents: Contents) ->
     let .Some(organisation) = contents.organisation else { return [] }
     let rows = presenting.spaces.rows_of(organisation)
     match event {
-        .PointerMoved { at } => state.follow(rows, at, contents),
+        .PointerMoved { at } => { state.guidance = .Pointer; state.follow(rows, at, contents) }
         .PointerLeft => { state.hovered = .None; [] }
-        .Pressed { at } => state.press(rows, at, contents),
+        .Pressed { at } => { state.guidance = .Pointer; state.press(rows, at, contents) }
         .Released { at, window } => state.release(rows, organisation, at, window, contents),
         .Abandoned => { state.grip = .Resting; [] }
         .MenuAsked { at, window } => {
@@ -87,9 +97,11 @@ priv fn State.on_tree(mut state: State, event: TreeEvent, contents: Contents) ->
         }
         .MenuAskedByKeyboard { tree } => {
             let .Some(row) = state.cursor_row(rows, contents) else { return [] }
-            state.open_menu(organisation, rows[row].node(), ui.canvas.Pt.new(tree.x + row_inset(rows[row].depth), tree.y + contents.arrangement(rows).foot(row)))
+            state.open_menu(organisation, rows[row].node(), ui.canvas.Pt.new(tree.x + row_inset(rows[row].depth, contents.choices.items), tree.y + contents.arrangement(rows).foot(row)))
         }
-        .Walked { walk } => state.walk(rows, walk, contents),
+        .Walked { walk } => { state.guidance = .Keyboard; state.walk(rows, walk, contents) }
+        .KeyboardCame => { if state.grip == .Resting { state.guidance = .Keyboard }; [] }
+        .KeyboardLeft => { state.guidance = .Pointer; [] }
         .Performed { act } => {
             let .Some(row) = state.cursor_row(rows, contents) else { return [] }
             state.perform(act, rows[row].node(), organisation, contents)

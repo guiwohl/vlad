@@ -1,0 +1,104 @@
+namespace gui.app
+
+priv fn Room.points(mut room: Room, core: std.os.Fd, kind: u32, at: ui.canvas.Pt)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.shell.take_event(ui.engine.HostEvent { kind, mods: 0, a: (at.x * 16.0).to_i32(), b: (at.y * 16.0).to_i32(), t_ns: now().ns })
+    room.turn(core)?
+    let _ = room.rest(40)
+}
+
+priv fn Room.clicks_by_hand(mut room: Room, core: std.os.Fd, at: ui.canvas.Pt)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.points(core, ui.engine.EV_MOVE, at)?
+    room.points(core, ui.engine.EV_DOWN, at)?
+    room.points(core, ui.engine.EV_UP, at)?
+}
+
+priv fn sidebar_row(name: str) -> ui.Id {
+    gui.sidebar.tree_area(sidebar_id()).child("scroll").child("content").child("tree").child("rows").child(name).child("row")
+}
+
+priv fn menu_row_id(at: u64) -> ui.Id { over_id().child("place").child("panel").index(at) }
+
+priv fn Room.types(mut room: Room, core: std.os.Fd, letter: i32)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: letter, t_ns: now().ns })
+    room.turn(core)?
+}
+
+priv fn Room.opens_the_menu(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let .Some(card) = room.shell.scene.rect_of(sidebar_row("tab 2")) else { assert false }
+    room.clicks_by_hand(core, ui.canvas.Pt.new(card.x + card.w - 14.0, card.y + card.h / 2.0))?
+    let _ = room.rest(250)
+}
+
+priv fn renamed_to(name: str) -> contract.Command { .Organisation(.RenameTab { tab: id(2), name: name.clone() }) }
+
+priv fn Room.uses_the_menu(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.opens_the_menu(core)?
+    let .Some(rename) = room.shell.scene.rect_of(menu_row_id(1)) else { assert false }
+    let over_the_terminal = ui.canvas.Pt.new(rename.x + rename.w / 2.0, rename.y + rename.h / 2.0)
+    let .Some(terminal) = room.shell.scene.rect_of(terminal_id()) else { assert false }
+    assert terminal.contains(over_the_terminal.x, over_the_terminal.y)
+    room.clicks_by_hand(core, over_the_terminal)?
+    room.types(core, 'x')?
+    room.presses_key(core, ui.engine.HOST_KEY_ENTER)?
+    assert room.asked(renamed_to("tab 2x"))
+    let _ = room.rest(200)
+
+    room.opens_the_menu(core)?
+    room.presses_key(core, ui.engine.HOST_KEY_F2)?
+    let _ = room.rest(200)
+    room.types(core, 'y')?
+    room.clicks_by_hand(core, ui.canvas.Pt.new(terminal.x + terminal.w / 2.0, terminal.y + terminal.h / 2.0))?
+    assert room.asked(renamed_to("tab 2y")) && !room.shell.state.sidebar.is_renaming()
+    room.told.clear()
+    room.types(core, 'l')?
+    assert room.asked(.Terminal { terminal: terminal_of(1), command: .Input([108]) })
+}
+
+@tag("processes")
+test "the menu of a session answers over the terminal, and its new name is typed and kept" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        for items in ["lines", "cards"] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let path = folder.join("core.sock")?
+            let listener = std.sys.Unix.listen(path, 1)?
+            defer std.sys.Net.close_quiet(move listener)
+            provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+                let shell = window_of("/home/ana")
+                take_turn(mut shell) { => client.CoreStart.Started }
+                let core = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move core)
+                std.sys.Net.set_nonblocking(core, true)?
+                let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+                room.settle(core)?
+                let chosen = contract.settings.Snapshot { settings: [setting("sidebar.items", .Text(items.clone()))], problems: [] }
+                room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(chosen) })?
+                let _ = room.rest(400)
+                room.uses_the_menu(core)?
+                close_shell(mut room.shell)
+            }
+        }
+    }
+}
+
+test "whatever the sidebar puts over the window keeps the pointer from the terminal" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+        stage.replays(1, "hello")?
+        assert stage.state.terminal_is_open()
+        stage.send(.SidebarUsed(.Began(.NewSpace)))?
+        assert !stage.state.terminal_is_open()
+        stage.send(.SidebarUsed(.Dismissed))?
+        assert stage.state.terminal_is_open()
+    }
+}
