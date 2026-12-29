@@ -1,0 +1,141 @@
+namespace gui.pictures.window_sheet
+
+@derive(Copy, Eq, Show)
+pub enum SideLook { Files, NoRepository, Narrowest, LongNames, TreeMenu, SpaceMenu, Spacious, SpaciousMenu, Compact, LargeNarrowest, ChangesListed, Unrolling, RollingUp, SidesTurning, SpaceChanging, RepositoryAppearing }
+
+pub fn SideLook.name(look: SideLook) -> str {
+    match look {
+        .Files => "files"
+        .NoRepository => "no-repository"
+        .Narrowest => "narrowest"
+        .LongNames => "long-names"
+        .TreeMenu => "tree-menu"
+        .SpaceMenu => "space-menu"
+        .Spacious => "spacious"
+        .SpaciousMenu => "spacious-menu"
+        .Compact => "compact"
+        .LargeNarrowest => "large-narrowest"
+        .ChangesListed => "changes"
+        .Unrolling => "film-unrolling"
+        .RollingUp => "film-rolling-up"
+        .SidesTurning => "film-sides"
+        .SpaceChanging => "film-space"
+        .RepositoryAppearing => "film-repository"
+    }
+}
+
+priv const SIDE_WINDOW: ui.Size = ui.Size { w: 600.0, h: 420.0 }
+
+priv const STILL: gui.pictures.Film = gui.pictures.Film { frames: 1, step_milliseconds: 25, columns: 1 }
+
+priv const SIDE_FILM: gui.pictures.Film = gui.pictures.Film { frames: 8, step_milliseconds: 30, columns: 4 }
+
+priv fn SideLook.film(look: SideLook) -> gui.pictures.Film {
+    match look {
+        .Unrolling | .RollingUp | .SidesTurning | .SpaceChanging | .RepositoryAppearing => SIDE_FILM
+        _ => STILL
+    }
+}
+
+priv fn SideLook.measure(look: SideLook) -> gui.tokens.Measure {
+    match look {
+        .Spacious | .SpaciousMenu => gui.tokens.Measure.of(13.0, .Spacious)
+        .Compact => gui.tokens.Measure.of(13.0, .Compact)
+        .LargeNarrowest => gui.tokens.Measure.of(19.0, .Spacious)
+        _ => gui.tokens.Measure.standard()
+    }
+}
+
+priv fn SideLook.width(look: SideLook) -> f32 { if look is .Narrowest | .LargeNarrowest { gui.sidebar.NARROWEST } else { 260.0 } }
+
+priv fn closed_files() -> contract.tree.Snapshot {
+    let shown = files()
+    contract.tree.Snapshot { root: shown.root.clone(), expanded: [shown.expanded[0].clone()] }
+}
+
+priv fn deep_files() -> contract.tree.Snapshot {
+    let top: Vec<contract.tree.Entry> = [entry("docs", .Folder), entry("packages", .Folder), entry("Cargo.toml", .File), entry("package.json", .File), entry("README.md", .File)]
+    let packages: Vec<contract.tree.Entry> = [entry("shop", .Folder), entry("a-very-long-file-name-that-does-not-fit-in-the-column.rs", .File)]
+    let shop: Vec<contract.tree.Entry> = [entry("a-long-stylesheet-name-for-orders.css", .File), entry("orders.py", .File), entry("totals.ts", .File)]
+    contract.tree.Snapshot {
+        root: contract.Path { text: ROOT },
+        expanded: [
+            contract.tree.ExpandedFolder { folder: contract.Path { text: ROOT }, entries: top },
+            contract.tree.ExpandedFolder { folder: at("packages"), entries: packages },
+            contract.tree.ExpandedFolder { folder: at("packages/shop"), entries: shop },
+        ],
+    }
+}
+
+priv fn deep_changes() -> contract.git.Snapshot {
+    .Repository { head: .Branch { name: "main" }, changes: [
+        contract.git.Change { path: at("packages/shop/a-long-stylesheet-name-for-orders.css"), area: .Unstaged, kind: .Modified },
+        contract.git.Change { path: at("packages/shop/totals.ts"), area: .Staged, kind: .Added },
+        contract.git.Change { path: at("README.md"), area: .Unstaged, kind: .Untracked },
+    ] }
+}
+
+priv fn SideLook.set_out(look: SideLook, mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    match look {
+        .Unrolling => stage.core_says(first(.Tree { space: WORK, snapshot: closed_files() }))?
+        .LongNames | .TreeMenu | .SpaciousMenu | .Narrowest | .LargeNarrowest | .Spacious | .Compact => {
+            stage.core_says(first(.Tree { space: WORK, snapshot: deep_files() }))?
+            stage.core_says(first(.Git { space: WORK, snapshot: deep_changes() }))?
+        }
+        .NoRepository | .RepositoryAppearing => stage.core_says(first(.Git { space: WORK, snapshot: .NoRepository }))?
+        .ChangesListed => stage.send(.SideChosen(.Changes))
+        _ => ()
+    }
+}
+
+priv fn SideLook.act(look: SideLook, mut stage: Stage) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    let row = stage.state.theme.measure.row()
+    match look {
+        .Unrolling => stage.core_says(first(.Tree { space: WORK, snapshot: files() }))?
+        .RollingUp => stage.core_says(first(.Tree { space: WORK, snapshot: closed_files() }))?
+        .SidesTurning => stage.send(.SideChosen(.Changes))
+        .RepositoryAppearing => stage.core_says(first(.Git { space: WORK, snapshot: deep_changes() }))?
+        .SpaceMenu => stage.send(.SpaceMenuAsked)
+        .TreeMenu | .SpaciousMenu => {
+            stage.send(.TreeUsed(.Focused))
+            stage.send(.TreeUsed(.MenuAsked { y: 1.5 * row, place: gui.code.MenuPlace { x: 90.0, y: 86.0 + 1.5 * row } }))
+        }
+        .SpaceChanging => {
+            stage.send(.SpaceMenuAsked)
+            stage.send(.SideMenuUsed(.Pick(1)))
+            stage.exchange()
+            stage.core_says(first(.Tree { space: contract.SpaceId { number: 2 }, snapshot: deep_files() }))?
+        }
+        .Files | .Narrowest | .LargeNarrowest | .Compact | .Spacious => stage.send(.TreeUsed(.PointerMoved { y: 2.5 * row }))
+        _ => ()
+    }
+}
+
+pub fn render_side(look: SideLook, theme: gui.theme.Theme) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
+    let window = ui.Window.open(SIDE_WINDOW.w, SIDE_WINDOW.h, "side", if theme.appearance == .Dark { .Dark } else { .Light }, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !window.is_open() { fail gui.pictures.RenderError.NoGraphics }
+    defer window.close()
+    gui.pictures.load_picture_fonts(mut window)?
+    let film = look.film()
+    provide { client.ByteStream.Memory } {
+        let stage = staged_with_core(.Editor, theme, window)
+        stage.state.theme = gui.theme.Theme { measure: look.measure(), ..theme }
+        stage.state.preferences.measure = look.measure()
+        stage.state.preferences.sidebar.width = look.width()
+        stage.state.editor.measure_rows(look.measure())
+        try { look.set_out(mut stage)? } catch { contract.FrameTooLarge => assert false }
+        let scene = ui.Scene.new<gui.app.Message>(SIDE_WINDOW.w, SIDE_WINDOW.h)
+        scene.prefer(gui.tokens.MotionChoice.Full.preference())
+        for early in 0..3 { stage.show(mut scene, mut window, film.moment(0) - REST + early * REST / 3) }
+        stage.state.look_for_origins(scene)
+        try { look.act(mut stage)? } catch { contract.FrameTooLarge => assert false }
+        if film == STILL { for later in 0..3 { stage.show(mut scene, mut window, film.moment(0) + later * REST / 3) } }
+        let shots: Vec<image.Image> = []
+        let start = if film == STILL { REST } else { 0 }
+        for frame in 0..film.frames {
+            stage.show(mut scene, mut window, start + film.moment(frame))
+            shots.push(gui.pictures.photograph(window)?)
+        }
+        gui.pictures.side_by_side(shots, film.columns)
+    }
+}

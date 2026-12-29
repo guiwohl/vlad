@@ -1,0 +1,91 @@
+namespace gui.code
+
+@derive(Copy, Eq, Show)
+enum Slat { Staying { index: u64 }, Leaving { index: u64 } }
+
+@derive(Copy, Show)
+struct Place { slat: Slat, height: f32, share: f32 }
+
+struct Strip { places: Vec<Place>, offset: f32, priv rolling: Rolling, priv count: u64 }
+
+fn Tree.strip(tree: Tree, rows: [TreeRow], clock: f32) -> Strip {
+    let rolling = tree.rolling
+    let height = rolling.row_height
+    if clock >= tree.unrolling.turn.to_f32() {
+        return Strip { places: [Place { slat: .Staying(index), height, share: 1.0 } for index in 0..rows.len], offset: rolling.offset, rolling, count: rows.len }
+    }
+    let places: Vec<Place> = []
+    add_leaving(mut places, tree.unrolling, .None, clock, height)
+    let anchors: Map<str, u64> = Map.new()
+    for gone in tree.unrolling.leaving { if gone.after is .Some(path) { anchors.insert(path.clone(), 1) } }
+    for index in 0..rows.len {
+        let path = rows[index].path.text
+        places.push(Place { slat: .Staying(index), height, share: share_of(tree.unrolling.entered_in(path), clock) })
+        if anchors.contains(path) { add_leaving(mut places, tree.unrolling, .Some(path.clone()), clock, height) }
+    }
+    uncover(mut places, height, rolling.height)
+    let slipped = tree.unrolling.slip * (1.0 - share_of(tree.unrolling.turn, clock))
+    Strip { places: [place for place in places if place.height > 0.0], offset: rolling.offset + slipped, rolling, count: rows.len }
+}
+
+priv fn add_leaving(mut places: Vec<Place>, unrolling: Unrolling, after: Option<str>, clock: f32, height: f32) {
+    for index in 0..unrolling.leaving.len() {
+        let gone = unrolling.leaving[index]
+        let share = 1.0 - share_of(gone.turn, clock)
+        if gone.after == after && share > 0.0 { places.push(Place { slat: .Leaving(index), height, share }) }
+    }
+}
+
+priv fn uncover(mut places: Vec<Place>, height: f32, view: f32) {
+    let at: u64 = 0
+    while at < places.len() {
+        let end = end_of_run(places, at)
+        let share = places[at].share
+        if share < 1.0 {
+            let left = share * std.num.min<f32>((end - at).to_f32() * height, std.num.max<f32>(view, height))
+            for index in at..end {
+                places[index].height = std.num.min<f32>(height, left)
+                left -= places[index].height
+            }
+        }
+        at = end
+    }
+}
+
+priv fn end_of_run(places: Vec<Place>, start: u64) -> u64 {
+    let at = start + 1
+    while at < places.len() && places[at].share == places[start].share && is_leaving(places[at]) == is_leaving(places[start]) { at += 1 }
+    at
+}
+
+priv fn is_leaving(place: Place) -> bool { place.slat is .Leaving(_) }
+
+fn Strip.window(strip: Strip) -> ui.ListAt {
+    let count = strip.places.len()
+    let first: u64 = 0
+    let top: f32 = 0.0 - strip.offset
+    while first < count && top + strip.places[first].height <= 0.0 {
+        top += strip.places[first].height
+        first += 1
+    }
+    let end = first
+    let bottom = top
+    while end < count && bottom < strip.rolling.height {
+        bottom += strip.places[end].height
+        end += 1
+    }
+    ui.ListAt { first, end, anchor: first, top, sticky: .None, count }
+}
+
+fn Strip.resting_y(strip: Strip, y: f32) -> Option<f32> {
+    let top = 0.0 - strip.offset
+    if y < top { return .Some(y) }
+    for place in strip.places {
+        if y < top + place.height {
+            let .Staying { index } = place.slat else { return .None }
+            return .Some(strip.rolling.top_of(index) + std.num.min<f32>(y - top, strip.rolling.row_height - 1.0))
+        }
+        top += place.height
+    }
+    .Some(strip.rolling.top_of(strip.count) + 1.0)
+}
