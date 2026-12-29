@@ -1,0 +1,103 @@
+namespace gui.app
+
+priv fn offered_beside(state: State) -> Vec<str> {
+    let .Some(open) = state.editor.menu else { return ["closed"] }
+    [match item {
+        .Choice { label, .. } => label.clone(),
+        .Option { label, .. } => label.clone(),
+        _ => "",
+    } for item in open.menu.items]
+}
+
+priv fn a_folder_and_a_file() -> contract.tree.Snapshot {
+    let docs = contract.tree.Entry { name: "docs", kind: .Folder, visibility: .Shown, git_attention: .Considered }
+    let plan = contract.tree.Entry { name: "plan.txt", kind: .File, visibility: .Shown, git_attention: .Considered }
+    contract.tree.Snapshot { root: path("/work/vlad"), expanded: [contract.tree.ExpandedFolder { folder: path("/work/vlad"), entries: [docs, plan] }] }
+}
+
+priv fn Stage.asks_for_menu(mut stage: Stage, row: f32) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.shows_state(.Tree { space: WORK, snapshot: a_folder_and_a_file() })?
+    stage.send(.TreeUsed(.MenuAsked { y: (row + 0.5) * stage.state.theme.measure.row(), place: gui.code.MenuPlace { x: 40.0, y: 90.0 } }))?
+}
+
+priv fn Stage.takes(mut stage: Stage, wanted: str) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let .Some(index) = offered_beside(stage.state).find_index({ label => label == wanted }) else { assert false }
+    stage.effects.clear()
+    stage.send(.SideMenuUsed(.Pick(index)))?
+    assert stage.state.editor.menu is .None && stage.state.keyboard == .Work
+}
+
+test "the menu of a file offers only what can be done to it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.asks_for_menu(1.0)?
+        assert offered_beside(stage.state) == ["New file", "New folder", "", "Copy path", "Copy relative path", "", "Rename", "Move to trash"]
+        assert stage.state.keyboard_reach() == .Window
+        stage.takes("Copy relative path")?
+        assert stage.effects.contains(.CopyForPerson { text: "plan.txt", from: .ShowFiles })
+        stage.asks_for_menu(1.0)?
+        stage.takes("Copy path")?
+        assert stage.effects.contains(.CopyForPerson { text: "/work/vlad/plan.txt", from: .ShowFiles })
+    }
+}
+
+test "the menu of a folder also opens it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.asks_for_menu(0.0)?
+        assert offered_beside(stage.state)[0] == "Open folder"
+        stage.takes("Open folder")?
+        assert stage.asked(.Tree { space: WORK, command: .Expand { folder: path("/work/vlad/docs") } })
+    }
+}
+
+test "moving to the trash is asked about first and a rename takes the keyboard" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.asks_for_menu(1.0)?
+        stage.takes("Move to trash")?
+        assert stage.state.question() == .Some(.Trash(path("/work/vlad/plan.txt")))
+        stage.send(.QuestionAnswered(.Dismissed))?
+        stage.asks_for_menu(1.0)?
+        stage.takes("Rename")?
+        assert stage.effects.contains(.FocusOn(gui.code.name_field_id(stage.state.tree_id())))
+    }
+}
+
+test "a menu left without a choice gives the keyboard back to the files" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.asks_for_menu(1.0)?
+        stage.effects.clear()
+        stage.send(.SideMenuUsed(.Dismiss))?
+        assert stage.state.editor.menu is .None && stage.effects.contains(.FocusOn(gui.code.rows_id(stage.state.tree_id())))
+    }
+}
+
+test "a menu does not outlive the place it belongs to" {
+    provide { client.ByteStream.Memory } {
+        for left in [Message.Pressed(.SwitchView), .Pressed(.ToggleSidebar), .Pressed(.FindFile), .MoreOptionsAsked] {
+            let stage = Stage.with_files([])?
+            stage.asks_for_menu(1.0)?
+            stage.send(left)?
+            assert stage.state.editor.menu is .None
+        }
+    }
+}
+
+test "the space menu lists the spaces and changes the files without leaving the editor" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.happens(.SpaceCreated(two_spaces().spaces[1].clone()))?
+        stage.shows_state(.Git { space: WORK, snapshot: .Repository { head: .Branch { name: "main" }, changes: [] } })?
+        stage.send(.SideChosen(.Changes))?
+        assert stage.state.side_shown() == .Changes
+        stage.send(.SpaceMenuAsked)?
+        assert offered_beside(stage.state) == ["vlad", "garden", "", "New space"]
+        stage.takes("garden")?
+        assert stage.state.view == .Editor && stage.state.current_space() == .Some(GARDEN) && stage.state.editor.project == .Some(GARDEN)
+        assert stage.state.side_shown() == .Files
+        stage.shows_state(.Git { space: GARDEN, snapshot: .NoRepository })?
+        assert stage.state.editor.side == .Files
+    }
+}

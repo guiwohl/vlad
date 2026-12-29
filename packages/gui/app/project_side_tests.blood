@@ -1,0 +1,77 @@
+namespace gui.app
+
+priv fn side_content() -> ui.Id { view_id(.Editor).child("side").child("sidebar").child("content") }
+
+priv fn listed() -> contract.tree.Snapshot {
+    let names: [str; 5] = ["a", "b", "c", "d", "e"]
+    let entries = [contract.tree.Entry { name: name.clone(), kind: .File, visibility: .Shown, git_attention: .Considered } for name in names]
+    contract.tree.Snapshot { root: path("/work/vlad"), expanded: [contract.tree.ExpandedFolder { folder: path("/work/vlad"), entries }] }
+}
+
+priv fn repository() -> contract.git.Snapshot {
+    .Repository { head: .Branch { name: "main" }, changes: [contract.git.Change { path: path("/work/vlad/a"), area: .Unstaged, kind: .Modified }] }
+}
+
+test "nothing of git is drawn without a repository" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.shows_state(.Tree { space: WORK, snapshot: listed() })?
+        let segments = side_content().child("title").child("sides").child("segments")
+        assert drawn(stage.state).rect_of(segments.child("changes")) is .None
+        stage.shows_state(.Git { space: WORK, snapshot: .NoRepository })?
+        assert drawn(stage.state).rect_of(segments.child("changes")) is .None
+        stage.shows_state(.Git { space: WORK, snapshot: repository() })?
+        assert drawn(stage.state).rect_of(segments.child("changes")) is .Some(_)
+    }
+}
+
+test "at the smallest width the parts of the sidebar stand beside each other in every density and text size" {
+    provide { client.ByteStream.Memory } {
+        for density in ["compact", "comfortable", "spacious"] {
+            for size in [11u64, 13, 19] {
+                let stage = Stage.with_files([setting("appearance.density", .Text(density.clone()))])?
+                stage.state.theme.measure = gui.tokens.Measure.of(size.to_f32(), if density == "compact" { .Compact } else if density == "spacious" { .Spacious } else { .Comfortable })
+                stage.state.preferences.sidebar.width = gui.sidebar.NARROWEST
+                stage.shows_state(.Tree { space: WORK, snapshot: listed() })?
+                stage.shows_state(.Git { space: WORK, snapshot: repository() })?
+                let scene = drawn(stage.state)
+                let .Some(options) = scene.rect_of(options_button_id(stage.state)) else { assert false }
+                let .Some(sides) = scene.rect_of(side_content().child("title").child("sides")) else { assert false }
+                let .Some(button) = scene.rect_of(space_button_id()) else { assert false }
+                let .Some(tools) = scene.rect_of(side_content().child("space").child("tools")) else { assert false }
+                let .Some(whole) = scene.rect_of(side_content()) else { assert false }
+                assert options.x + options.w <= sides.x && sides.x + sides.w <= whole.x + whole.w
+                assert button.x + button.w <= tools.x && tools.x + tools.w <= whole.x + whole.w
+            }
+        }
+    }
+}
+
+test "the space menu opens right under its button in every density" {
+    provide { client.ByteStream.Memory } {
+        for density in ["compact", "comfortable", "spacious"] {
+            let stage = Stage.with_files([setting("appearance.density", .Text(density.clone()))])?
+            stage.send(.SpaceMenuAsked)?
+            let .Some(button) = drawn(stage.state).rect_of(space_button_id()) else { assert false }
+            let .Some(open) = stage.state.editor.menu else { assert false }
+            assert open.menu.at.x == button.x && open.menu.at.y == button.y + button.h + gui.tokens.SPACE_TIGHT
+        }
+    }
+}
+
+test "every row is drawn where a press finds it, in every density" {
+    provide { client.ByteStream.Memory } {
+        for density in ["compact", "comfortable", "spacious"] {
+            let stage = Stage.with_files([setting("appearance.density", .Text(density.clone()))])?
+            stage.shows_state(.Tree { space: WORK, snapshot: listed() })?
+            let scene = drawn(stage.state)
+            let rows = gui.code.rows_id(stage.state.tree_id())
+            let .Some(area) = scene.rect_of(rows) else { assert false }
+            let .Some(row) = scene.rect_of(rows.child("list").child("/work/vlad/d")) else { assert false }
+            stage.effects.clear()
+            stage.send(.TreeUsed(.MenuAsked { y: row.y - area.y + row.h / 2.0, place: gui.code.MenuPlace { x: 20.0, y: 20.0 } }))?
+            stage.send(.SideMenuUsed(.Pick(4)))?
+            assert stage.effects.contains(.CopyForPerson { text: "d", from: .ShowFiles })
+        }
+    }
+}

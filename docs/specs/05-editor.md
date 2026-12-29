@@ -4,7 +4,11 @@ Version 1 does two things: it shows any file well, and it edits Markdown superbl
 
 ## Files
 
-- A tree of every file and folder, with git marks, that follows changes on disk.
+- A tree of every file and folder, with git marks, that follows changes on disk. Folders unroll and roll
+  up; files that arrive, move or leave do so visibly, and a press always reaches the row that is seen.
+- Above the tree: Files, Go to file and Changes; then the space in use, which opens the list of spaces,
+  and the orders for the tree. A row's own menu opens with the right button or Shift+F10.
+- A folder without a repository shows nothing about git: no Changes, no dot, no letters.
 - Source code opens with correct colours. It can be edited as plain text; nothing more is promised.
 - Images open. Binary and very large files say what they are instead of freezing.
 - Git: branch, changed files, a readable diff, stage, unstage, commit. Nothing that rewrites history.
