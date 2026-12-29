@@ -81,6 +81,6 @@ replaced by a new one. A start command that already chooses a conversation is le
 | Ctrl+Shift+E | Show or hide the sidebar |
 | Ctrl+Shift+Plus, Ctrl+Shift+Minus | Terminal text size |
 
-| = | The letter of every session: press it, then the letter ([jumping](12-jumping.md)) |
+| Ctrl+B | The letter of every session: press it, then the letter ([jumping](12-jumping.md)) |
 
 All other keys reach the program in the terminal.

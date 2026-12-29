@@ -33,6 +33,10 @@ has the focus, Vim is asked before the shortcuts it shares, such as Ctrl+W.
 The sidebar takes the keyboard when it is used and gives it back with Escape. While a shortcut is being
 recorded on the settings page, every key belongs to the recorder.
 
+The jump key (`keys.jump`, Ctrl+B or one character) is asked before the shortcuts, only while a session has the keyboard;
+see [jumping](specs/12-jumping.md). The window sleeps after it and wakes once, a second later, to draw the panel of what
+may follow. When letters lie over the terminal, the height of that panel is kept free below them from the start.
+
 ## Breadcrumb and sidebar
 
 The top of the window says where the person is, and the last part is the strong one: space and tab over a terminal;

@@ -32,6 +32,11 @@ The last line shows the mode, the command being typed and why a command was refu
 underlined until `:noh`. What was yanked, recorded, searched and last changed goes along to the next file; marks and
 undo stay with theirs.
 
+## Going to a session
+
+Ctrl+B (`keys.jump`) shows the letter of every session: press the letter to go there. Twice it reaches the program once.
+When nothing follows for a second, a panel at the foot says what else can be pressed. In Markdown Ctrl+B stays Bold.
+
 ## Mouse and clipboard
 
 Dragging selects text in a terminal or a rendered page. Shift does so in a program that uses the mouse itself.
