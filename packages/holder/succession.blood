@@ -16,12 +16,34 @@ priv struct Succession {
     own_arguments: Vec<str>
     wished: Option<str>
     tried: Option<Edition>
+    late: Option<Lateness>
 }
 
-@derive(Eq, Show) priv struct NotSucceeded { reason: str }
+priv const LATE_AT_MOST: u64 = 3
+
+@derive(Copy) priv struct Lateness { successor: Edition, times: u64 }
+
+@derive(Eq, Show) priv enum NotSucceeded {
+    TooLate
+    Unfit { reason: str }
+}
+
+priv fn NotSucceeded.reason(problem: NotSucceeded) -> str {
+    match problem {
+        .TooLate => "it did not answer in time",
+        .Unfit(reason) => reason.clone(),
+    }
+}
 
 priv fn succession_with(own_arguments: [str]) -> Succession {
-    Succession { own_arguments: own_arguments.to_vec(), wished: .None, tried: .None }
+    Succession { own_arguments: own_arguments.to_vec(), wished: .None, tried: .None, late: .None }
+}
+
+priv fn Succession.deserves_another_try(mut succession: Succession, successor: Edition, problem: NotSucceeded) -> bool {
+    if problem != .TooLate { return false }
+    let before: u64 = if succession.late is .Some(late) && late.successor == successor { late.times } else { 0 }
+    succession.late = .Some(Lateness { successor, times: before + 1 })
+    before + 1 < LATE_AT_MOST
 }
 
 priv fn give_way_when_quiet(mut keeper: Keeper) needs { HolderHost } {
@@ -32,9 +54,13 @@ priv fn give_way_when_quiet(mut keeper: Keeper) needs { HolderHost } {
     if own == .Some(successor) || keeper.succession.tried == .Some(successor) { return }
     keeper.succession.tried = .Some(successor)
     give_way(keeper, program, successor) catch {
-        NotSucceeded { reason } => {
-            log_failure("go on as $program", reason)
-            tell_standing(keeper.claim.residence, .Some((successor, reason.clone())))
+        problem => {
+            log_failure("go on as $program", problem.reason())
+            if keeper.succession.deserves_another_try(successor, problem) {
+                keeper.succession.tried = .None
+                return
+            }
+            tell_standing(keeper.claim.residence, .Some((successor, problem.reason())))
         },
     }
 }
@@ -49,13 +75,13 @@ priv fn give_way(keeper: Keeper, program: str, successor: Edition) needs { Holde
     kept.push(descriptor)
     rehearse(program, words_for(keeper.succession, REHEARSE, descriptor), kept)?
     let there: Option<Edition> = try edition_of(program)
-    if there != .Some(successor) { fail NotSucceeded { reason: "it changed while it was tried" } }
+    if there != .Some(successor) { fail .Unfit("it changed while it was tried") }
     renewal.execute_in_place(program, words_for(keeper.succession, TAKE_OVER, descriptor), kept) catch {
-        problem => fail NotSucceeded { reason: "$problem" },
+        problem => fail .Unfit("$problem"),
     }
 }
 
-priv fn not_succeeded(error: std.sys.IoError) -> NotSucceeded { NotSucceeded { reason: "$error" } }
+priv fn not_succeeded(error: std.sys.IoError) -> NotSucceeded { .Unfit("$error") }
 
 priv fn words_for(succession: Succession, role: str, descriptor: i32) -> Vec<str> {
     let words = succession.own_arguments.clone()
