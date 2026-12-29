@@ -55,11 +55,12 @@ A test reads the libraries `vlad` is linked to and fails when one of them draws.
 | State | Owner |
 |---|---|
 | Spaces, tabs, agent status | Core |
+| The folders of the editor | Core, in `editor-folders.json`, apart from the spaces |
 | Terminal output, size, title | Core, from the holder's bytes |
 | Text, undo, saved version, conflicts | Core |
 | Cursor and selection | Core, one per client, so an edit elsewhere moves them correctly |
 | Files, git, settings, meters, usage | Core |
-| Selected tab, scroll, focus, open popup, animation | Client |
+| Selected tab, folder in use, scroll, focus, open popup, animation | Client |
 | Fonts and colours on screen | Client, from settings the core sends |
 
 A client can be killed at any moment without losing work.
@@ -87,10 +88,11 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
 | `avatars` | The drawing a name gives a space, in nine families | nothing of ours |
-| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal` |
+| `folder_picker` | Asking the desktop for folders through its portal, over the session bus | nothing of ours |
+| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker` |
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
-| `window` | The entry point of `vlad-window` | `client`, `contract`, `gui` |
+| `window` | The entry point of `vlad-window` | `client`, `contract`, `folder_picker`, `gui`, `renewal` |
 | `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `core`, `gui`, `holder`, `renewal` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 

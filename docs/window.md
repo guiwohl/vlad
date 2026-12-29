@@ -20,8 +20,8 @@ rests three times as long as that frame took, and keeps reading. A key is always
 
 ## What is followed
 
-What is on screen: the terminal of the selected tab, or the shown document with the files and changes of its
-space. The last file stays followed while minimised, so it returns at once with its cursor, scroll and unsaved words.
+What is on screen: the terminal of the selected tab, or the shown document with the files and changes of the
+folder the editor uses. The last file stays followed while minimised, so it returns at once with its cursor, scroll and unsaved words.
 A hidden terminal is replayed when it returns. The machine and the usage are followed only while something shows them.
 
 ## Keys
@@ -40,7 +40,7 @@ may follow. When letters lie over the terminal, the height of that panel is kept
 ## Breadcrumb and sidebar
 
 The top of the window says where the person is, and the last part is the strong one: space and tab over a terminal;
-space, folders and file in the editor. Folders in the middle give way first when the window is narrow.
+the folder in use, folders and file in the editor. Folders in the middle give way first when the window is narrow.
 
 | In the breadcrumb | |
 |---|---|
@@ -77,6 +77,15 @@ every folder. The line that shows where it lands stands beside the section it wi
 `Arrangement` (`gui/sidebar`) alone knows where each row begins and ends, for both looks. `placings_of` decides, for
 cards, what each row is and how far it stands from the one above. The gap between two cards belongs half to each.
 
+## Folders of the editor
+
+`editor_folders.blood` holds which folder is used, `folder_menu.blood` its list. Nothing drawn or asked for the editor reads
+a space. In the list, arrows walk, Enter chooses and Delete removes, as the trash does; the list stays open for the next.
+
+"Add folder" is an errand: `folder_picker` asks the desktop's portal (`org.freedesktop.portal.FileChooser`) and the
+window draws on meanwhile. One picker is open at a time, and closing the window closes it. The picked folders are added
+in order and the last one is used. Without a portal, or with the core on another machine, a card names `vlad <folder>`.
+
 ## Panels
 
 The last file, the usage and the settings float over the window. Each grows out of what opened it and returns there:
@@ -96,7 +105,7 @@ After something the person did, moving frames follow the display for 0.7 s. Othe
 ## Becoming new
 
 A window whose core speaks a later contract executes the installed program in its own place. `SavedPlace` goes along as
-words after `--return`: view, size, sidebar, space, tab, lines scrolled back, file, first line and caret. Words that a
+words after `--return`: view, size, sidebar, space, tab, folder of the editor, lines scrolled back, file, first line and caret. Words that a
 version does not know are skipped. Text needs no word: the core holds it, saved or not.
 
 The last picture stays while this happens. When the new program is not installed yet, or cannot be executed, the

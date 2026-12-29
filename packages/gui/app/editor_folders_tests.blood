@@ -1,0 +1,168 @@
+namespace gui.app
+
+priv fn Stage.with_folders(folders: [contract.editor_folders.EditorFolder]) -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_files([])?
+    stage.shows_state(.EditorFolders(contract.editor_folders.Snapshot { folders: folders.to_vec() }))?
+    stage
+}
+
+priv fn Stage.removes(mut stage: Stage, folder: contract.EditorFolderId) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    assert stage.asked(.EditorFolders(.Remove(folder)))
+    stage.tells(.EditorFolders(.Removed(folder)))?
+}
+
+test "changing the space leaves the folder of the editor alone, and changing the folder leaves the space alone" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder(), garden_folder()])?
+        stage.happens(.SpaceCreated(two_spaces().spaces[1].clone()))?
+        stage.state.choose_space(GARDEN)
+        stage.send(.Pressed(.SwitchView))?
+        assert stage.state.view == .Editor && stage.state.folder_in_use() == .Some(work_folder()) && stage.state.editor.project == .Some(WORK_FOLDER)
+        let desk = (stage.state.current_space(), stage.state.current_tab_id())
+        stage.send(.FolderMenuAsked)?
+        stage.takes("garden")?
+        assert stage.state.folder_in_use() == .Some(garden_folder()) && stage.state.editor.project == .Some(GARDEN_FOLDER)
+        assert (stage.state.current_space(), stage.state.current_tab_id()) == desk && desk.0 == .Some(GARDEN)
+    }
+}
+
+test "the folder menu lists the folders and ends with adding one" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder(), garden_folder()])?
+        stage.send(.FolderMenuAsked)?
+        assert offered_beside(stage.state) == ["vlad", "garden", "", "Add folder"]
+        stage.takes("Add folder")?
+        assert stage.effects.contains(.PickFolders)
+    }
+}
+
+test "folders of one name are told apart by where they are" {
+    provide { client.ByteStream.Memory } {
+        let twin = contract.editor_folders.EditorFolder { folder: contract.EditorFolderId { number: 13 }, path: path("/home/ana/clients/north/vlad") }
+        let stage = Stage.with_folders([work_folder(), garden_folder(), twin])?
+        stage.send(.FolderMenuAsked)?
+        let .Some(open) = stage.state.editor.menu else { assert false }
+        assert [if item is .Kept(row) { row.detail.clone() } else { "" } for item in open.menu.items] == ["/work", "", "…/clients/north", "", ""]
+    }
+}
+
+test "a folder is removed from the menu, which stays, and its neighbour is used" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder(), garden_folder()])?
+        stage.send(.FolderMenuAsked)?
+        stage.send(.SideMenuUsed(.Remove(0)))?
+        stage.removes(WORK_FOLDER)?
+        assert offered_beside(stage.state) == ["garden", "", "Add folder"] && stage.state.keyboard == .Options
+        assert stage.state.folder_in_use() == .Some(garden_folder())
+        assert stage.state.document == .Some(NOTES) && stage.state.documents().len() == 2
+    }
+}
+
+test "removing the last folder leaves the open files and offers to add a folder" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder()])?
+        stage.holds(NOTES, "unsaved words", .Unsaved)?
+        stage.send(.FolderMenuAsked)?
+        for event in [gui.parts.MenuEvent.Next, .RemoveHighlighted] { stage.send(.SideMenuUsed(event))? }
+        stage.removes(WORK_FOLDER)?
+        assert stage.state.editor.menu is .None && stage.state.keyboard == .Work && stage.state.folder_in_use() is .None
+        assert stage.state.document == .Some(NOTES) && stage.state.editor.page is .Some(_)
+        let scene = drawn(stage.state)
+        assert scene.rect_of(add_folder_button_id()) is .Some(_) && scene.rect_of(folder_button_id()) is .None
+        assert scene.rect_of(side_content_id().child("title").child("sides")) is .None
+        stage.send(.AddFolderAsked)?
+        assert stage.effects.contains(.PickFolders)
+    }
+}
+
+test "the keyboard walks the folders, and Delete keeps it at the place of the removed one" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder(), garden_folder()])?
+        stage.send(.FolderMenuAsked)?
+        for event in [gui.parts.MenuEvent.Next, .RemoveHighlighted] { stage.send(.SideMenuUsed(event))? }
+        stage.effects.clear()
+        stage.removes(WORK_FOLDER)?
+        assert stage.effects.any { effect => effect is .FocusOn(_) }
+        stage.send(.SideMenuUsed(.PickHighlighted))?
+        assert stage.state.folder_in_use() == .Some(garden_folder()) && stage.state.editor.menu is .None
+        stage.send(.FolderMenuAsked)?
+        for event in [gui.parts.MenuEvent.Last, .RemoveHighlighted] { stage.send(.SideMenuUsed(event))? }
+        assert !stage.asked(.EditorFolders(.Remove(GARDEN_FOLDER)))
+    }
+}
+
+priv fn nth(number: u64) -> contract.EditorFolderId { contract.EditorFolderId { number } }
+
+test "the neighbour of a removed folder is the one after it, or the one before at the end" {
+    let before = [nth(1), nth(2), nth(3)]
+    assert next_in_use(before, .Some(nth(2)), [nth(1), nth(3)]) == .Some(nth(3))
+    assert next_in_use(before, .Some(nth(3)), [nth(1), nth(2)]) == .Some(nth(2))
+    assert next_in_use(before, .Some(nth(1)), before) == .Some(nth(1))
+    assert next_in_use([], .Some(nth(9)), before) == .Some(nth(1)) && next_in_use([], .None, before) == .Some(nth(1))
+    assert next_in_use(before, .Some(nth(1)), []) is .None
+}
+
+test "the picked folders are opened in order and the last is used" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder()])?
+        stage.send(.FoldersPicked(.Picked(["/work/vlad", "/work/garden"])))?
+        let asked = [request for message in stage.told if message is .Command { request, command: .EditorFolders(.Open(_)) }]
+        assert asked.len() == 2 && stage.asked(.EditorFolders(.Open(path("/work/garden"))))
+        stage.core_says(.Reply { request: asked[0], outcome: .Done(.EditorFolderOpened(WORK_FOLDER)) })?
+        stage.tells(.EditorFolders(.Added(garden_folder())))?
+        stage.core_says(.Reply { request: asked[1], outcome: .Done(.EditorFolderOpened(GARDEN_FOLDER)) })?
+        assert stage.state.folder_in_use() == .Some(garden_folder())
+    }
+}
+
+test "a dismissed picker changes nothing and a missing one names the other way" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder()])?
+        stage.send(.FoldersPicked(.Dismissed))?
+        assert stage.state.cards.newest() is .None && stage.state.folder_in_use() == .Some(work_folder())
+        stage.send(.FoldersPicked(.Unavailable))?
+        assert stage.state.cards.newest() is .Some(card) && card.title == "This desktop has no folder picker" && card.detail == "Add one from a terminal: vlad <folder>"
+    }
+}
+
+test "the folders of a core elsewhere are not picked on this desktop" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([])?
+        stage.state.core_place = .AnotherMachine
+        stage.send(.AddFolderAsked)?
+        assert !stage.effects.contains(.PickFolders) && stage.state.cards.newest() is .Some(_)
+    }
+}
+
+test "the folder in use returns with the window" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_folders([work_folder(), garden_folder()])?
+        stage.state.use_folder(GARDEN_FOLDER)
+        let place = SavedPlace.read(stage.state.saved_place(FIRST_SIZE).words())
+        let again = Stage.empty()
+        again.state.return_to(place)
+        again.opens_with([])?
+        again.shows_state(.EditorFolders(contract.editor_folders.Snapshot { folders: [work_folder(), garden_folder()] }))?
+        assert again.state.folder_in_use() == .Some(garden_folder())
+    }
+}
+
+test "with a core from before the folders the editor says that the update is not finished" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.empty()
+        stage.state.connection = client.Connection.sparing_older_cores()
+        for subject in [contract.Subject.Organisation, .EditorFolders] { stage.state.connection.follow(subject) }
+        client.MemoryCore.listen()
+        stage.exchange()?
+        stage.core_says(.Greeting { version: contract.Version { major: contract.CURRENT.major, minor: 3 }, client: contract.ClientId { number: 7 } })?
+        stage.shows_state(.Organisation(organisation_with([])))?
+        stage.send(.Pressed(.SwitchView))?
+        assert stage.state.folders_known() == .OlderCore
+        assert !stage.told.any({ message => message == .Subscribe(.EditorFolders) })
+        assert drawn(stage.state).rect_of(add_folder_button_id()) is .None
+        stage.send(.PathWanted(path("/work/vlad/notes.txt")))?
+        assert stage.asked(.Document(.Open(path("/work/vlad/notes.txt"))))
+        stage.send(.AddFolderAsked)?
+        assert stage.state.cards.newest() is .Some(card) && card.kind == .OlderVersion
+    }
+}

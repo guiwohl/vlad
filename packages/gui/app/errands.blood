@@ -5,7 +5,7 @@ pub struct Helpers { pub clipboard_reader: str, pub notifier: str, pub font_list
 fn Helpers.installed() -> Helpers { Helpers { clipboard_reader: "wl-paste", notifier: "notify-send" } }
 
 @derive(Eq, Show)
-enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews }, ListFonts }
+enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews }, ListFonts, PickFolders }
 
 @derive(Copy, Eq, Show)
 priv enum Purpose {
@@ -28,6 +28,8 @@ priv const LOOK_AT_CLIPBOARD_EVERY: u64 = 10_000_000
 
 priv const LOOK_AT_NEWS_EVERY: u64 = 250_000_000
 
+priv const LOOK_AT_PICKER_EVERY: u64 = 50_000_000
+
 priv const MOST_OPEN_NEWS_OF_A_TAB: u64 = 3
 
 priv const LARGEST_PICTURE: u64 = contract.MAX_PAYLOAD_BYTES - 1024
@@ -36,11 +38,15 @@ priv const OPENED: str = "default"
 
 fn Errands.none(move helpers: Helpers) -> Errands { Errands { helpers, running: Vec.new_linear() } }
 
-fn Errands.begin(mut errands: Errands, order: Order, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio } {
+fn Errands.begin(mut errands: Errands, order: Order, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio, folder_picker.FolderPicker } {
     match order {
         .ReadPicture(target) => errands.start(.ListKinds(target), ["--list-types"], now)
         .Announce(news) => if errands.open_news_of(news.tab) >= MOST_OPEN_NEWS_OF_A_TAB { .None } else { errands.start(.AwaitOpening(news.tab), words_of(news), now) }
         .ListFonts => errands.start(.ListFonts, gui.fonts.LISTING_WORDS.to_vec(), now)
+        .PickFolders => {
+            folder_picker.FolderPicker.ask()
+            .None
+        }
     }
 }
 
@@ -50,8 +56,8 @@ priv fn Errands.open_news_of(errands: Errands, tab: contract.TabId) -> u64 {
     open
 }
 
-fn Errands.look_again_at(errands: Errands, now: std.time.Instant) -> Option<std.time.Instant> {
-    let next: Option<std.time.Instant> = .None
+fn Errands.look_again_at(errands: Errands, now: std.time.Instant) -> Option<std.time.Instant> needs { folder_picker.FolderPicker } {
+    let next: Option<std.time.Instant> = if folder_picker.FolderPicker.is_asking() { .Some(after(now, LOOK_AT_PICKER_EVERY)) } else { .None }
     for errand in errands.running.view_linear() {
         let pause = if errand.purpose is .AwaitOpening(_) { LOOK_AT_NEWS_EVERY } else { LOOK_AT_CLIPBOARD_EVERY }
         next = gui.terminal.earliest(next, .Some(after(now, pause)))
@@ -59,8 +65,9 @@ fn Errands.look_again_at(errands: Errands, now: std.time.Instant) -> Option<std.
     next
 }
 
-fn Errands.hear(mut errands: Errands, now: std.time.Instant) -> Vec<Message> needs { std.sys.Process, std.sys.Stdio } {
+fn Errands.hear(mut errands: Errands, now: std.time.Instant) -> Vec<Message> needs { std.sys.Process, std.sys.Stdio, folder_picker.FolderPicker } {
     let messages: Vec<Message> = []
+    if folder_picker.FolderPicker.heard() is .Some(picking) { messages.push(.FoldersPicked(picking)) }
     let at: u64 = 0
     while at < errands.running.len_linear() {
         let progress = listen_to(mut errands.running[at], now)
@@ -74,7 +81,8 @@ fn Errands.hear(mut errands: Errands, now: std.time.Instant) -> Vec<Message> nee
     messages
 }
 
-fn Errands.leave(move errands: Errands) needs { std.sys.Process } {
+fn Errands.leave(move errands: Errands) needs { std.sys.Process, folder_picker.FolderPicker } {
+    folder_picker.FolderPicker.leave()
     let Errands { running, .. } = move errands
     for errand in move running {
         let Errand { purpose, child, .. } = move errand

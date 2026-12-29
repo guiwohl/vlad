@@ -1,0 +1,85 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+enum FoldersKnown { NotYet, OlderCore, Told }
+
+fn State.folders_known(state: State) -> FoldersKnown {
+    if state.connection.mirror().editor_folders() is .Some(_) { return .Told }
+    if state.connection.status() == .Connected && !state.core_knows_folders() { .OlderCore } else { .NotYet }
+}
+
+priv fn State.core_knows_folders(state: State) -> bool { state.connection.core_version().covers(contract.Subject.EditorFolders.since()) }
+
+fn State.editor_folders(state: State) -> Vec<contract.editor_folders.EditorFolder> {
+    if state.connection.mirror().editor_folders() is .Some(held) { held.folders.clone() } else { [] }
+}
+
+fn State.folder_in_use(state: State) -> Option<contract.editor_folders.EditorFolder> {
+    let .Some(used) = state.editor.folder else { return .None }
+    for held in state.editor_folders() { if held.folder == used { return .Some(held.clone()) } }
+    .None
+}
+
+fn State.folder_used(state: State) -> Option<contract.EditorFolderId> {
+    if state.folder_in_use() is .Some(used) { .Some(used.folder) } else { .None }
+}
+
+fn State.settle_folders(mut state: State) {
+    if state.folders_known() != .Told { return }
+    let now = [held.folder for held in state.editor_folders()]
+    state.editor.folder = next_in_use(state.editor.folders_before, state.editor.folder, now)
+    state.editor.folders_before = now
+    state.renew_folder_menu()
+}
+
+fn next_in_use(before: [contract.EditorFolderId], used: Option<contract.EditorFolderId>, now: [contract.EditorFolderId]) -> Option<contract.EditorFolderId> {
+    if now.is_empty() { return .None }
+    let .Some(left) = used else { return .Some(now[0]) }
+    if now.any({ folder => folder == left }) { return .Some(left) }
+    let .Some(place) = before.find_index({ folder => folder == left }) else { return .Some(now[0]) }
+    for after in before[place..] { if now.any({ folder => folder == after }) { return .Some(after) } }
+    .Some(now[now.len() - 1])
+}
+
+fn State.use_folder(mut state: State, folder: contract.EditorFolderId) { state.editor.folder = .Some(folder) }
+
+fn State.show_folder(mut state: State, folder: contract.EditorFolderId) {
+    state.use_folder(folder)
+    state.panel = .Closed
+    state.page = .None
+    state.view = .Editor
+}
+
+fn State.turn_to_folder_of(mut state: State, path: contract.Path) {
+    if state.folder_in_use() is .Some(used) && holds(used.path, path) { return }
+    let closest: Option<contract.editor_folders.EditorFolder> = .None
+    for held in state.editor_folders() {
+        if holds(held.path, path) && (closest is .None || closest is .Some(found) && held.path.text.len() > found.path.text.len()) { closest = .Some(held.clone()) }
+    }
+    if closest is .Some(found) { state.use_folder(found.folder) }
+}
+
+fn holds(folder: contract.Path, path: contract.Path) -> bool { path.text.starts_with(gui.code.child_path(folder.text, "").text) }
+
+fn State.open_whatever_is_at(mut state: State, path: contract.Path, line: Option<u64>) {
+    let wanted: contract.Command = if state.core_knows_folders() { .OpenInEditor(path.clone()) } else { .Document(.Open(path.clone())) }
+    state.ask(wanted, .OpenPath { line })
+}
+
+fn State.ask_for_folders(mut state: State) {
+    if state.folders_known() == .OlderCore { return state.tell_older_core() }
+    if state.core_place == .AnotherMachine { return state.tell_no_picker("The folders are on another machine") }
+    state.effects.push(.PickFolders)
+}
+
+fn State.take_picked(mut state: State, picking: folder_picker.Picking) {
+    match picking {
+        .Picked(paths) => for path in paths { state.ask(.EditorFolders(.Open(contract.Path { text: path.clone() })), .AddingFolder) }
+        .Dismissed => ()
+        .Unavailable => state.tell_no_picker("This desktop has no folder picker")
+    }
+}
+
+priv fn State.tell_no_picker(mut state: State, title: str) {
+    state.tell(gui.notifications.Card { kind: .Refused, title: title.clone(), detail: "Add one from a terminal: vlad <folder>", click: .ShowFiles })
+}

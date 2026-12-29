@@ -10,23 +10,59 @@ pub enum OptionState { Offered, Chosen }
 pub enum MenuItem {
     Choice { icon: icons.Name, label: str, shortcut: str = "", weight: MenuWeight = .Ordinary },
     Option { label: str, state: OptionState },
+    Kept { row: KeptRow },
     Unavailable { icon: icons.Name, label: str },
     Separator,
+}
+
+@derive(Eq, Show)
+pub struct KeptRow {
+    pub key: u64,
+    pub label: str,
+    pub detail: str,
+    pub seed: str,
+    pub family: avatars.Family,
+    pub state: OptionState,
+    pub removal: str,
 }
 
 pub struct Menu { pub at: ui.canvas.Pt, pub items: Vec<MenuItem>, priv state: ui.kit.MenuState }
 
 @derive(Copy, Eq, Show)
-pub enum MenuEvent { Next, Previous, First, Last, PickHighlighted, Pick { index: u64 }, Highlight { index: u64 }, Dismiss }
+pub enum MenuEvent { Next, Previous, First, Last, PickHighlighted, RemoveHighlighted, Pick { index: u64 }, Remove { index: u64 }, Highlight { index: u64 }, Dismiss }
 
 @derive(Copy, Eq, Show)
-pub enum MenuOutcome { StillOpen, Picked { index: u64 }, Dismissed }
+pub enum MenuOutcome { StillOpen, Picked { index: u64 }, Removed { index: u64 }, Dismissed }
 
 pub fn Menu.open(at: ui.canvas.Pt, move items: Vec<MenuItem>) -> Menu {
     Menu { at, items, state: ui.kit.MenuState { open: true, highlighted: .None } }
 }
 
 pub fn Menu.highlighted(menu: Menu) -> Option<u64> { menu.state.highlighted.map { move index => index.to_u64() } }
+
+const FIRST_KEPT_ROW: u64 = 1_000_000
+
+pub fn Menu.row_of(menu: Menu, index: u64) -> u64 {
+    if menu.items[index] is .Kept(row) { return FIRST_KEPT_ROW + row.key }
+    let above: u64 = 0
+    for item in menu.items[..index] { if item is .Kept(_) { above += 1 } }
+    index - above
+}
+
+pub fn Menu.highlighted_row(menu: Menu) -> Option<u64> { if menu.highlighted() is .Some(index) { .Some(menu.row_of(index)) } else { .None } }
+
+pub fn Menu.offer_instead(mut menu: Menu, move items: Vec<MenuItem>) {
+    let place = menu.highlighted()
+    let row = menu.highlighted_row()
+    menu.items = items
+    let .Some(before) = place else { return }
+    for index in 0..menu.items.len() { if menu.items[index] is .Kept(_) && row is .Some(held) && held == menu.row_of(index) { return menu.highlight(index) } }
+    let last_kept: u64 = 0
+    for index in 0..menu.items.len() { if menu.items[index] is .Kept(_) { last_kept = index } }
+    menu.highlight(std.num.min<u64>(before, last_kept))
+}
+
+priv fn Menu.highlight(mut menu: Menu, index: u64) { menu.state.highlighted = .Some(index.to_u32()) }
 
 pub fn Menu.on(mut menu: Menu, event: MenuEvent) -> MenuOutcome {
     let entries = [navigable(item) for item in menu.items]
@@ -35,11 +71,13 @@ pub fn Menu.on(mut menu: Menu, event: MenuEvent) -> MenuOutcome {
         .Previous => { let _ = menu.state.move_prev(entries) }
         .First => { let _ = menu.state.move_first(entries) }
         .Last => { let _ = menu.state.move_last(entries) }
-        .Highlight(index) => { menu.state.highlighted = .Some(index.to_u32()) }
+        .Highlight(index) => menu.highlight(index)
         .PickHighlighted => {
             if menu.state.select_highlighted(entries) is .Some(index) { return .Picked(index.to_u64()) }
         }
+        .RemoveHighlighted => if menu.highlighted() is .Some(index) && menu.items[index] is .Kept(_) { return .Removed(index) }
         .Pick(index) => return .Picked(index),
+        .Remove(index) => return .Removed(index),
         .Dismiss => return .Dismissed,
     }
     .StillOpen
@@ -49,6 +87,7 @@ priv fn navigable(item: MenuItem) -> ui.kit.MenuEntry {
     match item {
         .Choice { label, .. } => .Action { id: "", label: label.clone() },
         .Option { label, .. } => .Action { id: "", label: label.clone() },
+        .Kept(row) => .Action { id: "", label: row.label.clone() },
         .Unavailable { label, .. } => .Action { id: "", label: label.clone(), disabled: true },
         .Separator => .Separator,
     }
@@ -57,10 +96,16 @@ priv fn navigable(item: MenuItem) -> ui.kit.MenuEntry {
 priv const MENU_PAD: f32 = gui.tokens.SPACE_TIGHT
 
 pub fn Menu.height(menu: Menu, measure: gui.tokens.Measure) -> f32 {
-    let height = 2.0 * MENU_PAD
-    for item in menu.items { height += if item == .Separator { gui.tokens.SPACE_SMALL } else { measure.row() } }
-    height
+    menu.top_of(menu.items.len(), measure) + MENU_PAD
 }
+
+fn Menu.top_of(menu: Menu, index: u64, measure: gui.tokens.Measure) -> f32 {
+    let top = MENU_PAD
+    for item in menu.items[..index] { top += if item == .Separator { gui.tokens.SPACE_SMALL } else { measure.row() } }
+    top
+}
+
+fn Menu.keeps_rows(menu: Menu) -> bool { menu.items.any { item => item is .Kept(_) } }
 
 pub fn placed_inside(at: ui.canvas.Pt, size: ui.Size, window: ui.Size) -> ui.canvas.Pt {
     ui.canvas.Pt.new(kept_inside(at.x, size.w, window.w), kept_inside(at.y, size.h, window.h))

@@ -1,0 +1,121 @@
+namespace folder_picker
+
+priv const ANSWERED_WITHIN_NS: u64 = 30_000_000_000
+
+priv const RECEIVED_AT_ONCE: u64 = 65_536
+
+pub service FolderPicker {
+    fn ask();
+    fn is_asking() -> bool;
+    fn heard() -> Option<Picking>;
+    fn leave();
+}
+
+priv linear struct Line { socket: std.os.Fd, conversation: Conversation, answered_by: std.time.Instant }
+
+priv enum Asking {
+    Nothing
+    Failed
+    Underway { line: Line }
+}
+
+pub layer FolderPicker.Portal(bus: Option<str>): FolderPicker needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let asking: Shared<Mutex<Asking>> = Shared.new_mutex<Asking>(.Nothing)
+    defer release(move asking)
+    fn ask() { asking.with_mutex { mut held => if held is .Nothing { hang_up(std.mem.replace(mut held, called(bus))) } } }
+    fn is_asking() -> bool { asking.with_mutex { mut held => !(held is .Nothing) } }
+    fn heard() -> Option<Picking> { asking.with_mutex { mut held => listen(mut held) } }
+    fn leave() { asking.with_mutex { mut held => hang_up(std.mem.replace(mut held, .Nothing)) } }
+}
+
+pub layer FolderPicker.Answering(picking: Picking): FolderPicker {
+    let asked: Shared<Mutex<bool>> = Shared.new_mutex<bool>(false)
+    fn ask() { asked.with_mutex { mut held => { held = true } } }
+    fn is_asking() -> bool { asked.with_mutex { mut held => held } }
+    fn heard() -> Option<Picking> { asked.with_mutex { mut held => if std.mem.replace(mut held, false) { .Some(picking.clone()) } else { .None } } }
+    fn leave() { asked.with_mutex { mut held => { held = false } } }
+}
+
+priv fn release(move asking: Shared<Mutex<Asking>>) needs { std.sys.Net } {
+    Shared.release_mutex_with(move asking) { move held => hang_up(move held) }
+}
+
+priv fn called(bus: Option<str>) -> Asking needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Some(path) = bus else { return .Failed }
+    let .Some(user) = std.os.current_euid() else { return .Failed }
+    let connected = try std.sys.Unix.connect(path)
+    match move connected {
+        .Ok(socket) => {
+            if (try std.sys.Net.set_nonblocking(socket, true)).is_err() {
+                std.sys.Net.close_quiet(move socket)
+                return .Failed
+            }
+            let answered_by = std.time.Instant { ns: std.sys.Clock.now() + ANSWERED_WITHIN_NS }
+            .Underway(Line { socket: move socket, conversation: Conversation.opening(user), answered_by })
+        }
+        .Err(_) => .Failed
+    }
+}
+
+priv fn listen(mut asking: Asking) -> Option<Picking> needs { std.sys.Net, std.sys.Clock } {
+    match move std.mem.replace(mut asking, .Nothing) {
+        .Nothing => .None
+        .Failed => .Some(.Unavailable)
+        .Underway(line) => {
+            let talking = line
+            let ending = go_on(mut talking)
+            if ending is .Some(_) { close(move talking) } else { hang_up(std.mem.replace(mut asking, .Underway(move talking))) }
+            ending
+        }
+    }
+}
+
+priv fn go_on(mut line: Line) -> Option<Picking> needs { std.sys.Net, std.sys.Clock } {
+    let exchanged = try exchange(mut line)
+    if line.conversation.ending is .Some(ending) { return .Some(ending.clone()) }
+    if exchanged is .Err(_) || line.is_overdue(std.sys.Clock.now()) { return .Some(.Unavailable) }
+    .None
+}
+
+priv fn Line.is_overdue(line: Line, now_ns: u64) -> bool { line.conversation.stage != .Choosing && now_ns >= line.answered_by.ns }
+
+priv fn exchange(mut line: Line) needs { std.sys.Net } fails { std.sys.IoError } {
+    say_waiting(mut line)?
+    loop {
+        let heard = std.bytes.Bytes.new()
+        let count = std.sys.Net.recv_upto(line.socket, mut heard, RECEIVED_AT_ONCE) catch {
+            error => {
+                if error.kind == .WouldBlock { return }
+                fail error
+            }
+        }
+        if count == 0 { fail std.sys.io(.BrokenPipe, "") }
+        line.conversation.hear(heard.view_of())
+        if line.conversation.ending is .Some(_) { return }
+        say_waiting(mut line)?
+    }
+}
+
+priv fn say_waiting(mut line: Line) needs { std.sys.Net } fails { std.sys.IoError } {
+    while !line.conversation.to_say.is_empty() {
+        let sent = std.sys.Net.send_from(line.socket, line.conversation.to_say, 0) catch {
+            error => {
+                if error.kind == .WouldBlock { return }
+                fail error
+            }
+        }
+        line.conversation.to_say.consume(sent)
+    }
+}
+
+priv fn close(move line: Line) needs { std.sys.Net } {
+    let Line { socket, .. } = move line
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn hang_up(move asking: Asking) needs { std.sys.Net } {
+    match move asking {
+        .Nothing | .Failed => ()
+        .Underway(line) => close(move line)
+    }
+}
