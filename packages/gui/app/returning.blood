@@ -8,6 +8,10 @@ fn State.saved_place(state: State, size: ui.Size) -> SavedPlace {
         file: if state.document is .Some(document) { state.document_path(document) } else { .None },
         first_line: if state.editor.page is .Some(page) { page.surface.first_visible_line() } else { 0 },
         caret: state.caret_byte(),
+        file_view: if state.editor.page is .Some(page) && page.is_prose() { .Some(page.view()) } else { .None },
+        page_byte: if state.editor.page is .Some(page) { page.first_byte_of_rendered() } else { 0 },
+        last_file: if state.panel == .LastFile { .Visible } else { .Hidden },
+        sidebar_offset: state.sidebar.tree_place.offset.to_u64(),
     }
 }
 
@@ -35,8 +39,12 @@ fn State.return_to_tab(mut state: State) {
         if place.file != .Some(held.path.clone()) { continue }
         state.document = .Some(held.document)
         state.editor.first_lines.insert(held.document, place.first_line)
-        state.editor.caret_wanted = .Some(CaretWanted { document: held.document, byte: place.caret })
+        state.editor.caret_wanted = .Some(ByteWanted { document: held.document, byte: place.caret })
+        state.editor.page_byte_wanted = .Some(ByteWanted { document: held.document, byte: place.page_byte })
+        if place.file_view is .Some(view) { state.editor.views.insert(held.document, view) }
+        if place.last_file == .Visible { state.panel = .LastFile }
     }
+    if place.sidebar_offset > 0 { state.effects.push(.ScrollOnceDrawn { area: state.scroll_area(.Spaces), offset: place.sidebar_offset.to_f32() }) }
 }
 
 fn State.return_to_caret(mut state: State, document: contract.DocumentId) {
@@ -45,6 +53,16 @@ fn State.return_to_caret(mut state: State, document: contract.DocumentId) {
     state.editor.caret_wanted = .None
     let placed: Option<()> = try state.connection.select(document, [contract.document.Selection { anchor_byte: wanted.byte, head_byte: wanted.byte }])
     if placed is .None { let _ = state.editor.first_lines.remove(document) }
+}
+
+fn State.return_to_page_byte(mut state: State, document: contract.DocumentId) {
+    let .Some(wanted) = state.editor.page_byte_wanted else { return }
+    if wanted.document != document { return }
+    state.editor.page_byte_wanted = .None
+    let .Some(held) = std.mem.take(mut state.editor.page) else { return }
+    let page = held
+    page.return_rendered_to(wanted.byte)
+    state.editor.page = .Some(page)
 }
 
 fn State.return_to_lines(mut state: State) {

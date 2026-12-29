@@ -1,0 +1,58 @@
+namespace gui.app
+
+@derive(Eq, Show)
+pub enum InstalledProgram { Same, Settling, Ready, Unfit { explanation: str } }
+
+priv const PATIENCE_TO_BECOME_NEW: u64 = 2_000_000_000
+
+priv const INPUT_ROWS_ABOVE_CURSOR: u64 = 4
+
+fn State.learn_installed(mut state: State, installed: InstalledProgram) {
+    if installed == state.installed { return }
+    state.installed = installed.clone()
+    state.cards.withdraw({ card => card.kind == .UpdateReady }, state.now)
+    match installed {
+        .Ready => {
+            state.tell(gui.notifications.Card { kind: .UpdateReady, title: "Update ready", detail: "Your sessions keep running.", click: .UpdateNow })
+            state.keep_input_clear()
+        }
+        .Unfit(explanation) => state.tell_not_updated(explanation)
+        .Same | .Settling => ()
+    }
+}
+
+fn State.tell_not_updated(mut state: State, explanation: str) {
+    state.tell(gui.notifications.Card { kind: .UpdateFailed, title: "Not updated", detail: explanation.clone(), click: .CopyReason(explanation.clone()) })
+}
+
+fn State.update_now(mut state: State) {
+    if state.installed == .Ready { state.updates_by = .Some(after(state.now, PATIENCE_TO_BECOME_NEW)) }
+}
+
+fn State.finish_updating(mut state: State) {
+    let .Some(deadline) = state.updates_by else { return }
+    if state.connection.is_settled() {
+        state.updates_by = .None
+        state.effects.push(.BecomeNew)
+        return
+    }
+    if state.now < deadline { return }
+    state.updates_by = .None
+    state.tell_not_updated("The core has not confirmed the last typing yet.")
+}
+
+fn State.updates_at(state: State) -> Option<std.time.Instant> {
+    if state.updates_by is .Some(_) && state.connection.is_settled() { .Some(state.now) } else { state.updates_by }
+}
+
+fn State.keep_input_clear(mut state: State) {
+    let needed = state.height_of_input()
+    if needed == 0.0 || needed > state.cards.height_above_floor() { state.cards.lift(needed) }
+}
+
+priv fn State.height_of_input(state: State) -> f32 {
+    let .Some(area) = state.screen.area else { return 0.0 }
+    let first_row = state.screen.pane.term.cursor().row.saturating_sub(INPUT_ROWS_ABOVE_CURSOR)
+    let height = area.h - state.cell.pad_y - first_row.to_f32() * state.cell.cell_h
+    if height > area.h / 2.0 { 0.0 } else { height }
+}

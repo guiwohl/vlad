@@ -1,7 +1,7 @@
 namespace gui.notifications
 
 @derive(Eq, Show)
-pub struct Held { pub number: u64, pub card: Card, priv left: u64 }
+pub struct Held { pub number: u64, pub card: Card, priv left: Option<u64> }
 
 @derive(Copy, Eq, Show)
 priv enum Hand { Away, Over, Leaving { until: std.time.Instant } }
@@ -13,7 +13,7 @@ pub enum Attention { Here, Elsewhere }
 pub enum Arrangement { Folded, Spread }
 
 @derive(Eq, Show)
-pub struct Stack { pub held: Vec<Held>, priv next: u64, priv hand: Hand, priv attention: Attention, priv counted_to: std.time.Instant }
+pub struct Stack { pub held: Vec<Held>, priv next: u64, priv hand: Hand, priv attention: Attention, priv counted_to: std.time.Instant, priv lifted: f32 }
 
 pub const GRACE: u64 = 240_000_000
 
@@ -23,26 +23,35 @@ priv const SHORTEST_STEP: u64 = 24_000_000
 
 priv const STEPS_OF_A_BAR: u64 = 680
 
-pub fn Stack.empty(now: std.time.Instant) -> Stack { Stack { held: [], next: 0, hand: .Away, attention: .Here, counted_to: now } }
+pub fn Stack.empty(now: std.time.Instant) -> Stack { Stack { held: [], next: 0, hand: .Away, attention: .Here, counted_to: now, lifted: 0.0 } }
 
 pub fn Stack.raise(mut stack: Stack, card: Card, now: std.time.Instant) {
     stack.pass_time(now)
     let again: Option<u64> = .None
     for held in stack.held { if card.replaces(held.card) && card.kind == held.card.kind { again = .Some(held.number) } }
     stack.held.retain { held => !card.replaces(held.card) }
-    if stack.held.len() >= MOST_HELD { stack.held = stack.held[1..].to_vec() }
+    if stack.held.len() >= MOST_HELD { stack.drop_the_oldest_that_leaves() }
     stack.held.push(Held { number: again ?? stack.next, card: card.clone(), left: card.kind.importance().lasts() })
     if again is .None { stack.next += 1 }
+}
+
+priv fn Stack.drop_the_oldest_that_leaves(mut stack: Stack) {
+    let .Some(oldest) = stack.held.find_index({ held => held.left is .Some(_) }) else { return }
+    let _ = stack.held.remove(oldest) catch { std.NotFound {} => return }
 }
 
 pub fn Stack.pass_time(mut stack: Stack, now: std.time.Instant) {
     if !stack.is_paused() {
         let passed = now.ns.saturating_sub(stack.counted_to.ns)
-        stack.held = [Held { left: held.left.saturating_sub(passed), ..held.clone() } for held in stack.held]
-        stack.held.retain { held => held.left > 0 }
+        stack.held = [Held { left: shortened(held.left, passed), ..held.clone() } for held in stack.held]
+        stack.held.retain { held => held.left != .Some(0) }
     }
     if stack.hand is .Leaving(until) && now >= until { stack.hand = .Away }
     stack.counted_to = now
+}
+
+priv fn shortened(left: Option<u64>, passed: u64) -> Option<u64> {
+    if left is .Some(time) { .Some(time.saturating_sub(passed)) } else { .None }
 }
 
 pub fn Stack.touch(mut stack: Stack, now: std.time.Instant) {
@@ -74,6 +83,12 @@ pub fn Stack.take(mut stack: Stack, number: u64, now: std.time.Instant) -> Optio
     taken
 }
 
+pub fn Stack.holds_one_that_stays(stack: Stack) -> bool { stack.held.any({ held => held.left is .None }) }
+
+pub fn Stack.lift(mut stack: Stack, height: f32) { stack.lifted = height }
+
+pub fn Stack.height_above_floor(stack: Stack) -> f32 { if stack.holds_one_that_stays() { stack.lifted } else { 0.0 } }
+
 fn Stack.raised(stack: Stack) -> u64 { stack.next }
 
 pub fn Stack.is_touched(stack: Stack) -> bool { stack.hand == .Over }
@@ -82,16 +97,24 @@ pub fn Stack.arrangement(stack: Stack) -> Arrangement { if stack.hand == .Away {
 
 priv fn Stack.is_paused(stack: Stack) -> bool { stack.hand != .Away || stack.attention == .Elsewhere }
 
-pub fn Stack.share_left(stack: Stack, held: Held, now: std.time.Instant) -> f32 {
+pub fn Stack.share_left(stack: Stack, held: Held, now: std.time.Instant) -> Option<f32> {
+    let .Some(left) = held.left else { return .None }
+    let .Some(whole) = held.card.kind.importance().lasts() else { return .None }
     let passed = if stack.is_paused() { 0u64 } else { now.ns.saturating_sub(stack.counted_to.ns) }
-    held.left.saturating_sub(passed).to_f32() / held.card.kind.importance().lasts().to_f32()
+    .Some(left.saturating_sub(passed).to_f32() / whole.to_f32())
 }
 
 pub fn Stack.wakes_at(stack: Stack) -> Option<std.time.Instant> {
     if stack.held.is_empty() { return .None }
     if stack.hand is .Leaving(until) { return .Some(until) }
     if stack.is_paused() { return .None }
-    let wait = std.num.max<u64>(stack.held[stack.held.len() - 1].card.kind.importance().lasts() / STEPS_OF_A_BAR, SHORTEST_STEP)
-    for held in stack.held { wait = std.num.min<u64>(wait, held.left) }
-    .Some(std.time.Instant { ns: stack.counted_to.ns + wait })
+    let wait = bar_step(stack.held[stack.held.len() - 1])
+    for held in stack.held { if held.left is .Some(left) { wait = .Some(std.num.min<u64>(wait ?? left, left)) } }
+    let .Some(soonest) = wait else { return .None }
+    .Some(std.time.Instant { ns: stack.counted_to.ns + soonest })
+}
+
+priv fn bar_step(held: Held) -> Option<u64> {
+    let .Some(whole) = held.card.kind.importance().lasts() else { return .None }
+    .Some(std.num.max<u64>(whole / STEPS_OF_A_BAR, SHORTEST_STEP))
 }
