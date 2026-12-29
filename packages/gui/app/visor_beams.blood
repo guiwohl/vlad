@@ -1,0 +1,53 @@
+namespace gui.app
+
+@derive(Eq, Show)
+struct VisorBeams { across: Vec<contract.SpaceId>, last: Option<contract.SpaceId>, next_at: Option<std.time.Instant>, sent: u64 }
+
+fn VisorBeams.none() -> VisorBeams { VisorBeams { across: [], last: .None, next_at: .None, sent: 0 } }
+
+priv const SHORTEST_ROUND: u64 = 5_000_000_000
+
+priv const PAUSE_KINDS: u64 = 7
+
+priv const PAUSE_STEP: u64 = 500_000_000
+
+priv const CLOSEST_BEAMS: u64 = 900_000_000
+
+fn State.send_beams(mut state: State) {
+    let working = state.spaces_to_sweep()
+    if working.is_empty() {
+        state.beams.next_at = .None
+        return
+    }
+    let .Some(due) = state.beams.next_at else { return state.beams.rest_among(working.len(), state.now) }
+    if state.now < due { return }
+    if state.is_typing() && state.typed_at is .Some(typed) {
+        state.beams.next_at = .Some(after(typed, STILL_TYPING))
+        return
+    }
+    state.beams.cross_next(working)
+    state.beams.rest_among(working.len(), state.now)
+}
+
+priv fn State.spaces_to_sweep(state: State) -> Vec<contract.SpaceId> {
+    let is_watched = state.focus == .Focused && state.sidebar_shown == .Visible && state.preferences.motion == .Full && state.preferences.space_avatars.has_visor()
+    if !is_watched { return [] }
+    let .Some(organisation) = state.organisation() else { return [] }
+    if !organisation.tabs.any({ tab => tab.status == .Working }) { return [] }
+    [space.space for space in organisation.spaces if gui.sidebar.activity_of(organisation, space.space) == .Working]
+}
+
+priv fn VisorBeams.rest_among(mut beams: VisorBeams, spaces: u64, now: std.time.Instant) {
+    let round = SHORTEST_ROUND + beams.sent * 3 % PAUSE_KINDS * PAUSE_STEP
+    beams.next_at = .Some(after(now, std.num.max(CLOSEST_BEAMS, round / spaces)))
+}
+
+priv fn VisorBeams.cross_next(mut beams: VisorBeams, working: [contract.SpaceId]) {
+    let chosen = working[0]
+    for at in 0..working.len { if beams.last == .Some(working[at]) { chosen = working[(at + 1) % working.len] } }
+    let was_across = beams.across.any({ space => space == chosen })
+    beams.across = [space for space in beams.across if space != chosen && working.any({ other => other == space })]
+    if !was_across { beams.across.push(chosen) }
+    beams.last = .Some(chosen)
+    beams.sent += 1
+}
