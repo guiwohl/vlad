@@ -62,11 +62,20 @@ movement ends. The sidebar warns in words as well as in colour. Each space is kn
 its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. Only folders have an icon
 and a colour to choose.
 
-`sidebar.items` chooses how the tree looks. Lines are the compact tree with its guides. Cards give every session two
-lines: its name, then its program and what it does. A space is the heading of its cards, never a card around them, and
-becomes a card itself while it is folded. There are no guides; each level moves in by 8 px. The setting changes the
-drawing only: the pointer, the keyboard, dragging and the letters to jump by work the same. The heights of the rows
-differ, so `Arrangement` (`gui/sidebar`) alone knows where each row begins and ends, for both looks. The gap between two cards belongs half to each.
+`sidebar.items` chooses how the spaces look. Lines are the compact tree with its guides. Cards are not a tree: nothing
+moves in by its depth, and every session is a card of the full width with two lines, its name, then its program and what
+it does (only what it does where there is little room). A space is the heading of its cards, with their number. A folder is a
+quiet label above its spaces and says the folders around it: "Work / Client projects". What comes after a folder but is
+not in it stands under a rule, and a space whose folder is not the label above it says that folder beside its name.
+Whatever is closed or empty is one card that says what it holds and how many sessions wait or finished. A click anywhere
+on a heading, a label or a closed card opens and closes it; its arrow shows only under the pointer or with the keyboard.
+A session that waits has a ground and words in the colour of waiting, in its usual place.
+
+A space dropped on a section joins the folder of that section, above or below it; dropped under the last card it leaves
+every folder. The line that shows where it lands stands beside the section it will belong with.
+
+`Arrangement` (`gui/sidebar`) alone knows where each row begins and ends, for both looks. `placings_of` decides, for
+cards, what each row is and how far it stands from the one above. The gap between two cards belongs half to each.
 
 ## Panels
 
