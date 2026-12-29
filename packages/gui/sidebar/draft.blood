@@ -1,9 +1,29 @@
 namespace gui.sidebar
 
 @derive(Eq, Show)
+pub enum DraftName { Suggested { text: str }, Typed { text: str } }
+
+fn DraftName.text(name: DraftName) -> str {
+    match name { .Suggested(text) | .Typed(text) => text.clone() }
+}
+
+fn DraftName.typed(text: str) -> DraftName { if text.is_empty() { .Suggested("") } else { .Typed(text.clone()) } }
+
+fn DraftName.beside(name: DraftName, directory: str, home: contract.Path) -> DraftName {
+    if name is .Typed(_) { name.clone() } else { .Suggested(name_suggested_by(directory, home)) }
+}
+
+priv fn name_suggested_by(directory: str, home: contract.Path) -> str {
+    if directory_problem(directory) is .Some(_) { return "" }
+    let suggested = ""
+    for part in whole_path(directory, home).text.split("/") { if !part.trim().is_empty() { suggested = part.trim().clone() } }
+    suggested
+}
+
+@derive(Eq, Show)
 pub enum Draft {
     Folder { name: str, place: contract.organisation.ItemPlace },
-    Space { name: str, directory: str, place: contract.organisation.ItemPlace },
+    Space { name: DraftName, directory: str, place: contract.organisation.ItemPlace },
     Directory { space: contract.SpaceId, directory: str },
     Letter { tab: contract.TabId, code: str },
 }
@@ -14,7 +34,7 @@ pub enum DraftProblem { NameMissing, DirectoryMissing, DirectoryNotAbsolute, Let
 pub fn DraftProblem.explanation(problem: DraftProblem) -> str {
     match problem {
         .NameMissing => "Give it a name.",
-        .DirectoryMissing => "Say in which directory its terminals start.",
+        .DirectoryMissing => "Choose a folder, or type its path.",
         .DirectoryNotAbsolute => "Write the whole path, starting with / or ~.",
         .LetterMissing => "Type one letter, or q, w, x or z and another.",
     }
@@ -24,8 +44,8 @@ fn Draft.problem(draft: Draft) -> Option<DraftProblem> {
     match draft {
         .Folder { name, .. } => name_problem(name),
         .Space { name, directory, .. } => {
-            if name_problem(name) is .Some(problem) { return .Some(problem) }
-            directory_problem(directory)
+            if directory_problem(directory) is .Some(problem) { return .Some(problem) }
+            name_problem(name.text())
         },
         .Directory { directory, .. } => directory_problem(directory),
         .Letter { code, .. } => if code.trim().is_empty() { .Some(.LetterMissing) } else { .None },
@@ -40,21 +60,33 @@ priv fn directory_problem(directory: str) -> Option<DraftProblem> {
     if path.starts_with("/") || path == "~" || path.starts_with("~/") { .None } else { .Some(.DirectoryNotAbsolute) }
 }
 
-fn Draft.typed(mut draft: Draft, field: Field, text: str) {
+fn Draft.typed(mut draft: Draft, field: Field, text: str, home: contract.Path) {
     match draft {
         .Folder { name, place } => { draft = .Folder { name: text.clone(), place } }
         .Space { name, directory, place } => {
-            draft = if field == .Name { .Space { name: text.clone(), directory: directory.clone(), place } } else { .Space { name: name.clone(), directory: text.clone(), place } }
+            draft = if field == .Name { .Space { name: DraftName.typed(text), directory: directory.clone(), place } } else { .Space { name: name.beside(text, home), directory: text.clone(), place } }
         }
         .Directory { space, .. } => { draft = .Directory { space, directory: text.clone() } }
         .Letter { tab, .. } => { draft = .Letter { tab, code: text.clone() } }
     }
 }
 
+fn Draft.face(draft: Draft) -> str { if draft is .Space { name, .. } { name.text().trim().lower() } else { "" } }
+
+fn Draft.waits_for_the_core(draft: Draft) -> bool { draft is .Space { .. } | .Directory { .. } }
+
+fn Draft.wish(draft: Draft) -> Option<FolderWish> {
+    match draft {
+        .Space { .. } => .Some(.NewSpace),
+        .Directory { space, .. } => .Some(.FolderOf(space)),
+        .Folder { .. } | .Letter { .. } => .None,
+    }
+}
+
 fn Draft.command(draft: Draft, home: contract.Path) -> contract.organisation.Command {
     match draft {
         .Folder { name, place } => .CreateFolder { name: name.trim().clone(), place },
-        .Space { name, directory, place } => .CreateSpace { name: name.trim().clone(), directory: whole_path(directory, home), place },
+        .Space { name, directory, place } => .CreateSpace { name: name.text().trim().clone(), directory: whole_path(directory, home), place },
         .Directory { space, directory } => .SetDirectory { space, directory: whole_path(directory, home) },
         .Letter { tab, code } => .ChooseCode { tab, code: code.trim().clone() },
     }

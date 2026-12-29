@@ -1,0 +1,89 @@
+namespace gui.app
+
+priv fn Stage.with_no_space() -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.empty()
+    client.MemoryCore.listen()
+    stage.exchange()?
+    stage.core_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 7 } })?
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Organisation(contract.organisation.Snapshot { folders: [], spaces: [], tabs: [], documents: [] }) })?
+    stage
+}
+
+priv fn Stage.is_given(mut stage: Stage, picking: folder_picker.Picking) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.send(.FoldersPicked { asker: .Sidebar(.NewSpace), picking: picking.clone() })?
+}
+
+priv fn asks_for_the_picker(stage: Stage) -> bool { stage.effects.contains(.PickFolders(.Sidebar(.NewSpace))) }
+
+test "the first run goes from the folder to a space with one Enter" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_no_space()?
+        assert describe_situation(stage.state) == .Some(.NoSpace)
+        stage.send(.FolderOfSpaceAsked)?
+        assert asks_for_the_picker(stage) && !stage.state.sidebar.has_something_open()
+        stage.is_given(.Picked(["/work/garden"]))?
+        assert stage.state.sidebar.has_something_open() && stage.state.keyboard == .Sidebar
+        assert stage.effects.contains(.FocusOn(gui.sidebar.FocusTarget.DialogField.id(stage.state.sidebar, sidebar_id(), over_id())))
+        stage.send(.SidebarUsed(.Submitted))?
+        let place = contract.organisation.ItemPlace { parent: .None, index: 0 }
+        assert stage.asked(.Organisation(.CreateSpace { name: "garden", directory: path("/work/garden"), place }))
+        stage.happens(.SpaceCreated(contract.organisation.Space { space: GARDEN, name: "garden", ..space() }))?
+        stage.answer(.Done(.SpaceCreated(GARDEN)))?
+        assert stage.state.current_space() == .Some(GARDEN) && !stage.state.sidebar.has_something_open() && stage.state.keyboard == .Work
+    }
+}
+
+test "with the core on another machine the first run opens the form for a typed path" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_no_space()?
+        stage.state.core_place = .AnotherMachine
+        stage.send(.FolderOfSpaceAsked)?
+        assert !asks_for_the_picker(stage) && stage.state.sidebar.has_something_open()
+        assert stage.state.sidebar_contents().folder_choice == .ByPath
+    }
+}
+
+test "a dismissed picker leaves the form and the first run as they were" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_no_space()?
+        stage.send(.FolderOfSpaceAsked)?
+        stage.is_given(.Dismissed)?
+        assert !stage.state.sidebar.has_something_open() && stage.state.cards.newest() is .None
+        stage.send(.NewSpaceAsked)?
+        stage.send(.SidebarUsed(.Typed { field: .Directory, text: "/work/garden" }))?
+        stage.send(.SidebarUsed(.FolderAsked))?
+        stage.effects.clear()
+        stage.is_given(.Dismissed)?
+        assert stage.effects.is_empty()
+        stage.send(.SidebarUsed(.Submitted))?
+        assert stage.told.any { message => message is .Command { command: .Organisation(.CreateSpace { name: "garden", .. }), .. } }
+    }
+}
+
+test "a refused space is told in its form, and by a card once the form is gone" {
+    provide { client.ByteStream.Memory } {
+        for leaves in [Option<gui.sidebar.Event>.None, .Some(.Dismissed)] {
+            let stage = Stage.with_no_space()?
+            stage.is_given(.Picked(["/work/garden"]))?
+            stage.send(.SidebarUsed(.Submitted))?
+            if leaves is .Some(event) { stage.send(.SidebarUsed(event.clone()))? }
+            stage.answer(.Refused(contract.Refusal { kind: .Stale, explanation: "That place no longer exists." }))?
+            assert stage.state.sidebar.has_something_open() == (leaves is .None)
+            assert (stage.state.cards.newest() is .None) == (leaves is .None)
+        }
+    }
+}
+
+test "a space whose folder was changed closes its form and gives the keyboard back" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.replays(1, "")?
+        stage.send(.SidebarUsed(.Tree(.Walked(.First))))?
+        stage.send(.SidebarUsed(.Tree(.Performed(.ChangeDirectory))))?
+        stage.send(.SidebarUsed(.Typed { field: .Directory, text: "/work/garden" }))?
+        stage.send(.SidebarUsed(.Submitted))?
+        assert stage.asked(.Organisation(.SetDirectory { space: WORK, directory: path("/work/garden") })) && stage.state.sidebar.has_something_open()
+        stage.answer(.Done(.Nothing))?
+        assert !stage.state.sidebar.has_something_open()
+    }
+}
