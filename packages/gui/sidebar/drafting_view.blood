@@ -4,7 +4,7 @@ priv fn Draft.title(draft: Draft) -> str {
     match draft {
         .Folder { .. } => "New folder",
         .Space { .. } => "New space",
-        .Directory { .. } => "Change directory",
+        .Directory { .. } => "Change folder",
         .Letter { .. } => "Letter to jump by",
     }
 }
@@ -13,68 +13,93 @@ priv fn Draft.act(draft: Draft) -> str {
     match draft {
         .Folder { .. } => "Create folder",
         .Space { .. } => "Create space",
-        .Directory { .. } => "Change directory",
+        .Directory { .. } => "Change folder",
         .Letter { .. } => "Use this letter",
     }
 }
 
-fn drafting(mut v: ui.View<Event>, key: str, draft: Draft, refused: Option<DraftProblem>, look: gui.parts.Look) {
+priv const START_OF_SESSIONS: str = "Terminals and agents of this space start here."
+
+fn drafting(mut v: ui.View<Event>, key: str, draft: Draft, standing: Standing, faces_left: Vec<str>, contents: Contents, look: gui.parts.Look) {
+    let remark = standing.remark(draft)
     gui.parts.modal(mut v, key, look, .Dismissed) { mut v =>
         v.key(.Enter, ui.Mods {}, .Submitted)
-        v.col("form", ui.Box { gap: gui.tokens.SPACE_LARGE }) { mut v =>
-            gui.parts.words(mut v, "title", draft.title(), .Heading, look.theme.text, look.theme.measure)
+        v.col("form", ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            v.col("heading", ui.Box { pad: ui.Insets { bottom: gui.tokens.SPACE_SMALL } }) { mut v => gui.parts.words(mut v, "title", draft.title(), .Heading, look.theme.text, look.theme.measure) }
             match draft {
-                .Folder { name, .. } => draft_field(mut v, .Name, name, refused, look),
+                .Folder { name, .. } => plain_field(mut v, .Name, name, remark, look),
                 .Space { name, directory, .. } => {
-                    draft_field(mut v, .Name, name, refused, look)
-                    draft_field(mut v, .Directory, directory, refused, look)
+                    folder_field(mut v, directory, remark, contents.folder_choice, look)
+                    draft_field(mut v, .Name, name.text(), "", remark, look, { mut v => naming_creature(mut v, draft.face(), faces_left, contents.space_avatars, look) }, { mut _ => () })
                 }
-                .Directory { directory, .. } => draft_field(mut v, .Directory, directory, refused, look),
-                .Letter { code, .. } => draft_field(mut v, .Letter, code, refused, look),
+                .Directory { directory, .. } => folder_field(mut v, directory, remark, contents.folder_choice, look),
+                .Letter { code, .. } => plain_field(mut v, .Letter, code, remark, look),
             }
-            v.row("answers", ui.Box { justify: .End, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            v.row("answers", ui.Box { justify: .End, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets { top: gui.tokens.SPACE_SMALL } }) { mut v =>
                 gui.parts.button(mut v, "cancel", "Cancel", .Secondary, look, .Dismissed)
-                gui.parts.button(mut v, "act", draft.act(), .Primary, look, .Submitted)
+                v.on_key(.Enter, ui.Mods {}, .Dismissed)
+                gui.parts.button(mut v, "act", draft.act(), if draft.leads_with_the_picker(contents.folder_choice) { .Secondary } else { .Primary }, look, .Submitted)
             }
         }
     }
 }
 
-priv fn Field.label(field: Field) -> str {
+priv fn Draft.leads_with_the_picker(draft: Draft, choice: FolderChoice) -> bool {
+    if choice == .ByPath { return false }
+    if draft is .Space { directory, .. } | .Directory { directory, .. } { directory.trim().is_empty() } else { false }
+}
+
+fn Field.label(field: Field) -> str {
     match field {
         .Name => "Name",
-        .Directory => "Directory",
+        .Directory => "Folder",
         .Letter => "Letter",
     }
 }
 
-priv fn DraftProblem.field(problem: DraftProblem) -> Field {
-    match problem {
-        .NameMissing => .Name,
-        .DirectoryMissing | .DirectoryNotAbsolute => .Directory,
-        .LetterMissing => .Letter,
+priv fn folder_field(mut v: ui.View<Event>, directory: str, remark: Option<Remark>, choice: FolderChoice, look: gui.parts.Look) {
+    draft_field(mut v, .Directory, directory, START_OF_SESSIONS, remark, look, { mut _ => () }) { mut v =>
+        if choice == .ByPath { return }
+        let role: gui.parts.ButtonRole = if directory.trim().is_empty() { .Primary } else { .Secondary }
+        gui.parts.button_with_icon(mut v, "choose", "Choose…", .File(.Folder), role, look, .FolderAsked)
+        v.on_key(.Enter, ui.Mods {}, .FolderAsked)
     }
 }
 
-priv fn draft_field(mut v: ui.View<Event>, field: Field, value: str, refused: Option<DraftProblem>, look: gui.parts.Look) {
-    let here = refused.filter { problem => problem.field() == field }
-    v.col(field.label(), ui.Box { gap: gui.tokens.SPACE_TIGHT }) { mut v =>
-        gui.parts.words(mut v, "label", field.label(), .Label, look.theme.text, look.theme.measure)
-        gui.parts.text_field(mut v, "field", field.label(), value, .Fill, if here.is_some() { .Refused } else { .Accepted }, look, { move text => .Typed { field, text } })
-        if here is .Some(problem) { gui.parts.notice(mut v, "problem", .Failure, problem.explanation(), look) }
+priv fn plain_field(mut v: ui.View<Event>, field: Field, value: str, remark: Option<Remark>, look: gui.parts.Look) {
+    draft_field(mut v, field, value, "", remark, look, { mut _ => () }, { mut _ => () })
+}
+
+priv fn draft_field(
+    mut v: ui.View<Event>, field: Field, value: str, resting: str, remark: Option<Remark>, look: gui.parts.Look,
+    before: |mut ui.View<Event>| -> (), after: |mut ui.View<Event>| -> (),
+) {
+    let here: Option<Remark> = if remark is .Some(told) && told.field == field { .Some(told.clone()) } else { .None }
+    let state: gui.parts.FieldState = if here is .Some(told) && told.tone == .Failure { .Refused } else { .Accepted }
+    v.row(field.label(), ui.Box { gap: gui.tokens.SPACE_MEDIUM }) { mut v =>
+        before(mut v)
+        v.col("block", ui.Box { gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+            gui.parts.words(mut v, "label", field.label(), .Label, look.theme.text, look.theme.measure)
+            v.row("entry", ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+                gui.parts.text_field(mut v, "field", field.label(), value, .Fill, state, look, { move text => .Typed { field, text } })
+                after(mut v)
+            }
+            remark_line(mut v, here, resting, look)
+        }
     }
+}
+
+priv fn remark_line(mut v: ui.View<Event>, remark: Option<Remark>, resting: str, look: gui.parts.Look) {
+    v.col("remark", ui.Box { min_h: look.theme.measure.line(.Body) }) { mut v =>
+        if remark is .Some(told) { return gui.parts.notice(mut v, "told", told.tone, told.text, look) }
+        if !resting.is_empty() { gui.parts.paragraph(mut v, "resting", resting, .Caption, look.theme.quiet_text, look.theme.measure) }
+    }
+}
+
+fn form_field(over: ui.Id, field: Field) -> ui.Id {
+    gui.parts.modal_body(over).child("form").child(field.label()).child("block").child("entry").child("field")
 }
 
 fn drafting_field(over: ui.Id, state: State) -> ui.Id {
-    let field = if state.surface is .Drafting { draft, refused } { first_field(draft, refused) } else { Field.Name }
-    gui.parts.modal_body(over).child("form").child(field.label()).child("field")
-}
-
-priv fn first_field(draft: Draft, refused: Option<DraftProblem>) -> Field {
-    if refused is .Some(problem) { return problem.field() }
-    match draft {
-        .Folder { .. } | .Space { .. } => .Name,
-        .Directory { .. } => .Directory,
-        .Letter { .. } => .Letter,
-    }
+    form_field(over, if state.surface is .Drafting { draft, standing } { field_to_fill(draft, standing) } else { Field.Name })
 }

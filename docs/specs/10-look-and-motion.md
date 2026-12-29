@@ -64,6 +64,12 @@ of the drawing, so the same name is the same avatar on every computer and a new 
 hue, fixed for dark and for light grounds. `packages/avatars` holds the nine families; its golden test holds what the
 approved drafts gave for twenty names in each. A drawn avatar is kept until its name, family, size or ground changes.
 
+While a space is named, its avatar stands beside the field at 48 px. Every letter fades the old one out and the new one
+in within 90 ms, also when motion is reduced; the last letter always wins, so typing never waits.
+
+The mark of Vlad is drawn from the outline in `packaging/vlad.svg`, in its red `#e5383b`, which means nothing else. It
+shows at 72 px when there is no space yet, and does not move.
+
 ## Panels
 
 | Panel | Size | Comes from |

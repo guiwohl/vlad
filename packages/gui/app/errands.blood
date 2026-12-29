@@ -5,7 +5,7 @@ pub struct Helpers { pub clipboard_reader: str, pub notifier: str, pub font_list
 fn Helpers.installed() -> Helpers { Helpers { clipboard_reader: "wl-paste", notifier: "notify-send" } }
 
 @derive(Eq, Show)
-enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews }, ListFonts, PickFolders }
+enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews }, ListFonts, PickFolders { asker: FolderAsker } }
 
 @derive(Copy, Eq, Show)
 priv enum Purpose {
@@ -17,7 +17,7 @@ priv enum Purpose {
 
 priv linear struct Errand { purpose: Purpose, child: std.sys.IoChild, heard: std.bytes.Bytes, given_up_at: Option<std.time.Instant> }
 
-linear struct Errands { helpers: Helpers, running: Vec<Errand> }
+linear struct Errands { helpers: Helpers, running: Vec<Errand>, picking_for: Option<FolderAsker> }
 
 @derive(Copy, Eq, Show)
 priv enum Progress { Running, Ended, Overflowing, Late, Broken }
@@ -36,15 +36,17 @@ priv const LARGEST_PICTURE: u64 = contract.MAX_PAYLOAD_BYTES - 1024
 
 priv const OPENED: str = "default"
 
-fn Errands.none(move helpers: Helpers) -> Errands { Errands { helpers, running: Vec.new_linear() } }
+fn Errands.none(move helpers: Helpers) -> Errands { Errands { helpers, running: Vec.new_linear(), picking_for: .None } }
 
 fn Errands.begin(mut errands: Errands, order: Order, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio, folder_picker.FolderPicker } {
     match order {
         .ReadPicture(target) => errands.start(.ListKinds(target), ["--list-types"], now)
         .Announce(news) => if errands.open_news_of(news.tab) >= MOST_OPEN_NEWS_OF_A_TAB { .None } else { errands.start(.AwaitOpening(news.tab), words_of(news), now) }
         .ListFonts => errands.start(.ListFonts, gui.fonts.LISTING_WORDS.to_vec(), now)
-        .PickFolders => {
-            folder_picker.FolderPicker.ask()
+        .PickFolders(asker) => {
+            if folder_picker.FolderPicker.is_asking() { return .None }
+            errands.picking_for = .Some(asker)
+            folder_picker.FolderPicker.ask(asker.wish())
             .None
         }
     }
@@ -67,7 +69,7 @@ fn Errands.look_again_at(errands: Errands, now: std.time.Instant) -> Option<std.
 
 fn Errands.hear(mut errands: Errands, now: std.time.Instant) -> Vec<Message> needs { std.sys.Process, std.sys.Stdio, folder_picker.FolderPicker } {
     let messages: Vec<Message> = []
-    if folder_picker.FolderPicker.heard() is .Some(picking) { messages.push(.FoldersPicked(picking)) }
+    if folder_picker.FolderPicker.heard() is .Some(picking) && errands.picking_for is .Some(asker) { messages.push(.FoldersPicked { asker, picking }) }
     let at: u64 = 0
     while at < errands.running.len_linear() {
         let progress = listen_to(mut errands.running[at], now)
