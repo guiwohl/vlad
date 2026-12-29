@@ -1,0 +1,67 @@
+namespace gui.app
+
+priv fn letter_key(letter: i32) -> ui.engine.HostEvent needs { std.sys.Clock } { ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: letter, t_ns: now().ns } }
+
+priv fn Room.sends(room: Room, core: std.os.Fd, message: contract.CoreMessage) needs { std.sys.Net } fails { std.sys.IoError, contract.FrameTooLarge } {
+    std.sys.Net.send(core, contract.frame(message.encode())?)?
+}
+
+priv fn Room.request_of_typing(room: Room) -> Option<contract.RequestId> {
+    for message in room.told { if message is .Command { request, command: .Terminal { command: .Input(_), .. } } { return .Some(request) } }
+    .None
+}
+
+@tag("motion")
+test "a typed letter is drawn once, when the program prints it" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(1_500)
+            assert room.rest(300) == 0
+
+            room.shell.take_event(letter_key(108))
+            let before_the_answer = room.rest(100)
+            assert before_the_answer == 0
+
+            let received = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(core, mut received, 1_000_000)?
+            room.heard.receive(received.view_of())
+            while room.heard.next_payload()? is .Some(payload) { room.told.push(contract.ClientMessage.decode(payload)?) }
+            let .Some(request) = room.request_of_typing() else { assert false }
+            room.sends(core, .Reply { request, outcome: .Done(.Nothing) })?
+            let after_the_answer = room.rest(100)
+            assert after_the_answer == 0
+
+            let printed: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 19 }, bytes: [108] }
+            room.sends(core, .Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: printed } })?
+            let once_printed = room.rest(100)
+            assert once_printed == 1 && room.shows("hello from the corel")
+            close_shell(mut room.shell)
+        }
+    }
+}
+
+test "typing waits for its echo only while nothing around the text would change" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.showing("hello")?
+        let letter: Message = .Typed(.Commit { text: "l", composed: false })
+        assert stage.state.leaves_drawing_to_echo(letter)
+        assert !stage.state.leaves_drawing_to_echo(.Typed(.Preedit { text: "l", cursor: 1 }))
+        assert !stage.state.leaves_drawing_to_echo(.Typed(.OpenFind))
+        assert !stage.state.leaves_drawing_to_echo(.TimePassed)
+        stage.state.type_into_terminal(.OpenFind)
+        assert !stage.state.leaves_drawing_to_echo(letter)
+    }
+}
