@@ -1,0 +1,127 @@
+namespace agents
+
+priv fn printing(from: u64, until: u64, every: u64) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let at_ms = from
+    while at_ms <= until {
+        steps.push(step(at_ms, .OutputSeen))
+        at_ms += every
+    }
+    steps
+}
+
+priv fn asked_at(at_ms: u64) -> Vec<Step> {
+    let steps: Vec<Step> = [step(at_ms, resting_title()), step(at_ms, .HookReported(.Waiting))]
+    steps.append_move(printing(at_ms + 40, at_ms + 120, 40))
+    steps
+}
+
+priv fn pressed(at_ms: u64, key: DecisiveKey) -> Vec<Step> {
+    [step(at_ms, .InputSent), step(at_ms, .DecisiveKeyTyped(key)), step(at_ms + 20, .OutputSeen)]
+}
+
+priv fn entered(at_ms: u64) -> Vec<Step> { [step(at_ms, .InputSent), step(at_ms, .LineSent), step(at_ms + 20, .OutputSeen)] }
+
+priv fn walked(at_ms: u64) -> Vec<Step> { [step(at_ms, .InputSent), step(at_ms + 20, .OutputSeen)] }
+
+priv fn joined(parts: Vec<Vec<Step>>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for part in parts {
+        for one in part { steps.push(step(one.at_ms, one.signal.clone())) }
+    }
+    steps
+}
+
+test "an answer followed by the program producing again ends a wait while the tool still runs" {
+    assert broken([
+        Case { rule: "a spinner after the answer", steps: joined([asked_at(0), entered(5_000), printing(5_100, 6_600, 100)]), expected: .Working },
+        Case { rule: "seconds counted after the answer", steps: joined([asked_at(0), entered(5_000), printing(6_000, 7_000, 1_000)]), expected: .Working },
+        Case { rule: "a digit chooses at once", steps: joined([asked_at(0), pressed(5_000, .Digit), printing(5_100, 6_600, 100)]), expected: .Working },
+        Case { rule: "after walking the options", steps: joined([asked_at(0), walked(4_000), walked(4_300), entered(4_600), printing(4_700, 6_200, 100)]), expected: .Working },
+        Case { rule: "a letter chooses in Codex", program: "codex", steps: joined([asked_at(0), pressed(5_000, .Letter), printing(5_100, 6_600, 100)]), expected: .Working },
+    ]) == []
+}
+
+test "a title that turns from rest to work right after an answer ends the wait at once" {
+    assert broken([
+        Case { rule: "answered", steps: joined([asked_at(0), entered(5_000), [step(5_050, spinner())]]), expected: .Working },
+        Case { rule: "not answered", steps: joined([asked_at(0), walked(5_000), [step(5_050, spinner())]]), expected: .Waiting },
+        Case { rule: "turning all along", steps: joined([asked_at(0), [step(200, spinner())], entered(5_000), [step(5_050, spinner())]]), expected: .Waiting },
+        Case { rule: "long after the answer", steps: joined([asked_at(0), entered(5_000), [step(9_000, spinner())]]), expected: .Waiting },
+    ]) == []
+}
+
+test "typing, walking the options, redraws, echoes and spinners never end a wait" {
+    assert broken([
+        Case { rule: "walking the options", steps: joined([asked_at(0), walked(4_000), walked(4_100), walked(4_200), walked(9_000)]), expected: .Waiting },
+        Case { rule: "typing before a spinner", steps: joined([asked_at(0), walked(4_000), printing(4_100, 20_000, 100)]), expected: .Waiting },
+        Case { rule: "a letter is only text for Claude", steps: joined([asked_at(0), pressed(4_000, .Letter), printing(4_100, 20_000, 100)]), expected: .Waiting },
+        Case { rule: "the redraw after an answer", steps: joined([asked_at(0), entered(5_000), printing(5_040, 5_400, 40)]), expected: .Waiting },
+        Case { rule: "a lone refresh after an answer", steps: joined([asked_at(0), entered(5_000), printing(6_100, 6_120, 10)]), expected: .Waiting },
+        Case { rule: "a spinner that began long after the answer", steps: joined([asked_at(0), entered(5_000), printing(9_000, 20_000, 100)]), expected: .Waiting },
+        Case { rule: "a spinner that turned before the answer too", steps: joined([asked_at(0), printing(200, 5_000, 100), entered(5_010), printing(5_100, 20_000, 100)]), expected: .Waiting },
+        Case { rule: "a spinner hidden behind walking the options", steps: joined([asked_at(0), printing(200, 3_900, 100), walked(4_000), printing(4_100, 4_400, 100), walked(4_500), printing(4_600, 4_900, 100), entered(5_000), printing(5_100, 9_000, 100)]), expected: .Waiting },
+        Case { rule: "writing an answer after choosing to write one", steps: joined([asked_at(0), entered(5_000), walked(5_400), walked(5_800), walked(6_200), walked(6_600), walked(7_000)]), expected: .Waiting },
+    ]) == []
+}
+
+test "a second question right after the first is waited for like the first" {
+    let answered = joined([asked_at(0), entered(5_000), printing(5_100, 5_400, 100), asked_at(5_500)])
+    assert broken([
+        Case { rule: "asked again", steps: joined([answered.clone()]), expected: .Waiting },
+        Case { rule: "left alone", steps: joined([answered.clone(), printing(8_000, 8_020, 10), [step(30_000, .TimePassed)]]), expected: .Waiting },
+        Case { rule: "a spinner that has not stopped yet", steps: joined([answered.clone(), printing(5_700, 9_000, 100)]), expected: .Waiting },
+        Case { rule: "answered too", steps: joined([answered.clone(), entered(9_000), printing(9_100, 10_600, 100)]), expected: .Working },
+        Case { rule: "after work was noticed", steps: joined([asked_at(0), entered(5_000), printing(5_100, 8_000, 100), asked_at(8_100)]), expected: .Waiting },
+        Case { rule: "in the same dialog", steps: joined([asked_at(0), entered(5_000), printing(5_040, 5_200, 40), entered(8_000), printing(8_100, 9_600, 100)]), expected: .Working },
+    ]) == []
+}
+
+test "a refusal ends the wait once it shows whether the turn goes on" {
+    let refused = joined([asked_at(0), pressed(5_000, .Refusal), printing(5_040, 5_200, 40)])
+    assert broken([
+        Case { rule: "not known yet", steps: joined([refused.clone(), [step(6_399, .TimePassed)]]), expected: .Waiting },
+        Case { rule: "the turn ended", steps: joined([refused.clone(), [step(6_400, .TimePassed)]]), expected: .Finished },
+        Case { rule: "the turn goes on", steps: joined([refused.clone(), printing(5_300, 6_600, 100)]), expected: .Working },
+        Case { rule: "the next request is written at once", steps: joined([refused.clone(), walked(5_600), walked(6_000), [step(7_220, .TimePassed)]]), expected: .Finished },
+        Case { rule: "another question came", steps: joined([refused.clone(), asked_at(5_300), [step(30_000, .TimePassed)]]), expected: .Waiting },
+        Case { rule: "a no chosen from the list may be followed by another question", steps: joined([asked_at(0), entered(5_000), [step(30_000, .TimePassed)]]), expected: .Waiting },
+    ]) == []
+}
+
+test "an interrupted turn is over when the program falls silent, and goes on when it does not" {
+    let working: Vec<Step> = joined([[step(0, .HookReported(.Working))], printing(100, 4_900, 100), pressed(5_000, .Refusal)])
+    assert broken([
+        Case { rule: "interrupted", steps: joined([working.clone(), [step(6_220, .TimePassed)]]), expected: .Finished },
+        Case { rule: "interrupted after an answer", steps: joined([asked_at(0), entered(5_000), printing(5_100, 8_000, 100), pressed(8_050, .Refusal), [step(9_270, .TimePassed)]]), expected: .Finished },
+        Case { rule: "the key only closed something", steps: joined([working.clone(), printing(5_100, 7_000, 100), [step(60_000, .TimePassed)]]), expected: .Working },
+        Case { rule: "a new request came", steps: joined([working.clone(), [step(5_500, .HookReported(.Working)), step(60_000, .TimePassed)]]), expected: .Working },
+        Case { rule: "nothing was going on", steps: joined([pressed(0, .Refusal), [step(9_000, .TimePassed)]]), expected: .Idle },
+    ]) == []
+}
+
+test "an agent says when a refusal will have settled" {
+    let agent = Agent.running("claude")
+    for one in joined([asked_at(0), pressed(5_000, .Refusal)]) { agent = agent.after(Observation { at_ms: one.at_ms, signal: one.signal.clone() }) }
+    assert agent.settles_at_ms() == .Some(6_220)
+    assert agent.after(Observation { at_ms: 6_220, signal: .TimePassed }).settles_at_ms().is_none()
+}
+
+test "without a deciding key or a word of the agent a question stays open" (seed: u64, mut tape: std.Tape) {
+    let agent = Agent.running("claude").after(Observation { at_ms: 0, signal: .HookReported(.Waiting) })
+    let at_ms: u64 = 0
+    for _ in 0..200 {
+        at_ms += tape.pick(400)
+        let signal: Signal = match tape.pick(8) {
+            0 => .InputSent
+            1 => spinner()
+            2 => resting_title()
+            3 => turn_over()
+            4 => .Viewed
+            5 => .TimePassed
+            _ => .OutputSeen
+        }
+        agent = agent.after(Observation { at_ms, signal: move signal })
+        assert agent.status() == .Waiting
+    }
+}

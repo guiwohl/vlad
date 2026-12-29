@@ -21,6 +21,7 @@ namespace agents
     OutputSeen
     InputSent
     LineSent
+    DecisiveKeyTyped(DecisiveKey)
     ForegroundProgramChanged(str)
     Viewed
     ProgramEnded
@@ -41,7 +42,7 @@ pub const ECHO_LASTS_MS: u64 = 1_000
 @derive(Copy, Eq) priv enum Activity {
     Quiet
     Working
-    Waiting
+    Waiting(Question)
     Finished
 }
 
@@ -68,10 +69,16 @@ pub const ECHO_LASTS_MS: u64 = 1_000
     priv activity: Activity
     priv claim: Option<Claim>
     priv typed_at_ms: Option<u64>
+    priv stirred_at_ms: u64
+    priv title: Option<Meaning>
+    priv interruption: Interruption
 }
 
 pub fn Agent.running(process: str) -> Agent {
-    Agent { program: Program.named(process), beginning: .Underway, activity: .Quiet, claim: .None, typed_at_ms: .None }
+    Agent {
+        program: Program.named(process), beginning: .Underway, activity: .Quiet, claim: .None,
+        typed_at_ms: .None, stirred_at_ms: 0, title: .None, interruption: .Absent,
+    }
 }
 
 pub fn Agent.just_started(process: str) -> Agent { Agent { beginning: .Settling, ..Agent.running(process) } }
@@ -83,18 +90,19 @@ pub fn Agent.is_judged(agent: Agent) -> bool { is_agent(agent.program) }
 pub fn Agent.status(agent: Agent) -> Status {
     match agent.activity {
         .Working => .Working
-        .Waiting => .Waiting
+        .Waiting(_) => .Waiting
         .Finished => .Finished
         .Quiet => if agent.program == .Unknown { .UnknownProgram } else { .Idle }
     }
 }
 
-pub fn Agent.after(agent: Agent, observation: Observation) -> Agent {
+pub fn Agent.after(before: Agent, observation: Observation) -> Agent {
     let at_ms = observation.at_ms
+    let agent = settled(before, at_ms)
     match observation.signal {
         .HookReported(report) => reported(agent, report, at_ms)
         .TitleChanged(title) => match title_meaning(title) {
-            .Some(meaning) => heard(agent, .Title, meaning, at_ms)
+            .Some(meaning) => titled(agent, meaning, at_ms)
             .None => agent
         }
         .NotificationReceived(text) => {
@@ -102,8 +110,9 @@ pub fn Agent.after(agent: Agent, observation: Observation) -> Agent {
             heard(agent, .Notification, notification_meaning(text), at_ms)
         }
         .OutputSeen => printed(agent, at_ms)
-        .InputSent => Agent { typed_at_ms: .Some(at_ms), ..agent }
-        .LineSent => Agent { beginning: .Underway, ..agent }
+        .InputSent => Agent { typed_at_ms: .Some(at_ms), stirred_at_ms: at_ms, ..agent }
+        .LineSent => Agent { beginning: .Underway, ..answered(agent, at_ms) }
+        .DecisiveKeyTyped(key) => decided(agent, key, at_ms)
         .ForegroundProgramChanged(process) => taken_over(agent, Program.named(process))
         .Viewed => viewed(agent)
         .ProgramEnded => left(agent, .Shell)
@@ -111,29 +120,82 @@ pub fn Agent.after(agent: Agent, observation: Observation) -> Agent {
     }
 }
 
+pub fn Agent.settles_at_ms(agent: Agent) -> Option<u64> {
+    if agent.interruption == .Unsettled { .Some(agent.stirred_at_ms + A_PAUSE_MS) } else { .None }
+}
+
+priv fn settled(agent: Agent, at_ms: u64) -> Agent {
+    if at_ms < agent.stirred_at_ms + A_PAUSE_MS { return agent }
+    if agent.interruption == .Unsettled { return Agent { activity: .Finished, interruption: .Absent, ..agent } }
+    let .Waiting(question) = agent.activity else { return agent }
+    Agent { activity: .Waiting(Question { answered: .None, ..question }), ..agent }
+}
+
+priv fn decided(agent: Agent, key: DecisiveKey, at_ms: u64) -> Agent {
+    match key {
+        .Digit => answered(agent, at_ms)
+        .Letter => if agent.program == .Codex { answered(agent, at_ms) } else { agent }
+        .Refusal => interrupted(answered(agent, at_ms))
+    }
+}
+
+priv fn answered(agent: Agent, at_ms: u64) -> Agent {
+    let .Waiting(question) = agent.activity else { return agent }
+    Agent { activity: .Waiting(once_answered(question, at_ms)), ..agent }
+}
+
+priv fn interrupted(agent: Agent) -> Agent {
+    match agent.activity {
+        .Working | .Waiting(_) => Agent { interruption: .Unsettled, ..agent }
+        .Quiet | .Finished => agent
+    }
+}
+
+priv fn resumed(agent: Agent, seen_in: Source, at_ms: u64) -> Agent {
+    let source: Source = if agent.claim is .Some(held) && held.source == .Hooks { .Hooks } else { seen_in }
+    Agent { activity: .Working, claim: .Some(Claim { source, at_ms }), interruption: .Absent, ..agent }
+}
+
+priv fn titled(agent: Agent, meaning: Meaning, at_ms: u64) -> Agent {
+    let next = Agent { title: .Some(meaning), ..agent }
+    let turned_to_work = agent.title == .Some(.AtRest) && meaning == .Producing
+    if turned_to_work && agent.activity is .Waiting(question) && question.answered.is_some() { return resumed(next, .Title, at_ms) }
+    heard(next, .Title, meaning, at_ms)
+}
+
 priv fn reported(agent: Agent, report: HookReport, at_ms: u64) -> Agent {
     let activity: Activity = match report {
         .Working => .Working
-        .Waiting => .Waiting
+        .Waiting => .Waiting(newly_asked(at_ms))
         .Finished => .Finished
     }
-    Agent { activity, claim: .Some(Claim { source: .Hooks, at_ms }), ..agent }
+    Agent { activity, claim: .Some(Claim { source: .Hooks, at_ms }), interruption: .Absent, ..agent }
 }
 
 priv fn heard(agent: Agent, source: Source, meaning: Meaning, at_ms: u64) -> Agent {
     if !is_agent(agent.program) || outranked(agent.claim, source, at_ms) { return agent }
     let activity: Activity = match meaning {
         .Producing => .Working
-        .Asking => .Waiting
+        .Asking => .Waiting(newly_asked(at_ms))
         .AtRest => if !ends_at_rest(source, agent.activity) { return agent } else { .Finished }
     }
     Agent { activity, claim: .Some(Claim { source, at_ms }), ..agent }
 }
 
-priv fn printed(agent: Agent, at_ms: u64) -> Agent {
+priv fn printed(before: Agent, at_ms: u64) -> Agent {
+    let agent = kept_printing(Agent { stirred_at_ms: at_ms, ..before }, at_ms)
+    if agent.activity != before.activity && agent.activity == .Working { return agent }
     if agent.beginning == .Settling { return agent }
     if is_echo(agent.typed_at_ms, at_ms) && agent.activity != .Working { return agent }
     heard(agent, .Output, .Producing, at_ms)
+}
+
+priv fn kept_printing(agent: Agent, at_ms: u64) -> Agent {
+    let lasting = goes_on(agent.typed_at_ms, at_ms)
+    let still = if lasting { Agent { interruption: .Absent, ..agent } } else { agent }
+    let .Waiting(question) = agent.activity else { return still }
+    if lasting && question.answered == .Some(.Calm) { return resumed(still, .Output, at_ms) }
+    Agent { activity: .Waiting(once_printed_over(question, agent.typed_at_ms, at_ms)), ..still }
 }
 
 priv fn is_echo(typed_at_ms: Option<u64>, at_ms: u64) -> bool {
@@ -147,7 +209,7 @@ priv fn outranked(claim: Option<Claim>, source: Source, at_ms: u64) -> bool {
 }
 
 priv fn ends_at_rest(source: Source, activity: Activity) -> bool {
-    activity == .Working || (activity == .Waiting && source == .Notification)
+    activity == .Working || (activity is .Waiting(_) && source == .Notification)
 }
 
 priv fn fallen_silent(agent: Agent, at_ms: u64) -> Agent {
@@ -169,7 +231,7 @@ priv fn taken_over(agent: Agent, next: Program) -> Agent {
 priv fn left(agent: Agent, next: Program) -> Agent {
     let activity: Activity = match agent.activity {
         .Quiet => .Quiet
-        .Working | .Waiting | .Finished => .Finished
+        .Working | .Waiting(_) | .Finished => .Finished
     }
-    Agent { program: next, activity, claim: .None, ..agent }
+    Agent { program: next, activity, claim: .None, title: .None, interruption: .Absent, ..agent }
 }

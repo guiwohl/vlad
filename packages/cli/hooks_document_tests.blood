@@ -21,6 +21,25 @@ test "installing for Claude reports working, waiting and finished" {
     assert after.contains("/bin/vlad agent report finished")
 }
 
+priv fn entry_on(document: std.json.Value, event: str) -> std.json.Value {
+    let .Some(hooks) = document.get_view("hooks") else { return empty_object() }
+    let .Some(groups) = hooks.get_view(event) else { return empty_object() }
+    let .Some(group) = groups.at_view(0) else { return empty_object() }
+    let .Some(entries) = group.get_view("hooks") else { return empty_object() }
+    let .Some(entry) = entries.at_view(0) else { return empty_object() }
+    entry.to_owned()
+}
+
+test "Claude tells a permission at once, beside the question and never in its way" {
+    let entry = entry_on(installed("{}", .Claude)?.document, "PermissionRequest")
+    assert entry.encode() == "{\"type\":\"command\",\"command\":\"/bin/vlad agent report waiting claude\",\"async\":true}"
+}
+
+test "questions that ask for no permission are still told by the notification of Claude" {
+    let after = installed("{}", .Claude)?.document.encode()
+    assert after.contains("\"matcher\":\"permission_prompt|elicitation_dialog|elicitation_url_dialog\"")
+}
+
 test "installing for Codex leaves no status line" {
     assert !installed("{}", .Codex)?.document.encode().contains("statusLine")
 }
@@ -71,4 +90,25 @@ test "removing keeps a hook of the person that shares a group with a report of v
 test "a status line of another program that looks like vlad's is kept as it is" {
     let other = read("{\"statusLine\":{\"command\":\"other agent usage --chain 'x'\"}}")?
     assert removal(other, .Claude)?.changes.is_empty()
+}
+
+priv const INSTALLED_BEFORE: str = """
+{"model":"x","statusLine":{"command":"my 'line'"},"hooks":{"Notification":[{"matcher":"permission_prompt|elicitation_dialog","hooks":[{"type":"command","command":"'/home/a b/vlad' agent report waiting claude"}]}],"Stop":[{"hooks":[{"type":"command","command":"say done"}]},{"hooks":[{"type":"command","command":"'/home/a b/vlad' agent report finished claude"}]}]}}
+"""
+
+test "hooks of an earlier version are brought up to date for the same program, and nothing else is touched" {
+    let before = read(INSTALLED_BEFORE)?
+    assert connection_of(before, .Claude)? == .Behind
+    let after = renewal(before, .Claude)?.document
+    assert connection_of(after, .Claude)? == .Current
+    let entry = entry_on(after, "PermissionRequest").encode()
+    assert entry.contains("'/home/a b/vlad' agent report waiting claude") && entry.contains("\"async\":true")
+    let text = after.encode()
+    assert text.contains("say done") && text.contains("\"model\":\"x\"") && text.contains("{\"command\":\"my 'line'\"}")
+    assert renewal(after, .Claude)?.changes.is_empty()
+}
+
+test "an agent that was never connected is left unconnected" {
+    assert connection_of(read(EXISTING)?, .Claude)? == .Absent
+    assert renewal(read(EXISTING)?, .Claude)?.changes.is_empty()
 }
