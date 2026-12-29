@@ -40,7 +40,7 @@ priv fn median(times: Vec<u64>) -> u64 {
 }
 
 priv fn Trial.jump_about(mut trial: Trial)
-    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, client.ByteStream, Desktop } fails { TrialError, std.sys.IoError, std.Malformed, gui.pictures.RenderError }
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, client.ByteStream, Desktop } fails { TrialError, std.sys.IoError, std.Malformed, gui.pictures.RenderError }
 {
     trial.until { shell => shell.state.jump_codes().len() == SESSIONS && shell.state.terminal_is_open() }?
     trial.until { shell => screen_shows(shell, "$") }?
@@ -61,11 +61,7 @@ priv fn Trial.jump_about(mut trial: Trial)
     trial.until { shell => screen_shows(shell, "rec2orded") }?
     assert std.sys.Fs.read_text("${trial.folder}/typed.txt")? == "=a=b\n"
 
-    let times = [trial.jumps(code)? for code in codes]
-    let slowest: u64 = 0
-    for time in times { slowest = std.num.max(slowest, time) }
-    std.sys.Stdio.eprintln("from letter to frame over $SESSIONS sessions: median ${median(times) / 1_000} us, slowest ${slowest / 1_000} us")
-    assert median(times) < FRAME_BUDGET
+    for code in codes { let _ = trial.jumps(code)? }
     trial.until { shell => screen_shows(shell, "$") }?
     trial.photograph("after-a-jump")?
     trial.until { shell => shell.state.sidebar.tree_place.furthest() > 0.0 && shell.state.sidebar.tree_place.offset > shell.state.sidebar.tree_place.furthest() - gui.tokens.SPACE_LARGE }?
@@ -105,6 +101,44 @@ priv fn Trial.jump_about(mut trial: Trial)
     trial.until { shell => shell.state.terminal_is_open() }?
 }
 
+priv fn plant_garden(folder: str, program: str, environment: Vec<str>) -> bool needs { std.sys.Process } {
+    let is_ready = run_vlad(program, environment, ["space", "add", "garden", folder.clone()])
+    for _ in 0..SESSIONS { is_ready = is_ready && run_vlad(program, environment, ["tab", "open", "garden"]) }
+    is_ready
+}
+
+priv fn Trial.times_of_jumps(mut trial: Trial) -> Vec<u64>
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, client.ByteStream, Desktop } fails { TrialError }
+{
+    trial.until { shell => shell.state.jump_codes().len() == SESSIONS && shell.state.terminal_is_open() }?
+    let codes = trial.shell.state.jump_codes()
+    [trial.jumps(code)? for code in codes]
+}
+
+@tag("pace")
+@timeout(ms: 600_000)
+test "a letter shows its session within a tenth of a second among a hundred" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let place = std.r#test.TempDir.new_in("/tmp", "vlad_letters")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.path().clone()
+        let program = built_program(folder)?
+        let environment = surroundings(folder)
+        let is_ready = plant_garden(folder, program, environment)
+        provide { client.ByteStream.UnixSocket("$folder/vlad/window/core.sock"), Desktop.Silent } {
+            let trial = Trial { folder: folder.clone(), program: program.clone(), environment: environment.clone(), shell: window_of(folder), step: 300 }
+            let timed: Option<Vec<u64>> = try trial.times_of_jumps()
+            close_shell(mut trial.shell)
+            let _ = run_vlad(program, environment, ["core", "stop", "--stop-working-agents"])
+            end_holder(folder)
+            assert is_ready
+            let .Some(times) = timed else { assert false }
+            std.sys.Stdio.eprintln("from letter to frame over $SESSIONS sessions: median ${median(times) / 1_000} us")
+            assert median(times) < FRAME_BUDGET
+        }
+    }
+}
+
 @tag("processes")
 @timeout(ms: 600_000)
 test "in the window a hundred sessions are reached by letter, = is typed where it belongs, and a new core keeps the letters" {
@@ -115,8 +149,7 @@ test "in the window a hundred sessions are reached by letter, = is typed where i
         let program = built_program(folder)?
         let environment = surroundings(folder)
         std.sys.Fs.write_atomic("$folder/notes.md", std.bytes.of_str("Garden\n"))?
-        let is_ready = run_vlad(program, environment, ["space", "add", "garden", folder.clone()])
-        for _ in 0..SESSIONS { is_ready = is_ready && run_vlad(program, environment, ["tab", "open", "garden"]) }
+        let is_ready = plant_garden(folder, program, environment)
         provide { client.ByteStream.UnixSocket("$folder/vlad/window/core.sock"), Desktop.Silent } {
             let trial = Trial { folder: folder.clone(), program: program.clone(), environment: environment.clone(), shell: window_of(folder), step: 100 }
             let jumped: Option<()> = try trial.jump_about()
