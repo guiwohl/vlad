@@ -1,0 +1,69 @@
+namespace folder_picker
+
+priv enum LastWord {
+    Says { answer: Vec<u8> }
+    Leaves
+}
+
+priv fn hear_after(bus: std.os.Fd, last_word: LastWord) -> Option<Picking> needs { FolderPicker, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..2 { FolderPicker.ask() }
+    {
+        let visitor = std.sys.Unix.accept(bus)?
+        defer std.sys.Net.close_quiet(move visitor)
+        agree_until_choosing(visitor)?
+        if last_word is .Says(answer) {
+            std.sys.Net.send(visitor, answer)?
+            let heard = FolderPicker.heard()
+            assert !FolderPicker.is_asking() && FolderPicker.heard() is .None
+            return heard
+        }
+    }
+    FolderPicker.heard()
+}
+
+priv fn hears(bus: std.os.Fd, expected: str) needs { FolderPicker, std.sys.Net } fails { std.sys.IoError } {
+    assert FolderPicker.heard() is .None
+    let heard = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(bus, mut heard)?
+    assert std.bytes.find(heard.view_of(), 0, heard.len(), std.bytes.of_str(expected)) < heard.len()
+}
+
+priv fn agree_until_choosing(bus: std.os.Fd) needs { FolderPicker, std.sys.Net } fails { std.sys.IoError } {
+    hears(bus, "AUTH EXTERNAL")?
+    std.sys.Net.send(bus, b"OK 0123456789abcdef\r\n")?
+    hears(bus, "Hello")?
+    std.sys.Net.send(bus, returned(HELLO, "s", ":1.42"))?
+    hears(bus, "OpenFile")?
+    std.sys.Net.send(bus, returned(OPEN_FILE, "o", EXPECTED))?
+    assert FolderPicker.heard() is .None
+}
+
+test "the desktop is asked over the bus, and its answer, its silence and its nonsense are told apart" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let picked = response(EXPECTED, 0, ["file:///work/site", "file:///work/my%20notes"])
+        for (last_word, expected) in [
+            (LastWord.Says(picked), Picking.Picked(["/work/site", "/work/my notes"])),
+            (.Says(response(EXPECTED, 1, [])), .Dismissed),
+            (.Says([0u8; 32].to_vec()), .Unavailable),
+            (.Leaves, .Unavailable),
+        ] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "vlad_bus")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let path = folder.join("bus")?
+            let listener = std.sys.Unix.listen(path, 1)?
+            defer std.sys.Net.close_quiet(move listener)
+            provide { FolderPicker.Portal(.Some(path)) } { assert hear_after(listener, last_word)? == .Some(expected.clone()) }
+        }
+    }
+}
+
+test "without a bus there is no picker, told once" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        for bus in [Option<str>.None, .Some("/tmp/vlad_no_such_bus")] {
+            provide { FolderPicker.Portal(bus) } {
+                FolderPicker.ask()
+                assert FolderPicker.heard() == .Some(.Unavailable) && FolderPicker.heard() is .None
+            }
+        }
+    }
+}

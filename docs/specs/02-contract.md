@@ -11,7 +11,7 @@ colours or layout. One exception: a window tells how its terminals look, because
 - **Snapshot**: the full state of one subject at a revision. Sent on subscribe and after a gap.
 
 Subjects: `organisation` (spaces and tabs), `terminal`, `document`, `tree`, `git`, `settings`,
-`meters`, `usage`. A client subscribes to what it shows and pays for nothing else.
+`meters`, `usage`, `jumping`, `editor folders`, and `folder tree` and `folder git` for each of those. A client subscribes to what it shows and pays for nothing else.
 
 ## Rules
 
@@ -48,6 +48,16 @@ which saves its documents if the person chose that.
 
 A subject whose snapshot does not fit in a frame is told as too large and no longer followed; the client
 keeps everything else.
+
+## Folders of the editor
+
+- `EditorFolders` is an ordered list of { number, path }, apart from spaces. `Open` adds a folder, or finds the listed
+  one, and answers with its number either way; what is not an existing folder is refused in words. `Remove` only forgets.
+- `FolderTree` and `FolderGit` say of such a folder what `Tree` and `Git` say of the folder of a space, with the same
+  events and commands.
+- `OpenInEditor` opens a file as a document and a folder as a folder of the editor. `OpenPath` is older: it turns a
+  folder into a space, and stays for clients that know no folders of the editor.
+- All of these came with 2.4. Under an older core the window says that the update has to be finished.
 
 ## Order and identity
 

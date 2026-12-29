@@ -5,7 +5,7 @@ pub fn menu<Message: std.Clone>(mut v: ui.View<Message>, key: str, open: Menu, l
     let at = placed_inside(open.at, ui.Size { w: gui.tokens.MENU_WIDTH, h: open.height(look.theme.measure) }, window)
     let layer = v.style(ui.Style { overlay: true, pad: ui.Insets.zero(), transition: .Curve(gui.motion.Gesture.Leave.spring()), fade_enter: true, fade_exit: true, enter_dy: 0.0 - gui.tokens.SPACE_TIGHT })
     v.stack(key, ui.Box { h: .Fill, style: layer }) { mut v =>
-        menu_keys(mut v, send)
+        menu_keys(mut v, open, send)
         shortcut_keys(mut v, open, send)
         v.rect("outside", ui.Box { h: .Fill })
         v.on_click(send(.Dismiss))
@@ -13,10 +13,13 @@ pub fn menu<Message: std.Clone>(mut v: ui.View<Message>, key: str, open: Menu, l
         v.col("place", ui.Box { w: .Hug, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
             menu_panel(mut v, open, look, send)
         }
+        let panel = v.scope_id().child("place").child("panel")
+        v.stack("hints", ui.Box { h: .Fill, style: v.style(ui.Style { blocks_input: false }) }) { mut v => removal_hints(mut v, open, at, panel, look) }
     }
 }
 
-priv fn menu_keys<Message>(mut v: ui.View<Message>, send: MenuEvent -> Message) {
+priv fn menu_keys<Message>(mut v: ui.View<Message>, open: Menu, send: MenuEvent -> Message) {
+    if open.keeps_rows() { v.key(.Delete, ui.Mods {}, send(.RemoveHighlighted)) }
     let bindings: [(ui.KeyIn, MenuEvent); 7] = [
         (.Escape, .Dismiss), (.Down, .Next), (.Up, .Previous), (.Home, .First), (.End, .Last),
         (.Enter, .PickHighlighted), (.Space, .PickHighlighted),
@@ -40,36 +43,40 @@ priv fn lone_key(shortcut: str) -> Option<ui.KeyIn> {
     }
 }
 
-priv fn menu_panel<Message>(mut v: ui.View<Message>, open: Menu, look: Look, send: MenuEvent -> Message) {
-    let style = v.style(gui.tokens.floating(ui.Style {
+priv fn menu_panel<Message: std.Clone>(mut v: ui.View<Message>, open: Menu, look: Look, send: MenuEvent -> Message) {
+    let floating = gui.tokens.floating(ui.Style {
         bg: .Some(look.theme.floating().ink()),
         border: .Some(look.theme.border.ink()),
         border_w: gui.tokens.BORDER_WIDTH,
         radius: gui.tokens.RADIUS_MEDIUM,
         pad: ui.Insets.all(gui.tokens.SPACE_TIGHT),
-    }))
-    v.col("panel", ui.Box { w: .Fixed(gui.tokens.MENU_WIDTH), style }) { mut v =>
+    })
+    let style = v.style(floating)
+    let full = open.height(look.theme.measure)
+    let height = if open.keeps_rows() { gui.motion.travel(mut v, "height", full, .Move) } else { full }
+    v.col("panel", ui.Box { w: .Fixed(gui.tokens.MENU_WIDTH), h: .Fixed(height), style }) { mut v =>
         for i in 0..open.items.len() {
             match open.items[i] {
-                .Separator => separator(mut v, i, look),
+                .Separator => separator(mut v, open, i, look),
                 .Option { label, state } => {
-                    v.row_ix(i, menu_row(menu_ground(mut v, open, i, look), look.theme.measure)) { mut v =>
+                    v.row_ix(open.row_of(i), menu_row(menu_ground(mut v, open, i, look), look.theme.measure)) { mut v =>
                         v.on_click(send(.Pick(i)))
                         v.describe_click_label(label)
                         v.describe_radio(state == .Chosen)
                         option_words(mut v, label, state, look)
                     }
                 }
+                .Kept(row) => kept_row(mut v, open, i, row, look, send),
                 .Unavailable { icon, label } => {
                     let faded = v.style(ui.Style { opacity: gui.theme.DISABLED_OPACITY, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) })
-                    v.row_ix(i, menu_row(faded, look.theme.measure)) { mut v =>
+                    v.row_ix(open.row_of(i), menu_row(faded, look.theme.measure)) { mut v =>
                         v.describe(ui.DISABLED, "")
                         menu_words(mut v, icon, label, "", look.theme.text, look)
                     }
                 }
                 .Choice { icon, label, shortcut, weight } => {
                     let ink = if weight == .Destructive { look.theme.danger } else { look.theme.text }
-                    v.row_ix(i, menu_row(menu_ground(mut v, open, i, look), look.theme.measure)) { mut v =>
+                    v.row_ix(open.row_of(i), menu_row(menu_ground(mut v, open, i, look), look.theme.measure)) { mut v =>
                         v.on_click(send(.Pick(i)))
                         v.describe_click_label(label)
                         menu_words(mut v, icon, label, shortcut, ink, look)
@@ -80,10 +87,13 @@ priv fn menu_panel<Message>(mut v: ui.View<Message>, open: Menu, look: Look, sen
     }
 }
 
-priv fn menu_ground<Message>(mut v: ui.View<Message>, open: Menu, at: u64, look: Look) -> ui.StyleId {
-    let id = v.scope_id().index(at)
+priv fn menu_ground<Message>(mut v: ui.View<Message>, open: Menu, at: u64, look: Look) -> ui.StyleId { v.style(menu_ground_style(mut v, open, at, look)) }
+
+priv fn menu_ground_style<Message>(mut v: ui.View<Message>, open: Menu, at: u64, look: Look) -> ui.Style {
+    let id = v.scope_id().index(open.row_of(at))
     let resting = ui.Style { pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0), ..pressable(mut v, id, look) }.with_focus_for(id)
-    v.style(if open.highlighted() == .Some(at) { resting.with_bg(look.theme.press_ink()) } else { resting })
+    let still = if open.highlighted() == .Some(at) { resting.with_bg(look.theme.press_ink()) } else { resting }
+    if open.keeps_rows() { gliding(still, look) } else { still }
 }
 
 priv fn option_words<Message>(mut v: ui.View<Message>, label: str, state: OptionState, look: Look) {
@@ -105,9 +115,10 @@ priv fn menu_words<Message>(mut v: ui.View<Message>, icon: icons.Name, label: st
     if !shortcut.is_empty() { words(mut v, "shortcut", shortcut, .Caption, look.theme.quiet_text, look.theme.measure) }
 }
 
-priv fn separator<Message>(mut v: ui.View<Message>, at: u64, look: Look) {
+priv fn separator<Message>(mut v: ui.View<Message>, open: Menu, at: u64, look: Look) {
+    let ground = v.style(if open.keeps_rows() { gliding(ui.Style {}, look) } else { ui.Style {} })
     let line = v.style(ui.Style { bg: .Some(look.theme.floating().stepped(gui.theme.HAIRLINE_SHARE).ink()) })
-    v.col_ix(at, ui.Box { h: .Fixed(gui.tokens.SPACE_SMALL), justify: .Center }) { mut v =>
+    v.col_ix(open.row_of(at), ui.Box { h: .Fixed(gui.tokens.SPACE_SMALL), justify: .Center, style: ground }) { mut v =>
         v.decorative()
         v.rect("line", ui.Box { h: .Fixed(gui.tokens.BORDER_WIDTH), style: line })
     }

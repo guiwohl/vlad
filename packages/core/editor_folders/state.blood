@@ -1,0 +1,73 @@
+namespace core.editor_folders
+
+pub struct State {
+    priv last_number: u64
+    priv folders: Vec<contract.editor_folders.EditorFolder>
+    priv saving: core.Saving
+}
+
+pub fn State.empty() -> State { State { last_number: 0, folders: [], saving: .Settled } }
+
+pub fn State.snapshot(state: State) -> contract.editor_folders.Snapshot { contract.editor_folders.Snapshot { folders: state.folders.clone() } }
+
+pub fn State.holds(state: State, folder: contract.EditorFolderId) -> bool { state.folders.any { held => held.folder == folder } }
+
+pub fn State.homes(state: State) -> Vec<core.projects.Home> {
+    [core.projects.Home { owner: .Folder(held.folder), root: held.path.text.clone() } for held in state.folders]
+}
+
+pub fn State.obey(mut state: State, command: contract.editor_folders.Command, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    match command {
+        .Open(path) => core.Reaction.asking(.Errand(.EditorFolders(.Look { asker, path: path.text.clone() })))
+        .Remove(folder) => state.remove(folder, asker, now_ms)
+    }
+}
+
+pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
+    let .Looked { asker, finding } = happening
+    match finding {
+        .Folder(place) => state.open(place, asker, now_ms)
+        .Refused(refusal) => core.Reaction.refusing(asker, refusal.clone())
+    }
+}
+
+pub fn State.open(mut state: State, place: str, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    if state.folder_at(place) is .Some(folder) { return core.Reaction.answering(asker, .EditorFolderOpened(folder)) }
+    state.last_number += 1
+    let added = contract.editor_folders.EditorFolder {
+        folder: contract.EditorFolderId { number: state.last_number }, path: contract.Path { text: place.clone() },
+    }
+    state.folders.push(added.clone())
+    state.saving = state.saving.after_change(now_ms)
+    let reaction = core.Reaction.answering(asker, .EditorFolderOpened(added.folder))
+    reaction.events.push(.EditorFolders(.Added(added)))
+    reaction
+}
+
+priv fn State.remove(mut state: State, folder: contract.EditorFolderId, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    if !state.holds(folder) { return core.Reaction.refusing(asker, core.refusal(.Missing, "That folder is not in the list.")) }
+    state.folders.retain { held => held.folder != folder }
+    state.saving = state.saving.after_change(now_ms)
+    let reaction = core.Reaction.answering(asker, .Nothing)
+    reaction.events.push(.EditorFolders(.Removed(folder)))
+    reaction
+}
+
+fn State.folder_at(state: State, place: str) -> Option<contract.EditorFolderId> {
+    for held in state.folders { if held.path.text == place { return .Some(held.folder) } }
+    .None
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> { state.saving.deadline() }
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    if !state.saving.is_due(now_ms) { return core.Reaction.none() }
+    state.saving = .Writing
+    core.Reaction.asking(.Errand(.Store { record: .EditorFolders, text: saved_text(state) }))
+}
+
+pub fn State.stored(mut state: State, now_ms: u64) { state.saving = state.saving.after_write(now_ms) }
+
+pub fn State.storing_failed(mut state: State, now_ms: u64) { state.saving = core.Saving.after_failure(now_ms) }
+
+pub fn State.unsaved(state: State) -> Option<str> { if state.saving == .Settled { .None } else { .Some(saved_text(state)) } }
