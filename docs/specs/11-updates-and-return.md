@@ -20,7 +20,8 @@ restart, and find their sessions where they were: after an update, a crash, a lo
 | Holder | Executes the new program in its own place: same process, same children, same open terminals |
 
 - The holder hands itself its terminals and their recent output through one file in memory. Terminals do not
-  notice. If the new program cannot read that file, the old one goes on and says so.
+  notice. The new program is tried on that very file first. If it cannot read it, does not start, or does not
+  answer within three seconds, the old one goes on and says so.
 - A holder too old to do this keeps serving until its last terminal ends. If its protocol is no longer
   understood, its sessions return as after a power cut, waiting first for working agents to finish their turn.
 - Every part names its version and what it understands. Unknown messages are refused one by one, never by

@@ -30,6 +30,12 @@ so it almost never needs an update.
   installed waits until the file is whole and the new program answers, waits for a pause in typing,
   saves, and executes it in its own process. A program that does not work is noted in the log and not
   used. A window or command that knows more than the running core asks it to leave and starts its own.
+- Once the core is the program on disk, it asks the holder to become it too. The holder tries it with the real
+  handover, a file in memory whose layout has a version, and then executes it in its own process. Terminals,
+  the lock, the sockets and the core's connection stay open across the change. It waits until no request is
+  half received, and tries each file on disk once.
+- A holder tells what it can in `holder-1.standing` beside its socket: that it can renew itself, and which
+  program it refused and why. The core never sends the request to a holder that did not tell.
 - A holder with another protocol version keeps serving its terminals until they end.
 
 ## Two programs
