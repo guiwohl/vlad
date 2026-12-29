@@ -1,0 +1,44 @@
+namespace session_bus
+
+test "the user is named first and nothing else is said until the bus agrees" {
+    let talk = Talk.opening(1000)
+    assert talk.to_say.view_of() == b"\x00AUTH EXTERNAL 31303030\r\n"
+    talk.to_say.clear()
+    assert talk.hear(b"OK 01")?.is_empty() && talk.to_say.is_empty() && talk.stage == .Authenticating
+    let _ = talk.hear(b"23\r\n")?
+    assert talk.stage == .Agreed && talk.to_say.view_of()[..7] == b"BEGIN\r\n"
+}
+
+test "messages that come in pieces are heard whole and in order" {
+    let talk = Talk.opening(1000)
+    let _ = talk.hear(b"OK 01\r\n")?
+    let heard: Vec<str> = []
+    for text in ["one", "two"] { for byte in text_from_bus(HELLO, "s", text) { for incoming in talk.hear([byte])? { heard.push(first_text(incoming, "s")?) } } }
+    assert heard == ["one", "two"]
+}
+
+test "any bytes at all are read or refused" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let bytes = t.draw<Vec<u8>>()
+        let talk = Talk.opening(1000)
+        let _ = talk.hear(b"OK 01\r\n")?
+        let _ = try talk.hear(bytes)
+        let at: u64 = 0
+        let skipped: Option<()> = try skip(bytes, mut at, "a{sv}(uxv)", 0)
+        assert skipped is .None || at <= bytes.len()
+    }
+}
+
+test "a value nested without end is refused" {
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..200 { put_signature(mut bytes, "v") }
+    let at: u64 = 0
+    assert (try skip(bytes.view_of(), mut at, "v", 0)).is_err()
+    assert (try type_end(std.text.repeat("(", 200), 0, 0)).is_err()
+}
+
+test "the bus is found by its address, with its escapes" {
+    assert path_in("unix:path=/run/user/1000/bus,guid=ab") == .Some("/run/user/1000/bus")
+    assert path_in("unix:abstract=/tmp/x;unix:path=/tmp/a%20b") == .Some("/tmp/a b")
+    assert path_in("tcp:host=localhost") is .None && path_in("") is .None
+}

@@ -247,7 +247,15 @@ window draws "Starting" meanwhile and shows what a failed start said.
 
 ## The desktop
 
-`Desktop` is the way out: addresses, the bell, font files and the theme file, which is read once a second.
+`Desktop` is the way out: addresses, the bell, font files and the theme file. The system tells the window when a file moves in
+Omarchy's folder `current` (`folder_watch.blood`), so a new theme is seen at once; it is also read once a second, for a folder
+that cannot be watched. On a notice only a readable theme counts, for the file may be missing between two moves.
+`Repainting` then blends from the colours on screen to `goal_theme`. Only colours change on the way; the text is laid out
+again once, at the end.
+
+`desktop_motion` asks the portal (`org.freedesktop.portal.Settings`) over the session bus whether the person wants less motion, and
+hears when that changes. `reduced-motion` or animations that are turned off mean Reduced. The window waits on its descriptor
+and never on an answer. `session_bus` is the small client that it shares with `folder_picker`.
 
 A font never keeps the window from opening. `gui.fonts.Faces` tries the family that was asked for, then its nearest
 weight, then the face already in use, then the generic family, then any sans-serif. A card names the family that is

@@ -6,11 +6,9 @@ namespace folder_picker
     Unavailable
 }
 
-@derive(Copy, Eq, Show) priv enum Stage { Authenticating, Naming, Asking, Choosing }
+@derive(Copy, Eq, Show) priv enum Stage { Naming, Asking, Choosing }
 
-struct Conversation { stage: Stage, heard: std.bytes.Bytes, to_say: std.bytes.Bytes, request_path: str, ending: Option<Picking> }
-
-priv const BUS: str = "org.freedesktop.DBus"
+struct Conversation { stage: Stage, talk: session_bus.Talk, request_path: str, ending: Option<Picking> }
 
 priv const PORTAL: str = "org.freedesktop.portal.Desktop"
 
@@ -18,60 +16,34 @@ priv const REQUEST: str = "org.freedesktop.portal.Request"
 
 priv const TOKEN: str = "vlad"
 
-priv const HELLO: u32 = 1
-
 priv const OPEN_FILE: u32 = 2
 
 priv const FIRST_RULE: u32 = 3
 
-priv const LONGEST_LINE: u64 = 4_096
-
 fn Conversation.opening(user: u32) -> Conversation {
-    let conversation = Conversation { stage: .Authenticating, heard: std.bytes.Bytes.new(), to_say: std.bytes.Bytes.new(), request_path: "", ending: .None }
-    conversation.to_say.push_byte(0)
-    conversation.to_say.push_str("AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("$user"))}\r\n")
-    conversation
+    Conversation { stage: .Naming, talk: session_bus.Talk.opening(user), request_path: "", ending: .None }
 }
 
 fn Conversation.hear(mut conversation: Conversation, bytes: [u8]) {
-    conversation.heard.push_bytes(bytes)
-    let understood = try conversation.go_on()
+    let understood = try conversation.go_on(bytes)
     if understood is .Err(_) { conversation.ending = .Some(.Unavailable) }
 }
 
-fn Conversation.go_on(mut conversation: Conversation) fails { Unreadable } {
-    if conversation.stage == .Authenticating && !conversation.hear_agreement()? { return }
-    while conversation.ending is .None {
-        let .Some(length) = whole_message(conversation.heard.view_of())? else { return }
-        let incoming = decoded(conversation.heard.view_range(0, length))?
-        conversation.heard.consume(length)
-        conversation.follow(incoming)?
+fn Conversation.go_on(mut conversation: Conversation, bytes: [u8]) fails { session_bus.Unreadable } {
+    for incoming in conversation.talk.hear(bytes)? {
+        if conversation.ending is .None { conversation.follow(incoming)? }
     }
 }
 
-fn Conversation.hear_agreement(mut conversation: Conversation) -> bool fails { Unreadable } {
-    let end = std.bytes.find(conversation.heard.view_of(), 0, conversation.heard.len(), b"\r\n")
-    if end > LONGEST_LINE { fail Unreadable {} }
-    if end == conversation.heard.len() { return false }
-    if !std.bytes.starts_with(conversation.heard.view_of(), b"OK ") { fail Unreadable {} }
-    conversation.heard.consume(end + 2)
-    conversation.to_say.push_str("BEGIN\r\n")
-    conversation.stage = .Naming
-    conversation.say(call_of_bus(HELLO, "Hello", ""))
-    true
-}
-
-fn Conversation.say(mut conversation: Conversation, call: Call) { conversation.to_say.push_bytes(encoded(call).view_of()) }
-
-fn Conversation.follow(mut conversation: Conversation, incoming: Incoming) fails { Unreadable } {
+fn Conversation.follow(mut conversation: Conversation, incoming: session_bus.Incoming) fails { session_bus.Unreadable } {
     match incoming.kind {
         .Failure => conversation.ending = .Some(.Unavailable)
-        .Return if incoming.reply_to == HELLO && conversation.stage == .Naming => {
-            conversation.ask(first_text(incoming, "s")?)
+        .Return if incoming.reply_to == session_bus.HELLO && conversation.stage == .Naming => {
+            conversation.ask(session_bus.first_text(incoming, "s")?)
         }
         .Return if incoming.reply_to == OPEN_FILE && conversation.stage == .Asking => {
             conversation.stage = .Choosing
-            let path = first_text(incoming, "o")?
+            let path = session_bus.first_text(incoming, "o")?
             if path != conversation.request_path { conversation.await_answer_at(path) }
         }
         .Signal if incoming.member == "Response" && !incoming.path.is_empty() && incoming.path == conversation.request_path => {
@@ -87,8 +59,8 @@ fn Conversation.follow(mut conversation: Conversation, incoming: Incoming) fails
 fn Conversation.ask(mut conversation: Conversation, own_name: str) {
     let sender = (own_name.strip_prefix(":") ?? own_name).replace(".", "_")
     conversation.await_answer_at("/org/freedesktop/portal/desktop/request/$sender/$TOKEN")
-    conversation.say(call_of_bus(FIRST_RULE + 1, "AddMatch", "type='signal',sender='$BUS',member='NameOwnerChanged',arg0='$PORTAL'"))
-    conversation.say(Call {
+    conversation.talk.say(session_bus.call_of_bus(FIRST_RULE + 1, "AddMatch", "type='signal',sender='${session_bus.BUS}',member='NameOwnerChanged',arg0='$PORTAL'"))
+    conversation.talk.say(session_bus.Call {
         serial: OPEN_FILE, destination: PORTAL, path: "/org/freedesktop/portal/desktop", interface: "org.freedesktop.portal.FileChooser",
         member: "OpenFile", signature: "ssa{sv}", body: wish_for_folders(),
     })
@@ -97,48 +69,33 @@ fn Conversation.ask(mut conversation: Conversation, own_name: str) {
 
 fn Conversation.await_answer_at(mut conversation: Conversation, path: str) {
     conversation.request_path = path.clone()
-    conversation.say(call_of_bus(FIRST_RULE, "AddMatch", "type='signal',interface='$REQUEST',member='Response',path='$path'"))
-}
-
-priv fn call_of_bus(serial: u32, member: str, argument: str) -> Call {
-    let body = std.bytes.Bytes.new()
-    if !argument.is_empty() { put_text(mut body, argument) }
-    Call {
-        serial, destination: BUS, path: "/org/freedesktop/DBus", interface: BUS, member: member.clone(),
-        signature: if argument.is_empty() { "" } else { "s" }, body,
-    }
+    conversation.talk.say(session_bus.call_of_bus(FIRST_RULE, "AddMatch", "type='signal',interface='$REQUEST',member='Response',path='$path'"))
 }
 
 priv fn wish_for_folders() -> std.bytes.Bytes {
     let body = std.bytes.Bytes.new()
-    put_text(mut body, "")
-    put_text(mut body, "Add folder")
-    put_dictionary(mut body) { mut options =>
-        put_text_entry(mut options, "handle_token", TOKEN)
-        put_text_entry(mut options, "accept_label", "Add")
-        for name in ["directory", "multiple", "modal"] { put_agreement(mut options, name) }
+    session_bus.put_text(mut body, "")
+    session_bus.put_text(mut body, "Add folder")
+    session_bus.put_dictionary(mut body) { mut options =>
+        session_bus.put_text_entry(mut options, "handle_token", TOKEN)
+        session_bus.put_text_entry(mut options, "accept_label", "Add")
+        for name in ["directory", "multiple", "modal"] { session_bus.put_agreement(mut options, name) }
     }
     body
 }
 
-priv fn first_text(incoming: Incoming, signature: str) -> str fails { Unreadable } {
-    if incoming.signature != signature { fail Unreadable {} }
+priv fn portal_left(incoming: session_bus.Incoming) -> bool fails { session_bus.Unreadable } {
+    if incoming.signature != "sss" { fail session_bus.Unreadable {} }
     let at: u64 = 0
-    take_text(incoming.body, mut at)?
+    let name = session_bus.take_text(incoming.body, mut at)?
+    let _ = session_bus.take_text(incoming.body, mut at)?
+    name == PORTAL && session_bus.take_text(incoming.body, mut at)?.is_empty()
 }
 
-priv fn portal_left(incoming: Incoming) -> bool fails { Unreadable } {
-    if incoming.signature != "sss" { fail Unreadable {} }
+priv fn picking_in(incoming: session_bus.Incoming) -> Picking fails { session_bus.Unreadable } {
+    if incoming.signature != "ua{sv}" { fail session_bus.Unreadable {} }
     let at: u64 = 0
-    let name = take_text(incoming.body, mut at)?
-    let _ = take_text(incoming.body, mut at)?
-    name == PORTAL && take_text(incoming.body, mut at)?.is_empty()
-}
-
-priv fn picking_in(incoming: Incoming) -> Picking fails { Unreadable } {
-    if incoming.signature != "ua{sv}" { fail Unreadable {} }
-    let at: u64 = 0
-    match take_number(incoming.body, mut at)? {
+    match session_bus.take_number(incoming.body, mut at)? {
         0 => picked(uris_in(incoming.body, mut at)?)
         1 => .Dismissed
         _ => .Unavailable
@@ -151,15 +108,15 @@ priv fn picked(uris: [str]) -> Picking {
     if paths.is_empty() { .Unavailable } else { .Picked(paths) }
 }
 
-priv fn uris_in(body: [u8], mut at: u64) -> Vec<str> fails { Unreadable } {
-    let end = take_array(body, mut at, 8)?
+priv fn uris_in(body: [u8], mut at: u64) -> Vec<str> fails { session_bus.Unreadable } {
+    let end = session_bus.take_array(body, mut at, 8)?
     let entries = body[..end]
     while at < end {
-        at = aligned(at, 8)
-        let name = take_text(entries, mut at)?
-        let signature = take_signature(entries, mut at)?
-        if name == "uris" && signature == "as" { return take_texts(entries, mut at)? }
-        skip(entries, mut at, signature, 0)?
+        at = session_bus.aligned(at, 8)
+        let name = session_bus.take_text(entries, mut at)?
+        let signature = session_bus.take_signature(entries, mut at)?
+        if name == "uris" && signature == "as" { return session_bus.take_texts(entries, mut at)? }
+        session_bus.skip(entries, mut at, signature, 0)?
     }
     []
 }

@@ -2,93 +2,46 @@ namespace folder_picker
 
 priv const EXPECTED: str = "/org/freedesktop/portal/desktop/request/1_42/vlad"
 
-priv struct Told { kind: u8, reply_to: u32, path: str, member: str, signature: str, body: std.bytes.Bytes }
-
-priv fn message(told: Told) -> Vec<u8> {
-    let bytes = std.bytes.Bytes.new()
-    let start: [u8; 4] = ['l', told.kind, 0, 1]
-    for byte in start { bytes.push_byte(byte) }
-    bytes.push_u32_le(told.body.len().to_u32())
-    bytes.push_u32_le(9)
-    bytes.push_u32_le(0)
-    if told.reply_to != 0 {
-        bytes.push_byte(5)
-        put_signature(mut bytes, "u")
-        put_number(mut bytes, told.reply_to)
-    }
-    align(mut bytes, 8)
-    bytes.push_byte(9)
-    put_signature(mut bytes, "u")
-    put_number(mut bytes, 0)
-    if !told.path.is_empty() { put_field(mut bytes, .Path, told.path) }
-    if !told.member.is_empty() { put_field(mut bytes, .Member, told.member) }
-    if !told.signature.is_empty() { put_field(mut bytes, .Signature, told.signature) }
-    bytes.put_u32_le(12, (bytes.len() - 16).to_u32())
-    align(mut bytes, 8)
-    bytes.push_bytes(told.body.view_of())
-    bytes.view_of().to_vec()
-}
-
-priv fn returned(reply_to: u32, signature: str, text: str) -> Vec<u8> {
-    let body = std.bytes.Bytes.new()
-    put_text(mut body, text)
-    message(Told { kind: 2, reply_to, path: "", member: "", signature: signature.clone(), body })
-}
-
 priv fn response(path: str, code: u32, uris: [str]) -> Vec<u8> {
     let body = std.bytes.Bytes.new()
-    put_number(mut body, code)
-    put_dictionary(mut body) { mut results =>
-        put_entry_name(mut results, "choices", "a(ss)")
-        put_number(mut results, 0)
-        align(mut results, 8)
-        put_entry_name(mut results, "current_filter", "(sa(us))")
-        align(mut results, 8)
-        put_text(mut results, "Any")
-        put_number(mut results, 0)
-        align(mut results, 8)
-        put_entry_name(mut results, "uris", "as")
-        put_number(mut results, 0)
+    session_bus.put_number(mut body, code)
+    session_bus.put_dictionary(mut body) { mut results =>
+        session_bus.put_entry_name(mut results, "choices", "a(ss)")
+        session_bus.put_number(mut results, 0)
+        session_bus.align(mut results, 8)
+        session_bus.put_entry_name(mut results, "current_filter", "(sa(us))")
+        session_bus.align(mut results, 8)
+        session_bus.put_text(mut results, "Any")
+        session_bus.put_number(mut results, 0)
+        session_bus.align(mut results, 8)
+        session_bus.put_entry_name(mut results, "uris", "as")
+        session_bus.put_number(mut results, 0)
         let length_at = results.len() - 4
-        for uri in uris { put_text(mut results, uri) }
+        for uri in uris { session_bus.put_text(mut results, uri) }
         results.put_u32_le(length_at, (results.len() - length_at - 4).to_u32())
     }
-    message(Told { kind: 4, reply_to: 0, path: path.clone(), member: "Response", signature: "ua{sv}", body })
+    session_bus.message_from_bus(session_bus.Told { kind: 4, reply_to: 0, path: path.clone(), member: "Response", signature: "ua{sv}", body })
 }
 
 priv fn asked() -> Conversation {
     let conversation = Conversation.opening(1000)
     conversation.hear(b"OK 0123\r\n")
-    conversation.hear(returned(HELLO, "s", ":1.42"))
+    conversation.hear(session_bus.text_from_bus(session_bus.HELLO, "s", ":1.42"))
     conversation
 }
 
 priv fn choosing() -> Conversation {
     let conversation = asked()
-    conversation.hear(returned(OPEN_FILE, "o", EXPECTED))
+    conversation.hear(session_bus.text_from_bus(OPEN_FILE, "o", EXPECTED))
     conversation
-}
-
-test "the user is named first and nothing else is said until the bus agrees" {
-    let conversation = Conversation.opening(1000)
-    assert conversation.to_say.view_of() == b"\x00AUTH EXTERNAL 31303030\r\n"
-    conversation.to_say.clear()
-    conversation.hear(b"OK 01")
-    assert conversation.to_say.is_empty() && conversation.stage == .Authenticating
-    conversation.hear(b"23\r\n")
-    assert conversation.stage == .Naming && conversation.to_say.view_of()[..7] == b"BEGIN\r\n"
 }
 
 test "the answer is awaited before the folder is asked for" {
     let conversation = Conversation.opening(1000)
     conversation.hear(b"OK 0123\r\n")
-    conversation.to_say.clear()
-    conversation.hear(returned(HELLO, "s", ":1.42"))
-    let members: Vec<str> = []
-    while whole_message(conversation.to_say.view_of())? is .Some(length) {
-        members.push(decoded(conversation.to_say.view_range(0, length))?.member.clone())
-        conversation.to_say.consume(length)
-    }
+    conversation.talk.to_say.clear()
+    conversation.hear(session_bus.text_from_bus(session_bus.HELLO, "s", ":1.42"))
+    let members = [said.member.clone() for said in session_bus.messages_in(conversation.talk.to_say.view_of())?]
     assert members == ["AddMatch", "AddMatch", "OpenFile"] && conversation.request_path == EXPECTED
 }
 
@@ -106,7 +59,7 @@ test "an answer that comes in pieces is the same answer" {
 
 test "the request may have another path than the expected one" {
     let conversation = asked()
-    conversation.hear(returned(OPEN_FILE, "o", "/elsewhere/7"))
+    conversation.hear(session_bus.text_from_bus(OPEN_FILE, "o", "/elsewhere/7"))
     conversation.hear(response(EXPECTED, 0, ["file:///a"]))
     assert conversation.ending is .None
     conversation.hear(response("/elsewhere/7", 1, []))
@@ -118,12 +71,12 @@ test "a dismissal, a refusal and a portal that ends are told apart" {
     dismissed.hear(response(EXPECTED, 1, []))
     assert dismissed.ending == .Some(.Dismissed)
     let refused = asked()
-    refused.hear(message(Told { kind: 3, reply_to: OPEN_FILE, path: "", member: "", signature: "", body: std.bytes.Bytes.new() }))
+    refused.hear(session_bus.refusal_from_bus(OPEN_FILE))
     assert refused.ending == .Some(.Unavailable)
     let body = std.bytes.Bytes.new()
-    for text in [PORTAL, ":1.7", ""] { put_text(mut body, text) }
+    for text in [PORTAL, ":1.7", ""] { session_bus.put_text(mut body, text) }
     let left = choosing()
-    left.hear(message(Told { kind: 4, reply_to: 0, path: "/org/freedesktop/DBus", member: "NameOwnerChanged", signature: "sss", body }))
+    left.hear(session_bus.message_from_bus(session_bus.Told { kind: 4, reply_to: 0, path: "/org/freedesktop/DBus", member: "NameOwnerChanged", signature: "sss", body }))
     assert left.ending == .Some(.Unavailable)
 }
 
@@ -147,24 +100,8 @@ test "any bytes at all are read or refused" (seed: u64, mut t: std.Tape) {
         let bytes = t.draw<Vec<u8>>()
         let conversation = choosing()
         conversation.hear(bytes)
-        let at: u64 = 0
-        let _ = try skip(bytes, mut at, "a{sv}(uxv)", 0)
         assert conversation.ending is .None || conversation.ending == .Some(.Unavailable)
     }
-}
-
-test "a value nested without end is refused" {
-    let bytes = std.bytes.Bytes.new()
-    for _ in 0..200 { put_signature(mut bytes, "v") }
-    let at: u64 = 0
-    assert (try skip(bytes.view_of(), mut at, "v", 0)).is_err()
-    assert (try type_end(std.text.repeat("(", 200), 0, 0)).is_err()
-}
-
-test "the bus is found by its address, with its escapes" {
-    assert path_in("unix:path=/run/user/1000/bus,guid=ab") == .Some("/run/user/1000/bus")
-    assert path_in("unix:abstract=/tmp/x;unix:path=/tmp/a%20b") == .Some("/tmp/a b")
-    assert path_in("tcp:host=localhost") is .None && path_in("") is .None
 }
 
 test "only a file address names a folder" {

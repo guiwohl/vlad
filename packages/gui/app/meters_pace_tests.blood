@@ -1,0 +1,44 @@
+namespace gui.app
+
+priv const ROLL_WATCHED: u64 = 400
+
+priv fn processor_at(percent: u16) -> contract.meters.Snapshot {
+    contract.meters.Snapshot { processor: .Some(contract.Fraction { basis_points: contract.BasisPoints.check(percent * 100) ?? contract.BasisPoints(0) }), graphics: .None, memory: .None, temperature: .None, disk: .None }
+}
+
+priv fn Room.frames_after_reading(mut room: Room, core: std.os.Fd, number: u64, percent: u16) -> u64
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.says(core, .Event { revision: contract.Revision { number }, event: .Meters(.Measured(processor_at(percent))) })?
+    room.rest(ROLL_WATCHED)
+}
+
+@tag("motion")
+test "a small change of a meter is drawn at once, a large one rolls, and none rolls while the person types" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Meters(processor_at(30)) })?
+            let _ = room.rest(1_500)
+            assert room.frames_after_reading(core, 2, 34)? == 0
+            assert room.frames_after_reading(core, 3, 60)? > 3
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 108, t_ns: now().ns })
+            assert room.frames_after_reading(core, 4, 20)? == 0
+            let _ = room.rest(1_100)
+            assert room.frames_after_reading(core, 5, 60)? > 3
+            close_shell(mut room.shell)
+        }
+    }
+}
