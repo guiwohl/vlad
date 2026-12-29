@@ -1,0 +1,131 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+priv enum FileChoice { Turn, NewFile, NewFolder, Rename, CopyPath, CopyRelativePath, Trash }
+
+@derive(Eq, Show)
+priv enum SideChoice { Space(contract.SpaceId), NewSpace, File { path: contract.Path, choice: FileChoice } }
+
+pub struct SideMenu { menu: gui.parts.Menu, choices: Vec<Option<SideChoice>>, owner: ui.Id }
+
+fn side_menu_row_id(index: u64) -> ui.Id { ui.key("window").child("side menu").child("menu").child("place").child("panel").index(index) }
+
+fn State.turn_space_menu(mut state: State) {
+    if state.editor.menu is .Some(_) { return state.leave_side_menu() }
+    let .Some(organisation) = state.organisation() else { return }
+    let current = state.current_space()
+    let items: Vec<gui.parts.MenuItem> = []
+    let choices: Vec<Option<SideChoice>> = []
+    for row in presenting.spaces.rows_with_folded(organisation) {
+        let .Space { space, .. } = row.subject else { continue }
+        items.push(.Option { label: space.name.clone(), state: if current == .Some(space.space) { .Chosen } else { .Offered } })
+        choices.push(.Some(.Space(space.space)))
+    }
+    items.push(.Separator)
+    choices.push(.None)
+    items.push(.Choice { icon: .Action(.Add), label: "New space" })
+    choices.push(.Some(.NewSpace))
+    state.open_side_menu(state.under_space_button(), items, choices, space_button_id())
+}
+
+priv fn State.under_space_button(state: State) -> ui.canvas.Pt {
+    let measure = state.theme.measure
+    let start = if state.preferences.sidebar.side == .Left { gui.tokens.PANE_GAP } else { 2.0 * gui.tokens.PANE_GAP + state.editor.reading_area.w }
+    let below = gui.tokens.PANE_GAP + measure.strip() + gui.tokens.SPACE_SMALL + (space_row_height(measure) + measure.control()) / 2.0
+    ui.canvas.Pt.new(start + gui.sidebar.CONTENT_MARGIN - gui.tokens.SPACE_TIGHT, below + gui.tokens.SPACE_TIGHT)
+}
+
+fn State.open_tree_menu(mut state: State, place: gui.code.MenuPlace, path: contract.Path, role: gui.code.RowRole) {
+    let items: Vec<gui.parts.MenuItem> = []
+    let offered: Vec<Option<FileChoice>> = []
+    if role == .OpenFolder || role == .ClosedFolder {
+        items.push(if role == .OpenFolder { .Choice { icon: .View(.CollapseAll), label: "Close folder" } } else { .Choice { icon: .View(.ExpandAll), label: "Open folder" } })
+        items.push(.Separator)
+        offered.append_move([.Some(.Turn), .None])
+    }
+    items.append_move([
+        .Choice { icon: .Action(.NewFile), label: "New file" },
+        .Choice { icon: .Action(.NewFolder), label: "New folder" },
+        .Separator,
+        .Choice { icon: .Action(.Copy), label: "Copy path" },
+        .Choice { icon: .Action(.Copy), label: "Copy relative path" },
+        .Separator,
+        .Choice { icon: .Action(.Edit), label: "Rename", shortcut: "F2" },
+        .Choice { icon: .Action(.Delete), label: "Move to trash", shortcut: "Delete", weight: .Destructive },
+    ])
+    offered.append_move([.Some(.NewFile), .Some(.NewFolder), .None, .Some(.CopyPath), .Some(.CopyRelativePath), .None, .Some(.Rename), .Some(.Trash)])
+    let choices: Vec<Option<SideChoice>> = []
+    for choice in offered { choices.push(if choice is .Some(chosen) { .Some(.File { path: path.clone(), choice: chosen }) } else { .None }) }
+    state.open_side_menu(ui.canvas.Pt.new(place.x, place.y), items, choices, gui.code.rows_id(state.tree_id()))
+}
+
+priv fn State.open_side_menu(mut state: State, at: ui.canvas.Pt, move items: Vec<gui.parts.MenuItem>, move choices: Vec<Option<SideChoice>>, owner: ui.Id) {
+    state.editor.menu = .Some(SideMenu { menu: gui.parts.Menu.open(at, items), choices, owner })
+    state.keyboard = .Options
+}
+
+priv fn State.leave_side_menu(mut state: State) {
+    let .Some(open) = std.mem.take(mut state.editor.menu) else { return }
+    state.keyboard = .Work
+    state.effects.push(.FocusOn(open.owner))
+}
+
+fn State.close_side_menu_left_behind(mut state: State) {
+    if state.editor.menu is .None { return }
+    let is_in_place = state.keyboard == .Options && state.more is .None && state.view == .Editor && state.page is .None && state.panel == .Closed
+    if is_in_place { return }
+    state.editor.menu = .None
+    if state.keyboard == .Options && state.more is .None { state.keyboard = .Work }
+}
+
+fn State.use_side_menu(mut state: State, event: gui.parts.MenuEvent) {
+    let .Some(open) = std.mem.take(mut state.editor.menu) else { return }
+    let walked = open
+    match walked.menu.on(event) {
+        .StillOpen => {
+            if walked.menu.highlighted() is .Some(index) { state.effects.push(.FocusOn(side_menu_row_id(index))) }
+            state.editor.menu = .Some(walked)
+        }
+        .Dismissed => {
+            state.editor.menu = .Some(walked)
+            state.leave_side_menu()
+        }
+        .Picked(index) => {
+            state.keyboard = .Work
+            if index < walked.choices.len() && walked.choices[index] is .Some(choice) { state.take_side_choice(choice.clone()) }
+        }
+    }
+}
+
+priv fn State.take_side_choice(mut state: State, choice: SideChoice) {
+    match choice {
+        .Space(space) => state.work_on(space)
+        .NewSpace => state.ask_for_space()
+        .File { path, choice: chosen } => state.take_file_choice(path, chosen)
+    }
+}
+
+priv fn State.take_file_choice(mut state: State, path: contract.Path, choice: FileChoice) {
+    match choice {
+        .Turn => state.use_tree(.Chosen(.Turn))
+        .NewFile => state.use_tree(.Chosen(.NewFile))
+        .NewFolder => state.use_tree(.Chosen(.NewFolder))
+        .Rename => state.use_tree(.Chosen(.Rename))
+        .Trash => state.use_tree(.Chosen(.Trash))
+        .CopyPath => state.effects.push(.CopyForPerson { text: path.text.clone(), from: .ShowFiles })
+        .CopyRelativePath => state.effects.push(.CopyForPerson { text: relative_path(path, state.project_root()), from: .ShowFiles })
+    }
+}
+
+priv fn relative_path(path: contract.Path, root: contract.Path) -> str {
+    let above = if root.text.ends_with("/") { root.text.clone() } else { "${root.text}/" }
+    if path.text.starts_with(above) { path.text[above.len()..].clone() } else { path.text.clone() }
+}
+
+fn show_side_menu(state: State, mut v: ui.View<Message>) {
+    let .Some(open) = state.editor.menu else { return }
+    v.scope("side menu", { move event: gui.parts.MenuEvent => Message.SideMenuUsed(event) }) { mut v =>
+        v.key(.Tab, ui.Mods {}, gui.parts.MenuEvent.Dismiss)
+        gui.parts.menu(mut v, "menu", open.menu, state.parts_look(), { event => event })
+    }
+}

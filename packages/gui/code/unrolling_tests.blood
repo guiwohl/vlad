@@ -1,0 +1,101 @@
+namespace gui.code
+
+priv const DENSITIES: [gui.tokens.Density; 3] = [.Compact, .Comfortable, .Spacious]
+
+priv fn closed_files() -> contract.tree.Snapshot { contract.tree.Snapshot { root: path("/work"), expanded: [files().expanded[0].clone()] } }
+
+priv fn many_files(count: u64) -> contract.tree.Snapshot {
+    contract.tree.Snapshot { root: path("/work"), expanded: [folder("/work", [entry("src", .Folder), entry("z", .File)]), folder("/work/src", [entry("file $number", .File) for number in 0..count])] }
+}
+
+priv fn listing(files: contract.tree.Snapshot, density: gui.tokens.Density) -> Tree {
+    let tree = Tree.new(gui.tokens.Measure.of(13.0, density))
+    tree.resize(ui.Size { w: 260.0, h: 280.0 }, files)
+    tree
+}
+
+priv fn Tree.then_lists(mut tree: Tree, files: contract.tree.Snapshot) { tree.resize(ui.Size { w: 260.0, h: 280.0 }, files) }
+
+priv fn heights(tree: Tree, files: contract.tree.Snapshot, clock: f32) -> Vec<f32> { [place.height for place in tree.strip(tree.rows(files), clock).places] }
+
+test "the first listing stands still" {
+    assert listing(files(), .Comfortable).unrolling.turn == 0
+}
+
+test "a folder that opens unrolls its rows from the top, in every density" {
+    for density in DENSITIES {
+        let tree = listing(closed_files(), density)
+        tree.then_lists(files())
+        let row = tree.rolling.row_height
+        assert tree.unrolling.turn == 1
+        assert heights(tree, files(), 0.0) == [row, row, row, row]
+        assert heights(tree, files(), 0.75) == [row, row, row, 0.5 * row, row, row]
+        assert heights(tree, files(), 1.0) == [row, row, row, row, row, row]
+    }
+}
+
+test "a folder that closes keeps its rows until they are rolled up" {
+    let tree = listing(files(), .Comfortable)
+    tree.then_lists(closed_files())
+    let row = tree.rolling.row_height
+    assert heights(tree, closed_files(), 0.25) == [row, row, row, 0.5 * row, row, row]
+    assert heights(tree, closed_files(), 1.0) == [row, row, row, row]
+}
+
+test "a folder opened and closed at once finishes opening before it closes" {
+    let tree = listing(closed_files(), .Comfortable)
+    tree.then_lists(files())
+    tree.then_lists(closed_files())
+    let row = tree.rolling.row_height
+    assert heights(tree, closed_files(), 1.5) == [row, row, row, row, row]
+}
+
+test "a press while the rows move reaches the row that is seen, in every density" {
+    for density in DENSITIES {
+        let tree = listing(closed_files(), density)
+        tree.then_lists(files())
+        let row = tree.rolling.row_height
+        let strip = tree.strip(tree.rows(files()), 0.5)
+        let .Some(seen) = strip.resting_y(3.5 * row) else { assert false }
+        assert tree.rolling.row_at(seen, 6) == .Some(4)
+        assert strip.resting_y(1.5 * row) == .Some(1.5 * row)
+    }
+}
+
+test "a row that is leaving takes no press" {
+    let tree = listing(files(), .Comfortable)
+    tree.then_lists(closed_files())
+    assert tree.strip(tree.rows(closed_files()), 0.1).resting_y(2.5 * tree.rolling.row_height) is .None
+}
+
+test "a folder of thousands draws only what is in view while it moves" {
+    let tree = listing(many_files(0), .Comfortable)
+    tree.then_lists(many_files(5_000))
+    let window = tree.strip(tree.rows(many_files(5_000)), 0.5).window()
+    assert window.end - window.first <= tree.rolling.rows_in_view() + 2
+    tree.then_lists(many_files(0))
+    assert tree.unrolling.leaving.len() <= tree.rolling.rows_in_view() + 2
+}
+
+test "a file in closed folders is scrolled to once its row exists" {
+    let tree = listing(many_files(0), .Spacious)
+    let _ = tree.reveal(many_files(0), path("/work/src/file 90"))
+    assert tree.rolling.offset == 0.0
+    tree.then_lists(many_files(100))
+    assert tree.rolling.offset > 60.0 * tree.rolling.row_height
+}
+
+test "the menu is asked for the row under the pointer, which becomes the current one" {
+    for density in DENSITIES {
+        let tree = listing(files(), density)
+        let place = MenuPlace { x: 30.0, y: 90.0 }
+        assert tree.update(files(), .MenuAsked { y: 2.5 * tree.rolling.row_height, place }) == [.ShowMenu { place, path: path("/work/src/main.rs"), role: .File }]
+        assert tree.current == .Some(path("/work/src/main.rs"))
+        assert tree.update(files(), .MenuOfCurrentAsked { place }) == [.ShowMenu { place, path: path("/work/src/main.rs"), role: .File }]
+    }
+}
+
+test "a changed file is marked with the letter of its state" {
+    let kinds: [(contract.git.ChangeKind, str); 5] = [(.Added, "A"), (.Untracked, "U"), (.Modified, "M"), (.Deleted, "D"), (.Conflicted, "!")]
+    for (kind, letter) in kinds { assert mark_of(kind).letter() == letter }
+}
