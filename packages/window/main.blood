@@ -1,16 +1,22 @@
 namespace window
 
-priv bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.os.Libc }
+bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.os.Libc }
 
 @derive(Copy, Eq, Show)
-priv enum Mistake { NotDone, WrongUsage, CoreUnreachable }
+enum Mistake { NotDone, WrongUsage, CoreUnreachable }
 
-priv struct Refusal { mistake: Mistake, explanation: str }
+struct Refusal { mistake: Mistake, explanation: str }
 
 pub fn main() -> u8 needs { Host } {
     std.sys.Process.ignore_sigpipe()
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
-    let ended = provide { ui.WindowHost, gui.app.Desktop.Linux(home) } { try open(home, std.os.args()) }
+    let arguments = std.os.args()
+    provide { ui.WindowHost, gui.app.Desktop.Linux(home) } {
+        if arguments == [REHEARSE] { rehearse(home) } else { exit_code_of(try open(home, arguments)) }
+    }
+}
+
+priv fn exit_code_of(ended: Result<gui.app.Opening, Refusal>) -> u8 needs { std.sys.Stdio } {
     match ended {
         .Ok(.Closed) => 0
         .Ok(.AlreadyOpen) => {
@@ -22,6 +28,12 @@ pub fn main() -> u8 needs { Host } {
             refusal.mistake.exit_code()
         }
     }
+}
+
+fn rehearse(home: str) -> u8 needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost, gui.app.Desktop } {
+    let .Err(problem) = try gui.app.rehearse(home) else { return 0 }
+    std.sys.Stdio.eprintln(problem.explanation())
+    Mistake.NotDone.exit_code()
 }
 
 priv fn Mistake.exit_code(mistake: Mistake) -> u8 {
@@ -38,14 +50,26 @@ priv fn open(home_directory: str, arguments: [str]) -> gui.app.Opening needs { H
         client.NoCorePlace.NoSocket { problem } => fail Refusal { mistake: .CoreUnreachable, explanation: problem.explanation() }
         client.NoCorePlace.NoHost { problem } => fail Refusal { mistake: .WrongUsage, explanation: problem.explanation() }
     }
-    let return_words = words_of_return(arguments)
-    let visit = gui.app.Visit { home_directory: home_directory.clone(), doorbell: doorbell()?, wanted_path: if return_words is .Some(_) { .None } else { wanted_path(arguments)? }, core_place: if place is .ThisMachine(_) { .ThisMachine } else { .AnotherMachine }, place: gui.app.SavedPlace.read(return_words ?? []) }
+    let visit = visit_for(home_directory, arguments, place)?
     let starter = CoreStarter.for_place(place)
     defer starter.release()
+    let watch = UpdateWatch.begin()
+    defer watch.release()
     provide { client.ByteStream.Toward(place) } {
-        gui.app.run(visit, { => say(client.WINDOW_IS_UP) }, { words => problem_of_renewal(words) }) { => starter.advance() } catch {
+        gui.app.run(visit, { => say(client.WINDOW_IS_UP) }, { words => problem_of_renewal(words) }, { => watch.look() }) { => starter.advance() } catch {
             problem => fail Refusal { mistake: .NotDone, explanation: problem.explanation() }
         }
+    }
+}
+
+fn visit_for(home_directory: str, arguments: [str], place: client.CorePlace) -> gui.app.Visit needs { std.sys.Env } fails { Refusal } {
+    let return_words = words_of_return(arguments)
+    gui.app.Visit {
+        home_directory: home_directory.clone(),
+        doorbell: doorbell()?,
+        wanted_path: if return_words is .Some(_) { .None } else { wanted_path(arguments)? },
+        core_place: if place is .ThisMachine(_) { .ThisMachine } else { .AnotherMachine },
+        place: gui.app.SavedPlace.read(return_words ?? []),
     }
 }
 
@@ -56,13 +80,13 @@ priv fn words_of_return(arguments: [str]) -> Option<Vec<str>> {
     .Some(arguments[1..arguments.len()].to_vec())
 }
 
-priv fn problem_of_renewal(place: [str]) -> str needs { renewal.ExecutingHost, std.sys.Process } {
+fn problem_of_renewal(place: [str]) -> str needs { renewal.ExecutingHost, std.sys.Process } {
     let words: Vec<str> = [RETURN.clone()]
     words.append_move(place.to_vec())
     let renewed = try renewal.renew_from_disk(words)
     match renewed {
         .Ok(_) | .Err(.AlreadyThatProgram) => "The new version of this window is not installed yet."
-        .Err(.CannotExecute(explanation)) => "The new version could not start: $explanation."
+        .Err(.CannotExecute(explanation)) => could_not_start(explanation)
     }
 }
 

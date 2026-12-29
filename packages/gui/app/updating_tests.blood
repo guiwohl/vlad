@@ -1,0 +1,134 @@
+namespace gui.app
+
+priv fn Stage.newest_kind(stage: Stage) -> Option<gui.notifications.Kind> {
+    if stage.state.cards.newest() is .Some(card) { .Some(card.kind.clone()) } else { .None }
+}
+
+test "a newer program on disk is told by one card that leaves the keyboard where it is" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.replays(1, "$ ")?
+        stage.effects.clear()
+        stage.send(.InstalledProgramSeen(.Ready))?
+        assert stage.state.cards.newest() == .Some(gui.notifications.Card {
+            kind: .UpdateReady, title: "Update ready", detail: "Your sessions keep running.", click: .UpdateNow,
+        })
+        assert stage.effects.is_empty() && stage.state.keyboard_reach() == .Terminal
+        stage.clock = 3_600_000
+        stage.send(.TimePassed)?
+        assert stage.newest_kind() == .Some(.UpdateReady) && !stage.effects.contains(.BecomeNew)
+    }
+}
+
+test "an update that arrives over a question leaves the question as it is" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.state.panel = .Closing(id(1))
+        stage.send(.InstalledProgramSeen(.Ready))?
+        assert stage.state.panel == .Closing(id(1)) && !stage.effects.contains(.BecomeNew)
+    }
+}
+
+test "the card of an update makes the window new when it is used" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.answers_everything()?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        stage.send(.CardUsed(.Opened(0)))?
+        assert stage.effects.contains(.BecomeNew) && stage.state.cards.held.is_empty()
+    }
+}
+
+test "an update that was put away stays in the options until the program changes again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.answers_everything()?
+        stage.send(.MoreOptionsAsked)?
+        assert !offered_options(stage.state).contains("Update now")
+        stage.send(.MoreOptionsUsed(.Dismiss))?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        stage.send(.CardUsed(.Dismissed(0)))?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        assert stage.state.cards.held.is_empty()
+        stage.picks("Update now")?
+        assert stage.effects.contains(.BecomeNew)
+    }
+}
+
+test "a program that changes again is offered again only once it has been tried" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        stage.send(.InstalledProgramSeen(.Settling))?
+        assert stage.state.cards.held.is_empty()
+        stage.send(.InstalledProgramSeen(.Ready))?
+        assert stage.newest_kind() == .Some(.UpdateReady)
+    }
+}
+
+test "a new program that cannot start is said once and never offered" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.InstalledProgramSeen(.Unfit("The new version could not start: a library is missing.")))?
+        assert stage.state.cards.newest() == .Some(gui.notifications.Card {
+            kind: .UpdateFailed, title: "Not updated", detail: "The new version could not start: a library is missing.",
+            click: .CopyReason("The new version could not start: a library is missing."),
+        })
+        stage.send(.MoreOptionsAsked)?
+        assert !offered_options(stage.state).contains("Update now")
+    }
+}
+
+test "an update that was refused at the last moment is said and can be tried again" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        stage.send(.UpdateRefused("The new version could not start: no room."))?
+        assert stage.newest_kind() == .Some(.UpdateFailed)
+        stage.send(.MoreOptionsAsked)?
+        assert offered_options(stage.state).contains("Update now")
+    }
+}
+
+test "the window becomes new only after the core has what was typed" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_typing_on_its_way()?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        stage.send(.CardUsed(.Opened(0)))?
+        assert !stage.effects.contains(.BecomeNew)
+        stage.confirms_typing("a")?
+        stage.answers_everything()?
+        stage.send(.TimePassed)?
+        assert stage.effects.contains(.BecomeNew)
+    }
+}
+
+test "typing the core does not confirm in time keeps the window as it is" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_typing_on_its_way()?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        stage.send(.CardUsed(.Opened(0)))?
+        let .Some(moment) = stage.state.wakes_at() else { assert false }
+        assert moment <= after_ms(2_000)
+        stage.clock = 2_100
+        stage.send(.TimePassed)?
+        assert !stage.effects.contains(.BecomeNew) && stage.newest_kind() == .Some(.UpdateFailed)
+    }
+}
+
+test "the card of an update stands above the line the person types in" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(two_tabs())?
+        let rows = stage.state.screen.size_for_area().rows.to_u64()
+        stage.replays(1, std.text.join(["line $number" for number in 0..rows], "\r\n"))?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        assert stage.state.cards.height_above_floor() >= 5.0 * stage.state.cell.cell_h
+        stage.replays(1, "$ ")?
+        assert stage.state.cards.height_above_floor() == 0.0
+        let below = "\x1b[${rows};1H"
+        let written: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 2 }, bytes: std.bytes.of_str(below) }
+        stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: written } })?
+        stage.send(.Typed(.Paste("a")))?
+        assert stage.state.cards.height_above_floor() >= 5.0 * stage.state.cell.cell_h
+    }
+}

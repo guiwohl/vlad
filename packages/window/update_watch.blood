@@ -1,0 +1,82 @@
+namespace window
+
+const REHEARSE: str = "--rehearse"
+
+priv const REHEARSED_WITHIN_NS: u64 = 10_000_000_000
+
+priv const EXECUTABLE: u16 = 0o111
+
+priv linear struct Rehearsal { candidate: Candidate, child: std.sys.IoChild, given_up_at: u64 }
+
+linear struct UpdateWatch { newcomer: Newcomer, rehearsals: Vec<Rehearsal> }
+
+fn UpdateWatch.begin() -> UpdateWatch { UpdateWatch { newcomer: Newcomer.unseen(), rehearsals: Vec.new_linear() } }
+
+fn UpdateWatch.look(mut watch: UpdateWatch) -> gui.app.InstalledProgram needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    watch.hear_rehearsal()
+    let opinion = watch.newcomer.look_at(candidate_on_disk())
+    match opinion {
+        .NothingNew => .Same
+        .Unsettled => .Settling
+        .Untried(candidate) => {
+            if watch.rehearsals.len_linear() == 0 { watch.rehearse(candidate) }
+            .Settling
+        }
+        .Tried(.Fit) => .Ready
+        .Tried(.Unfit(explanation)) => .Unfit(could_not_start(explanation))
+    }
+}
+
+fn could_not_start(explanation: str) -> str { "The new version could not start: ${explanation.strip_suffix(".") ?? explanation}." }
+
+priv fn candidate_on_disk() -> Option<Candidate> needs { std.sys.Fs, std.sys.Process } {
+    let looked: Option<renewal.OnDisk> = try renewal.look_on_disk()
+    let .Some(.AnotherProgram(path)) = looked else { return .None }
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let facts = there?
+    if facts.mode & EXECUTABLE == 0 { return .None }
+    .Some(Candidate { path: path.clone(), device: facts.dev, inode: facts.inode, length: facts.len, modified_ns: facts.modified.ns })
+}
+
+priv fn UpdateWatch.rehearse(mut watch: UpdateWatch, candidate: Candidate) needs { std.sys.Process, std.sys.Clock } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let started = try std.sys.spawn_io(std.sys.Command { args: [REHEARSE.clone()], ..std.sys.command(candidate.path) }, options)
+    match move started {
+        .Ok(child) => watch.rehearsals.push_linear(Rehearsal { candidate: candidate.clone(), child: move child, given_up_at: std.sys.Clock.now() + REHEARSED_WITHIN_NS })
+        .Err(error) => watch.newcomer.judge(candidate, .Unfit("$error"))
+    }
+}
+
+priv fn UpdateWatch.hear_rehearsal(mut watch: UpdateWatch) needs { std.sys.Process, std.sys.Clock } {
+    if watch.rehearsals.len_linear() == 0 { return }
+    let ended = try watch.rehearsals[0].child.try_wait()
+    let is_late = std.sys.Clock.now() >= watch.rehearsals[0].given_up_at
+    if ended is .Ok(.None) && !is_late { return }
+    let rehearsal = watch.rehearsals.remove(0) catch { std.NotFound {} => return }
+    let Rehearsal { candidate, child, .. } = move rehearsal
+    if ended is .Ok(.None) {
+        std.sys.IoChild.abort(move child)
+        watch.newcomer.judge(candidate, .Unfit("it does not answer"))
+        return
+    }
+    watch.newcomer.judge(candidate, verdict_on(try std.sys.IoChild.close(move child)))
+}
+
+priv fn verdict_on(ended: Result<std.sys.Output, std.sys.IoError>) -> Verdict {
+    match ended {
+        .Ok(said) if said.status == .Code(0) => .Fit
+        .Ok(said) => {
+            let words = said.stderr.trim()
+            .Unfit(if words.is_empty() { "it ended at once" } else { words.lines()[0].clone() })
+        }
+        .Err(error) => .Unfit("$error")
+    }
+}
+
+fn UpdateWatch.release(move watch: UpdateWatch) needs { std.sys.Process } {
+    let UpdateWatch { rehearsals, .. } = move watch
+    for rehearsal in move rehearsals {
+        let Rehearsal { child, .. } = move rehearsal
+        std.sys.IoChild.abort(move child)
+    }
+}
