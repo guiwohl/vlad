@@ -1,0 +1,146 @@
+namespace gui.markdown
+
+priv const PASSAGES: [str; 58] = [
+    "\n| a | b |\n|---|---|\n| c | d |\n", "\na | b\n-|:-:\nc | d", "\n|a|\n|-|\n|", "\n> | a | b |\n> |---|---|\n> | c |\n", "\n- | a | b |\n  |---|---|\n  | c | d |\n",
+    "|", "||", "\n|\n", "\n| | |\n", "\\|", "\\", "`", "```", "\n```rust\nlet a = 1\n```\n", "\n```mermaid\nflowchart TD\n    A --> B\n```\n", "$$x$$", "$$$$", "\n$$$$\na\n$$$$\n", "\n$$$$a$$$$\n",
+    "é", "日本", "🎉", "👩‍👩‍👧", "🇧🇷", "e\u{301}", "\n", "\n\n", "\r\n", "> ", "\n> ", "- ", "\n- a\n  - b\n", "\n1. a\n2. b\n", "- [ ] ", "\n- [x] a\n", "# ", "\n## a\n", "\n---\n", "\n===\n",
+    "**", "**a**", "*", "~~", "==", "[a](b)", "![a <b>](c)", "[a]: /u\n", "[^1]", "\n[^1]: a\n", "<details>\n<summary>a</summary>\n\nb\n\n</details>\n", "<div>", "\n[TOC]\n", "\n> [!NOTE]\n> a\n",
+    "/", "/ta", "a", " ", "\t",
+]
+
+priv const ORDERS: [Command; 58] = [
+    .Move(.LetterBefore), .Move(.LetterAfter), .Move(.WordBefore), .Move(.WordAfter), .Move(.RowAbove), .Move(.RowBelow), .Move(.RowStart), .Move(.RowEnd), .Move(.PageAbove), .Move(.PageBelow), .Move(.TextStart), .Move(.TextEnd),
+    .Extend(.LetterBefore), .Extend(.LetterAfter), .Extend(.WordAfter), .Extend(.RowAbove), .Extend(.RowBelow), .Extend(.RowEnd), .SelectAll,
+    .Erase(.LetterBefore), .Erase(.LetterBefore), .Erase(.LetterAfter), .Erase(.WordBefore), .Erase(.WordAfter), .Erase(.TableRow), .BreakLine, .BreakLine, .BreakRow, .Indent, .Indent, .Outdent,
+    .Format(.Strong), .Format(.Emphasis), .Format(.Strike), .Format(.Highlight), .Format(.Code), .Format(.Link), .ToggleTask, .ToggleHeading(2),
+    .ChangeTable(.RowAbove), .ChangeTable(.RowBelow), .ChangeTable(.ColumnBefore), .ChangeTable(.ColumnAfter), .ChangeTable(.RemoveRow), .ChangeTable(.RemoveColumn), .ChangeTable(.Align { alignment: .Center }),
+    .Insert(.Quote), .Insert(.Table { columns: 2, rows: 1 }), .Insert(.Details), .Insert(.Rule), .InsertPicture, .Fold, .Unfold, .ChangeView, .Cut, .Undo, .Undo, .Redo,
+]
+
+priv const WRITER: documents.ClientId = documents.ClientId { number: 1 }
+
+priv struct Desk { priv page: Page, priv document: documents.Document }
+
+priv fn picked<T: std.Clone>(mut random: std.rand.Rng, choices: [T]) -> T { choices[random.below(choices.len())].clone() }
+
+priv fn random_passages(mut random: std.rand.Rng, longest: u64) -> str {
+    let text = ""
+    for _ in 0..random.below(longest) + 1 { text.push(picked(mut random, PASSAGES)) }
+    if random.below(4) == 0 { text.replace("\r\n", "\n").replace("\n", "\r\n") } else { text }
+}
+
+priv fn desk_with(text: str) -> Desk needs { Ruler } {
+    let page = opened(text)
+    page.know_today(std.time.Date { year: 2026, month: 3, day: 9 })
+    Desk { page, document: documents.Document.open(documents.FileText { byte_order_mark: .Absent, content: text.clone() }) }
+}
+
+priv fn Desk.write(mut desk: Desk, edit: markdown.Edit) fails { documents.MalformedEdit, documents.Stale, documents.InvalidPosition, markdown.InvalidRange } {
+    let replacements = [documents.Replacement { start: replacement.range.start, end: replacement.range.end, text: replacement.text.clone() } for replacement in edit.replacements]
+    let _ = desk.document.apply(WRITER, documents.Edit.new(desk.document.revision(), move replacements)?)?
+    desk.page.follow(edit.replacements, edit.selection)?
+}
+
+priv fn Desk.replay(mut desk: Desk, edit: documents.Edit) fails { markdown.InvalidRange } {
+    let replacements = [markdown.Replacement { range: markdown.Range { start: replacement.start, end: replacement.end }, text: replacement.text.clone() } for replacement in edit.replacements()]
+    let caret = if replacements.is_empty() { 0 } else { replacements[0].range.start }
+    desk.page.follow(replacements, markdown.Selection.caret(caret))?
+}
+
+priv fn Desk.obey(mut desk: Desk, requests: [Request]) fails { documents.MalformedEdit, documents.Stale, documents.InvalidPosition, markdown.InvalidRange } {
+    for request in requests {
+        match request {
+            .Edit(edit) => desk.write(edit)?
+            .Undo => if desk.document.undo(WRITER) is .Some(edit) { desk.replay(edit)? }
+            .Redo => if desk.document.redo(WRITER) is .Some(edit) { desk.replay(edit)? }
+            _ => {}
+        }
+    }
+}
+
+priv fn random_message(mut random: std.rand.Rng, page: Page) -> Message {
+    let x = random.below(480).to_f32()
+    let y = random.below(620).to_f32()
+    match random.below(32) {
+        0 | 1 | 2 | 3 => .Typed(picked(mut random, PASSAGES))
+        4 => .Pasted(random_passages(mut random, 3))
+        5 => .Pasted(picked(mut random, ["https://x.org", "a\tb\n1\t2", "https://x.org/a.png", "\r\n"]))
+        6 | 7 => .Pressed { x, y, clicks: random.below(3).to_u32() + 1, reach: picked(mut random, [Reach.Place, Reach.Extend]) }
+        8 => .Dragged { x, y }
+        9 => .Released
+        10 => .SlashPicked(random.below(25))
+        11 => .Scrolled { across: 0.0, down: y - 300.0 }
+        12 => .Folded(random.below(page.document.source().len() + 1))
+        13 => .Hovered { x, y }
+        14 => .Composing { text: picked(mut random, PASSAGES), caret: 0 }
+        15 => .HeadingChosen(markdown.settled_position(page.source(), random.below(page.source().len() + 1)))
+        16 => .PictureSaved { address: picked(mut random, ["a.png", "a (b).png"]) }
+        17 => picked(mut random, [Message.Focused, Message.Blurred, Message.Left, Message.Rested, Message.ReadOn, Message.PicturePasted])
+        18 => .Chosen(.Show(picked(mut random, [View.Live, View.Live, View.Split, View.Source, View.Reading])))
+        19 => .Keyed { key: picked(mut random, [ui.KeyIn.Enter, ui.KeyIn.Tab, ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Escape, ui.KeyIn.Backspace]), mods: ui.Mods {} }
+        20 => .SlashHovered(random.below(25))
+        _ => .Chosen(picked(mut random, ORDERS))
+    }
+}
+
+priv fn trouble_with(desk: Desk) -> str {
+    let source = desk.page.source()
+    if !desk.document.text().holds(source) { return "the page and the document hold different texts" }
+    let range = desk.page.selection().range()
+    if range.end > source.len() { return "the selection is outside the text" }
+    if !source.is_char_boundary(range.start) || !source.is_char_boundary(range.end) { return "the selection splits a character" }
+    if desk.page.document.blocks() != markdown.parse(source.to_owned()).blocks() { return "the page does not know its own text" }
+    ""
+}
+
+priv fn holds_bare_line_break(text: str) -> bool {
+    let rest = text.replace("\r\n", "")
+    text.contains("\r\n") && (rest.contains("\n") || rest.contains("\r"))
+}
+
+test "a Windows file never gains a line ending of another kind" (seed: u64) {
+    provide { EvenRuler } {
+        let random = std.rand.seeded(seed)
+        for _ in 0..6 {
+            let first = "\n${random_passages(mut random, 10)}".replace("\r\n", "\n").replace("\n", "\r\n")
+            let desk = desk_with(first)
+            for _ in 0..40 {
+                if !desk.page.source().contains("\r\n") { break }
+                let message = random_message(mut random, desk.page)
+                let before = written(desk.page)
+                let requests = desk.page.update(message)
+                desk.obey(requests)?
+                let _ = desk.page.arrange(ROOM)
+                assert !holds_bare_line_break(desk.page.source()) || "${std.text.fmt_quoted(before)} ${message}" == std.text.fmt_quoted(written(desk.page))
+            }
+        }
+    }
+}
+
+test "no sequence of edits breaks a page, and undo gives back the first text" (seed: u64) {
+    provide { EvenRuler } {
+        let random = std.rand.seeded(seed)
+        for _ in 0..6 {
+            let first = random_passages(mut random, 10)
+            let desk = desk_with(first)
+            for _ in 0..40 {
+                let message = random_message(mut random, desk.page)
+                let before = written(desk.page)
+                let requests = desk.page.update(message)
+                desk.obey(requests)?
+                let _ = desk.page.arrange(ROOM)
+                let trouble = trouble_with(desk)
+                assert trouble.is_empty() || "${std.text.fmt_quoted(before)} ${message}" == "$trouble: ${desk.page.selection()} of ${desk.page.source().len()}"
+            }
+            let last = desk.page.source().to_owned()
+            let undone: u64 = 0
+            while desk.document.undo(WRITER) is .Some(edit) {
+                desk.replay(edit)?
+                undone += 1
+            }
+            assert desk.page.source() == first
+            for _ in 0..undone { if desk.document.redo(WRITER) is .Some(edit) { desk.replay(edit)? } }
+            assert desk.page.source() == last
+        }
+    }
+}
