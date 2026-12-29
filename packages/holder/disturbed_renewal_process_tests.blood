@@ -1,0 +1,112 @@
+namespace holder
+
+priv const DEATHS: u64 = 20
+
+priv fn live_as_renewing_core(residence: Residence, program: str, witness: std.os.Fd)
+    needs { HolderHost } fails { ConnectionError, std.sys.IoError } {
+    let core = Connection.open(residence, WHILE_TESTING)?
+    defer core.close()
+    core.send(.Attach { terminal: AGENT, offset: 0 })?
+    core.send(.Renew(program.clone()))?
+    std.sys.Net.send(witness, "asked")?
+    std.sys.Clock.sleep(std.time.nanos(WHILE_TESTING))
+}
+
+priv fn kill_a_core_that_renews(residence: Residence, program: str, after_ns: u64)
+    needs { HolderHost, TrialSys } fails { std.os.Errno } {
+    let (ours, witness) = std.os.unix_pair()?
+    defer std.os.close_quiet(move ours)
+    let process = ProcessSys.fork() ?? -1
+    if process == 0 {
+        let _: Option<()> = try live_as_renewing_core(residence, program, witness)
+        ProcessSys.leave(0)
+    }
+    std.os.close_quiet(move witness)
+    let testimony = std.bytes.Bytes.new()
+    let _ = testimony.read_from_fd(ours, 64)?
+    std.sys.Clock.sleep(std.time.nanos(after_ns))
+    end_and_collect(process, 9)?
+}
+
+priv fn leave_counting(residence: Residence)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    let core = Connection.open(residence, WHILE_TESTING)?
+    defer core.close()
+    let counting = "i=0; while [ $$i -le 3000 ]; do echo $$i; i=$$((i+1)); sleep 0.001; done; echo counted; read line"
+    core.send(.Open { terminal: AGENT, command: shell(counting) })?
+    let _ = listing(mut core)?
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a core killed at any moment of the change leaves every terminal whole for the next core" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let programs: Vec<str> = [installed_in(folder, "first")?, installed_in(folder, "second")?]
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        leave_counting(trial.residence)?
+        for death in 0..DEATHS {
+            kill_a_core_that_renews(trial.residence, programs[death % 2], death * 2_000_000)?
+            await_renewal(trial.holder, programs[death % 2])?
+        }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let heard = attach_from(mut core, AGENT, 0)?
+        listen_until(mut core, mut heard, "counted\r\n")?
+        assert heard.text.view_of() == counted_to(3000).view_of()
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "no other holder can start while a holder is renewed" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let programs: Vec<str> = [installed_in(folder, "first")?, installed_in(folder, "second")?]
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        for round in 0..10 {
+            core.send(.Renew(programs[round % 2].clone()))?
+            while !runs(trial.holder, programs[round % 2])? { assert launch(trial.residence, Limits {}, [])? == .AlreadyRunning }
+        }
+        assert listing(mut core)?.is_empty()
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a renewed holder blocks and ignores no signal, and gives a new program only its own terminal" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let successor = installed_in(folder, "successor")?
+        let blocked = std.sys.SigSet { words: [0x4003; 16] }
+        let usual = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut blocked, mut usual)
+        let begun: Option<Trial> = try begin_trial(folder, Limits {})
+        let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut usual, mut blocked)
+        let .Some(trial) = begun else { fail LaunchFailure { reason: "the holder did not start" } }
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        assert signals_of(trial.holder)? == ["0000000000000000", "0000000000000000"]
+        core.send(.Renew(successor.clone()))?
+        await_renewal(trial.holder, successor)?
+        assert signals_of(trial.holder)? == ["0000000000000000", "0000000000000000"]
+        let heard = opened(mut core, AGENT, shell("grep -c 'Sig[BI].*0000000000000000' /proc/self/status; echo ready; read line"))?
+        listen_until(mut core, mut heard, "ready\r\n")?
+        assert std.text.from_utf8_lossy(heard.text.view_of()) == "2\r\nready\r\n"
+        let .Running(program) = listing(mut core)?[0].state else { fail ConnectionError.MalformedEvent }
+        assert std.sys.Fs.list("/proc/$program/fd")?.len() == 3
+    }
+}
+
+priv fn signals_of(process: i32) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let told = std.sys.Fs.read_text("/proc/$process/status")?
+    [line[7..line.len()].trim().clone() for line in told.lines() if line.starts_with("SigBlk") || line.starts_with("SigIgn")]
+}

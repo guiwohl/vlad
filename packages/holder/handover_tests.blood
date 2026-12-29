@@ -1,0 +1,96 @@
+namespace holder
+
+priv bundle MemoryTrial = { ProcessSys, std.sys.SystemFs, std.os.Libc }
+
+priv fn sample_roster(retained_bytes: u64) -> Roster {
+    let roster = Roster.keeping(retained_bytes)
+    roster.admit(AGENT, 41)
+    roster.record(AGENT, "written before the change")
+    roster
+}
+
+priv fn sample_handover(roster: Roster) -> Handover {
+    Handover {
+        folder: "/run/vlad/trial",
+        limits: Limits { retained_bytes: roster.retained_bytes },
+        lock: 3,
+        listener: 5,
+        stay: .WhileHolding,
+        alone_since: .Some(12),
+        core: .Some(HandedCore { socket: 7, unsent: [1, 2, 3] }),
+        greeters: [HandedGreeter { socket: 9, heard: [4] }],
+        terminals: roster_facts(roster),
+        programs: [
+            HandedProgram {
+                terminal: AGENT, process: 41, master: 10, exit_watch: 11,
+                ended: .Some(.Killed(9)), farewell: .Asked(99), unwritten: [5, 6],
+            },
+        ],
+    }
+}
+
+priv fn written_by(handover: Handover, roster: Roster) -> std.bytes.Bytes needs { MemoryTrial } fails { std.sys.IoError, std.os.Errno } {
+    let file = memory_file()?
+    defer std.os.close_quiet(move file)
+    write_handover(file, handover, roster)?
+    std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(file, 0, std.sys.Fs.stat_fd(file)?.len)?)
+}
+
+priv fn what_is_read_in(bytes: [u8]) -> Result<Inheritance, Unreadable> needs { MemoryTrial } fails { std.sys.IoError, std.os.Errno } {
+    let file = memory_file()?
+    defer std.os.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    try read_handover(file)
+}
+
+test "everything handed over is read as it was, with output that has gone round its ring" {
+    provide { MemoryTrial } {
+        for retained_bytes in [1000u64, 10] {
+            let roster = sample_roster(retained_bytes)
+            let handover = sample_handover(roster)
+            let read = what_is_read_in(written_by(handover, roster)?.view_of())?
+            let .Ok(inheritance) = read else { fail std.sys.io(.Invalid, "handover") }
+            assert inheritance.handover == handover
+            assert inheritance.roster.summaries() == roster.summaries()
+            assert inheritance.roster.held[0].ring.kept.view_of() == roster.held[0].ring.kept.view_of()
+        }
+    }
+}
+
+test "a handover of another version is refused by its version" {
+    provide { MemoryTrial } {
+        let roster = sample_roster(100)
+        let bytes = written_by(sample_handover(roster), roster)?.view_of().to_vec()
+        bytes[4] = 9
+        assert what_is_read_in(bytes)? is .Err(.OtherVersion(9))
+    }
+}
+
+test "a file that is no handover is refused" {
+    provide { MemoryTrial } {
+        assert what_is_read_in(std.bytes.of_str("something else entirely"))? is .Err(.NotAHandover)
+        assert what_is_read_in([])? is .Err(.Damaged)
+    }
+}
+
+test "a handover cut at any place, or longer than it says, is refused" {
+    provide { MemoryTrial } {
+        let roster = sample_roster(100)
+        let bytes = written_by(sample_handover(roster), roster)?.view_of().to_vec()
+        for length in 0..bytes.len() { assert what_is_read_in(bytes[0..length])? is .Err(.Damaged) }
+        bytes.push(0)
+        assert what_is_read_in(bytes)? is .Err(.Damaged)
+    }
+}
+
+test "a program without its terminal, or a delivery beyond what was written, is refused" {
+    provide { MemoryTrial } {
+        let roster = sample_roster(100)
+        let handover = sample_handover(roster)
+        handover.programs[0].terminal = TerminalId { number: 999 }
+        assert what_is_read_in(written_by(handover, roster)?.view_of())? is .Err(.Damaged)
+        let ahead = sample_handover(roster)
+        ahead.terminals[0].delivery = .Following(1000)
+        assert what_is_read_in(written_by(ahead, roster)?.view_of())? is .Err(.Damaged)
+    }
+}
