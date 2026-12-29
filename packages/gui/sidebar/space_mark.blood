@@ -1,5 +1,61 @@
 namespace gui.sidebar
 
-pub fn space_mark<Message: std.Clone>(mut v: ui.View<Message>, key: str, name: str, family: avatars.Family, size: f32, theme: gui.theme.Theme) {
-    avatars.show(mut v, key, family, name, size, if theme.appearance == .Dark { .Dark } else { .Light })
+@derive(Copy, Eq, Show)
+pub enum Activity { Resting, Working, Waiting, Ended }
+
+@derive(Copy, Eq, Show)
+pub enum BeamSide { Left, Right }
+
+@derive(Copy, Eq, Show)
+pub struct Signal { pub activity: Activity, pub beam: BeamSide = .Left }
+
+fn activity_of(organisation: contract.organisation.Snapshot, space: contract.SpaceId) -> Activity {
+    let tabs = presenting.spaces.tabs_in(organisation, space)
+    if tabs.any({ tab => tab.status == .Waiting }) { return .Waiting }
+    if tabs.any({ tab => tab.status == .Working }) { return .Working }
+    if tabs.any({ tab => tab.status == .Finished }) { .Ended } else { .Resting }
+}
+
+pub fn Signal.at_rest() -> Signal { Signal { activity: .Resting } }
+
+pub fn Signal.of(organisation: contract.organisation.Snapshot, space: contract.SpaceId, beams_across: [contract.SpaceId]) -> Signal {
+    Signal { activity: activity_of(organisation, space), beam: if beams_across.any({ crossed => crossed == space }) { .Right } else { .Left } }
+}
+
+fn Contents.signal(contents: Contents, space: contract.SpaceId) -> Signal {
+    let .Some(organisation) = contents.organisation else { return Signal.at_rest() }
+    Signal.of(organisation, space, contents.beams_across)
+}
+
+priv const LIGHT_PEAK: u32 = 232
+
+priv const CROSS_FADE: motion.Spring = motion.Spring { duration: 0.2, bounce: 0.0 }
+
+priv const SWEEP: motion.Token = motion.Token { enter: motion.Spring { duration: 0.7, bounce: 0.0 }, exit: motion.Spring { duration: 0.7, bounce: 0.0 } }
+
+pub fn space_mark<Message: std.Clone>(mut v: ui.View<Message>, key: str, name: str, family: avatars.Family, size: f32, signal: Signal, theme: gui.theme.Theme) {
+    let shade: avatars.Shade = if theme.appearance == .Dark { .Dark } else { .Light }
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        avatars.show(mut v, "drawing", family, name, size, shade)
+        if !family.has_visor() || signal.activity == .Resting { return }
+        let fading = v.style(ui.Style { overlay: true, transition: .Curve(CROSS_FADE), animate: false, fade_enter: true, fade_exit: true })
+        v.stack("lit ${signal.activity}", ui.Box { h: .Fill, style: fading }) { mut v =>
+            let glow = glow_of(mut v, signal, theme)
+            avatars.show_glow(mut v, "visor", name, size, glow)
+        }
+    }
+}
+
+priv fn glow_of<Message>(mut v: ui.View<Message>, signal: Signal, theme: gui.theme.Theme) -> avatars.Glow {
+    match signal.activity {
+        .Resting | .Working => .Swept { beam: ui.clamp01(v.spring("beam", if signal.beam == .Left { 0.0 } else { 1.0 }, SWEEP)) },
+        .Waiting => .Steady { ink: visor_ink(theme.waiting) },
+        .Ended => .Steady { ink: visor_ink(theme.finished) },
+    }
+}
+
+fn visor_ink(tone: gui.theme.Rgb) -> u32 {
+    let strongest = std.num.max(tone.red, std.num.max(tone.green, tone.blue)).to_u32()
+    let lifted = { channel: u8 => if strongest == 0 { LIGHT_PEAK } else { std.num.max(channel.to_u32(), channel.to_u32() * LIGHT_PEAK / strongest) } }
+    lifted(tone.red) << 16 | lifted(tone.green) << 8 | lifted(tone.blue)
 }
