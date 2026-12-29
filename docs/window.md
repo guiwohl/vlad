@@ -59,7 +59,8 @@ Tabs are put in order in the tree of the sidebar: by dragging, or with Alt and t
 A click anywhere on a folder or a space folds and unfolds it; a space without tabs is opened instead. Enter goes to
 the space, as does "Go to space" in its menu. A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the
 movement ends. The sidebar warns in words as well as in colour. Each space is known by
-its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. Only folders have an icon
+its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. With Bots, the first of them, the
+light of the visor also tells whether the space works, waits for you or has ended something you have not seen. Only folders have an icon
 and a colour to choose.
 
 `sidebar.items` chooses how the spaces look. Lines are the compact tree with its guides. Cards are not a tree: nothing

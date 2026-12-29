@@ -64,8 +64,25 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 
 An avatar comes from the name alone: trimmed and in lower case it seeds a generator, which picks the hue and the parts
 of the drawing, so the same name is the same avatar on every computer and a new name is a new one. Three tones of one
-hue, fixed for dark and for light grounds. `packages/avatars` holds the nine families; its golden test holds what the
-approved drafts gave for twenty names in each. A drawn avatar is kept until its name, family, size or ground changes.
+hue, fixed for dark and for light grounds. `packages/avatars` holds the ten families; its golden test holds what the
+approved drafts gave for twenty names in each of the nine that are drawings only. A drawn avatar is kept until its name, family, size or ground changes.
+
+Bots, the family of who never chose one, are heads of machines: one hard outline, a dark visor and one part in the
+colour of the name, on a mass that is grey with a little of that colour. The visor tells what the space does, and only
+its light changes, never the head. The light repeats what the marks in the rows say, and is never the only place to
+read it.
+
+| The space | The light |
+|---|---|
+| has a tab that waits for the person | steady, in the amber of waiting |
+| else, has a tab that works | near white; a brighter beam crosses it now and then |
+| else, has a tab that ended and was not seen | steady, in the green of finished |
+| else | almost out |
+
+One light fades into the next in 200 ms, also when motion is reduced. Only one visor is crossed at a time, and each one
+no more often than every five seconds. A beam waits until the person has not typed for a second. There are none in a
+window without the focus, with the sidebar hidden or with reduced motion, and a window where nobody works is not woken
+for them. The other families stay still.
 
 While a space is named, its avatar stands beside the field at 48 px. Every letter fades the old one out and the new one
 in within 90 ms, also when motion is reduced; the last letter always wins, so typing never waits.

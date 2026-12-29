@@ -87,7 +87,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
-| `avatars` | The drawing a name gives a space, in nine families, and the mark of Vlad | nothing of ours |
+| `avatars` | The drawing a name gives a space, in ten families, and the mark of Vlad | nothing of ours |
 | `session_bus` | The small client of the session bus: its address, its messages, one line to it | nothing of ours |
 | `folder_picker` | Asking the desktop for folders through its portal, over the session bus | `session_bus` |
 | `desktop_motion` | Hearing from the desktop's portal how much motion the person wants | `session_bus` |
