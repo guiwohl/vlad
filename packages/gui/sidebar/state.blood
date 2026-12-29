@@ -76,18 +76,18 @@ priv fn State.on_tree(mut state: State, event: TreeEvent, contents: Contents) ->
     let .Some(organisation) = contents.organisation else { return [] }
     let rows = presenting.spaces.rows_of(organisation)
     match event {
-        .PointerMoved { at } => state.follow(rows, at, contents.measure),
+        .PointerMoved { at } => state.follow(rows, at, contents),
         .PointerLeft => { state.hovered = .None; [] }
         .Pressed { at } => state.press(rows, at, contents),
-        .Released { at, window } => state.release(rows, organisation, at, window, contents.measure),
+        .Released { at, window } => state.release(rows, organisation, at, window, contents),
         .Abandoned => { state.grip = .Resting; [] }
         .MenuAsked { at, window } => {
-            let .Some(row) = row_under(rows, at.y, contents.measure) else { return [] }
+            let .Some(row) = contents.arrangement(rows).under(at.y) else { return [] }
             state.open_menu(organisation, rows[row].node(), window)
         }
         .MenuAskedByKeyboard { tree } => {
             let .Some(row) = state.cursor_row(rows, contents) else { return [] }
-            state.open_menu(organisation, rows[row].node(), ui.canvas.Pt.new(tree.x + row_inset(rows[row].depth), tree.y + row_top(row + 1, contents.measure)))
+            state.open_menu(organisation, rows[row].node(), ui.canvas.Pt.new(tree.x + row_inset(rows[row].depth), tree.y + contents.arrangement(rows).foot(row)))
         }
         .Walked { walk } => state.walk(rows, walk, contents),
         .Performed { act } => {
@@ -97,8 +97,8 @@ priv fn State.on_tree(mut state: State, event: TreeEvent, contents: Contents) ->
     }
 }
 
-priv fn State.follow(mut state: State, rows: Vec<presenting.spaces.Row>, at: TreePoint, measure: gui.tokens.Measure) -> Vec<Request> {
-    state.hovered = row_under(rows, at.y, measure).map { move row => rows[row].node() }
+priv fn State.follow(mut state: State, rows: Vec<presenting.spaces.Row>, at: TreePoint, contents: Contents) -> Vec<Request> {
+    state.hovered = contents.arrangement(rows).under(at.y).map { move row => rows[row].node() }
     match state.grip {
         .Resting => [],
         .Pressed { node, at: start } => {
@@ -107,7 +107,7 @@ priv fn State.follow(mut state: State, rows: Vec<presenting.spaces.Row>, at: Tre
         }
         .Carrying { node, .. } => {
             state.grip = .Carrying { node, at }
-            state.reveal(at.y - measure.row(), 2.0 * measure.row())
+            state.reveal(at.y - contents.measure.row(), 2.0 * contents.measure.row())
         }
     }
 }
@@ -120,31 +120,37 @@ fn State.reveal(state: State, top: f32, height: f32) -> Vec<Request> {
 
 pub fn State.reveal_selection(state: State, contents: Contents) -> Vec<Request> {
     let .Some(organisation) = contents.organisation else { return [] }
-    let .Some(row) = presenting.spaces.rows_of(organisation).find_index({ row => leads(row, contents) }) else { return [] }
-    state.reveal(row_top(row, contents.measure), contents.measure.row())
+    let rows = presenting.spaces.rows_of(organisation)
+    let .Some(row) = rows.find_index({ row => leads(row, contents) }) else { return [] }
+    state.reveal_row(rows, row, contents)
+}
+
+priv fn State.reveal_row(state: State, rows: Vec<presenting.spaces.Row>, row: u64, contents: Contents) -> Vec<Request> {
+    let arrangement = contents.arrangement(rows)
+    state.reveal(arrangement.top(row), arrangement.height(row))
 }
 
 priv fn State.press(mut state: State, rows: Vec<presenting.spaces.Row>, at: TreePoint, contents: Contents) -> Vec<Request> {
     let requests: Vec<Request> = if state.surface is .Renaming { .. } { state.submit(contents) } else { [.Focus(.Tree)] }
-    let .Some(row) = row_under(rows, at.y, contents.measure) else { return requests }
+    let .Some(row) = contents.arrangement(rows).under(at.y) else { return requests }
     let node = rows[row].node()
     state.cursor = .Some(node)
     state.grip = .Pressed { node, at }
     requests
 }
 
-priv fn State.release(mut state: State, rows: Vec<presenting.spaces.Row>, organisation: contract.organisation.Snapshot, at: TreePoint, window: ui.canvas.Pt, measure: gui.tokens.Measure) -> Vec<Request> {
+priv fn State.release(mut state: State, rows: Vec<presenting.spaces.Row>, organisation: contract.organisation.Snapshot, at: TreePoint, window: ui.canvas.Pt, contents: Contents) -> Vec<Request> {
     let grip = state.grip
     state.grip = .Resting
     match grip {
         .Resting => [],
-        .Carrying { node, .. } => match landing(organisation, rows, node, landing_point(at), measure) {
+        .Carrying { node, .. } => match landing(organisation, rows, node, landing_point(at), contents.arrangement(rows)) {
             .Some(found) => [.Organise(found.command.clone())],
             .None => [],
         },
         .Pressed { node, .. } => {
             let .Some(row) = presenting.spaces.position_of(rows, node) else { return [] }
-            match zone_of(rows[row], at, measure) {
+            match zone_of(rows[row], at, contents.measure) {
                 .More => state.open_menu(organisation, node, window),
                 .FoldMark => folding(rows[row], .Toggle),
                 .Name => clicked(organisation, rows[row]),
@@ -200,12 +206,12 @@ fn State.walk(mut state: State, rows: Vec<presenting.spaces.Row>, walk: Walk, co
         .Up => here.saturating_sub(1),
         .Down => std.num.min(here + 1, last),
     }
-    state.place_cursor(rows, next, contents.measure)
+    state.place_cursor(rows, next, contents)
 }
 
-fn State.place_cursor(mut state: State, rows: Vec<presenting.spaces.Row>, row: u64, measure: gui.tokens.Measure) -> Vec<Request> {
+fn State.place_cursor(mut state: State, rows: Vec<presenting.spaces.Row>, row: u64, contents: Contents) -> Vec<Request> {
     state.cursor = .Some(rows[row].node())
-    state.reveal(row_top(row, measure), measure.row())
+    state.reveal_row(rows, row, contents)
 }
 
 priv fn State.open_menu(mut state: State, organisation: contract.organisation.Snapshot, node: presenting.spaces.Node, at: ui.canvas.Pt) -> Vec<Request> {
