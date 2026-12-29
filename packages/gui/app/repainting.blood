@@ -1,0 +1,45 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+struct Repainting { from: gui.theme.Theme, begun: std.time.Instant, drawn_at: std.time.Instant }
+
+priv const BLENDING_FRAME_TIME: u64 = 16_000_000
+
+priv const AS_GOOD_AS_THERE: f32 = 0.995
+
+fn State.goal_theme(state: State) -> gui.theme.Theme { theme_for(state.preferences, state.desktop_palette) }
+
+fn State.repaint(mut state: State, palette: Option<gui.theme.Palette>) {
+    let goal_before = state.goal_theme()
+    let is_first = state.desktop_palette is .None
+    state.desktop_palette = palette
+    if state.goal_theme() == goal_before { return }
+    if is_first { return state.restyle() }
+    state.repainting = .Some(Repainting { from: state.theme, begun: state.now, drawn_at: state.now })
+    state.describe_look()
+}
+
+fn State.repaints_at(state: State) -> Option<std.time.Instant> {
+    if state.repainting is .Some(repainting) { .Some(after(repainting.drawn_at, BLENDING_FRAME_TIME)) } else { .None }
+}
+
+fn State.go_on_repainting(mut state: State) {
+    let .Some(repainting) = state.repainting else { return }
+    if state.now < after(repainting.drawn_at, BLENDING_FRAME_TIME) { return }
+    let share = repainting.share_at(state.now, state.preferences.motion)
+    if share >= AS_GOOD_AS_THERE { return state.put_on(state.goal_theme()) }
+    state.repainting = .Some(Repainting { drawn_at: state.now, ..repainting })
+    state.recolour(gui.theme.Theme.blended(repainting.from, state.goal_theme(), share))
+}
+
+priv fn Repainting.share_at(repainting: Repainting, now: std.time.Instant, choice: gui.tokens.MotionChoice) -> f32 {
+    let gesture: gui.motion.Gesture = if choice == .Full { .Repaint } else { .Touch }
+    let seconds = (now.ns.saturating_sub(repainting.begun.ns) / 1_000).to_f32() / 1_000_000.0
+    motion.sample(gesture.spring(), 0.0, 0.0, 1.0, seconds).x
+}
+
+priv fn State.recolour(mut state: State, theme: gui.theme.Theme) {
+    state.theme = theme
+    state.screen.recolour(theme)
+    if state.editor.page is .Some(_) { state.recolour_page() }
+}

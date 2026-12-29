@@ -1,0 +1,74 @@
+namespace desktop_motion
+
+pub service DesktopMotion {
+    fn watch();
+    fn descriptor() -> Option<i32>;
+    fn heard() -> Option<Wish>;
+}
+
+priv linear struct Listening { line: session_bus.Line, conversation: Conversation, told: Wish }
+
+priv enum Ear {
+    Deaf
+    Open { listening: Listening }
+}
+
+pub layer DesktopMotion.Portal(bus: Option<str>): DesktopMotion needs { std.sys.Unix, std.sys.Net } {
+    let ear: Shared<Mutex<Ear>> = Shared.new_mutex<Ear>(.Deaf)
+    defer release(move ear)
+    fn watch() { ear.with_mutex { mut held => if held is .Deaf { close(std.mem.replace(mut held, opened(bus))) } } }
+    fn descriptor() -> Option<i32> { ear.with_mutex { mut held => if held is .Open(listening) { .Some(listening.line.descriptor()) } else { .None } } }
+    fn heard() -> Option<Wish> { ear.with_mutex { mut held => listen(mut held) } }
+}
+
+pub layer DesktopMotion.Wishing(wish: Wish): DesktopMotion {
+    let untold: Shared<Mutex<bool>> = Shared.new_mutex<bool>(false)
+    fn watch() { untold.with_mutex { mut held => { held = true } } }
+    fn descriptor() -> Option<i32> { .None }
+    fn heard() -> Option<Wish> { untold.with_mutex { mut held => if std.mem.replace(mut held, false) { .Some(wish) } else { .None } } }
+}
+
+priv fn release(move ear: Shared<Mutex<Ear>>) needs { std.sys.Net } { Shared.release_mutex_with(move ear) { move held => close(move held) } }
+
+priv fn opened(bus: Option<str>) -> Ear needs { std.sys.Unix, std.sys.Net } {
+    match move session_bus.called(bus) {
+        .Some(line) => {
+            let conversation = Conversation.opening(line.user)
+            .Open(Listening { line: move line, conversation, told: .Full })
+        }
+        .None => .Deaf
+    }
+}
+
+priv fn listen(mut ear: Ear) -> Option<Wish> needs { std.sys.Net } {
+    match move std.mem.replace(mut ear, .Deaf) {
+        .Deaf => .None
+        .Open(held) => {
+            let listening = held
+            let exchanged: Option<()> = try exchange(mut listening)
+            let wish = listening.conversation.wish()
+            let news: Option<Wish> = if wish == listening.told { .None } else { .Some(wish) }
+            listening.told = wish
+            if exchanged is .Some(_) { close(std.mem.replace(mut ear, .Open(move listening))) } else { close(.Open(move listening)) }
+            news
+        }
+    }
+}
+
+priv fn exchange(mut listening: Listening) needs { std.sys.Net } fails { std.sys.IoError, session_bus.Unreadable } {
+    listening.line.say(mut listening.conversation.talk.to_say)?
+    while listening.line.next_heard()? is .Some(heard) {
+        listening.conversation.hear(heard.view_of())?
+        listening.line.say(mut listening.conversation.talk.to_say)?
+    }
+}
+
+priv fn close(move ear: Ear) needs { std.sys.Net } {
+    match move ear {
+        .Deaf => ()
+        .Open(listening) => {
+            let Listening { line, .. } = move listening
+            session_bus.hang_up(move line)
+        }
+    }
+}

@@ -33,6 +33,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 | Arrive | panels, menus | spring, 200 ms, overshoot under 1 %, at rest by 260 ms |
 | Leave | the same things going away | 160 ms, always quicker than arriving |
 | Tell | bars, charts and figures reaching their value | spring, 200 ms, staggered by 18 ms over the first five, once per opening |
+| Repaint | the colours of another desktop theme | 420 ms, no overshoot |
 
 - Panels grow out of what opened them (a row, a card, a button) and return into it. The finished panel, with its
   content, is scaled evenly from the height of that row while its centre travels to the middle; the
@@ -46,7 +47,9 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - The Agents and the Editor views stand side by side. The one that comes is there from the first frame, alone, and slides its last 12 points; nothing of the other stays to fade, so two texts never lie over each other; turned back halfway, it goes on from where it was. With reduced motion it fades in on the ground.
 - A call for attention opens a ring three times, 1.2 s each, and rests. It is not repeated for an agent that already waited when it came into view.
 - Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
-- Reduced motion turns all of it into a fade of 90 ms.
+- The meters of the sidebar are read once a second and stay out of the way: a new reading is there in one frame. Only another level, or ten points or more, rolls, and nothing rolls within a second of typing.
+- Another theme of the desktop arrives as a blend of every colour, those of the terminal and of Markdown pages included, and goes on from the colours on screen when a third one comes. The first theme is simply there, and programs in terminals hear of the new one once, at the start.
+- Reduced motion turns all of it into a fade of 90 ms. It follows the desktop unless the person chooses Full or Reduced; a desktop that does not answer means Full.
 - Nothing is drawn while nothing moves. A mark that turns without end is drawn 30 times a second, and 10 times while the window has no focus. A frame of a movement costs less than 4 ms on this machine.
 
 ## Agents

@@ -1,0 +1,45 @@
+namespace desktop_motion
+
+priv fn hears(bus: std.os.Fd, expected: str) needs { DesktopMotion, std.sys.Net } fails { std.sys.IoError } {
+    assert DesktopMotion.heard() is .None
+    let heard = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(bus, mut heard)?
+    assert std.bytes.find(heard.view_of(), 0, heard.len(), std.bytes.of_str(expected)) < heard.len()
+}
+
+test "the desktop is asked over the bus, tells its wish once and may leave" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_bus")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("bus")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { DesktopMotion.Portal(.Some(path)) } {
+            DesktopMotion.watch()
+            assert DesktopMotion.descriptor() is .Some(_)
+            {
+                let visitor = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move visitor)
+                hears(visitor, "AUTH EXTERNAL")?
+                std.sys.Net.send(visitor, b"OK 0123456789abcdef\r\n")?
+                hears(visitor, "Hello")?
+                std.sys.Net.send(visitor, session_bus.text_from_bus(session_bus.HELLO, "s", ":1.42"))?
+                hears(visitor, "reduced-motion")?
+                std.sys.Net.send(visitor, answered(REDUCED_MOTION, "u", 1))?
+                assert DesktopMotion.heard() == .Some(.Reduced) && DesktopMotion.heard() is .None
+            }
+            assert DesktopMotion.heard() is .None && DesktopMotion.descriptor() is .None
+        }
+    }
+}
+
+test "without a bus the desktop has no wish and there is nothing to wait on" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        for bus in [Option<str>.None, .Some("/tmp/vlad_no_such_bus")] {
+            provide { DesktopMotion.Portal(bus) } {
+                DesktopMotion.watch()
+                assert DesktopMotion.heard() is .None && DesktopMotion.descriptor() is .None
+            }
+        }
+    }
+}
