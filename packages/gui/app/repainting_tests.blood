@@ -1,0 +1,97 @@
+namespace gui.app
+
+priv fn painted_dark() -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+    stage.replays(1, "$ ")?
+    stage.send(.DesktopThemeRead(.Some(gui.theme.DARK_PALETTE)))?
+    stage
+}
+
+priv fn Stage.waits(mut stage: Stage, milliseconds: u64) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.clock += milliseconds
+    stage.send(.TimePassed)?
+}
+
+test "the first theme of the desktop is simply there" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+        stage.send(.DesktopThemeRead(.Some(gui.theme.LIGHT_PALETTE)))?
+        assert stage.state.theme == stage.state.goal_theme() && stage.state.theme.appearance == .Light
+    }
+}
+
+test "another theme of the desktop comes by blending, in the terminal too, and ends exactly" {
+    provide { client.ByteStream.Memory } {
+        let stage = painted_dark()?
+        let dark = stage.state.theme
+        stage.send(.DesktopThemeRead(.Some(gui.theme.LIGHT_PALETTE)))?
+        assert stage.state.theme == dark
+        stage.waits(100)?
+        assert stage.state.theme != dark && stage.state.theme != stage.state.goal_theme()
+        assert stage.state.screen.pane.theme == gui.terminal.colors(stage.state.theme)
+        stage.waits(600)?
+        assert stage.state.theme == stage.state.goal_theme() && stage.state.theme.appearance == .Light
+        assert stage.state.screen.pane.theme == gui.terminal.colors(stage.state.theme)
+    }
+}
+
+test "a blend asks for its next frame and then lets the window rest" {
+    provide { client.ByteStream.Memory } {
+        let stage = painted_dark()?
+        stage.state.screen.pane.cursor_blink_enabled = false
+        stage.send(.DesktopThemeRead(.Some(gui.theme.LIGHT_PALETTE)))?
+        assert stage.state.wakes_at() is .Some(next) && next <= after_ms(16)
+        stage.waits(700)?
+        assert stage.state.repaints_at() is .None
+    }
+}
+
+test "a third theme goes on from the colours on screen" {
+    provide { client.ByteStream.Memory } {
+        let stage = painted_dark()?
+        stage.send(.DesktopThemeRead(.Some(gui.theme.LIGHT_PALETTE)))?
+        stage.waits(100)?
+        let shown = stage.state.theme
+        stage.send(.DesktopThemeRead(.Some(gui.theme.DARK_PALETTE)))?
+        assert stage.state.theme == shown
+        stage.waits(700)?
+        assert stage.state.theme.appearance == .Dark
+    }
+}
+
+priv fn Stage.descriptions(stage: Stage) -> Vec<contract.terminal.Look> {
+    let looks: Vec<contract.terminal.Look> = []
+    for message in stage.told { if message is .Command { command: .ShowTerminalsAs(look), .. } { looks.push(look) } }
+    looks
+}
+
+test "programs are told of the new theme once, and only of the theme that stays" {
+    provide { client.ByteStream.Memory } {
+        let stage = painted_dark()?
+        stage.told.clear()
+        stage.send(.DesktopThemeRead(.Some(gui.theme.LIGHT_PALETTE)))?
+        for _ in 0..10 { stage.waits(70)? }
+        let goal = gui.terminal.Look { theme: stage.state.goal_theme(), ..stage.state.look() }
+        assert stage.descriptions() == [goal.for_programs()]
+    }
+}
+
+test "a blend is short when motion is reduced" {
+    provide { client.ByteStream.Memory } {
+        let stage = painted_dark()?
+        stage.state.preferences.motion = .Reduced
+        stage.send(.DesktopThemeRead(.Some(gui.theme.LIGHT_PALETTE)))?
+        stage.waits(150)?
+        assert stage.state.theme == stage.state.goal_theme()
+    }
+}
+
+test "a setting that changes during a blend shows the new theme at once" {
+    provide { client.ByteStream.Memory } {
+        let stage = painted_dark()?
+        stage.send(.DesktopThemeRead(.Some(gui.theme.LIGHT_PALETTE)))?
+        stage.waits(100)?
+        stage.state.restyle()
+        assert stage.state.theme == stage.state.goal_theme()
+    }
+}

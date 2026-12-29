@@ -1,0 +1,81 @@
+namespace desktop_motion
+
+@derive(Copy, Eq, Show) pub enum Wish { Full, Reduced }
+
+struct Conversation { talk: session_bus.Talk, for_people: Wish, for_animations: Wish }
+
+priv const LISTENING: u32 = 2
+
+priv const REDUCED_MOTION: u32 = 3
+
+priv const ANIMATIONS: u32 = 4
+
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+
+priv const SETTINGS: str = "org.freedesktop.portal.Settings"
+
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+
+priv const FOR_PEOPLE: (str, str) = ("org.freedesktop.appearance", "reduced-motion")
+
+priv const FOR_ANIMATIONS: (str, str) = ("org.gnome.desktop.interface", "enable-animations")
+
+priv const DEEPEST_VARIANT: u64 = 4
+
+fn Conversation.opening(user: u32) -> Conversation {
+    Conversation { talk: session_bus.Talk.opening(user), for_people: .Full, for_animations: .Full }
+}
+
+fn Conversation.wish(conversation: Conversation) -> Wish {
+    if conversation.for_people == .Reduced || conversation.for_animations == .Reduced { .Reduced } else { .Full }
+}
+
+fn Conversation.hear(mut conversation: Conversation, bytes: [u8]) fails { session_bus.Unreadable } {
+    for incoming in conversation.talk.hear(bytes)? { conversation.follow(incoming)? }
+}
+
+priv fn Conversation.follow(mut conversation: Conversation, incoming: session_bus.Incoming) fails { session_bus.Unreadable } {
+    match incoming.kind {
+        .Return if incoming.reply_to == session_bus.HELLO => conversation.ask()
+        .Return if incoming.reply_to == REDUCED_MOTION => conversation.learn(FOR_PEOPLE, incoming.body, 0, incoming.signature)?
+        .Return if incoming.reply_to == ANIMATIONS => conversation.learn(FOR_ANIMATIONS, incoming.body, 0, incoming.signature)?
+        .Signal if incoming.member == "SettingChanged" && incoming.signature == "ssv" => {
+            let at: u64 = 0
+            let group = session_bus.take_text(incoming.body, mut at)?
+            let name = session_bus.take_text(incoming.body, mut at)?
+            conversation.learn((group, name), incoming.body, at, "v")?
+        }
+        _ => ()
+    }
+}
+
+priv fn Conversation.ask(mut conversation: Conversation) {
+    let rule = "type='signal',sender='$PORTAL',interface='$SETTINGS',member='SettingChanged'"
+    conversation.talk.say(session_bus.call_of_bus(LISTENING, "AddMatch", rule))
+    conversation.talk.say(reading_of(REDUCED_MOTION, FOR_PEOPLE))
+    conversation.talk.say(reading_of(ANIMATIONS, FOR_ANIMATIONS))
+}
+
+priv fn reading_of(serial: u32, setting: (str, str)) -> session_bus.Call {
+    let body = std.bytes.Bytes.new()
+    session_bus.put_text(mut body, setting.0)
+    session_bus.put_text(mut body, setting.1)
+    session_bus.Call { serial, destination: PORTAL, path: PORTAL_PATH, interface: SETTINGS, member: "Read", signature: "ss", body }
+}
+
+priv fn Conversation.learn(mut conversation: Conversation, setting: (str, str), body: [u8], from: u64, signature: str) fails { session_bus.Unreadable } {
+    if setting != FOR_PEOPLE && setting != FOR_ANIMATIONS { return }
+    let at = from
+    let .Some(number) = number_in(body, mut at, signature)? else { return }
+    if setting == FOR_PEOPLE {
+        conversation.for_people = if number == 1 { .Reduced } else { .Full }
+    } else {
+        conversation.for_animations = if number == 0 { .Reduced } else { .Full }
+    }
+}
+
+priv fn number_in(body: [u8], mut at: u64, signature: str) -> Option<u32> fails { session_bus.Unreadable } {
+    let held = signature.clone()
+    for _ in 0..DEEPEST_VARIANT { if held == "v" { held = session_bus.take_signature(body, mut at)? } }
+    if held == "u" || held == "b" { .Some(session_bus.take_number(body, mut at)?) } else { .None }
+}
