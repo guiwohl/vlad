@@ -1,6 +1,6 @@
 namespace tui
 
-priv fn coded(codes: [(u64, str)]) -> contract.State {
+fn coded(codes: [(u64, str)]) -> contract.State {
     let known: Vec<contract.jumping.TabCode> = [contract.jumping.TabCode { tab: tab_id(number), code: code.clone() } for (number, code) in codes]
     .Jumping(contract.jumping.Snapshot { codes: known, guidance: .Offered })
 }
@@ -9,8 +9,16 @@ priv fn stage_with_codes() -> Stage needs { Core } fails { contract.FrameTooLarg
     let stage = Stage.sample()?
     stage.holds(coded([(20u64, "a"), (21u64, "b"), (22u64, "s"), (23u64, "qn")]))?
     stage.replays(20, "first program")?
+    stage.jumps_by("=")?
     stage
 }
+
+priv fn Stage.jumps_by(mut stage: Stage, prefix: str) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let chosen = contract.settings.Setting { key: contract.settings.Key { name: "keys.jump" }, value: .Text(prefix.clone()), source: .Chosen }
+    stage.holds(.Settings(contract.settings.Snapshot { settings: [chosen], problems: [] }))?
+}
+
+priv fn Stage.strikes(mut stage: Stage, chord: str) needs { Core } fails { contract.FrameTooLarge, std.Malformed } { stage.send(.Pressed(tui.keys.press_named(chord)))? }
 
 priv fn typed_in_all(stage: Stage) -> str {
     let typed = ""
@@ -47,7 +55,45 @@ test "a letter shows its session in the next frame, and types nothing" {
         stage.press(["=", "Q", "N"])?
         assert stage.state.current_tab() is .Some(tab) && tab.tab == tab_id(23)
         assert typed_in_all(stage) == ""
-        assert stage.asked_to(.CountJump)
+        assert !stage.asked_to(.CountJump)
+    }
+}
+
+test "Ctrl+B jumps for who chose nothing, and twice it reaches the program once" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.holds(.Settings(contract.settings.Snapshot { settings: [], problems: [] }))?
+        stage.strikes("Ctrl+B")?
+        assert typed_in_all(stage) == "" && stage.state.waiting.is_on()
+        stage.strikes("Ctrl+B")?
+        assert typed_in_all(stage) == "\u{2}" && !stage.state.waiting.is_on()
+        stage.strikes("Ctrl+B")?
+        stage.press(["S"])?
+        assert stage.state.current_tab() is .Some(tab) && tab.tab == tab_id(22)
+    }
+}
+
+test "a modifier pressed alone, as some terminals tell, does not end the waiting" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.press(["="])?
+        let left_control: u32 = 57_442
+        let .Some(alone) = tui.keys.press_of(.Key { code: left_control, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: left_control, us_key: .None }) else { assert false }
+        stage.send(.Pressed(alone))?
+        assert stage.state.waiting.is_on()
+    }
+}
+
+test "the hints come after a second without a key and leave with the letters" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        stage.press(["="])?
+        assert stage.state.jump_hints() is .None && stage.state.wakes_at() is .Some(moment) && moment.ns <= stage.state.now.instant.ns + 1_000_000_000
+        stage.clock += 1_000
+        stage.send(.TimePassed)?
+        assert stage.state.jump_hints() is .Some(_) && stage.state.waiting.hints_due() is .None
+        stage.press(["Escape"])?
+        assert stage.state.jump_hints() is .None
     }
 }
 
@@ -120,7 +166,6 @@ test "the letters stand where the marks were, also of folded and hidden sessions
         stage.press(["="])?
         let letters = stage.screen()
         for line in ["a tab 20", "b tab 21", "s tab 22", "qn tab 23", "Waiting for you"] { assert letters.contains(line) }
-        assert letters.contains("Space next agent that needs you")
         stage.press(["Q"])?
         assert stage.screen().contains("qn tab 23")
         stage.press(["Escape"])?
@@ -137,6 +182,7 @@ test "a hundred sessions are all seen by their letter and all reached" {
         let codes = agents_codes(100)
         stage.holds(coded([(100 + index, codes[index].clone()) for index in 0..100]))?
         stage.replays(100, "first program")?
+        stage.jumps_by("=")?
         stage.press(["="])?
         let letters = stage.screen()
         for code in codes { assert letters.contains("$code tab") }
@@ -172,9 +218,16 @@ test "a person chooses the letter of a session in its menu" {
 test "an empty setting turns the prefix into an ordinary key" {
     provide { client.ByteStream.Memory } {
         let stage = stage_with_codes()?
-        let off = contract.settings.Setting { key: contract.settings.Key { name: "keys.jump" }, value: .Text(""), source: .Chosen }
-        stage.holds(.Settings(contract.settings.Snapshot { settings: [off], problems: [] }))?
+        stage.jumps_by("")?
         stage.press(["=", "S"])?
         assert typed_in_all(stage) == "=s"
+    }
+}
+
+test "the settings are asked for before the sessions, so that a chosen jump key holds from the first look" {
+    provide { client.ByteStream.Memory } {
+        let stage = stage_with_codes()?
+        let asked = [subject for message in stage.told if message is .Subscribe(subject)]
+        assert asked[0] == .Settings
     }
 }
