@@ -1,0 +1,81 @@
+namespace gui.sidebar
+
+priv fn carded_contents() -> Contents fails { ChoiceError } { Contents { choices: Choices { items: .Cards, ..default_choices()? }, ..sample_contents()? } }
+
+priv fn on_card(contents: Contents, node: presenting.spaces.Node, share: f32) -> TreePoint fails { std.NotFound } {
+    let .Some(organisation) = contents.organisation else { fail std.NotFound {} }
+    let rows = presenting.spaces.rows_of(organisation)
+    let .Some(row) = presenting.spaces.position_of(rows, node) else { fail std.NotFound {} }
+    let body = contents.arrangement(rows).body(row)
+    TreePoint { x: 100.0, y: body.top + body.height * share, width: 260.0 }
+}
+
+priv fn release_at(at: TreePoint) -> Event { .Tree(.Released { at, window: ui.canvas.Pt.new(at.x, at.y) }) }
+
+test "a click on either line of a card goes to its session" {
+    let contents = carded_contents()?
+    for share in [0.1f32, 0.9] {
+        let state = State.new()
+        let at = on_card(contents, tab(21), share)?
+        let _ = state.receive(.Tree(.Pressed(at)), contents)
+        assert state.receive(release_at(at), contents) == [Request.SelectTab(contract.TabId { number: 21 })]
+    }
+}
+
+test "a press on the right end of a card opens its menu" {
+    let contents = carded_contents()?
+    let state = State.new()
+    let at = TreePoint { x: 240.0, ..on_card(contents, tab(21), 0.5)? }
+    let _ = state.receive(.Tree(.Pressed(at)), contents)
+    let _ = state.receive(release_at(at), contents)
+    assert state.surface is .Menu { .. }
+}
+
+test "a card dragged to the lower half of another lands after it" {
+    let contents = carded_contents()?
+    let state = State.new()
+    let from = on_card(contents, tab(23), 0.5)?
+    let to = on_card(contents, tab(20), 0.8)?
+    let _ = state.receive(.Tree(.Pressed(from)), contents)
+    let _ = state.receive(.Tree(.PointerMoved(to)), contents)
+    assert state.receive(release_at(to), contents) == [Request.Organise(.MoveTab { tab: contract.TabId { number: 23 }, place: tab_place(10, 1) })]
+}
+
+test "walking to a card that is only half visible scrolls until it is whole" {
+    let contents = carded_contents()?
+    let state = State.new()
+    let .Some(organisation) = contents.organisation else { assert false }
+    let arrangement = contents.arrangement(presenting.spaces.rows_of(organisation))
+    let viewport = arrangement.top(2) + 20.0
+    state.tree_place = gui.parts.ScrollPlace { offset: 0.0, content: arrangement.total(), viewport }
+    walk_to(mut state, contents, 1)
+    assert state.receive(.Tree(.Walked(.Down)), contents) == [Request.ScrollTree(arrangement.top(3) - viewport)]
+}
+
+priv fn card_part(node: presenting.spaces.Node, part: str) -> ui.Id { FocusTarget.Tree.id(State.new(), sidebar_id(), over_id()).child("rows").child(row_key(node)).child("row").child("content").child(part) }
+
+test "the avatar and the name of a space keep their place across when it folds" {
+    let shell = ui.FakeShell {}
+    let lefts: Vec<(f32, f32)> = []
+    for fold in [contract.organisation.Fold.Expanded, .Collapsed] {
+        let organisation = sample_organisation()
+        organisation.spaces[0].fold = fold
+        let stage = Stage { state: State.new(), contents: Contents { organisation: .Some(organisation), ..carded_contents()? }, requests: [] }
+        let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
+        let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+        let .Some(avatar) = scene.rect_of(card_part(space(10), "icon")) else { fail std.NotFound {} }
+        let .Some(name) = scene.rect_of(card_part(space(10), "lines")) else { fail std.NotFound {} }
+        lefts.push((avatar.x, name.x))
+    }
+    assert lefts[0] == lefts[1]
+}
+
+test "the name of a card can be typed where the keyboard is sent" {
+    let stage = Stage { state: State.new(), contents: carded_contents()?, requests: [] }
+    let scene = ui.Scene.open<Event>(4096, 1000.0, 800.0)
+    let shell = ui.FakeShell {}
+    walk_to(mut stage.state, stage.contents, 2)
+    let _ = perform(mut stage.state, stage.contents, .Rename)
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    assert scene.rect_of(FocusTarget.RenameField.id(stage.state, sidebar_id(), over_id())).is_some()
+}
