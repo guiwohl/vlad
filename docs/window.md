@@ -97,8 +97,9 @@ mode, a menu of blocks).
 The text of the last file is laid out for the panel at rest and only scaled while it moves. In the panel a Markdown
 page has no line numbers and smaller headings (`Paper.Small`).
 
-Agents and Editor change as one movement of 28 px. The view that leaves is gone before anything of the other is seen.
-It stays drawn, unseen, until the movement ends: rows removed earlier would fade over the new view.
+Agents and Editor change as one movement of 12 px. Only the view that comes is drawn, whole, from the first frame.
+What stands in a view leaves at once (`leaving_at_once`): a row that faded out would lie over the text of the other view.
+The band of the sidebar's selection follows a `Stride`, told by every key and press before anything else hears of it.
 
 After something the person did, moving frames follow the display for 0.7 s. Otherwise they come every 16 ms.
 
