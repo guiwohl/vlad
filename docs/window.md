@@ -50,7 +50,7 @@ space, folders and file in the editor. Folders in the middle give way first when
 | Middle press on a tab or an open file | Closes it, through the same question as its shortcut |
 
 The three dots at the top of the sidebar open what concerns the whole window: the sidebar itself, the usage, the last
-file, the search of sessions, the settings and their shortcuts. With the sidebar hidden they stand before the breadcrumb,
+file, the search of sessions, the settings and their shortcuts, and first of all an update that is ready. With the sidebar hidden they stand before the breadcrumb,
 so there is always a way back. The settings grow out of them. Only what can be done now is listed, with the keys in use.
 Escape returns the keyboard and the focus to where they were.
 
@@ -102,6 +102,22 @@ version does not know are skipped. Text needs no word: the core holds it, saved 
 The last picture stays while this happens. When the new program is not installed yet, or cannot be executed, the
 window says so in one sentence and tries again every 2 s.
 
+A newer program put on disk by any means is offered. The window looks at its own file every 5 s, on a wake it has anyway.
+A file that differs from the running one in device, inode, length or time is looked at again a second later. When it is the
+same twice and may be executed, `UpdateWatch` runs it once with `--rehearse`: it draws one frame unseen and ends.
+
+| The rehearsal | The window |
+|---|---|
+| Ends well | Shows the card "Update ready", and "Update now" in the three dots for as long as it is so |
+| Fails, or takes more than 10 s | Says so once, and does not try that file again |
+
+Nothing happens until the person asks. Then the window waits up to 2 s for the core to confirm what was typed, looks at the
+file once more and executes it. A refusal at any point leaves the running window and is told by a card.
+
+Besides the words above, the view of a Markdown file and its place, the last file over the terminal and the scroll of the
+sidebar go along. The width of the sidebar is a setting. The usage, the settings, dialogs, the list of the breadcrumb,
+a search, Vim registers and marks do not return.
+
 A lost core is spoken of only after a second. What is typed in the meantime is kept and sent when it returns.
 
 ## Scrolling
@@ -150,11 +166,14 @@ and the time. There is no kind for usage, limits, processor, memory, disk or tem
 | Brief | 2 s | copied |
 | Quiet | 4 s | committed, picture saved elsewhere |
 | News | 8 s | agent finished, nothing pasted, link not found or refused, font missing, theme unreadable, something refused |
-| Needs you | 20 s | agent waiting, conflict, typing lost, core back, older version, update ready |
-| Failure | 30 s | not copied, not saved, file unreachable, settings unreadable, terminals lost |
+| Needs you | 20 s | agent waiting, conflict, typing lost, core back, older version |
+| Standing | until used or put away | update ready |
+| Failure | 30 s | not updated, not copied, not saved, file unreachable, settings unreadable, terminals lost |
 
 The bar shows the time left. Time stands still while the stack is spread or the window has no focus. The bar is drawn again
 only when it has moved about a pixel, at most every 24 ms. Without a card nothing is drawn.
+A card that stands has no bar. While it is there the stack keeps clear of the line the person types in: when the cursor is in the
+lower half of the terminal, the cards are lifted above it and the four rows before it. They move only when they are in the way.
 The same thing said twice is one card, which stays in place and starts its time again. News of an agent leaves when its tab is seen, works again or closes.
 
 | Message | Where | A click |
@@ -179,6 +198,8 @@ The same thing said twice is one card, which stays in place and starts its time 
 | Typing was lost or may not have arrived | card | the tab |
 | The connection broke before an answer | card | where it was asked |
 | Terminals lost, older holder, older core | card | the spaces |
+| A newer window is ready | card | becomes it |
+| The new window cannot start, or typing was not confirmed | card | copies the reason |
 | Reconnecting, sending the last typing before closing, answers to a jump | line at the bottom | |
 | Usage or the state of the machine unreadable or too large | their own place | |
 

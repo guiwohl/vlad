@@ -4,7 +4,33 @@ priv const FIRST_SIZE: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
 
 pub struct Visit { pub home_directory: str, pub doorbell: str, pub wanted_path: Option<contract.Path>, pub core_place: CorePlace, pub place: SavedPlace }
 
-pub fn run(visit: Visit, when_up: () -> (), renew: [str] -> str, start_core: || -> client.CoreStart from { start_core }) -> Opening
+pub fn run(
+    visit: Visit, when_up: () -> (), renew: [str] -> str, look: || -> InstalledProgram from { look }, start_core: || -> client.CoreStart from { start_core },
+) -> Opening
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Stdio, client.ByteStream, Desktop } fails { WindowError }
+{
+    run_on(.OnDesktop, visit, { _ => .None }, when_up, renew, look, start_core)?
+}
+
+pub fn run_unseen(
+    visit: Visit, person: State -> Option<Message>, when_up: () -> (), renew: [str] -> str,
+    look: || -> InstalledProgram from { look }, start_core: || -> client.CoreStart from { start_core },
+) -> Opening
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Stdio, client.ByteStream, Desktop } fails { WindowError }
+{
+    run_on(.Offscreen, visit, person, when_up, renew, look, start_core)?
+}
+
+pub fn rehearse(home_directory: str) needs { ui.WindowHost, std.sys.Clock, Desktop } fails { WindowError } {
+    let shell = open_shell(home_directory, FIRST_SIZE, .Offscreen)?
+    shell.draw_frame()
+    close_shell(mut shell)
+}
+
+priv fn run_on(
+    surface: Surface, visit: Visit, person: State -> Option<Message>, when_up: () -> (), renew: [str] -> str,
+    look: || -> InstalledProgram from { look }, start_core: || -> client.CoreStart from { start_core },
+) -> Opening
     needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Stdio, client.ByteStream, Desktop } fails { WindowError }
 {
     let hung = hang_doorbell(visit.doorbell) catch { problem => fail WindowError.NoDoorbell("$problem") }
@@ -13,16 +39,19 @@ pub fn run(visit: Visit, when_up: () -> (), renew: [str] -> str, start_core: || 
         return .AlreadyOpen
     }
     defer take_down(move doorbell, visit.doorbell)
-    let shell = open_shell(visit.home_directory, visit.place.size, .OnDesktop)?
+    let shell = open_shell(visit.home_directory, visit.place.size, surface)?
     shell.state.return_to(visit.place)
     shell.state.wanted_path = visit.wanted_path.clone()
     shell.state.core_place = visit.core_place
-    attend(mut shell, doorbell, when_up, renew, start_core)
+    attend(mut shell, doorbell, person, when_up, renew, look, start_core)
     close_shell(mut shell)
     .Closed
 }
 
-priv fn attend(mut shell: Shell, doorbell: Doorbell, when_up: () -> (), renew: [str] -> str, start_core: || -> client.CoreStart from { start_core })
+priv fn attend(
+    mut shell: Shell, doorbell: Doorbell, person: State -> Option<Message>, when_up: () -> (), renew: [str] -> str,
+    look: || -> InstalledProgram from { look }, start_core: || -> client.CoreStart from { start_core },
+)
     needs { ui.WindowHost, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Stdio, client.ByteStream, Desktop }
 {
     let errands = Errands.none(Helpers.installed())
@@ -30,7 +59,10 @@ priv fn attend(mut shell: Shell, doorbell: Doorbell, when_up: () -> (), renew: [
     let is_up = false
     while shell.is_running() {
         take_turn(mut shell, start_core)
+        if person(shell.state) is .Some(wish) { shell.tell(wish) }
         shell.renew_when_outdated(renew)
+        shell.look_at_installed(look)
+        shell.become_new_when_asked(renew, look)
         if !is_up && shell.framed_at is .Some(_) {
             is_up = true
             when_up()

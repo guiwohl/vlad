@@ -4,15 +4,46 @@ pub const RETURNED_TOGETHER: u64 = 3
 
 pub const BETWEEN_RETURNS_MS: u64 = 700
 
-pub struct ReturnQueue { priv waiting: Vec<contract.TerminalId>, priv next_at_ms: Option<u64> }
+pub const MOST_RECOVERIES: u64 = 2
 
-pub fn ReturnQueue.empty() -> ReturnQueue { ReturnQueue { waiting: [], next_at_ms: .None } }
+pub const RECOVERIES_COUNTED_FOR_MS: u64 = 60_000
+
+pub struct ReturnQueue {
+    priv waiting: Vec<contract.TerminalId>
+    priv next_at_ms: Option<u64>
+    priv recovered_ms: Vec<u64>
+    priv lost: Vec<contract.TerminalId>
+}
+
+pub fn ReturnQueue.empty() -> ReturnQueue { ReturnQueue { waiting: [], next_at_ms: .None, recovered_ms: [], lost: [] } }
 
 pub fn ReturnQueue.deadline(queue: ReturnQueue) -> Option<u64> { queue.next_at_ms }
 
 pub fn Subjects.return_all(mut subjects: Subjects, move terminals: Vec<contract.TerminalId>, now_ms: u64) -> Reaction {
-    subjects.returning.waiting = terminals
+    subjects.returning.waiting.append_move(terminals)
     subjects.return_some(now_ms)
+}
+
+pub fn ReturnQueue.remember_lost(mut queue: ReturnQueue, terminals: Vec<contract.TerminalId>) { queue.lost = terminals.clone() }
+
+pub fn ReturnQueue.take_lost(mut queue: ReturnQueue) -> Vec<contract.TerminalId> { std.mem.take(mut queue.lost) }
+
+priv fn ReturnQueue.may_recover(mut queue: ReturnQueue, now_ms: u64) -> bool {
+    queue.recovered_ms.retain { at_ms => at_ms + RECOVERIES_COUNTED_FOR_MS > now_ms }
+    if queue.recovered_ms.len() >= MOST_RECOVERIES { return false }
+    queue.recovered_ms.push(now_ms)
+    true
+}
+
+pub fn Subjects.recover(mut subjects: Subjects, missing: Vec<contract.TerminalId>, now_ms: u64) -> Option<Reaction> {
+    if !subjects.returning.may_recover(now_ms) { return .None }
+    let reaction = Reaction.none()
+    for terminal in missing {
+        subjects.organisation.give_up_resuming(terminal)
+        reaction.then(subjects.terminals.await_again(terminal))
+    }
+    reaction.then(subjects.return_all(missing.clone(), now_ms))
+    .Some(reaction)
 }
 
 pub fn Subjects.go_on_returning(mut subjects: Subjects, now_ms: u64) -> Reaction {

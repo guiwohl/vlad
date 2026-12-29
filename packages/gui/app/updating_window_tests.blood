@@ -1,0 +1,106 @@
+namespace gui.app
+
+priv fn Room.point_at(mut room: Room, x: f32, y: f32) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: now().ns })
+}
+
+@tag("processes")
+test "the card of an update leaves the keyboard and the line that is typed in to the terminal, and a click uses it" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let socket = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(socket), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let rows = room.shell.state.screen.pane.term.rows()
+            let lines = std.bytes.of_str("${std.text.join(["\r\nline $number" for number in 0..rows], "")}\r\n$ ")
+            let written: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 19 }, bytes: lines }
+            room.says(core, .Event { revision: contract.Revision { number: 2 }, event: .Terminal { terminal: terminal_of(1), event: written } })?
+            let focused = room.shell.scene.focused()
+            room.shell.tell(.InstalledProgramSeen(.Ready))
+            let _ = room.rest(600)
+            assert room.shell.scene.focused() == focused && room.shell.state.keyboard_reach() == .Terminal
+            let .Some(card) = room.shell.scene.rect_of(gui.notifications.room_id(cards_id())) else { assert false }
+            let .Some(terminal) = room.shell.scene.rect_of(terminal_id()) else { assert false }
+            let cell = room.shell.state.screen.pane.metrics
+            let line = terminal.y + cell.pad_y + room.shell.state.screen.pane.term.cursor().row.to_f32() * cell.cell_h
+            assert card.h > 0.0 && card.y + card.h < line
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 108, t_ns: now().ns })
+            room.turn(core)?
+            assert room.asked(.Terminal { terminal: terminal_of(1), command: .Input([108]) })
+            for message in std.mem.take(mut room.told) { if message is .Command { request, .. } { room.says(core, .Reply { request, outcome: .Done(.Nothing) })? } }
+            room.point_at(card.x + 90.0, card.y + card.h - 30.0)
+            room.press(ui.Rect.new(card.x + 90.0, card.y + card.h - 30.0, 30.0, 10.0), 0)
+            for _ in 0..3 {
+                for message in std.mem.take(mut room.told) { if message is .Command { request, .. } { room.says(core, .Reply { request, outcome: .Done(.Nothing) })? } }
+                room.turn(core)?
+            }
+            assert room.shell.becoming_new && room.shell.state.cards.held.is_empty()
+            close_shell(mut room.shell)
+        }
+    }
+}
+
+priv fn long_page() -> str {
+    let words = std.text.join(["word $number" for number in 0..150], " ")
+    std.text.join(["## Part $number\n\n$words\n" for number in 0..40], "\n")
+}
+
+@derive(Copy) priv struct Reading { letters: u64, down: f32 }
+
+priv fn visit_page(listener: std.os.Fd, place: SavedPlace, reading: Reading) -> SavedPlace
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Stdio, client.ByteStream, Desktop }
+    fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let shell = window_of("/home/ana")
+    shell.state.return_to(place)
+    take_turn(mut shell) { => client.CoreStart.Started }
+    let core = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move core)
+    std.sys.Net.set_nonblocking(core, true)?
+    let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+    let one = contract.Revision { number: 1 }
+    let readme = contract.organisation.OpenDocument { document: NOTES, path: path("/work/vlad/notes.md") }
+    room.says(core, .Greeting { version: contract.CURRENT, client: contract.ClientId { number: 7 } })?
+    room.says(core, .Snapshot { revision: one, state: .Organisation(contract.organisation.Snapshot { documents: [readme.clone()], ..organisation_with([tab(1, 0, .Shell, .Idle)]) }) })?
+    if room.shell.state.document is .None {
+        room.shell.tell(.Pressed(.SwitchView))
+        room.shell.tell(.DocumentChosen(NOTES))
+    }
+    room.turn(core)?
+    let content: contract.document.Content = .Text(contract.document.EditableText { text: long_page(), standing: .Saved, selections: [] })
+    room.says(core, .Snapshot { revision: one, state: .Document { document: NOTES, snapshot: contract.document.Snapshot { path: readme.path.clone(), content } } })?
+    let _ = room.rest(500)
+    for _ in 0..reading.letters { room.shell.tell(.RenderedUsed(.Chosen(.Move(.LetterAfter)))) }
+    let _ = room.rest(100)
+    if reading.down > 0.0 { room.shell.tell(.RenderedUsed(.Scrolled { across: 0.0, down: reading.down })) }
+    let _ = room.rest(300)
+    let left = room.shell.state.saved_place(room.shell.window_size())
+    close_shell(mut room.shell)
+    left
+}
+
+@tag("processes")
+test "a Markdown page returns at the words it was read at, with its caret where it was" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let socket = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(socket), Desktop.Silent } {
+            let left = visit_page(listener, SavedPlace { size: WINDOW }, Reading { letters: 4, down: 1_730.0 })?
+            assert left.page_byte > 1_000 && left.caret > 0
+            let returned = visit_page(listener, left, Reading { letters: 0, down: 0.0 })?
+            assert returned == left
+        }
+    }
+}
