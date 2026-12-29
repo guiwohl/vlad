@@ -27,8 +27,8 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad agent report working\|waiting\|finished [claude\|codex]` | Called by hooks; a named agent gives its conversation on standard input |
 | `vlad agent usage [--chain COMMAND]` | Called by Claude's status line |
 | `vlad agent hooks show\|install\|remove [claude\|codex]` | Connects the agents to vlad |
-| `vlad update` | Brings the core and the terminals to the program on disk, and says so or which part stays behind and why; exits 1 when one does. Downloads nothing |
-| `vlad doctor` | Checks socket, versions, fonts and the graphics library |
+| `vlad update` | Brings the core and the terminals to the program on disk, renews the [hooks](#hooks) of connected agents, and says so or which part stays behind and why; exits 1 when one does. Downloads nothing |
+| `vlad doctor` | Checks socket, versions, hooks, fonts and the graphics library |
 
 With `VLAD_HOST=user@host` every command acts on the core of that machine, through `ssh`; see
 [Remote](specs/01-architecture.md#remote).
@@ -66,3 +66,10 @@ keeps an existing status line working.
 `~/.codex/hooks.json` (or `CODEX_HOME`). It keeps everything already there, leaves a copy of the file
 as `*.vlad-backup`, and refuses a file that is not valid JSON. `remove` takes out only what vlad added
 and restores the status line. Codex runs new hooks only after they are trusted in `/hooks`.
+
+Claude tells a permission through `PermissionRequest`, the moment it asks. That hook runs in the background
+(`async`), so it cannot delay, allow or deny anything. `Notification`, which comes about six seconds later, stays for
+the questions the other does not cover: forms and links of MCP servers, and the network of sandboxed commands.
+
+Hooks installed by an earlier version are renewed by `vlad update`, for the same program and with a copy of the file;
+`vlad doctor` says when that is due. An agent that was never connected is left alone.

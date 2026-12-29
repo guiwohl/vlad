@@ -85,6 +85,20 @@ a space. In the list, arrows walk, Enter chooses and Delete removes, as the tras
 "Add folder" is an errand: `folder_picker` asks the desktop's portal (`org.freedesktop.portal.FileChooser`) and the
 window draws on meanwhile. One picker is open at a time, and closing the window closes it. The picked folders are added
 in order and the last one is used. Without a portal, or with the core on another machine, a card names `vlad <folder>`.
+`FolderAsker` says who asked, so the answer goes back there: the editor, or the form of a space.
+
+## Making a space
+
+A space begins with its folder. "Choose…" in the form is the same errand; a dismissed picker changes nothing. The path
+stays visible and can be typed. Without a portal the form says so and waits for a path; with the core on another machine
+there is no button, for the picker would show the wrong computer. The name comes from the folder and follows it until
+the person types one; a cleared name is filled in again by the next folder.
+
+The form stays until the core answers. A refusal or a lost connection is told in the form, with every word kept; if the
+form is gone, a card tells it. "Change folder…" of a space uses the same field.
+
+With no space yet, the window shows the mark of Vlad, one sentence and "Choose a folder", which opens the picker at once
+and then the filled form, so Enter makes the space. Meters and limits keep their room empty until they are known.
 
 ## Panels
 

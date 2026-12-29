@@ -140,9 +140,10 @@ Claude and Codex can run a command when something happens to them; this is calle
 `vlad agent hooks install` adds one that runs `vlad agent report`.
 
 1. The core gives every terminal it opens a number, in the variable `VLAD_TERMINAL`.
-2. The agent begins to work, waits for you or finishes, and runs the hook.
+2. The agent begins to work, asks you something or finishes, and runs the hook.
 3. The hook sends the state and that number to the core.
 4. The core marks the tab, and every client shows it.
+5. No hook tells that you answered. The core sees [your answer and the agent going on](specs/04-agents.md#when-a-question-is-answered).
 
 Without hooks the core reads other signs, in [this order](specs/04-agents.md#status). What the installation changes in
 your files: [Hooks](commands.md#hooks).

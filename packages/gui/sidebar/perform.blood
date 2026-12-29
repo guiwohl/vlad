@@ -7,7 +7,7 @@ fn State.perform(mut state: State, act: Act, node: presenting.spaces.Node, organ
         .NewTerminal => new_tab(organisation, node, .Shell),
         .NewClaudeTab => new_tab(organisation, node, .Agent(.Claude)),
         .NewCodexTab => new_tab(organisation, node, .Agent(.Codex)),
-        .NewSpace => state.draft(.Space { name: "", directory: contents.home.text.clone(), place: new_place(organisation, .Some(node)) }),
+        .NewSpace => state.draft(.Space { name: .Suggested(""), directory: "", place: new_place(organisation, .Some(node)) }),
         .NewFolder => state.draft(.Folder { name: "", place: new_place(organisation, .Some(node)) }),
         .Open => opening(rows[at]),
         .Fold => state.fold_or_climb(rows, at, contents),
@@ -23,7 +23,7 @@ fn State.perform(mut state: State, act: Act, node: presenting.spaces.Node, organ
         }
         .ChangeDirectory => {
             let .Space { space, .. } = rows[at].subject else { return [] }
-            state.draft(.Directory { space: space.space, directory: space.directory.text.clone() })
+            state.draft(.Directory { space: space.space, directory: presenting.spaces.directory_words(space.directory, contents.home) })
         }
         .ChooseLetter => {
             let .Tab(tab) = rows[at].subject else { return [] }
@@ -42,14 +42,15 @@ fn State.perform_unplaced(mut state: State, act: Act, contents: Contents) -> Vec
     let .Some(organisation) = contents.organisation else { return [] }
     let place = new_place(organisation, .None)
     match act {
-        .NewSpace => state.draft(.Space { name: "", directory: contents.home.text.clone(), place }),
+        .NewSpace => state.draft(.Space { name: .Suggested(""), directory: "", place }),
         .NewFolder => state.draft(.Folder { name: "", place }),
         _ => [],
     }
 }
 
 priv fn State.draft(mut state: State, move draft: Draft) -> Vec<Request> {
-    state.surface = .Drafting { draft, refused: .None }
+    state.faces_left = []
+    state.surface = .Drafting { draft, standing: .Open }
     [.Focus(.DialogField)]
 }
 
@@ -108,13 +109,14 @@ fn State.answer(mut state: State, verdict: gui.parts.Verdict, contents: Contents
     requests
 }
 
-fn State.type_in(mut state: State, field: Field, text: str) {
+fn State.type_in(mut state: State, field: Field, text: str, contents: Contents) {
     match state.surface {
         .Renaming { node, .. } => { state.surface = .Renaming { node, name: text.clone() } }
-        .Drafting { draft, .. } => {
+        .Drafting { draft, standing } => {
             let changed = draft.clone()
-            changed.typed(field, text)
-            state.surface = .Drafting { draft: changed, refused: .None }
+            changed.typed(field, text, contents.home)
+            state.leave_face(draft.face(), changed.face())
+            state.surface = .Drafting { draft: changed, standing: if standing is .Sent { .Sent } else { .Open } }
         }
         _ => {}
     }
@@ -123,18 +125,25 @@ fn State.type_in(mut state: State, field: Field, text: str) {
 fn State.submit(mut state: State, contents: Contents) -> Vec<Request> {
     match state.surface {
         .Renaming { node, name } => state.finish_renaming(node, name.trim().clone(), contents),
-        .Drafting { draft, .. } => {
-            let finished = draft.clone()
-            if finished.problem() is .Some(problem) {
-                state.surface = .Drafting { draft: finished, refused: .Some(problem) }
-                return [.Focus(.DialogField)]
-            }
-            let requests = state.close()
-            requests.push(.Organise(finished.command(contents.home)))
-            requests
-        }
+        .Drafting { standing: .Sent, .. } => [],
+        .Drafting { draft, .. } => state.finish_draft(draft.clone(), contents),
         _ => [],
     }
+}
+
+priv fn State.finish_draft(mut state: State, move draft: Draft, contents: Contents) -> Vec<Request> {
+    if draft.problem() is .Some(problem) {
+        state.surface = .Drafting { draft, standing: .Faulty(problem) }
+        return [.Focus(.DialogField)]
+    }
+    let command = draft.command(contents.home)
+    if draft.waits_for_the_core() {
+        state.surface = .Drafting { draft, standing: .Sent }
+        return [.Organise(command)]
+    }
+    let requests = state.close()
+    requests.push(.Organise(command))
+    requests
 }
 
 priv fn State.finish_renaming(mut state: State, node: presenting.spaces.Node, name: str, contents: Contents) -> Vec<Request> {
