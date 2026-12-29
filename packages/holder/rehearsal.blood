@@ -1,0 +1,66 @@
+namespace holder
+
+priv const FAILED_TO_EXECUTE: i32 = 127
+
+priv const MILLISECOND: u64 = 1_000_000
+
+priv fn rehearse(program: str, words: [str], kept: [i32]) needs { HolderHost } fails { NotSucceeded } {
+    let (listening, reporting) = std.os.unix_pair() catch { std.os.Errno { code } => fail not_succeeded(std.sys.io_of(code, "")) }
+    defer std.os.close_quiet(move listening)
+    let process = ProcessSys.fork() catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move reporting)
+            fail not_succeeded(std.sys.io_of(code, ""))
+        },
+    }
+    if process == 0 {
+        redirect(reporting, [1]) catch { error => log_failure("listen to $program", "$error") }
+        renewal.execute_in_place(program, words, kept) catch { problem => log_failure("try $program", "$problem") }
+        ProcessSys.leave(FAILED_TO_EXECUTE)
+    }
+    std.os.close_quiet(move reporting)
+    let has_ended = ends_in_time(process)
+    if !has_ended { let _ = std.sys.ProcSys.kill(process, std.sys.SIGKILL) }
+    let status = collected(process)
+    if !has_ended { fail .TooLate }
+    if status != 0 { fail .Unfit(how_it_ended(status)) }
+    if first_words(listening) != UNDERSTOOD { fail .Unfit("it does not know how to take over") }
+}
+
+priv fn how_it_ended(status: i32) -> str {
+    let signal = status % 128
+    if signal != 0 { "it was ended by signal $signal when tried" } else { "it ended with code ${status / 256} when tried" }
+}
+
+priv fn ends_in_time(process: i32) -> bool needs { HolderHost } {
+    let opened: Option<i64> = try ProcessSys.pidfd_open(LINUX_PIDFD_OPEN, process.to_i64(), 0)
+    let .Some(raw) = opened else { return false }
+    let exit_watch = std.os.from_raw(raw.to_i32())
+    defer std.os.close_quiet(move exit_watch)
+    let deadline = std.sys.Clock.now() + REHEARSED_WITHIN_NS
+    loop {
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return false }
+        let watched = std.os.poll_batch_fd(exit_watch.borrow(), std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut watched, std.ffi.CNfds.from_u64(1), (left / MILLISECOND + 1).to_i32()) ?? 0
+        if ready > 0 { return true }
+    }
+}
+
+priv fn collected(process: i32) -> i32 needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let found = try std.sys.ProcSys.wait(process, mut status, 0)
+        match found {
+            .Ok(_) => return status.value,
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR { return -1 },
+        }
+    }
+}
+
+priv fn first_words(listening: std.os.Fd) -> str needs { std.os.Libc } {
+    let words = std.bytes.Bytes.new()
+    if (try std.os.set_nonblocking(listening)).is_err() { return "" }
+    let _ = words.read_from_fd(listening, 256) ?? 0
+    std.text.from_utf8_lossy(words.view_of())
+}

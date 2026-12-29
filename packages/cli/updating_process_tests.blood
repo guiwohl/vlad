@@ -1,0 +1,59 @@
+namespace cli
+
+priv fn installed_and_counting(folder: str) -> Trial needs { RemoteHost } fails { std.sys.IoError } {
+    let built = built_in(folder)?
+    let trial = Trial { folder: built.folder.clone(), program: "${built.folder}/installed" }
+    put_in_place(built.program, trial.program)?
+    std.sys.write_text("$folder/counting", LONGER_COUNTING_SHELL)?
+    prepare("chmod", ["700", "$folder/counting"], "")?
+    assert vlad(trial, ["space", "add", "web"], ["SHELL=$folder/counting"])?.code == 0
+    assert vlad(trial, ["tab", "open", "web"], [])?.code == 0
+    trial
+}
+
+priv fn holder_process(trial: Trial) -> u64 needs { RemoteHost } fails { std.sys.IoError } {
+    let socket = "${trial.folder}/vlad/clitrial/holder-1.sock"
+    let deadline = std.sys.Clock.now() + NOTICED_WITHIN_NS
+    while !std.sys.Fs.exists(socket)? && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.nanos(1_000_000)) }
+    process_behind(socket)?
+}
+
+@tag("processes")
+@timeout(ms: 900_000)
+test "vlad update brings the core and the terminals to the program on disk, and no terminal misses anything" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = installed_and_counting(folder.path())?
+        defer stop(trial)
+        let core_before = core_process(trial)?
+        let holder_before = holder_process(trial)?
+
+        put_in_place("${trial.folder}/program", trial.program)?
+        let updated = vlad(trial, ["update"], [])?
+        assert updated.complained == "" && updated.code == 0 && updated.said == "$ALL_CURRENT\n"
+        assert core_process(trial)? == core_before && holder_process(trial)? == holder_before
+        assert runs_what_is_at(core_before, trial.program)? && runs_what_is_at(holder_before, trial.program)?
+        let seen = replay_of(trial, contract.TerminalId { number: 2 })
+        for line in 1..901 { assert seen.contains("line $line\n") }
+    }
+}
+
+@tag("processes")
+@timeout(ms: 900_000)
+test "vlad update says that terminals of a version that never told it can renew itself stay behind, and they go on" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = installed_and_counting(folder.path())?
+        defer stop(trial)
+        std.sys.Fs.remove("${trial.folder}/vlad/clitrial/holder-1.standing")?
+
+        put_in_place("${trial.folder}/program", trial.program)?
+        let updated = vlad(trial, ["update"], [])?
+        assert updated.code == 1 && updated.complained.contains("cannot renew itself")
+        assert vlad(trial, ["tab", "send", "2", "still here"], [])?.code == 0
+        let seen = replay_of(trial, contract.TerminalId { number: 2 })
+        for line in 1..901 { assert seen.contains("line $line\n") }
+    }
+}

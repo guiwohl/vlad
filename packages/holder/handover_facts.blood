@@ -1,0 +1,156 @@
+namespace holder
+
+priv fn push_facts(mut out: std.bytes.Bytes, handover: Handover) {
+    push_block(mut out, handover.folder)
+    push_limits(mut out, handover.limits)
+    push_number(mut out, handover.lock)
+    push_number(mut out, handover.listener)
+    out.push_byte(if handover.stay == .WhileHolding { 1 } else { 0 })
+    push_moment(mut out, handover.alone_since)
+    out.push_byte(if handover.core.is_some() { 1 } else { 0 })
+    if handover.core is .Some(core) {
+        push_number(mut out, core.socket)
+        push_block(mut out, core.unsent)
+    }
+    out.push_u32_le(handover.greeters.len().to_u32())
+    for greeter in handover.greeters {
+        push_number(mut out, greeter.socket)
+        push_block(mut out, greeter.heard)
+    }
+    out.push_u32_le(handover.terminals.len().to_u32())
+    for told in handover.terminals {
+        push_summary(mut out, TerminalSummary { terminal: told.terminal, state: told.state, oldest: told.written - told.kept, written: told.written })
+        push_delivery(mut out, told.delivery)
+    }
+    out.push_u32_le(handover.programs.len().to_u32())
+    for program in handover.programs { push_program(mut out, program) }
+}
+
+priv fn push_program(mut out: std.bytes.Bytes, program: HandedProgram) {
+    push_terminal(mut out, program.terminal)
+    push_number(mut out, program.process)
+    push_number(mut out, program.master)
+    push_number(mut out, program.exit_watch)
+    out.push_byte(if program.ended.is_some() { 1 } else { 0 })
+    if program.ended is .Some(status) { push_status(mut out, status) }
+    match program.farewell {
+        .NotAsked => out.push_byte(0),
+        .Asked(kill_at) => {
+            out.push_byte(1)
+            out.push_u64_le(kill_at)
+        },
+        .Forced => out.push_byte(2),
+    }
+    push_block(mut out, program.unwritten)
+}
+
+priv fn push_limits(mut out: std.bytes.Bytes, limits: Limits) {
+    out.push_u64_le(limits.retained_bytes)
+    out.push_u64_le(limits.vacancy_patience_ns)
+    out.push_u64_le(limits.ended_patience_ns)
+    out.push_u64_le(limits.stall_patience_ns)
+    out.push_u64_le(limits.close_patience_ns)
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, number: i32) { out.push_u32_le(number.to_u32()) }
+
+priv fn push_moment(mut out: std.bytes.Bytes, moment: Option<u64>) {
+    out.push_byte(if moment.is_some() { 1 } else { 0 })
+    if moment is .Some(at) { out.push_u64_le(at) }
+}
+
+priv fn push_delivery(mut out: std.bytes.Bytes, delivery: Delivery) {
+    match delivery {
+        .Detached => out.push_byte(0),
+        .Following(next) => {
+            out.push_byte(1)
+            out.push_u64_le(next)
+        },
+        .Concluded => out.push_byte(2),
+    }
+}
+
+priv fn facts_in(bytes: [u8]) -> Option<Handover> {
+    let reader = std.bytes.Reader.new(bytes)
+    let handover = read_facts(mut reader)?
+    if reader.is_empty() { .Some(handover) } else { .None }
+}
+
+priv fn read_facts(mut reader: std.bytes.Reader) -> Option<Handover> {
+    let folder = read_text(mut reader)?
+    let limits = read_limits(mut reader)?
+    let lock = read_number(mut reader)?
+    let listener = read_number(mut reader)?
+    let stay: Stay = if reader.bool()? { .WhileHolding } else { .UntilLeftAlone }
+    let alone_since: Option<u64> = if reader.bool()? { .Some(reader.u64_le()?) } else { .None }
+    let core: Option<HandedCore> = if reader.bool()? {
+        .Some(HandedCore { socket: read_number(mut reader)?, unsent: read_block(mut reader)?.to_vec() })
+    } else {
+        .None
+    }
+    let greeters: Vec<HandedGreeter> = []
+    for _ in 0..reader.u32_le()?.to_u64() {
+        greeters.push(HandedGreeter { socket: read_number(mut reader)?, heard: read_block(mut reader)?.to_vec() })
+    }
+    let terminals: Vec<HandedTerminal> = []
+    for _ in 0..reader.u32_le()?.to_u64() {
+        let summary = read_summary(mut reader)?
+        if summary.oldest > summary.written { return .None }
+        terminals.push(HandedTerminal {
+            terminal: summary.terminal,
+            state: summary.state,
+            delivery: read_delivery(mut reader)?,
+            written: summary.written,
+            kept: summary.written - summary.oldest,
+        })
+    }
+    let programs: Vec<HandedProgram> = []
+    for _ in 0..reader.u32_le()?.to_u64() { programs.push(read_program(mut reader)?) }
+    .Some(Handover { folder, limits, lock, listener, stay, alone_since, core, greeters, terminals, programs })
+}
+
+priv fn read_program(mut reader: std.bytes.Reader) -> Option<HandedProgram> {
+    .Some(HandedProgram {
+        terminal: read_terminal(mut reader)?,
+        process: read_number(mut reader)?,
+        master: read_number(mut reader)?,
+        exit_watch: read_number(mut reader)?,
+        ended: if reader.bool()? { .Some(read_status(mut reader)?) } else { .None },
+        farewell: read_farewell(mut reader)?,
+        unwritten: read_block(mut reader)?.to_vec(),
+    })
+}
+
+priv fn read_limits(mut reader: std.bytes.Reader) -> Option<Limits> {
+    let limits = Limits {
+        retained_bytes: reader.u64_le()?,
+        vacancy_patience_ns: reader.u64_le()?,
+        ended_patience_ns: reader.u64_le()?,
+        stall_patience_ns: reader.u64_le()?,
+        close_patience_ns: reader.u64_le()?,
+    }
+    if limits.retained_bytes == 0 { .None } else { .Some(limits) }
+}
+
+priv fn read_number(mut reader: std.bytes.Reader) -> Option<i32> {
+    let number = reader.u32_le()?
+    if number > std.i32.MAX.to_u32() { .None } else { .Some(number.to_i32()) }
+}
+
+priv fn read_farewell(mut reader: std.bytes.Reader) -> Option<Farewell> {
+    match reader.u8()? {
+        0 => .Some(.NotAsked),
+        1 => .Some(.Asked(reader.u64_le()?)),
+        2 => .Some(.Forced),
+        _ => .None,
+    }
+}
+
+priv fn read_delivery(mut reader: std.bytes.Reader) -> Option<Delivery> {
+    match reader.u8()? {
+        0 => .Some(.Detached),
+        1 => .Some(.Following(reader.u64_le()?)),
+        2 => .Some(.Concluded),
+        _ => .None,
+    }
+}

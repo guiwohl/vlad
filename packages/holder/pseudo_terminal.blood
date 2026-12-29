@@ -1,0 +1,132 @@
+namespace holder
+
+priv const END_PATIENCE_MS: i32 = 2_000
+
+pub shareable extern service TerminalSys {
+    fn spawn(
+        words: [u8], folder: [u8], environment: [u8], unset: [u8], clear_environment: i32, cells: u32, pixels: u32,
+        mut descriptor: i32, mut process: i32,
+    ) -> i32 = "blood_pty_spawn"
+    fn resize(descriptor: i32, cells: u32, pixels: u32) -> i32 = "blood_pty_resize"
+    fn signal(process: i32, signal: i32, mut has_ended: i32, mut kind: i32, mut value: u32) -> i32 = "blood_pty_signal"
+    fn look_for_end(process: i32, mut kind: i32, mut value: u32) -> i32 = "blood_pty_try_wait"
+    fn end(process: i32, force: i32, patience_ms: i32, mut kind: i32, mut value: u32) -> i32 = "blood_pty_reap"
+}
+
+pub linear struct PseudoTerminal {
+    priv master: std.os.Fd
+    priv process: i32
+    priv ended: Option<EndStatus>
+    priv is_read_out: bool
+}
+
+pub fn PseudoTerminal.start(command: Command) -> PseudoTerminal needs { TerminalSys } fails { std.sys.IoError } {
+    refuse_unspeakable(command)?
+    let words = std.bytes.Bytes.new()
+    push_word(mut words, command.program)
+    for argument in command.arguments { push_word(mut words, argument) }
+    let folder = std.bytes.Bytes.new()
+    if !command.directory.is_empty() { push_word(mut folder, command.directory) }
+    let environment = std.bytes.Bytes.new()
+    for variable in command.environment { push_word(mut environment, "${variable.name}=${variable.value}") }
+    let descriptor: i32 = -1
+    let process: i32 = -1
+    let failure = TerminalSys.spawn(
+        words.view_of(), folder.view_of(), environment.view_of(), [], 1, cells_of(command.size), pixels_of(command.size),
+        mut descriptor, mut process,
+    )
+    if failure != 0 { fail std.sys.io_of(failure, command.program) }
+    PseudoTerminal { master: std.os.from_raw(descriptor), process, ended: .None, is_read_out: false }
+}
+
+pub fn PseudoTerminal.descriptor(terminal: PseudoTerminal) -> i32 { terminal.master.borrow().raw_fd() }
+
+pub fn PseudoTerminal.read_some(mut terminal: PseudoTerminal, mut into: std.bytes.Bytes) -> u64
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    if terminal.is_read_out { return 0 }
+    let count = into.read_from_fd(terminal.master, std.sys.READ_SPARE) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EIO { fail std.sys.io_of(code, "") }
+            0
+        },
+    }
+    terminal.is_read_out = count == 0
+    count
+}
+
+pub fn PseudoTerminal.write_some(terminal: PseudoTerminal, bytes: [u8]) -> u64
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    loop {
+        let written = std.os.Libc.write(terminal.descriptor(), bytes) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "")
+            },
+        }
+        return written.to_u64()
+    }
+}
+
+pub fn PseudoTerminal.resize(terminal: PseudoTerminal, size: Size) needs { TerminalSys } fails { std.sys.IoError } {
+    let failure = TerminalSys.resize(terminal.descriptor(), cells_of(size), pixels_of(size))
+    if failure != 0 { fail std.sys.io_of(failure, "") }
+}
+
+pub fn PseudoTerminal.signal(mut terminal: PseudoTerminal, signal: Signal) needs { TerminalSys } fails { std.sys.IoError } {
+    if terminal.ended.is_some() { fail std.sys.io_of(std.os.ESRCH, "") }
+    let has_ended: i32 = 0
+    let kind: i32 = 0
+    let value: u32 = 0
+    let failure = TerminalSys.signal(terminal.process, signal_code(signal).to_i32(), mut has_ended, mut kind, mut value)
+    if has_ended != 0 { terminal.ended = .Some(end_status(kind, value)) }
+    if failure != 0 { fail std.sys.io_of(failure, "") }
+}
+
+pub fn PseudoTerminal.look_for_end(mut terminal: PseudoTerminal) -> Option<EndStatus> needs { TerminalSys } {
+    if terminal.ended.is_none() {
+        let kind: i32 = 0
+        let value: u32 = 0
+        if TerminalSys.look_for_end(terminal.process, mut kind, mut value) != 0 { terminal.ended = .Some(end_status(kind, value)) }
+    }
+    terminal.ended
+}
+
+pub fn PseudoTerminal.close(move terminal: PseudoTerminal) needs { TerminalSys, std.os.Libc } {
+    let PseudoTerminal { master, process, ended, .. } = move terminal
+    std.os.close_quiet(move master)
+    if ended.is_some() { return }
+    let kind: i32 = 0
+    let value: u32 = 0
+    let _ = TerminalSys.end(process, 0, END_PATIENCE_MS, mut kind, mut value)
+}
+
+priv fn end_status(kind: i32, value: u32) -> EndStatus {
+    match kind {
+        1 => .Exited(value),
+        2 => .Killed(value),
+        _ => .Unknown,
+    }
+}
+
+priv fn cells_of(size: Size) -> u32 { (size.rows.to_u32() << 16) | size.columns.to_u32() }
+
+priv fn pixels_of(size: Size) -> u32 { (size.pixel_width.to_u32() << 16) | size.pixel_height.to_u32() }
+
+priv fn push_word(mut words: std.bytes.Bytes, word: str) {
+    words.push_str(word)
+    words.push_byte(0)
+}
+
+priv fn refuse_unspeakable(command: Command) fails { std.sys.IoError } {
+    if command.program.is_empty() { fail std.sys.io(.NotFound, "") }
+    if holds_nul(command.program) || holds_nul(command.directory) || command.arguments.any({ argument => holds_nul(argument) }) {
+        fail std.sys.io(.Invalid, command.program)
+    }
+    for variable in command.environment {
+        if variable.name.is_empty() || variable.name.contains("=") || holds_nul(variable.name) || holds_nul(variable.value) {
+            fail std.sys.io(.Invalid, command.program)
+        }
+    }
+}
+
+priv fn holds_nul(word: str) -> bool { std.text.find_byte_in(word, 0, word.len(), 0) < word.len() }

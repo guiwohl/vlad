@@ -109,8 +109,16 @@ sequenceDiagram
 A new program that does not work is noted in the log and not used. A window whose core speaks a later contract
 replaces itself too, and returns to the same view.
 
-The holder is not replaced: it goes on as the program it was started from. Replacing it, and a `vlad update` command, are
-[designed](specs/11-updates-and-return.md) and not built.
+Then the core asks the holder to become the same program. The holder writes its terminals and their recent output into a
+file in memory, and starts the new program once on trial: it must read that file and find every terminal open. Only then
+the holder executes it in its own process, so programs keep their parent and their terminal, and the core stays connected.
+They stand still for that moment, well under a second. If the trial fails, the holder goes on as it was, notes why in its
+log, and does not try the same file again.
+
+A holder from before this existed cannot do it. It goes on until its terminals end or the computer restarts.
+
+`vlad update` asks for all of this now, waits up to ten seconds, and says that everything is current, or which part is not
+and why. It downloads nothing: there is no release to download yet. See [Updates and return](specs/11-updates-and-return.md).
 
 ## After a power cut
 
@@ -174,7 +182,7 @@ flowchart TD
 
 - An interface never uses the core's code. It knows only the contract.
 - The plain rules cannot touch a file, a clock, a process or the network: the compiler refuses it. So they are tested alone.
-- The holder uses none of our other packages, so it has few reasons to change.
+- The holder uses only `renewal`, the small package that changes a program in its place, so it has few reasons to change.
 
 The drawing leaves out the smaller arrows. The complete list is [architecture.toml](../architecture.toml), and the build
 fails when a package goes beyond it. What each package does: [Packages](specs/01-architecture.md#packages).

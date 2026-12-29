@@ -30,6 +30,12 @@ so it almost never needs an update.
   installed waits until the file is whole and the new program answers, waits for a pause in typing,
   saves, and executes it in its own process. A program that does not work is noted in the log and not
   used. A window or command that knows more than the running core asks it to leave and starts its own.
+- Once the core is the program on disk, it asks the holder to become it too. The holder tries it with the real
+  handover, a file in memory whose layout has a version, and then executes it in its own process. Terminals,
+  the lock, the sockets and the core's connection stay open across the change. It waits until no request is
+  half received, and tries each file on disk once.
+- A holder tells what it can in `holder-1.standing` beside its socket: that it can renew itself, and which
+  program it refused and why. The core never sends the request to a holder that did not tell.
 - A holder with another protocol version keeps serving its terminals until they end.
 
 ## Two programs
@@ -75,7 +81,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `cursor_request` | Whether a program has asked for a cursor shape, read from its output | nothing of ours |
 | `project` | Files, watching and git of one directory | nothing of ours |
 | `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | nothing of ours |
-| `holder` | The holder process and its protocol | nothing of ours |
+| `holder` | The holder process and its protocol | `renewal` |
 | `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `project`, `renewal` |
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |

@@ -1,0 +1,180 @@
+namespace holder
+
+priv fn stands_against(program: str, folder: std.r#test.TempDir, reason: str)
+    needs { RenewalTrial } fails { ResidenceError, LaunchFailure, ConnectionError, std.sys.IoError, std.Malformed } {
+    let trial = begin_trial(folder, Limits {})?
+    defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+    let core = Connection.open(trial.residence, WHILE_TESTING)?
+    defer core.close()
+    let counting = "i=0; while [ $$i -le 300 ]; do echo $$i; i=$$((i+1)); sleep 0.001; done; echo counted; read line"
+    let heard = opened(mut core, AGENT, shell(counting))?
+    listen_until(mut core, mut heard, "\n10\r")?
+    for tried in 1..=LATE_AT_MOST {
+        core.send(.Renew(program.clone()))?
+        await_failures(trial, program, tried)?
+    }
+    let standing = await_standing(trial, program)?
+    assert standing is .Refused { explanation } && explanation.contains(reason)
+    assert !runs(trial.holder, program)?
+    listen_until(mut core, mut heard, "counted\r\n")?
+    assert heard.text.view_of() == counted_to(300).view_of()
+    assert std.sys.Fs.read_text(trial.residence.log_path())?.contains("could not go on as $program: $reason")
+    assert children_of(trial.holder)?.len() == 1
+}
+
+priv fn await_failures(trial: Trial, program: str, wanted: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now() + WHILE_TESTING
+    while std.sys.Clock.now() < deadline {
+        if standing_of_holder(trial.residence, program)? is .Refused { .. } { return }
+        let failures = std.sys.Fs.read_text(trial.residence.log_path())?.split("could not go on as $program").len() - 1
+        if failures >= wanted { return }
+        let_a_moment_pass()
+    }
+}
+
+priv fn script_in(folder: std.r#test.TempDir, name: str, text: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let place = "${folder.path()}/$name"
+    std.sys.Fs.write_atomic(place, std.bytes.of_str("#!/bin/sh\n$text\n"))?
+    let allowing: Vec<str> = ["700", place.clone()]
+    let allowed = std.sys.Process.run_status(std.sys.Command { args: allowing, ..std.sys.command("chmod") })?
+    assert allowed.status == .Code(0)
+    place
+}
+
+priv fn program_of_another_handover() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let program = built_program()?
+    let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
+    defer std.sys.Fs.Lock.release(move one_at_a_time)
+    let other = "$BUILT_IN/other/holder"
+    if is_up_to_date(other)? { return other }
+    std.sys.Fs.make_dir_all("$BUILT_IN/other")?
+    let _ = program
+    done_by("cp", ["-r", "packages", "workspace.blood", "package.lock", "$BUILT_IN/other"], "")?
+    let file = "$BUILT_IN/other/packages/holder/handover.blood"
+    let present = std.sys.Fs.read_text(file)?
+    let changed = present.replace("HANDOVER_VERSION: u32 = $HANDOVER_VERSION", "HANDOVER_VERSION: u32 = ${HANDOVER_VERSION + 1}")
+    assert changed != present
+    std.sys.write_text(file, changed)?
+    done_by("blood", ["build", "workbench.lone_core.main", "--dev", "-o", "holder"], "$BUILT_IN/other")?
+    other
+}
+
+priv fn done_by(program: str, arguments: [str], folder: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let done = std.sys.Process.run_status(std.sys.Command { args: arguments.to_vec(), cwd: folder.clone(), ..std.sys.command(program) })?
+    assert done.status == .Code(0)
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a new program that breaks is refused and the holder that was there goes on" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        stands_against(script_in(folder, "broken", "exit 3")?, folder, "it ended with code 3 when tried")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a new program that says nothing about taking over is refused" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        stands_against(script_in(folder, "older", "exit 0")?, folder, "it does not know how to take over")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a new program that never answers is given up and the holder that was there goes on" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        stands_against(script_in(folder, "endless", "exec sleep 60")?, folder, "it did not answer in time")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a new program that is only half written is refused and the holder that was there goes on" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let whole = installed_in(folder, "half")?
+        let half = std.sys.Fs.stat(whole)?.len / 2
+        done_by("truncate", ["-s", "$half", whole.clone()], "")?
+        stands_against(whole, folder, "it was ended by signal")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a new program with another handover version is refused and the holder that was there goes on" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = "${folder.path()}/other"
+        done_by("cp", [program_of_another_handover()?, place.clone()], "")?
+        stands_against(place, folder, "it ended with code 1 when tried")?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a good program that was too slow once is taken when it is asked for again" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let good = installed_in(folder, "good")?
+        let slow = script_in(folder, "slow", "if [ -e $good.asked ]; then exec $good \"$$@\"; fi; touch $good.asked; exec sleep 60")?
+        core.send(.Renew(slow.clone()))?
+        let _ = listing(mut core)?
+        assert standing_of_holder(trial.residence, slow)? == .Renewable
+        core.send(.Renew(slow.clone()))?
+        await_renewal(trial.holder, good)?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a refused program is tried once, and a repaired one is tried again" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let place = script_in(folder, "program", "echo tried >> ${folder.path()}/tries; exit 3")?
+        for _ in 0..3 {
+            core.send(.Renew(place.clone()))?
+            let _ = await_standing(trial, place)?
+            let _ = listing(mut core)?
+        }
+        assert std.sys.Fs.read_text("${folder.path()}/tries")? == "tried\n"
+        std.sys.Fs.rename(installed_in(folder, "repaired")?, place)?
+        core.send(.Renew(place.clone()))?
+        await_renewal(trial.holder, place)?
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a program that is no longer there is noted and changes nothing" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        core.send(.Renew("${folder.path()}/nowhere"))?
+        for _ in 0..2 { assert listing(mut core)?.is_empty() }
+        assert std.sys.Fs.read_text(trial.residence.log_path())?.contains("could not go on as ${folder.path()}/nowhere")
+    }
+}
