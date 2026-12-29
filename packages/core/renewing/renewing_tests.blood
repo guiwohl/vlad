@@ -51,3 +51,45 @@ test "a new program that does not work is said once and not tried again until it
     assert state.happened(.Seen(.Some(program(10))), 7_000).requests.is_empty()
     assert settled_on(mut state, program(20)).requests == [.Errand(.Renewing(.Rehearse(program(20))))]
 }
+
+priv const ASKER: core.Asker = core.Asker { client: contract.ClientId { number: 3 }, request: contract.RequestId { number: 9 } }
+
+priv fn found(successor: Option<Candidate>, terminals: contract.parts.Standing) -> Comparison {
+    Comparison { program: "/bin/vlad", successor: successor.clone(), terminals: terminals.clone() }
+}
+
+test "a core that is current asks a holder that is not to become the program on disk" {
+    let state = watching()
+    assert state.terminals_found().requests == [.Errand(.Renewing(.Compare(.None)))]
+    assert state.happened(.Compared { asker: .None, comparison: found(.None, .Renewing) }, 0).requests == [.RenewHolder("/bin/vlad")]
+    assert State.unwatched().terminals_found().requests.is_empty()
+}
+
+test "a holder is left alone while the core is older, and when it is current or cannot change" {
+    let state = watching()
+    for comparison in [found(.Some(program(10)), .Renewing), found(.None, .Current), found(.None, .Behind(.CannotRenewItself))] {
+        assert state.happened(.Compared { asker: .None, comparison: comparison.clone() }, 0).requests.is_empty()
+    }
+}
+
+test "whoever asks is told how each part stands" {
+    let state = watching()
+    assert state.become_current(ASKER).requests == [.Errand(.Renewing(.Compare(.Some(ASKER))))]
+    let reaction = state.happened(.Compared { asker: .Some(ASKER), comparison: found(.Some(program(10)), .Current) }, 0)
+    assert reaction.replies == [core.Reply { asker: ASKER, outcome: .Done(.Parts(contract.parts.Parts { core: .Renewing, terminals: .Current })) }]
+    let _ = settled_on(mut state, program(10))
+    let _ = state.happened(.Unfit { candidate: program(10), explanation: "no" }, 5_000)
+    let refused = state.happened(.Compared { asker: .Some(ASKER), comparison: found(.Some(program(10)), .Current) }, 0)
+    assert refused.replies == [core.Reply { asker: ASKER, outcome: .Done(.Parts(contract.parts.Parts { core: .Behind(.NewOneRefused("no")), terminals: .Current })) }]
+}
+
+test "asking looks at once, but does not hurry the second look at a program that may still be written" {
+    let state = watching()
+    let _ = state.time_passed(0)
+    let _ = state.happened(.Seen(.None), 0)
+    let _ = state.become_current(ASKER)
+    assert state.next_deadline() == .Some(0)
+    let _ = state.happened(.Seen(.Some(program(10))), 100)
+    let _ = state.become_current(ASKER)
+    assert state.next_deadline() == .Some(100 + LOOKED_EVERY_MS)
+}

@@ -1,0 +1,196 @@
+namespace holder
+
+priv const RENEWALS: u64 = 20
+
+priv const HEAVY_BYTES: u64 = 2_000_000
+
+@tag("processes")
+@timeout(ms: 300_000)
+test "a program that counts misses no number and gets no signal while its holder is renewed" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let successor = installed_in(folder, "successor")?
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let counting = "${SIGNALS_TOLD}i=0; while [ $$i -le $LAST_COUNTED ]; do echo $$i; i=$$((i+1)); sleep 0.001; done; echo counted; read line; echo \"heard $$line\"; read line"
+        let heard = opened(mut core, AGENT, shell(counting))?
+        listen_until(mut core, mut heard, "\n100\r")?
+        let before = listing(mut core)?
+        core.send(.Renew(successor.clone()))?
+        await_renewal(trial.holder, successor)?
+        listen_until(mut core, mut heard, "counted\r\n")?
+        assert heard.text.view_of() == counted_to(LAST_COUNTED).view_of()
+        core.send(.Input { terminal: AGENT, bytes: std.bytes.of_str("still here\n") })?
+        listen_until(mut core, mut heard, "heard still here\r\n")?
+        assert heard.text.view_of().ends_with("heard still here\r\n")
+        assert listing(mut core)?[0].state == before[0].state
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "twenty renewals in a row lose and repeat no byte of a program that writes without pause" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let programs: Vec<str> = [installed_in(folder, "first")?, installed_in(folder, "second")?]
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        core.send(.Open { terminal: AGENT, command: shell("stty -opost; exec seq 1 1000000000") })?
+        core.send(.Attach { terminal: AGENT, offset: 0 })?
+        let sequence = sequence_from_one("\n")
+        for round in 0..RENEWALS {
+            let program = programs[round % 2]
+            let before = sequence.matched
+            core.send(.Renew(program.clone()))?
+            let deadline = std.sys.Clock.now() + WHILE_TESTING
+            while (!runs(trial.holder, program)? || sequence.matched < before + HEAVY_BYTES) && std.sys.Clock.now() < deadline {
+                follow_sequence(mut core, mut sequence, 1_000_000)?
+            }
+            assert runs(trial.holder, program)? && sequence.matched >= before + HEAVY_BYTES
+        }
+        let after = sequence.matched
+        while sequence.matched < after + OUTGOING_BYTES * 4 { follow_sequence(mut core, mut sequence, WHILE_TESTING)? }
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "thirty terminals keep their process, their output and their input when their holder is renewed" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let successor = installed_in(folder, "successor")?
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        for number in 1..=30 {
+            let terminal = TerminalId { number }
+            core.send(.Open { terminal, command: shell("seq 1 150000; read line; echo heard $number $$line; read line") })?
+        }
+        let before = listing(mut core)?
+        core.send(.Renew(successor.clone()))?
+        await_renewal(trial.holder, successor)?
+        let expected = std.bytes.Bytes.new()
+        for number in 1..=150000 { expected.push_str("$number\r\n") }
+        for number in 1..=30 {
+            let terminal = TerminalId { number }
+            let heard = attach_from(mut core, terminal, 0)?
+            listen_to(mut core, mut heard, terminal, "\n150000\r\n")?
+            assert heard.text.view_of() == expected.view_of()
+            core.send(.Input { terminal, bytes: std.bytes.of_str("you\n") })?
+            listen_to(mut core, mut heard, terminal, "heard $number you\r\n")?
+            assert heard.text.view_of().ends_with("heard $number you\r\n")
+        }
+        let after = listing(mut core)?
+        assert before.len() == 30 && after.len() == 30
+        for at in 0..30 { assert after[at].state == before[at].state }
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "programs that end while their holder is renewed are each reported once with how they ended" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let programs: Vec<str> = [installed_in(folder, "first")?, installed_in(folder, "second")?]
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let ends: Map<u64, EndStatus> = Map.new()
+        for number in 1..=60 {
+            let terminal = TerminalId { number }
+            let moment = number + 9
+            core.send(.Open { terminal, command: shell("sleep 0.$moment; echo last words; exit $number") })?
+            core.send(.Attach { terminal, offset: 0 })?
+        }
+        let deadline = std.sys.Clock.now() + WHILE_TESTING
+        let words: u64 = 0
+        let round: u64 = 0
+        while ends.len() < 60 && std.sys.Clock.now() < deadline {
+            if runs(trial.holder, programs[(round + 1) % 2])? || round == 0 {
+                core.send(.Renew(programs[round % 2].clone()))?
+                round += 1
+            }
+            let .Some(event) = core.receive(1_000_000)? else { continue }
+            match event {
+                .Output { bytes, .. } => words += bytes.len(),
+                .Ended { terminal, status } => {
+                    assert !ends.contains(terminal.number)
+                    ends.insert(terminal.number, status)
+                },
+                _ => {},
+            }
+        }
+        assert ends.len() == 60 && round > 2
+        for number in 1..=60 { assert ends.get_cloned(number) == .Some(EndStatus.Exited(number.to_u32())) }
+        assert words == 60 * "last words\r\n".len()
+        await_renewal(trial.holder, programs[(round - 1) % 2])?
+        assert children_of(trial.holder)?.is_empty()
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "half a request waits for its other half before the holder is renewed, and none of it is lost" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let successor = installed_in(folder, "successor")?
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let heard = opened(mut core, AGENT, shell("read line; echo \"heard $$line\"; read line"))?
+        let _ = listing(mut core)?
+        let requests = SendQueue.new()
+        requests.push_request(.Renew(successor.clone()))?
+        requests.push_request(.Input { terminal: AGENT, bytes: std.bytes.of_str("every letter\n") })?
+        let bytes = requests.unsent().to_vec()
+        let half = bytes.len() - 5
+        let _ = std.sys.Net.send(core.socket, bytes[0..half])?
+        let_a_moment_pass()
+        assert !runs(trial.holder, successor)?
+        let _ = std.sys.Net.send(core.socket, bytes[half..bytes.len()])?
+        await_renewal(trial.holder, successor)?
+        listen_until(mut core, mut heard, "heard every letter\r\n")?
+        assert heard.text.view_of().ends_with("heard every letter\r\n")
+    }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "input a program has not read yet reaches it after its holder is renewed" {
+    provide { RenewalTrial } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let successor = installed_in(folder, "successor")?
+        let trial = begin_trial(folder, Limits {})?
+        defer { let _ = try end_and_collect(trial.holder, std.os.SIGTERM) }
+        let core = Connection.open(trial.residence, WHILE_TESTING)?
+        defer core.close()
+        let go = "${folder.path()}/go"
+        let heard = opened(mut core, AGENT, shell("stty raw -echo; echo ready; while [ ! -e $go ]; do sleep 0.01; done; head -c 400000 | cksum; read line"))?
+        listen_until(mut core, mut heard, "ready")?
+        let typed = std.bytes.Bytes.new()
+        for at in 0..400000 { typed.push_byte((97 + at % 26).to_u8()) }
+        core.send(.Input { terminal: AGENT, bytes: typed.view_of().to_vec() })?
+        core.send(.Renew(successor.clone()))?
+        let _ = listing(mut core)?
+        await_renewal(trial.holder, successor)?
+        std.sys.write_text(go, "")?
+        std.sys.write_text("${folder.path()}/typed", std.text.from_utf8_lossy(typed.view_of()))?
+        let summing: Vec<str> = ["-c", "cksum < ${folder.path()}/typed"]
+        let expected = std.sys.Process.run_status(std.sys.Command { args: summing, ..std.sys.command("sh") })?.stdout.trim().clone()
+        listen_until(mut core, mut heard, expected)?
+        assert heard.text.view_of().ends_with("$expected\n") || heard.text.view_of().ends_with(expected)
+    }
+}
