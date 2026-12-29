@@ -4,23 +4,25 @@ A person with many sessions goes to any of them in two keys, without looking for
 
 ## Keys
 
-The prefix is `=`, as in tmux, and it waits without a time limit.
+The prefix is `Ctrl+B`, the one of tmux, and it waits without a time limit. Below it is written `P`.
 
 | Keys | What happens |
 |---|---|
-| `=` then a letter | The session with that letter is shown |
-| `=` `=` | One `=` is typed into the program |
-| `=` `Tab` | The session shown before this one; again to come back |
-| `=` `Space` | The next agent that needs the person: waiting first, then finished and unseen, oldest first |
-| `=` `/` | Search by name over all sessions |
-| `=` `Escape`, or a key without a meaning | Nothing; the key does not reach the program |
+| `P` then a letter | The session with that letter is shown |
+| `P` `P` | The program receives it once, so tmux inside Vlad still works |
+| `P` `Tab` | The session shown before this one; again to come back |
+| `P` `Space` | The next agent that needs the person: waiting first, then finished and unseen, oldest first |
+| `P` `/` | Search by name over all sessions |
+| `P` `Escape`, or a key without a meaning | Nothing; the key does not reach the program |
 
 - It works only while a terminal of the Agents view has the keyboard. In the editor, the last file, a Markdown
-  text, any field, menu, question or panel, `=` is an ordinary character.
-- Pasted text and composed text are never read as the prefix. A held `=` counts once.
-- With another modifier (Ctrl, Alt, Super) it is not the prefix. What counts is the character, not the place of the key.
+  text, any field, menu, question or panel, the prefix is an ordinary key: `Ctrl+B` is Bold in Markdown.
+- Pasted text and composed text are never read as the prefix. A held prefix counts once.
+- While it waits, a key that repeats because it is held goes nowhere: Ctrl may be let go before B.
 - Losing the focus of the window, or a click, ends the waiting.
-- The prefix is a setting, `keys.jump`; empty turns it off.
+- The prefix is a setting, `keys.jump`: a shortcut (`Ctrl+B`, `Alt+Space`), one character (`=`, `#`), or `none`. Of a
+  character, what counts is the character, not the place of the key. A shortcut of the whole window or the prefix of
+  `vlad tui` is reported as a conflict; one of the editor or of Markdown is not.
 
 ## Letters
 
@@ -38,11 +40,17 @@ The prefix is `=`, as in tmux, and it waits without a time limit.
 
 ## Look
 
-- After `=` the letter of every session appears in the place of its icon, without moving anything, at once.
+- After the prefix the letter of every session appears in the place of its icon, without moving anything, at once.
   Agents that need the person keep their mark.
 - Folded folders open for as long as the letters are shown, and close again after the jump. A hidden sidebar
   shows itself the same way. If the list is longer than the window, it is packed so that all letters are seen;
   letters out of sight still work.
 - After the first key of a code of two, the others fade.
 - The jump is immediate: the session is on the next frame, and the selection travels behind it.
-- The first times, one quiet line at the foot says what `Space`, `Tab` and `/` do; after ten jumps it is gone.
+- When no key follows for a second, a panel at the foot, centred beside the letters, says what can be pressed: a letter,
+  `Space`, `Tab`, `/`, the prefix again, `Escape`. A quick jump never shows it. It explains the letters once and names no
+  session. It leaves with the waiting, and the first letter of a code of two keeps it.
+- What would do nothing now is quiet and keeps its place: `Space` when no agent needs the person, and all but the letter
+  and `Escape` after the first letter of two.
+- The panel is in two columns, in one where there is no room. It never covers a letter and never takes the pointer.
+- Its entries come from one list beside the meanings of the keys, for the window and for `vlad tui`.

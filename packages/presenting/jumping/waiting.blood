@@ -2,6 +2,7 @@ namespace presenting.jumping
 
 @derive(Eq, Show) pub enum Key {
     Character { text: str }
+    Chord { text: str }
     Tab
     Escape
     Other
@@ -27,8 +28,10 @@ namespace presenting.jumping
 
 @derive(Eq, Show) priv enum Phase {
     Resting
-    Begun { typed: str }
+    Begun { typed: str, hints: Hints }
 }
+
+@derive(Copy, Eq, Show) priv enum Hints { Due { at: std.time.Instant }, Shown }
 
 @derive(Eq, Show) pub struct Waiting { priv phase: Phase, priv swallowed: Option<Key> }
 
@@ -38,42 +41,53 @@ pub fn Waiting.is_on(waiting: Waiting) -> bool { waiting.phase != .Resting }
 
 pub fn Waiting.end(mut waiting: Waiting) { waiting.phase = .Resting }
 
-pub fn Waiting.press(mut waiting: Waiting, press: Press, prefix: str, codes: [contract.jumping.TabCode]) -> Step {
-    if press.stroke == .Repeated { return if waiting.swallowed == .Some(press.key.clone()) { .Hold } else { .Pass } }
-    let step = waiting.step(press.key, prefix, codes)
+pub fn Waiting.press(mut waiting: Waiting, press: Press, prefix: Option<str>, codes: [contract.jumping.TabCode], now: std.time.Instant) -> Step {
+    if press.stroke == .Repeated { return if waiting.is_on() || waiting.swallowed == .Some(press.key.clone()) { .Hold } else { .Pass } }
+    let step = waiting.step(press.key, prefix, codes, now)
     waiting.swallowed = if step == .Pass { .None } else { .Some(press.key.clone()) }
     step
 }
 
 pub fn Waiting.letters(waiting: Waiting, codes: [contract.jumping.TabCode]) -> Option<Vec<Letter>> {
-    let .Begun(typed) = waiting.phase else { return .None }
+    let .Begun { typed, .. } = waiting.phase else { return .None }
     .Some([Letter { tab: known.tab, code: known.code.clone(), standing: if known.code.starts_with(typed) { .Offered } else { .Faded } } for known in codes])
 }
 
-priv fn Waiting.step(mut waiting: Waiting, key: Key, prefix: str, codes: [contract.jumping.TabCode]) -> Step {
-    let is_prefix = !prefix.is_empty() && key == .Character(prefix.clone())
-    let .Begun(typed) = waiting.phase.clone() else {
-        if !is_prefix { return .Pass }
-        waiting.phase = .Begun("")
+pub fn Waiting.hints_due(waiting: Waiting) -> Option<std.time.Instant> { if waiting.phase is .Begun { hints: .Due(at), .. } { .Some(at) } else { .None } }
+
+pub fn Waiting.pass_time(mut waiting: Waiting, now: std.time.Instant) {
+    let .Begun { typed, hints: .Due(at) } = waiting.phase.clone() else { return }
+    if now >= at { waiting.phase = .Begun { typed, hints: .Shown } }
+}
+
+pub fn Waiting.hints(waiting: Waiting, prefix: Option<str>, next_need: Option<contract.TabId>) -> Option<Vec<Hint>> {
+    let .Begun { typed, hints: .Shown } = waiting.phase else { return .None }
+    let .Some(pressed) = prefix else { return .None }
+    .Some(hints_after(pressed, typed, next_need))
+}
+
+priv const QUIET_BEFORE_HINTS: u64 = 1_000_000_000
+
+priv fn hints_after_quiet(now: std.time.Instant) -> Hints { .Due(std.time.Instant { ns: now.ns + QUIET_BEFORE_HINTS }) }
+
+priv fn Waiting.step(mut waiting: Waiting, key: Key, prefix: Option<str>, codes: [contract.jumping.TabCode], now: std.time.Instant) -> Step {
+    let .Begun { typed, hints } = waiting.phase.clone() else {
+        if !key.is_prefix(prefix) { return .Pass }
+        waiting.phase = .Begun { typed: "", hints: hints_after_quiet(now) }
         return .Hold
     }
     waiting.phase = .Resting
-    if typed.is_empty() {
-        if is_prefix { return .TypePrefix }
-        if meaning_of(key) is .Some(step) { return step }
-    }
+    if typed.is_empty() && meaning_of(key, prefix) is .Some(meaning) { return meaning.step() }
     let .Character(text) = key else { return .Hold }
     let code = "$typed${std.text.ascii_lower_str(text)}"
     for known in codes { if known.code == code { return .Jump(known.tab) } }
-    if codes.any({ known => known.code.starts_with(code) }) { waiting.phase = .Begun(code) }
+    if codes.any({ known => known.code.starts_with(code) }) { waiting.phase = .Begun { typed: code, hints: if hints == .Shown { .Shown } else { hints_after_quiet(now) } } }
     .Hold
 }
 
-priv fn meaning_of(key: Key) -> Option<Step> {
+fn Key.is_prefix(key: Key, prefix: Option<str>) -> bool {
     match key {
-        .Tab => .Some(.GoBack)
-        .Character(" ") => .Some(.GoToNeed)
-        .Character("/") => .Some(.Search)
-        .Character(_) | .Escape | .Other => .None
+        .Character(text) | .Chord(text) => prefix == .Some(text.clone())
+        .Tab | .Escape | .Other => false
     }
 }
