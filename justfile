@@ -25,7 +25,7 @@ test-pictures: (tagged "pictures")
 pace: (tagged "pace" "--release")
 
 pictures *request:
-    {{blood}} run gui.pictures.main -- {{request}}
+    {{blood}} run workbench.pictures.main -- {{request}}
 
 check: guard lint (test "--skip-tag" "processes" "--skip-tag" "pace" "--skip-tag" "pictures") test-processes test-pictures pace pictures
 

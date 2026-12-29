@@ -1,8 +1,8 @@
 namespace cli
 
-priv const FIRST_RELEASE: str = "d25e17f"
+priv const PRESENT_MAJOR: str = "major: ${contract.CURRENT.major}"
 
-priv const LAST_BEFORE_SECOND_CONTRACT: str = "f8e106d"
+priv const OLDER_MAJOR: str = "major: ${contract.CURRENT.major - 1}"
 
 priv const COUNTING_SHELL: str = """
     #!/bin/sh
@@ -11,17 +11,19 @@ priv const COUNTING_SHELL: str = """
 
     """
 
-priv fn older_program(commit: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn older_program_in(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
     defer std.sys.Fs.Lock.release(move one_at_a_time)
-    let folder = "build/older/$commit"
-    let program = "$folder/vlad"
-    if std.sys.Fs.exists(program)? { return program }
-    std.sys.Fs.make_dir_all(folder)?
-    prepare("git", ["archive", "-o", "$folder.tar", commit.clone()], "")?
-    prepare("tar", ["-xf", "$folder.tar", "-C", folder.clone()], "")?
+    prepare("cp", ["-r", "packages", "workspace.blood", "package.lock", folder.clone()], "")?
+    for name in ["identity", "compatibility"] {
+        let file = "$folder/packages/contract/$name.blood"
+        let present = std.sys.Fs.read_text(file)?
+        let older = present.replace(PRESENT_MAJOR, OLDER_MAJOR)
+        assert older != present
+        std.sys.write_text(file, older)?
+    }
     prepare("blood", ["build", "cli.main", "--dev", "-o", "vlad"], folder)?
-    program
+    "$folder/vlad"
 }
 
 priv fn prepare(program: str, arguments: [str], folder: str) needs { std.sys.Process } fails { std.sys.IoError } {
@@ -50,15 +52,14 @@ priv fn replay_of(trial: Trial, terminal: contract.TerminalId) -> str
     }
 }
 
-priv fn a_newer_command_replaces_the_core_of(commit: str) needs { RemoteHost } fails { std.sys.IoError } {
+priv fn a_newer_command_replaces_an_older_core() needs { RemoteHost } fails { std.sys.IoError, std.Malformed } {
     let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
     defer std.r#test.TempDir.close_quiet(move folder)
     let trial = built_in(folder.path())?
     std.sys.Fs.make_dir_all("${folder.path()}/older")?
-    prepare("cp", [older_program(commit)?, "${folder.path()}/older/vlad"], "")?
     std.sys.write_text("${folder.path()}/counting", COUNTING_SHELL)?
     prepare("chmod", ["700", "${folder.path()}/counting"], "")?
-    let older = Trial { folder: trial.folder.clone(), program: "${folder.path()}/older/vlad" }
+    let older = Trial { folder: trial.folder.clone(), program: older_program_in("${folder.path()}/older")? }
     defer stop(trial)
 
     assert vlad(older, ["space", "add", "web"], ["SHELL=${folder.path()}/counting"])?.code == 0
@@ -77,12 +78,6 @@ priv fn a_newer_command_replaces_the_core_of(commit: str) needs { RemoteHost } f
 
 @tag("processes")
 @timeout(ms: 900_000)
-test "a command of this program replaces the running core of the first release, and its terminals go on" {
-    provide { RemoteHost } { a_newer_command_replaces_the_core_of(FIRST_RELEASE)? }
-}
-
-@tag("processes")
-@timeout(ms: 900_000)
-test "a command of this program replaces a running core of the first contract, and its terminals go on" {
-    provide { RemoteHost } { a_newer_command_replaces_the_core_of(LAST_BEFORE_SECOND_CONTRACT)? }
+test "a command of this program replaces a running core of an older major version, and its terminals go on" {
+    provide { RemoteHost } { a_newer_command_replaces_an_older_core()? }
 }

@@ -2,7 +2,7 @@
 
 Vlad is built from source on Linux. You need:
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.25
+- [Blood](https://github.com/anomalyco/blood) 0.0.26
 - [just](https://just.systems)
 - a C compiler
 - wgpu-native 29 in `~/.local/wgpu-native`, for the window

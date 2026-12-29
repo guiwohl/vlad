@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-blood_version=0.0.25
-blood_sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+blood_version=0.0.26
+blood_sha256=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 wgpu_version=29.0.1.1
 wgpu_sha256=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 oldest_clang=19
@@ -53,6 +53,7 @@ mkdir -p "$wgpu_root/bin"
 cat >"$wgpu_root/bin/wgpu-cc" <<'WRAPPER'
 #!/bin/sh
 prefix="$HOME/.local/wgpu-native"
+[ "$1" != -v ] || exec clang "$@"
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
 WRAPPER
 chmod +x "$wgpu_root/bin/wgpu-cc"
