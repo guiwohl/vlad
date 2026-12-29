@@ -14,7 +14,7 @@
 
 - **Your agents outlive the window.** They also survive a crash of Vlad and an update of it.
 - **You see who needs you.** A mark in the sidebar and a notification, the moment an agent stops to ask.
-- **Any session is two keys away.** Press `=`, then its letter.
+- **Any session is two keys away.** Press `Ctrl+B`, then its letter.
 - **It works in a terminal too.** `vlad tui` shows the same sessions, over SSH as well.
 - **Markdown is edited on the finished page.** Or beside its source, with Vim keys if you like.
 - **Your limits stay in sight.** So do the tokens each project spent.
@@ -63,8 +63,8 @@ vlad                                  # open the window
 
 | Keys | |
 |---|---|
-| `=` then a letter | Go to that session |
-| `=` `Space` | Go to the next agent that needs you |
+| `Ctrl+B` then a letter | Go to that session |
+| `Ctrl+B` `Space` | Go to the next agent that needs you |
 | `Ctrl+Shift+T` | New terminal |
 | `Ctrl+E` | Show or hide the last file |
 | `Ctrl+Q` | Switch between agents and editor |

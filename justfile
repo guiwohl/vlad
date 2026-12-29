@@ -20,6 +20,8 @@ test *targets:
 
 test-processes: (tagged "processes")
 
+test-motion: (tagged "motion")
+
 test-pictures: (tagged "pictures")
 
 pace: (tagged "pace" "--release")
@@ -27,7 +29,7 @@ pace: (tagged "pace" "--release")
 pictures *request:
     {{blood}} run workbench.pictures.main -- {{request}}
 
-check: guard lint (test "--skip-tag" "processes" "--skip-tag" "pace" "--skip-tag" "pictures") test-processes test-pictures pace pictures
+check: guard lint (test "--skip-tag" "processes" "--skip-tag" "motion" "--skip-tag" "pace" "--skip-tag" "pictures") test-processes test-motion test-pictures pace pictures
 
 build:
     {{blood}} build cli.main -o build/vlad

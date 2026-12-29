@@ -1,0 +1,114 @@
+namespace presenting.jumping
+
+priv const PREFIXES: [str; 3] = ["Ctrl+B", "=", "/"]
+
+priv fn begun(prefix: str) -> Waiting {
+    let waiting = Waiting.new()
+    let _ = waiting.press(fresh(prefix), .Some(prefix.clone()), [], moment(0))
+    waiting
+}
+
+priv fn fresh(word: str) -> Press { Press { key: key_of(word), stroke: .Fresh } }
+
+priv fn hints_of(waiting: Waiting, prefix: str, need: Option<contract.TabId>) -> Vec<Hint> { waiting.hints(.Some(prefix.clone()), need) ?? [] }
+
+priv fn hinted(prefix: str) -> Vec<Hint> {
+    let waiting = begun(prefix)
+    waiting.pass_time(moment(1_000))
+    hints_of(waiting, prefix, .Some(contract.TabId { number: 1 }))
+}
+
+priv fn step_after(prefix: str, word: str) -> Step {
+    let waiting = begun(prefix)
+    waiting.press(fresh(word), .Some(prefix.clone()), [], moment(0))
+}
+
+priv fn every_key() -> Vec<str> {
+    let keys: Vec<str> = ["Tab", "Escape", "Enter", "Ctrl+B", "Composed"]
+    for scalar in 32u32..127 { keys.push(std.text.from_scalar(scalar)) }
+    keys
+}
+
+priv fn cap_of(word: str) -> str {
+    match word {
+        " " => "Space"
+        "Escape" => "Esc"
+        _ => word.clone()
+    }
+}
+
+test "every key with a meaning of its own has a hint" {
+    for prefix in PREFIXES {
+        let caps = [hint.key.clone() for hint in hinted(prefix)]
+        for word in every_key() { if step_after(prefix, word) != .Hold { assert caps.contains(cap_of(word)) } }
+        assert caps.contains("Esc")
+    }
+}
+
+test "every hint does what it says, under any prefix" {
+    for prefix in PREFIXES {
+        for hint in hinted(prefix) {
+            let expected: Step = match hint.meaning {
+                .GoToLetter => continue
+                .GoToNeed => .GoToNeed
+                .GoBack => .GoBack
+                .Search => .Search
+                .TypePrefix => .TypePrefix
+                .Cancel => .Hold
+            }
+            let word = match hint.key {
+                "Space" => " "
+                "Esc" => "Escape"
+                _ => hint.key.clone()
+            }
+            assert step_after(prefix, word) == expected
+        }
+    }
+}
+
+test "the hints come a second after the prefix, once, and leave with the waiting" {
+    let waiting = begun("=")
+    assert waiting.hints_due() == .Some(moment(1_000))
+    waiting.pass_time(moment(999))
+    assert waiting.hints(.Some("="), .None) is .None
+    waiting.pass_time(moment(1_000))
+    assert waiting.hints(.Some("="), .None) is .Some(_) && waiting.hints_due() is .None
+    waiting.end()
+    assert waiting.hints(.Some("="), .None) is .None && waiting.hints_due() is .None
+}
+
+test "a quick prefix and letter leave no hint behind" {
+    let waiting = begun("=")
+    let _ = waiting.press(fresh("c"), .Some("="), [], moment(300))
+    waiting.pass_time(moment(5_000))
+    assert waiting.hints(.Some("="), .None) is .None && waiting.hints_due() is .None
+}
+
+test "the first letter of a code of two keeps the hints, or gives a second more before them" {
+    let codes = [contract.jumping.TabCode { tab: contract.TabId { number: 3 }, code: "qa" }]
+    let shown = begun("=")
+    shown.pass_time(moment(1_000))
+    let _ = shown.press(fresh("q"), .Some("="), codes, moment(1_200))
+    assert shown.hints(.Some("="), .None) is .Some(_)
+    let quick = begun("=")
+    let _ = quick.press(fresh("q"), .Some("="), codes, moment(400))
+    assert quick.hints_due() == .Some(moment(1_400))
+}
+
+priv fn quiet(hints: [Hint]) -> Vec<Meaning> { [hint.meaning for hint in hints if hint.standing == .Faded] }
+
+test "what would do nothing now is quiet, and stays in its place" {
+    let waiting = begun("=")
+    waiting.pass_time(moment(1_000))
+    assert quiet(hints_of(waiting, "=", .Some(contract.TabId { number: 1 }))).is_empty()
+    assert quiet(hints_of(waiting, "=", .None)) == [Meaning.GoToNeed]
+    let _ = waiting.press(fresh("q"), .Some("="), [contract.jumping.TabCode { tab: contract.TabId { number: 3 }, code: "qa" }], moment(1_100))
+    assert quiet(hints_of(waiting, "=", .None)) == [Meaning.GoToNeed, .GoBack, .Search, .TypePrefix]
+}
+
+test "one hint speaks of the letters, and none names a session" {
+    let words = [hint.words.clone() for hint in hinted("Ctrl+B")]
+    assert words == [
+        "Session with that letter in the sidebar", "Next agent that needs you", "Back to the last session", "Search sessions", "Type Ctrl+B in the terminal", "Cancel",
+    ]
+}

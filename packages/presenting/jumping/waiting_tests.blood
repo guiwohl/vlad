@@ -6,18 +6,24 @@ priv fn code(number: u64, text: str) -> contract.jumping.TabCode {
 
 priv fn known() -> Vec<contract.jumping.TabCode> { [code(1, "c"), code(2, "o"), code(3, "qa"), code(4, "qb")] }
 
-priv fn key_of(word: str) -> Key {
+fn moment(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: milliseconds * 1_000_000 } }
+
+fn key_of(word: str) -> Key {
+    if word.len() > 1 && word.contains("+") { return .Chord(word.clone()) }
     match word {
         "Tab" => .Tab
         "Escape" => .Escape
-        "Enter" => .Other
+        "Enter" => .Chord("Enter")
+        "Composed" => .Other
         _ => .Character(word.clone())
     }
 }
 
-priv fn steps(words: [str]) -> Vec<Step> {
+priv fn steps(words: [str]) -> Vec<Step> { steps_after("=", words) }
+
+priv fn steps_after(prefix: str, words: [str]) -> Vec<Step> {
     let waiting = Waiting.new()
-    [waiting.press(Press { key: key_of(word), stroke: .Fresh }, "=", known()) for word in words]
+    [waiting.press(Press { key: key_of(word), stroke: .Fresh }, .Some(prefix.clone()), known(), moment(0)) for word in words]
 }
 
 priv fn jump_to(number: u64) -> Step { .Jump(contract.TabId { number }) }
@@ -49,39 +55,53 @@ test "escape and a key without a meaning end the waiting and reach nobody" {
     assert steps(["=", "Escape", "c"]) == [Step.Hold, .Hold, .Pass]
     assert steps(["=", "Enter", "c"]) == [Step.Hold, .Hold, .Pass]
     assert steps(["=", "v", "c"]) == [Step.Hold, .Hold, .Pass]
+    assert steps(["=", "Composed", "c"]) == [Step.Hold, .Hold, .Pass]
+}
+
+test "a shortcut serves as the prefix, and twice it is sent once" {
+    assert steps_after("Ctrl+B", ["b", "Ctrl+B", "c", "="]) == [Step.Pass, .Hold, jump_to(1), .Pass]
+    assert steps_after("Ctrl+B", ["Ctrl+B", "Ctrl+B", "c"]) == [Step.Hold, .TypePrefix, .Pass]
+    assert steps_after("Alt+Space", ["Alt+Space", " "]) == [Step.Hold, .GoToNeed]
+}
+
+test "a letter still held after its modifier is let go reaches nobody" {
+    let waiting = Waiting.new()
+    let _ = waiting.press(Press { key: .Chord("Ctrl+B"), stroke: .Fresh }, .Some("Ctrl+B"), known(), moment(0))
+    assert waiting.press(Press { key: .Character("b"), stroke: .Repeated }, .Some("Ctrl+B"), known(), moment(600)) == .Hold
+    assert waiting.is_on()
 }
 
 test "a held key counts once" {
     let waiting = Waiting.new()
     let fresh = Press { key: .Character("="), stroke: .Fresh }
     let repeated = Press { stroke: .Repeated, ..fresh.clone() }
-    assert waiting.press(fresh, "=", known()) == .Hold && waiting.press(repeated, "=", known()) == .Hold
+    assert waiting.press(fresh, .Some("="), known(), moment(0)) == .Hold && waiting.press(repeated, .Some("="), known(), moment(0)) == .Hold
     let letter = Press { key: .Character("c"), stroke: .Fresh }
-    assert waiting.press(letter, "=", known()) == jump_to(1)
-    assert waiting.press(Press { stroke: .Repeated, ..letter.clone() }, "=", known()) == .Hold
-    assert waiting.press(letter, "=", known()) == .Pass
+    assert waiting.press(letter, .Some("="), known(), moment(0)) == jump_to(1)
+    assert waiting.press(Press { stroke: .Repeated, ..letter.clone() }, .Some("="), known(), moment(0)) == .Hold
+    assert waiting.press(letter, .Some("="), known(), moment(0)) == .Pass
 }
 
 test "a key held in the program still repeats" {
     let waiting = Waiting.new()
     let letter = Press { key: .Character("c"), stroke: .Fresh }
-    assert waiting.press(letter, "=", known()) == .Pass
-    assert waiting.press(Press { stroke: .Repeated, ..letter.clone() }, "=", known()) == .Pass
+    assert waiting.press(letter, .Some("="), known(), moment(0)) == .Pass
+    assert waiting.press(Press { stroke: .Repeated, ..letter.clone() }, .Some("="), known(), moment(0)) == .Pass
 }
 
-test "an empty prefix turns jumping off, and another one takes its place" {
+test "without a prefix jumping is off, and another one takes its place" {
     let waiting = Waiting.new()
     let press = Press { key: .Character("="), stroke: .Fresh }
-    assert waiting.press(press, "", known()) == .Pass && waiting.press(press, "#", known()) == .Pass
-    assert waiting.press(Press { key: .Character("#"), stroke: .Fresh }, "#", known()) == .Hold
+    assert waiting.press(press, .None, known(), moment(0)) == .Pass && waiting.press(press, .Some("#"), known(), moment(0)) == .Pass
+    assert waiting.press(Press { key: .Character("#"), stroke: .Fresh }, .Some("#"), known(), moment(0)) == .Hold
 }
 
 test "the letters are shown while waiting, and those that no longer fit are faded" {
     let waiting = Waiting.new()
     assert waiting.letters(known()).is_none()
-    let _ = waiting.press(Press { key: .Character("="), stroke: .Fresh }, "=", known())
+    let _ = waiting.press(Press { key: .Character("="), stroke: .Fresh }, .Some("="), known(), moment(0))
     assert waiting.letters(known()) is .Some(letters) && letters.all({ letter => letter.standing == .Offered })
-    let _ = waiting.press(Press { key: .Character("q"), stroke: .Fresh }, "=", known())
+    let _ = waiting.press(Press { key: .Character("q"), stroke: .Fresh }, .Some("="), known(), moment(0))
     let standings: Vec<Standing> = if waiting.letters(known()) is .Some(letters) { [letter.standing for letter in letters] } else { [] }
     assert standings == [Standing.Faded, .Faded, .Offered, .Offered]
     waiting.end()
