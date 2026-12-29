@@ -16,7 +16,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `appearance.density` | Density | `comfortable` | one of compact, comfortable, spacious | How much room rows and tabs take. |
 | `appearance.space_avatars` | Space avatars | `creatures` | one of creatures, cuts, petals, tiles, pills, gems, folds, crests, horizons | The family of drawings that marks each space. The name of a space decides its drawing and its colour. |
 | `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks everything, on top of the display scale. |
-| `appearance.motion` | Motion | `full` | one of full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
+| `appearance.motion` | Motion | `desktop` | one of desktop, full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
 | `appearance.scroll_inertia` | Scroll inertia | `true` | true or false | A flick on the touchpad keeps scrolling and slows down by itself. Reduced motion turns it off too. |
 
 ## Terminal

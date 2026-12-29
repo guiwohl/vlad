@@ -1,0 +1,62 @@
+namespace session_bus
+
+@derive(Copy, Eq, Show) enum Stage { Authenticating, Agreed }
+
+pub struct Talk { stage: Stage, heard: std.bytes.Bytes, pub to_say: std.bytes.Bytes }
+
+pub const BUS: str = "org.freedesktop.DBus"
+
+pub const HELLO: u32 = 1
+
+priv const LONGEST_LINE: u64 = 4_096
+
+pub fn Talk.opening(user: u32) -> Talk {
+    let talk = Talk { stage: .Authenticating, heard: std.bytes.Bytes.new(), to_say: std.bytes.Bytes.new() }
+    talk.to_say.push_byte(0)
+    talk.to_say.push_str("AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("$user"))}\r\n")
+    talk
+}
+
+pub fn Talk.say(mut talk: Talk, call: Call) { talk.to_say.push_bytes(encoded(call).view_of()) }
+
+pub fn Talk.hear(mut talk: Talk, bytes: [u8]) -> Vec<Incoming> fails { Unreadable } {
+    talk.heard.push_bytes(bytes)
+    if talk.stage == .Authenticating && !talk.hear_agreement()? { return [] }
+    take_messages(mut talk.heard)?
+}
+
+priv fn take_messages(mut heard: std.bytes.Bytes) -> Vec<Incoming> fails { Unreadable } {
+    let messages: Vec<Incoming> = []
+    while whole_message(heard.view_of())? is .Some(length) {
+        messages.push(decoded(heard.view_range(0, length))?)
+        heard.consume(length)
+    }
+    messages
+}
+
+priv fn Talk.hear_agreement(mut talk: Talk) -> bool fails { Unreadable } {
+    let end = std.bytes.find(talk.heard.view_of(), 0, talk.heard.len(), b"\r\n")
+    if end > LONGEST_LINE { fail Unreadable {} }
+    if end == talk.heard.len() { return false }
+    if !std.bytes.starts_with(talk.heard.view_of(), b"OK ") { fail Unreadable {} }
+    talk.heard.consume(end + 2)
+    talk.to_say.push_str("BEGIN\r\n")
+    talk.stage = .Agreed
+    talk.say(call_of_bus(HELLO, "Hello", ""))
+    true
+}
+
+pub fn call_of_bus(serial: u32, member: str, argument: str) -> Call {
+    let body = std.bytes.Bytes.new()
+    if !argument.is_empty() { put_text(mut body, argument) }
+    Call {
+        serial, destination: BUS, path: "/org/freedesktop/DBus", interface: BUS, member: member.clone(),
+        signature: if argument.is_empty() { "" } else { "s" }, body,
+    }
+}
+
+pub fn first_text(incoming: Incoming, signature: str) -> str fails { Unreadable } {
+    if incoming.signature != signature { fail Unreadable {} }
+    let at: u64 = 0
+    take_text(incoming.body, mut at)?
+}

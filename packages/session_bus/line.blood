@@ -1,0 +1,52 @@
+namespace session_bus
+
+priv const RECEIVED_AT_ONCE: u64 = 65_536
+
+pub linear struct Line { socket: std.os.Fd, pub user: u32 }
+
+pub fn called(bus: Option<str>) -> Option<Line> needs { std.sys.Unix, std.sys.Net } {
+    let .Some(path) = bus else { return .None }
+    let .Some(user) = std.os.current_euid() else { return .None }
+    let connected = try std.sys.Unix.connect(path)
+    match move connected {
+        .Ok(socket) => {
+            if (try std.sys.Net.set_nonblocking(socket, true)).is_err() {
+                std.sys.Net.close_quiet(move socket)
+                return .None
+            }
+            .Some(Line { socket: move socket, user })
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn Line.descriptor(line: Line) -> i32 { line.socket.borrow().raw_fd() }
+
+pub fn Line.say(line: Line, mut words: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    while !words.is_empty() {
+        let sent = std.sys.Net.send_from(line.socket, words, 0) catch {
+            error => {
+                if error.kind == .WouldBlock { return }
+                fail error
+            }
+        }
+        words.consume(sent)
+    }
+}
+
+pub fn Line.next_heard(line: Line) -> Option<std.bytes.Bytes> needs { std.sys.Net } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(line.socket, mut heard, RECEIVED_AT_ONCE) catch {
+        error => {
+            if error.kind == .WouldBlock { return .None }
+            fail error
+        }
+    }
+    if count == 0 { fail std.sys.io(.BrokenPipe, "") }
+    .Some(heard)
+}
+
+pub fn hang_up(move line: Line) needs { std.sys.Net } {
+    let Line { socket, .. } = move line
+    std.sys.Net.close_quiet(move socket)
+}
