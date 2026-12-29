@@ -58,6 +58,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `sidebar.side` | Side | `left` | one of left, right | Which side of the window the sidebar is on. |
 | `sidebar.width` | Width | `260` | a whole number from 160 to 600 in steps of 10 | The width of the sidebar, in pixels. |
 | `sidebar.sections` | Sections | `meters, usage, spaces, files` | a list of distinct names among meters, usage, spaces, files | Which parts the sidebar shows, from top to bottom. |
+| `sidebar.items` | Items | `lines` | one of lines, cards | How spaces, agents and terminals look in the sidebar of the window. |
 
 ## Meters
 
