@@ -1,0 +1,92 @@
+namespace core
+
+priv const SITE_FOLDER: contract.EditorFolderId = contract.EditorFolderId { number: 1 }
+
+priv fn opening(path: str) -> contract.Command { .EditorFolders(.Open(at_path(path))) }
+
+priv fn folders_listed(process: Desk) -> Vec<str> { [held.path.text.clone() for held in process.served.subjects.editor_folders.snapshot().folders] }
+
+priv fn folder_desk() -> Desk {
+    let process = Desk { served: empty_core(""), asked: 0 }
+    let _ = greet(mut process.served, FIRST, .None)
+    process
+}
+
+test "a folder is added once, told before the reply, and answered with its number either way" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "")?
+        let process = folder_desk()
+        let _ = follow_site(mut process, .EditorFolders)
+        let told = ask_project(mut process, opening("/site"))
+        assert told[0] is .Event { event: .EditorFolders(.Added(added)), .. } && added.folder == SITE_FOLDER && added.path == at_path("/site")
+        assert answer_in(told) == .Some(.EditorFolderOpened(SITE_FOLDER))
+        let again = ask_project(mut process, opening("/site/"))
+        assert again.len() == 1 && answer_in(again) == .Some(.EditorFolderOpened(SITE_FOLDER))
+        assert folders_listed(process) == ["/site"]
+        assert organisation_of(mut process.served).spaces.is_empty()
+    }
+}
+
+test "what is not a folder is refused in plain words" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "")?
+        let process = folder_desk()
+        for (path, explanation) in [
+            ("/site/a.md", "/site/a.md is a file, not a folder."), ("/site/none", "/site/none does not exist."), ("site", "\"site\" is not a full path."),
+        ] {
+            let messages = ask_project(mut process, opening(path))
+            assert messages[0] is .Reply { outcome: .Refused(refused), .. } && refused.explanation == explanation
+        }
+        assert folders_listed(process).is_empty()
+    }
+}
+
+test "removing a folder only forgets it" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "kept")?
+        let process = folder_desk()
+        let _ = follow_site(mut process, .EditorFolders)
+        let _ = ask_project(mut process, opening("/site"))
+        let told = ask_project(mut process, .EditorFolders(.Remove(SITE_FOLDER)))
+        assert told[0] is .Event { event: .EditorFolders(.Removed(removed)), .. } && removed == SITE_FOLDER && answer_in(told) == .Some(.Nothing)
+        assert folders_listed(process).is_empty() && std.sys.Fs.read_text("/site/a.md")? == "kept"
+        assert refusal_in(ask_project(mut process, .EditorFolders(.Remove(SITE_FOLDER)))) == .Some(.Missing)
+    }
+}
+
+test "a folder has its own files and git, beside those of a space at the same place" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "")?
+        let process = site_desk()
+        let _ = ask_project(mut process, opening("/site"))
+        let _ = follow_site(mut process, .Tree(SITE))
+        let seen = follow_site(mut process, .FolderTree(SITE_FOLDER))
+        assert seen.any { message => message is .Snapshot { state: .FolderTree { folder, snapshot }, .. } && folder == SITE_FOLDER && snapshot.root == at_path("/site") }
+        let told = ask_project(mut process, .FolderTree { folder: SITE_FOLDER, command: .Create { path: at_path("/site/b.md"), entry: .File } })
+        assert told.any { message => message is .Event { event: .FolderTree { event: .Created { .. }, .. }, .. } }
+        assert tree_events(told).len() == 1
+        let _ = ask_project(mut process, .EditorFolders(.Remove(SITE_FOLDER)))
+        assert process.served.subjects.state(.FolderTree(SITE_FOLDER)) is .None && process.served.subjects.lacks(.FolderTree(SITE_FOLDER))
+        assert process.served.subjects.state(.Tree(SITE)) is .Some(_)
+    }
+}
+
+test "a folder shown in the editor is added there and makes no space" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "")?
+        let process = folder_desk()
+        assert answer_in(ask_project(mut process, .OpenInEditor(at_path("/site")))) == .Some(.EditorFolderOpened(SITE_FOLDER))
+        assert answer_in(ask_project(mut process, .OpenInEditor(at_path("/site/a.md")))) is .Some(.DocumentOpened(_))
+        assert folders_listed(process) == ["/site"] && organisation_of(mut process.served).spaces.is_empty()
+    }
+}
+
+test "a changed list is saved soon after" {
+    provide { ProjectInMemory } {
+        write_in_site("a.md", "")?
+        let process = folder_desk()
+        let _ = ask_project(mut process, opening("/site"))
+        let requests = process.served.time_passed(SAVED_AFTER_MS)
+        assert requests.any { request => request is .Errand(.Store { record: .EditorFolders, text }) && text.contains("/site") }
+    }
+}

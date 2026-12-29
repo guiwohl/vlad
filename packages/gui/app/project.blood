@@ -1,36 +1,39 @@
 namespace gui.app
 
-fn State.current_space(state: State) -> Option<contract.SpaceId> {
-    let .Some(organisation) = state.organisation() else { return .None }
-    state.desk.current_space(organisation)
-}
-
 fn State.project_root(state: State) -> contract.Path {
-    let .Some(space) = state.current_space() else { return contract.Path { text: state.home_directory.clone() } }
-    if state.connection.mirror().tree(space) is .Some(files) { return files.root.clone() }
-    let .Some(organisation) = state.organisation() else { return contract.Path { text: state.home_directory.clone() } }
-    for held in organisation.spaces { if held.space == space { return held.directory.clone() } }
-    contract.Path { text: state.home_directory.clone() }
+    if state.folder_in_use() is .Some(used) { used.path.clone() } else { contract.Path { text: state.home_directory.clone() } }
 }
 
 fn State.follow_project(mut state: State) {
-    let wanted = if state.view == .Editor { state.current_space() } else { Option<contract.SpaceId>.None }
+    let used = state.folder_used()
+    if state.view == .Editor && used is .None { state.leave_project() }
+    let wanted = if state.view == .Editor { used } else { Option<contract.EditorFolderId>.None }
     if wanted == state.editor.watched_project { return }
     if state.editor.watched_project is .Some(old) {
-        state.connection.unfollow(.Tree(old))
-        state.connection.unfollow(.Git(old))
+        state.connection.unfollow(.FolderTree(old))
+        state.connection.unfollow(.FolderGit(old))
     }
     state.editor.watched_project = wanted
-    let .Some(space) = wanted else { return }
-    if state.editor.project != wanted { state.enter_project(space) }
-    state.connection.follow(.Tree(space))
-    state.connection.follow(.Git(space))
+    let .Some(folder) = wanted else { return }
+    if state.editor.project != wanted { state.enter_project(folder) }
+    state.connection.follow(.FolderTree(folder))
+    state.connection.follow(.FolderGit(folder))
 }
 
-priv fn State.enter_project(mut state: State, space: contract.SpaceId) {
+priv fn State.enter_project(mut state: State, folder: contract.EditorFolderId) {
+    state.renew_tree()
+    state.editor.take_up_draft(folder, state.theme.measure)
+}
+
+priv fn State.leave_project(mut state: State) {
+    if state.editor.project is .None { return }
+    state.renew_tree()
+    state.editor.put_draft_away(state.theme.measure)
+}
+
+priv fn State.renew_tree(mut state: State) {
     state.editor.tree = gui.code.Tree.new(state.theme.measure)
     state.editor.tree.list_as(state.preferences.editing.listing)
-    state.editor.take_up_draft(space, state.theme.measure)
     state.editor.comparison = .None
 }
 
@@ -40,40 +43,34 @@ fn State.place_side(mut state: State, area: ui.Size) {
 }
 
 fn State.settle_side(mut state: State) {
-    let .Some(space) = state.editor.watched_project else { return }
+    let .Some(folder) = state.editor.watched_project else { return }
     let area = state.editor.side_area
-    if state.connection.mirror().tree(space) is .Some(files) { state.editor.tree.resize(area, files) }
-    if state.connection.mirror().git(space) is .Some(snapshot) { state.editor.changes.resize(area, snapshot) }
-    if state.connection.mirror().git(space) is .Some(.NoRepository) { state.editor.side = .Files }
-}
-
-fn State.work_on(mut state: State, space: contract.SpaceId) {
-    if state.current_space() == .Some(space) { return }
-    state.choose_space(space)
-    state.view = .Editor
+    if state.connection.mirror().tree(.Folder(folder)) is .Some(files) { state.editor.tree.resize(area, files) }
+    if state.connection.mirror().git(.Folder(folder)) is .Some(snapshot) { state.editor.changes.resize(area, snapshot) }
+    if state.connection.mirror().git(.Folder(folder)) is .Some(.NoRepository) { state.editor.side = .Files }
 }
 
 fn State.reveal_in_tree(mut state: State) {
-    let .Some(space) = state.editor.watched_project else { return }
+    let .Some(folder) = state.editor.watched_project else { return }
     let .Some(document) = state.document else { return }
     let .Some(path) = state.document_path(document) else { return }
-    let .Some(files) = state.connection.mirror().tree(space) else { return }
-    if !path.text.starts_with("${files.root.text}/") { return }
+    let .Some(files) = state.connection.mirror().tree(.Folder(folder)) else { return }
+    if !holds(files.root, path) { return }
     let requests = state.editor.tree.reveal(files, path)
-    state.grant_tree(space, requests)
+    state.grant_tree(folder, requests)
 }
 
 fn State.use_tree(mut state: State, message: gui.code.TreeMessage) {
-    let .Some(space) = state.editor.watched_project else { return }
-    let .Some(files) = state.connection.mirror().tree(space) else { return }
+    let .Some(folder) = state.editor.watched_project else { return }
+    let .Some(files) = state.connection.mirror().tree(.Folder(folder)) else { return }
     let requests = state.editor.tree.update(files, message)
-    state.grant_tree(space, requests)
+    state.grant_tree(folder, requests)
 }
 
-priv fn State.grant_tree(mut state: State, space: contract.SpaceId, requests: [gui.code.TreeRequest]) {
+priv fn State.grant_tree(mut state: State, folder: contract.EditorFolderId, requests: [gui.code.TreeRequest]) {
     for request in requests {
         match request {
-            .Ask(command) => state.ask(.Tree { space, command: command.clone() }, .Request(.ShowFiles))
+            .Ask(command) => state.ask(.FolderTree { folder, command: command.clone() }, .Request(.ShowFiles))
             .Open(path) => state.open_path(path)
             .FocusName => state.effects.push(.FocusOn(gui.code.name_field_id(state.tree_id())))
             .FocusTree => state.effects.push(.FocusOn(gui.code.rows_id(state.tree_id())))
@@ -83,15 +80,15 @@ priv fn State.grant_tree(mut state: State, space: contract.SpaceId, requests: [g
 }
 
 fn State.use_changes(mut state: State, message: gui.code.ChangesMessage) {
-    let .Some(space) = state.editor.watched_project else { return }
-    let .Some(snapshot) = state.connection.mirror().git(space) else { return }
+    let .Some(folder) = state.editor.watched_project else { return }
+    let .Some(snapshot) = state.connection.mirror().git(.Folder(folder)) else { return }
     let requests = state.editor.changes.update(snapshot, message)
     for request in requests {
         let .Ask(command) = request
         match command {
             .RequestDifference { path, area } => state.compare(path, area)
-            .Commit { message: written } => state.ask(.Git { space, command: command.clone() }, .Commit { space, message: written.clone() })
-            .Stage { .. } | .Unstage { .. } => state.ask(.Git { space, command: command.clone() }, .Request(.ShowChanges))
+            .Commit { message: written } => state.ask(.FolderGit { folder, command: command.clone() }, .Commit { folder, message: written.clone() })
+            .Stage { .. } | .Unstage { .. } => state.ask(.FolderGit { folder, command: command.clone() }, .Request(.ShowChanges))
         }
     }
 }
@@ -102,11 +99,11 @@ priv fn State.compare(mut state: State, path: contract.Path, area: contract.git.
 }
 
 fn State.compare_again(mut state: State) {
-    let .Some(space) = state.editor.watched_project else { return }
+    let .Some(folder) = state.editor.watched_project else { return }
     let .Some(comparison) = state.editor.comparison else { return }
     let path = comparison.path.clone()
     let area = comparison.area
-    state.ask(.Git { space, command: .RequestDifference { path: path.clone(), area } }, .Difference { path, area })
+    state.ask(.FolderGit { folder, command: .RequestDifference { path: path.clone(), area } }, .Difference { path, area })
 }
 
 fn State.show_difference(mut state: State, path: contract.Path, area: contract.git.Area, difference: contract.git.Difference) {
@@ -149,6 +146,7 @@ fn State.open_compared_file(mut state: State) {
 
 fn State.find_file(mut state: State) {
     if state.panel == .FindingFile { return state.close_panel() }
+    if state.folder_in_use() is .None { return state.show_project_side(.Files) }
     state.editor.palette = gui.code.Palette.new(state.theme.measure)
     state.panel = .FindingFile
     state.effects.push(.FocusOn(gui.code.query_id(palette_id())))
@@ -160,13 +158,13 @@ fn State.close_panel(mut state: State) {
 }
 
 fn State.use_palette(mut state: State, message: gui.code.PaletteMessage) {
-    let .Some(space) = state.current_space() else { return }
+    let .Some(folder) = state.folder_used() else { return }
     let requests = state.editor.palette.update(message)
     for request in requests {
         match request {
             .Ask(command) => {
                 let query = if command is .FindFiles { query, .. } { query.clone() } else { "" }
-                state.ask(.Tree { space, command: command.clone() }, .FilesFor(query))
+                state.ask(.FolderTree { folder, command: command.clone() }, .FilesFor(query))
             }
             .Open(path) => {
                 state.panel = .Closed

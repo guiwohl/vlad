@@ -9,7 +9,7 @@ namespace core
     Stop
 }
 
-@derive(Copy, Eq, Show) pub enum Record { Organisation, Terminals }
+@derive(Copy, Eq, Show) pub enum Record { Organisation, Terminals, EditorFolders }
 
 @derive(Eq) pub enum Errand {
     Store { record: Record, text: str }
@@ -20,6 +20,7 @@ namespace core
     Documents { errand: core.documents.Errand }
     Observing { errand: core.observing.Errand }
     Projects { errand: core.projects.Errand }
+    EditorFolders { errand: core.editor_folders.Errand }
     Meters { errand: core.meters.Errand }
     Usage { errand: core.usage.Errand }
     Pictures { errand: core.pictures.Errand }
@@ -38,6 +39,7 @@ namespace core
     Documents { happening: core.documents.Happening }
     Observing { happening: core.observing.Happening }
     Projects { happening: core.projects.Happening }
+    EditorFolders { happening: core.editor_folders.Happening }
     Meters { happening: core.meters.Happening }
     Usage { happening: core.usage.Happening }
     Pictures { happening: core.pictures.Happening }
@@ -61,6 +63,7 @@ pub fn Errand.lane(errand: Errand) -> u64 {
         }
         .Meters { .. } => 7
         .Usage { .. } => 8
+        .EditorFolders { .. } => 4
         .FindForeground { .. } | .Pictures { .. } | .LookAtPath { .. } | .Renewing { .. } | .ConnectAgent { .. } => 9
     }
 }
@@ -71,6 +74,7 @@ pub struct Subjects {
     pub settings: core.settings.State
     pub documents: core.documents.State
     pub projects: core.projects.State
+    pub editor_folders: core.editor_folders.State
     pub meters: core.meters.State
     pub usage: core.usage.State
     pub returning: ReturnQueue
@@ -83,7 +87,7 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
     match command {
         .Organisation(change) => {
             let reaction = subjects.organisation.obey(change, asker, start_commands(subjects.settings), now_ms)
-            reaction.then(subjects.projects.settle(subjects.organisation.homes(), subjects.audience))
+            reaction.then(subjects.settle_projects())
             expecting_terminals(mut subjects, move reaction)
         }
         .Agent(report) => subjects.hear_agent(report, asker, now_ms)
@@ -101,8 +105,12 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
         }
         .LookAtPath { path, machine } => Reaction.asking(.Errand(.LookAtPath { asker, path: path.text.clone(), machine: machine.clone() }))
         .OpenPath(path) => subjects.documents.open(path, asker, .ShowWhateverIsThere)
-        .Tree { space, command: wish } => subjects.projects.obey_tree(space, wish, asker)
-        .Git { space, command: wish } => subjects.projects.obey_git(space, wish, asker)
+        .OpenInEditor(path) => subjects.documents.open(path, asker, .ShowInEditor)
+        .Tree { space, command: wish } => subjects.projects.obey_tree(.Space(space), wish, asker)
+        .Git { space, command: wish } => subjects.projects.obey_git(.Space(space), wish, asker)
+        .EditorFolders(change) => subjects.change_editor_folders { mut folders => folders.obey(change, asker, now_ms) }
+        .FolderTree { folder, command: wish } => subjects.projects.obey_tree(.Folder(folder), wish, asker)
+        .FolderGit { folder, command: wish } => subjects.projects.obey_git(.Folder(folder), wish, asker)
         .ConnectAgent(provider) => Reaction.asking(.Errand(.ConnectAgent { asker, provider }))
         .BecomeCurrent => subjects.renewing.become_current(asker)
         .RefreshUsage => subjects.usage.refresh(core.usage.wanted_providers(subjects.settings), asker)
@@ -134,18 +142,21 @@ pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u
             match record {
                 .Organisation => subjects.organisation.stored(now_ms)
                 .Terminals => subjects.terminals.stored(now_ms)
+                .EditorFolders => subjects.editor_folders.stored(now_ms)
             }
             Reaction.none()
         }
         .Documents(happened) => subjects.document_happened(happened, now_ms)
         .Observing(noticed) => subjects.observed(noticed, now_ms)
         .Projects(done) => subjects.project_happened(done, now_ms)
+        .EditorFolders(looked) => subjects.change_editor_folders { mut folders => folders.happened(looked, now_ms) }
         .Meters(read) => subjects.meters.happened(read, interval_ms(subjects.settings, "meters.refresh_interval"), now_ms)
         .Usage(read) => subjects.usage.happened(read, now_ms)
         .StoringFailed(record) => {
             match record {
                 .Organisation => subjects.organisation.storing_failed(now_ms)
                 .Terminals => subjects.terminals.storing_failed(now_ms)
+                .EditorFolders => subjects.editor_folders.storing_failed(now_ms)
             }
             Reaction.none()
         }
@@ -170,14 +181,11 @@ pub fn Subjects.state(mut subjects: Subjects, subject: contract.Subject) -> Opti
             .Some(snapshot) => .Some(.Document { document, snapshot })
             .None => .None
         }
-        .Tree(space) => match subjects.projects.tree(space) {
-            .Some(snapshot) => .Some(.Tree { space, snapshot })
-            .None => .None
-        }
-        .Git(space) => match subjects.projects.git(space) {
-            .Some(snapshot) => .Some(.Git { space, snapshot })
-            .None => .None
-        }
+        .Tree(space) => subjects.tree_state(.Space(space))
+        .Git(space) => subjects.git_state(.Space(space))
+        .EditorFolders => .Some(.EditorFolders(subjects.editor_folders.snapshot()))
+        .FolderTree(folder) => subjects.tree_state(.Folder(folder))
+        .FolderGit(folder) => subjects.git_state(.Folder(folder))
         .Jumping => .Some(.Jumping(subjects.organisation.jump_codes()))
         .Meters => .Some(.Meters(subjects.meters.snapshot()))
         .Usage => .Some(.Usage(subjects.usage.snapshot(core.usage.wanted_providers(subjects.settings))))
@@ -185,12 +193,21 @@ pub fn Subjects.state(mut subjects: Subjects, subject: contract.Subject) -> Opti
     }
 }
 
+priv fn Subjects.tree_state(subjects: Subjects, owner: contract.ProjectOwner) -> Option<contract.State> {
+    .Some(owner.tree_state(subjects.projects.tree(owner)?))
+}
+
+priv fn Subjects.git_state(subjects: Subjects, owner: contract.ProjectOwner) -> Option<contract.State> {
+    .Some(owner.git_state(subjects.projects.git(owner)?))
+}
+
 pub fn Subjects.lacks(subjects: Subjects, subject: contract.Subject) -> bool {
     match subject {
         .Terminal(terminal) => !subjects.organisation.terminals().contains(terminal)
         .Tree(space) | .Git(space) => !subjects.organisation.has_space(space)
+        .FolderTree(folder) | .FolderGit(folder) => !subjects.editor_folders.holds(folder)
         .Document(document) => !subjects.documents.holds(document)
-        .Organisation | .Settings | .Meters | .Usage | .UsageDetail | .Jumping => false
+        .EditorFolders | .Organisation | .Settings | .Meters | .Usage | .UsageDetail | .Jumping => false
     }
 }
 
@@ -210,6 +227,7 @@ pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
         subjects.renewing.next_deadline(),
         subjects.documents.next_deadline(),
         subjects.projects.next_deadline(),
+        subjects.editor_folders.next_deadline(),
         subjects.meters.next_deadline(),
         subjects.usage.next_deadline(interval_ms(subjects.settings, "usage.refresh_interval")),
     ] { earliest = sooner(earliest, deadline) }
@@ -224,6 +242,7 @@ pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     reaction.then(subjects.settings.time_passed(now_ms))
     reaction.then(subjects.documents.time_passed(core.documents.Preferences.chosen(subjects.settings), now_ms))
     reaction.then(subjects.projects.time_passed(now_ms))
+    reaction.then(subjects.editor_folders.time_passed(now_ms))
     reaction.then(subjects.meters.time_passed(now_ms))
     let usage_interval_ms = interval_ms(subjects.settings, "usage.refresh_interval")
     reaction.then(subjects.usage.time_passed(core.usage.wanted_providers(subjects.settings), usage_interval_ms, now_ms))
@@ -233,6 +252,7 @@ pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
 pub fn Subjects.unsaved(mut subjects: Subjects) -> Vec<Errand> {
     let errands: Vec<Errand> = [.Documents(keeping.clone()) for keeping in subjects.documents.unsaved()]
     if subjects.organisation.unsaved() is .Some(text) { errands.push(.Store { record: .Organisation, text }) }
+    if subjects.editor_folders.unsaved() is .Some(text) { errands.push(.Store { record: .EditorFolders, text }) }
     if subjects.terminals.unsaved() is .Some(text) { errands.push(.Store { record: .Terminals, text }) }
     errands.append_move(subjects.terminals.unsaved_pasts())
     errands
@@ -266,6 +286,7 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
             if done.trouble() is .Some(trouble) { core.edges.note(locations, trouble) }
             .Projects(done)
         }
+        .EditorFolders(work) => .EditorFolders(work.run())
         .Meters(work) => .Meters(work.run())
         .Usage(work) => {
             let done = work.run(mut workshop.ledger, locations.usage())

@@ -1,0 +1,40 @@
+namespace core.edges
+
+priv fn editor_folders_seen(mut call: Call) -> Vec<contract.editor_folders.EditorFolder> needs { Calling } fails { TrialError, std.sys.IoError } {
+    say(mut call, .Subscribe(.EditorFolders))?
+    loop {
+        if next_heard(mut call)? is .Snapshot { state: .EditorFolders(snapshot), .. } { return snapshot.folders.clone() }
+    }
+}
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "the folders of the editor survive a killed core, and one removed from the list stays on the disk" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-folders")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let site = "${std.sys.Fs.resolve(folder.path())?}/site"
+        std.sys.Fs.create_dir(site)?
+        std.sys.write_text("$site/a.txt", "kept")?
+        let child = serve_in(trial)?
+        defer std.sys.IoChild.abort(move child)
+        let before = call_core(trial)?
+        defer hang_up(move before)
+        let site_folder = contract.EditorFolderId { number: 1 }
+        assert ask_core(mut before, .EditorFolders(.Open(contract.Path { text: site.clone() })))? == .Done(.EditorFolderOpened(site_folder))
+        await_file(organisation_file(trial).replace("organisation.json", "editor-folders.json"))?
+        let _ = end_with(9, mut child)?
+
+        let next = serve_in(trial)?
+        defer std.sys.IoChild.abort(move next)
+        let after = call_core(trial)?
+        defer hang_up(move after)
+        assert editor_folders_seen(mut after)? == [contract.editor_folders.EditorFolder { folder: site_folder, path: contract.Path { text: site.clone() } }]
+        assert organisation_seen(mut after)?.spaces.is_empty()
+        assert ask_core(mut after, .EditorFolders(.Remove(site_folder)))? == .Done(.Nothing)
+        assert editor_folders_seen(mut after)?.is_empty()
+        assert std.sys.Fs.read_text("$site/a.txt")? == "kept"
+    }
+}

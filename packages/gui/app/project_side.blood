@@ -12,9 +12,10 @@ fn State.choose_side(mut state: State, side: ProjectSide) {
 fn show_project(state: State, mut v: ui.View<Message>) {
     gui.sidebar.title_row(mut v, state.parts_look(), Message.MoreOptionsAsked) { mut v =>
         v.space()
-        show_side_segments(state, mut v)
+        if state.folder_in_use() is .Some(_) { show_side_segments(state, mut v) }
     }
-    if state.space_shown() is .Some(space) { show_space_row(state, mut v, space) }
+    let .Some(folder) = state.folder_in_use() else { return show_no_folder(state, mut v) }
+    show_folder_row(state, mut v, folder)
     let share = gui.motion.travel(mut v, "changes share", if state.side_shown() == .Changes { 1.0 } else { 0.0 }, .Move)
     v.stack("project", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         if state.side_shown() == .Files || share < 1.0 { show_files(state, mut v, share) }
@@ -46,20 +47,30 @@ priv fn show_side_segments(state: State, mut v: ui.View<Message>) {
 
 priv fn show_files(state: State, mut v: ui.View<Message>, share: f32) {
     show_pane(state, mut v, "files", 1.0 - share, 0.0 - PANE_SHIFT) { mut v =>
-        let .Some(space) = state.editor.project else { return show_no_space(state, mut v) }
+        let .Some(folder) = state.editor.project else { return }
         v.scope("used", { move used: gui.code.TreeMessage => Message.TreeUsed(used) }) { mut v =>
             let changing = v.style(ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(gui.motion.Gesture.Move.spring()) })
-            v.col_ix(space.number, ui.Box { h: .Fill, style: changing }) { mut v =>
+            v.col_ix(folder.number, ui.Box { h: .Fill, style: changing }) { mut v =>
                 gui.code.show_tree(mut v, "tree", state.editor.tree, state.shown_files(), state.shown_changes(), state.open_path_shown(), state.parts_look())
             }
         }
     }
 }
 
-priv fn show_no_space(state: State, mut v: ui.View<Message>) {
-    gui.code.show_empty(mut v, .File(.Folder), "No space yet", "A space is a folder you work in.", state.theme)
-    v.row("first", ui.Box { justify: .Center }) { mut v => gui.agents.button(mut v, "new", state.theme, "New space", .Primary, Message.NewSpaceAsked) }
+priv fn show_no_folder(state: State, mut v: ui.View<Message>) {
+    v.col("no folder", ui.Box { h: .Fill }) { mut v =>
+        match state.folders_known() {
+            .NotYet => ()
+            .OlderCore => gui.code.show_empty(mut v, .Action(.Information), OLDER_CORE, client.CORE_IS_OLDER, state.theme)
+            .Told => {
+                gui.code.show_empty(mut v, .File(.Folder), "No folder open", "Open a folder to see its files here.", state.theme)
+                v.row("first", ui.Box { justify: .Center }) { mut v => gui.agents.button(mut v, "add", state.theme, "Add folder", .Primary, Message.AddFolderAsked) }
+            }
+        }
+    }
 }
+
+fn add_folder_button_id() -> ui.Id { side_content_id().child("no folder").child("first").child("add") }
 
 priv fn show_changed_files(state: State, mut v: ui.View<Message>, share: f32) {
     show_pane(state, mut v, "changes", share, PANE_SHIFT) { mut v =>
@@ -84,13 +95,13 @@ priv fn show_pane(state: State, mut v: ui.View<Message>, key: str, presence: f32
 }
 
 priv fn State.shown_files(state: State) -> Option<view contract.tree.Snapshot> {
-    let .Some(space) = state.editor.project else { return .None }
-    state.connection.mirror().tree(space)
+    let .Some(folder) = state.editor.project else { return .None }
+    state.connection.mirror().tree(.Folder(folder))
 }
 
 priv fn State.shown_changes(state: State) -> Option<view contract.git.Snapshot> {
-    let .Some(space) = state.editor.project else { return .None }
-    state.connection.mirror().git(space)
+    let .Some(folder) = state.editor.project else { return .None }
+    state.connection.mirror().git(.Folder(folder))
 }
 
 priv fn State.has_changes(state: State) -> bool { state.shown_changes() is .Some(.Repository { changes, .. }) && !changes.is_empty() }
@@ -105,33 +116,29 @@ priv fn State.open_path_shown(state: State) -> Option<contract.Path> {
     state.document_path(document)
 }
 
-priv fn State.space_shown(state: State) -> Option<contract.organisation.Space> {
-    let .Some(organisation) = state.organisation() else { return .None }
-    let .Some(space) = state.current_space() else { return .None }
-    presenting.spaces.space_of(organisation, space)
-}
+fn folder_row_height(measure: gui.tokens.Measure) -> f32 { measure.control() + gui.tokens.SPACE_SMALL }
 
-fn space_row_height(measure: gui.tokens.Measure) -> f32 { measure.control() + gui.tokens.SPACE_SMALL }
+priv fn side_content_id() -> ui.Id { view_id(.Editor).child("side").child("sidebar").child("content") }
 
-fn space_button_id() -> ui.Id { view_id(.Editor).child("side").child("sidebar").child("content").child("space").child("press") }
+fn folder_button_id() -> ui.Id { side_content_id().child("folder").child("press") }
 
 @derive(Copy, Eq, Show)
 priv enum Tool { Ready, Idle }
 
 priv const TOOLS: f32 = 4.0
 
-priv const SPACE_MARK_PAD: f32 = gui.tokens.SPACE_TIGHT
+priv const FOLDER_MARK_PAD: f32 = gui.tokens.SPACE_TIGHT
 
-priv fn show_space_row(state: State, mut v: ui.View<Message>, space: contract.organisation.Space) {
+priv fn show_folder_row(state: State, mut v: ui.View<Message>, folder: contract.editor_folders.EditorFolder) {
     let look = state.parts_look()
-    let left = gui.sidebar.CONTENT_MARGIN - SPACE_MARK_PAD
+    let left = gui.sidebar.CONTENT_MARGIN - FOLDER_MARK_PAD
     let right = gui.sidebar.title_edge(look.theme.measure)
     let tools = state.tools_look()
     let offers_tools = state.shown_files() is .Some(_) && state.side_shown() == .Files
     let shown = gui.motion.travel(mut v, "tools", if offers_tools { 1.0 } else { 0.0 }, .Touch)
     let tools_width = if offers_tools { TOOLS * tools.theme.measure.control() } else { 0.0 }
-    v.row("space", ui.Box { h: .Fixed(space_row_height(look.theme.measure)), align: .Center, pad: ui.Insets { left, right } }) { mut v =>
-        show_space_button(state, mut v, space, state.sidebar_width() - left - right - tools_width, look)
+    v.row("folder", ui.Box { h: .Fixed(folder_row_height(look.theme.measure)), align: .Center, pad: ui.Insets { left, right } }) { mut v =>
+        show_folder_button(state, mut v, folder, state.sidebar_width() - left - right - tools_width, look)
         v.space()
         if offers_tools {
             v.row("tools", ui.Box { w: .Hug, style: v.style(ui.Style { opacity: shown }) }) { mut v => show_tools(state, mut v, tools) }
@@ -146,19 +153,20 @@ priv fn State.tools_look(state: State) -> gui.parts.Look {
     gui.parts.Look { theme: gui.theme.Theme { measure: gui.tokens.Measure.standard(), ..look.theme }, ..look }
 }
 
-priv fn show_space_button(state: State, mut v: ui.View<Message>, space: contract.organisation.Space, room: f32, look: gui.parts.Look) {
+priv fn show_folder_button(state: State, mut v: ui.View<Message>, folder: contract.editor_folders.EditorFolder, room: f32, look: gui.parts.Look) {
     let measure = look.theme.measure
+    let name = folder_name(folder.path)
     let owner = v.scope_id().child("press")
     let ground = if state.editor.menu is .Some(open) && open.owner == owner { look.theme.press_ink() } else if v.is_hovered(owner) { look.theme.hover_ink() } else { ui.Color.clear() }
-    let style = v.style(gui.motion.recoloured(ui.Style { radius: gui.tokens.RADIUS_SMALL, bg: .Some(ground), pad: ui.Insets.xy(SPACE_MARK_PAD, 0.0) }).with_focus_for(owner))
-    let name_room = room - 2.0 * SPACE_MARK_PAD - gui.tokens.ICON_LARGE - gui.tokens.SPACE_SMALL - gui.tokens.SPACE_TIGHT - gui.tokens.ICON_SMALL
+    let style = v.style(gui.motion.recoloured(ui.Style { radius: gui.tokens.RADIUS_SMALL, bg: .Some(ground), pad: ui.Insets.xy(FOLDER_MARK_PAD, 0.0) }).with_focus_for(owner))
+    let name_room = room - 2.0 * FOLDER_MARK_PAD - gui.tokens.ICON_LARGE - gui.tokens.SPACE_SMALL - gui.tokens.SPACE_TIGHT - gui.tokens.ICON_SMALL
     v.row("press", ui.Box { w: .Hug, h: .Fixed(measure.control()), align: .Center, gap: gui.tokens.SPACE_TIGHT, style }) { mut v =>
-        v.on_click(Message.SpaceMenuAsked)
-        v.describe_click_label("${space.name}, change space")
-        gui.sidebar.space_mark(mut v, "mark", space.name, state.preferences.space_avatars, gui.tokens.ICON_LARGE, look.theme)
+        v.on_click(Message.FolderMenuAsked)
+        v.describe_click_label("$name, change folder")
+        gui.sidebar.space_mark(mut v, "mark", folder.path.text, state.preferences.space_avatars, gui.tokens.ICON_LARGE, look.theme)
         if name_room >= SHORTEST_NAME {
             v.spacer("after mark", .Fixed(0.0), .Hug)
-            gui.code.show_name(mut v, "name", space.name, look.theme.text, name_room, measure)
+            gui.code.show_name(mut v, "name", name, look.theme.text, name_room, measure)
             icons.show(mut v, "more", .View(.Down), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
         }
     }
@@ -168,7 +176,7 @@ priv const SHORTEST_NAME: f32 = 24.0
 
 priv fn show_tools(state: State, mut v: ui.View<Message>, look: gui.parts.Look) {
     let has_open_folder = state.shown_files() is .Some(files) && files.expanded.len() > 1
-    let has_open_file = state.open_path_shown() is .Some(path) && path.text.starts_with("${state.project_root().text}/")
+    let has_open_file = state.open_path_shown() is .Some(path) && holds(state.project_root(), path)
     show_tool(mut v, "new file", "New file", .Action(.NewFile), .Ready, look, Message.TreeUsed(.Chosen(.NewFile)))
     show_tool(mut v, "new folder", "New folder", .Action(.NewFolder), .Ready, look, Message.TreeUsed(.Chosen(.NewFolder)))
     show_tool(mut v, "collapse", "Close every folder", .View(.CollapseAll), if has_open_folder { .Ready } else { .Idle }, look, Message.TreeUsed(.Chosen(.CollapseAll)))

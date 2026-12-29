@@ -67,7 +67,7 @@ replaced by a new one. A start command that already chooses a conversation is le
 - Meters at the top of the sidebar: processor, graphics, memory and temperature.
 - Usage: what is left of the Claude and Codex limits, when each resets, and a dashboard with history.
 - Open files at the bottom of the sidebar. A file opens in a popup over the agents; Escape minimises it.
-- `vlad <path>` opens a file in the running window, or a folder in the editor.
+- `vlad <path>` opens a file in the running window, or adds a folder to the editor and shows it. It makes no space.
 
 ## Default shortcuts
 
