@@ -54,7 +54,7 @@ pub fn change_table(document: Document, requested: Selection, change: TableChang
         .ColumnBefore => .Some(add_column(source, table, table.column)),
         .ColumnAfter => .Some(add_column(source, table, table.column + 1)),
         .RemoveRow => if table.row == 0 { .None } else { .Some(remove_row(source, table)) },
-        .RemoveColumn => if row_cells(source, table, table.row).len() <= 1 { .None } else { .Some(remove_column(source, table)) },
+        .RemoveColumn => if is_only_column(source, table) { .None } else { .Some(remove_column(source, table)) },
         .Align { alignment } => align_column(source, table, selection, alignment),
     }
 }
@@ -192,15 +192,28 @@ priv fn add_column(source: str, table: TableCaret, column: u64) -> Edit {
 priv fn new_cell(source: str, cells: [CellSpan], column: u64, fill: str) -> Replacement {
     if column < cells.len() {
         let start = cells[column].segment.start
-        let has_leading_pipe = start > 0 && source.byte(start - 1) == '|'
+        let has_leading_pipe = start > 0 && is_pipe_at(source, start - 1)
+        if has_leading_pipe && start == row_end(cells) && !is_pipe_at(source, start) { return insertion_at(start, "${fill}|${fill}|") }
         let text = if has_leading_pipe { "${fill}|" } else { "|${fill}|" }
         return Replacement { range: Range { start, end: start }, text }
     }
-    let end = cells[cells.len() - 1].segment.end
-    if end < source.len() && source.byte(end) == '|' {
+    let end = row_end(cells)
+    if is_pipe_at(source, end) {
         return Replacement { range: Range { start: end + 1, end: end + 1 }, text: "${fill}|" }
     }
-    Replacement { range: Range { start: end, end }, text: "|${fill}" }
+    Replacement { range: Range { start: end, end }, text: "|${fill}|" }
+}
+
+priv fn is_pipe_at(source: str, position: u64) -> bool {
+    position < source.len() && source.byte(position) == '|'
+}
+
+priv fn row_end(cells: [CellSpan]) -> u64 {
+    cells[cells.len() - 1].segment.end
+}
+
+priv fn is_only_column(source: str, table: TableCaret) -> bool {
+    row_cells(source, table, table.row).len() == 1 || (table.width == 1 && table.column == 0)
 }
 
 priv fn remove_column(source: str, table: TableCaret) -> Edit {
@@ -208,19 +221,19 @@ priv fn remove_column(source: str, table: TableCaret) -> Edit {
     for line in table_lines(table) {
         let cells = split_cells(source, line)
         if table.column >= cells.len() { continue }
-        let segment = cells[table.column].segment
-        let has_trailing_pipe = segment.end < source.len() && source.byte(segment.end) == '|'
-        let range = if has_trailing_pipe {
-            Range { start: segment.start, end: segment.end + 1 }
-        } else {
-            Range { start: segment.start - 1, end: segment.end }
-        }
-        replacements.push(Replacement { range, text: "" })
+        replacements.push(without_cell(source, cells[table.column].segment))
     }
     let cells = row_cells(source, table, table.row)
     let neighbour = if table.column + 1 < cells.len() { table.column + 1 } else { table.column - 1 }
     let caret = position_after(replacements, cells[neighbour].content.start)
     Edit { replacements: move replacements, selection: Selection.caret(caret) }
+}
+
+priv fn without_cell(source: str, segment: Range) -> Replacement {
+    let has_leading_pipe = segment.start > 0 && is_pipe_at(source, segment.start - 1)
+    let has_trailing_pipe = is_pipe_at(source, segment.end)
+    if has_leading_pipe && has_trailing_pipe { return removal(Range { start: segment.start, end: segment.end + 1 }) }
+    Replacement { range: segment, text: if has_leading_pipe || has_trailing_pipe { "" } else { "|" } }
 }
 
 priv fn align_column(source: str, table: TableCaret, selection: Selection, alignment: Alignment) -> Option<Edit> {
