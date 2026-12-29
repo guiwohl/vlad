@@ -1,0 +1,99 @@
+namespace gui.app
+
+priv const ESCAPE: i32 = 27
+
+priv const A_SECOND: u64 = 1_000_000_000
+
+priv const LETTERS_SETTLED: u64 = 500_000_000
+
+priv const RECORDING_ONCE_READY: str = "echo rec$((0 + 1))ady; cat > typed.txt; echo rec$((1 + 1))orded"
+
+priv fn hints_id() -> ui.Id { ui.key("window").child("jump hints").child("panel") }
+
+priv fn shows_hints(shell: Shell) -> bool { shell.scene.rect_of(hints_id()) is .Some(_) }
+
+@tag("processes")
+test "the hints are drawn a second after the jump key without any input, and the window rests before and after" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(1_000)
+
+            let pressed = room.orders_with('b')
+            let drawn = room.frames_until_hints(pressed)
+            assert shows_hints(room.shell) && drawn.len() > 1
+            assert drawn[0] < LETTERS_SETTLED
+            assert drawn[drawn.len() - 1] >= A_SECOND && drawn[drawn.len() - 1] < A_SECOND + LETTERS_SETTLED
+            assert !drawn.any { moment => moment >= LETTERS_SETTLED && moment < A_SECOND }
+            let _ = room.rest(1_000)
+            assert room.rest(1_000) == 0 && shows_hints(room.shell)
+
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: ESCAPE, b: 0, t_ns: now().ns })
+            let _ = room.rest(500)
+            assert !shows_hints(room.shell) && room.rest(500) == 0
+            close_shell(mut room.shell)
+        }
+    }
+}
+
+priv fn Room.frames_until_hints(mut room: Room, pressed: std.time.Instant) -> Vec<u64> needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop } {
+    let drawn: Vec<u64> = []
+    let shown_at = room.shell.framed_at
+    while !shows_hints(room.shell) && now().ns < pressed.ns + 3 * A_SECOND {
+        take_turn(mut room.shell) { => client.CoreStart.Started }
+        if room.shell.framed_at == shown_at { continue }
+        shown_at = room.shell.framed_at
+        if shown_at is .Some(moment) { drawn.push(moment.ns - pressed.ns) }
+    }
+    drawn
+}
+
+priv fn Trial.sends_the_jump_key(mut trial: Trial)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Fs, client.ByteStream, Desktop } fails { TrialError, std.sys.IoError, std.Malformed }
+{
+    trial.until { shell => shell.state.terminal_is_open() && screen_shows(shell, "$") }?
+    trial.types(RECORDING_ONCE_READY)
+    trial.strikes(ENTER, 0)
+    trial.until { shell => screen_shows(shell, "rec1ady") }?
+    trial.strikes('b', CONTROL)
+    assert trial.shell.state.waiting.is_on()
+    trial.strikes('b', CONTROL)
+    assert !trial.shell.state.waiting.is_on()
+    trial.strikes(ENTER, 0)
+    trial.strikes('d', CONTROL)
+    trial.until { shell => screen_shows(shell, "rec2orded") }?
+    assert std.sys.Fs.read_text("${trial.folder}/typed.txt")? == "\u{2}\n"
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "in the window Ctrl+B twice reaches the program as one byte 0x02" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let place = std.r#test.TempDir.new_in("/tmp", "vlad_prefix")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let folder = place.path().clone()
+        let program = built_program(folder)?
+        let environment = surroundings(folder)
+        let is_ready = run_vlad(program, environment, ["space", "add", "garden", folder.clone()]) && run_vlad(program, environment, ["tab", "open", "garden"])
+        provide { client.ByteStream.UnixSocket("$folder/vlad/window/core.sock"), Desktop.Silent } {
+            let trial = Trial { folder: folder.clone(), program: program.clone(), environment: environment.clone(), shell: window_of(folder), step: 400 }
+            let sent: Option<()> = try trial.sends_the_jump_key()
+            close_shell(mut trial.shell)
+            let _ = run_vlad(program, environment, ["core", "stop", "--stop-working-agents"])
+            end_holder(folder)
+            assert is_ready && sent is .Some(_)
+        }
+    }
+}
