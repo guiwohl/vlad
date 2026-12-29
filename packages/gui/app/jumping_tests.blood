@@ -4,17 +4,23 @@ priv fn character(text: str) -> presenting.jumping.Press { fresh(.Character(text
 
 priv fn fresh(key: presenting.jumping.Key) -> presenting.jumping.Press { presenting.jumping.Press { key: key.clone(), stroke: .Fresh } }
 
-priv fn Stage.with_codes(tabs: [contract.organisation.Tab], guidance: contract.jumping.Guidance) -> Stage
+priv fn Stage.with_codes(tabs: [contract.organisation.Tab]) -> Stage
     needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed }
 {
     let stage = Stage.with_tabs(tabs)?
     let given = ["a", "b", "qa"]
     let codes: Vec<contract.jumping.TabCode> = []
     for index in 0..tabs.len() { codes.push(contract.jumping.TabCode { tab: tabs[index].tab, code: given[index].clone() }) }
-    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Jumping(contract.jumping.Snapshot { codes, guidance }) })?
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Jumping(contract.jumping.Snapshot { codes, guidance: .Offered }) })?
+    stage.jumps_by("=")?
     stage.replays(1, "ready")?
     stage.told.clear()
     stage
+}
+
+priv fn Stage.jumps_by(mut stage: Stage, prefix: str) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let chosen = contract.settings.Setting { key: contract.settings.Key { name: "keys.jump" }, value: .Text(prefix.clone()), source: .Chosen }
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(contract.settings.Snapshot { settings: [chosen], problems: [] }) })?
 }
 
 priv fn Stage.presses(mut stage: Stage, presses: [presenting.jumping.Press]) -> Vec<presenting.jumping.Step>
@@ -35,7 +41,7 @@ priv fn three() -> Vec<contract.organisation.Tab> {
 
 test "the prefix and a letter show that session, and a code of two takes both its keys" {
     provide { client.ByteStream.Memory } {
-        let stage = Stage.with_codes(three(), .Over)?
+        let stage = Stage.with_codes(three())?
         assert stage.presses([character("="), character("b")])? == [.Hold, .Jump(id(2))]
         assert stage.state.current_tab_id() == .Some(id(2)) && stage.state.letters().is_none()
         assert stage.presses([character("="), character("q")])? == [.Hold, .Hold]
@@ -52,7 +58,7 @@ test "the prefix and a letter show that session, and a code of two takes both it
 test "anywhere but in a terminal of the Agents view the prefix is an ordinary character" {
     provide { client.ByteStream.Memory } {
         for elsewhere in [Action.SwitchView, .FocusSidebar, .RenameTab, .FindFile, .TurnPage(.Settings), .LastFile, .SearchHistory] {
-            let stage = Stage.with_codes(three(), .Over)?
+            let stage = Stage.with_codes(three())?
             stage.send(.Pressed(elsewhere))?
             assert stage.presses([character("=")])? == [.Pass]
         }
@@ -61,7 +67,7 @@ test "anywhere but in a terminal of the Agents view the prefix is an ordinary ch
 
 test "losing the focus of the window ends the waiting, and so does a question of the core" {
     provide { client.ByteStream.Memory } {
-        let stage = Stage.with_codes(three(), .Over)?
+        let stage = Stage.with_codes(three())?
         let _ = stage.presses([character("=")])?
         stage.send(.FocusMoved(.Elsewhere))?
         assert stage.state.letters().is_none()
@@ -72,22 +78,35 @@ test "losing the focus of the window ends the waiting, and so does a question of
     }
 }
 
-test "the guidance is offered while letters are shown, and each jump is counted until it is over" {
+test "the hints come after a second without a key, wake the window for it, and leave with the letters" {
     provide { client.ByteStream.Memory } {
-        let learning = Stage.with_codes(three(), .Offered)?
-        let _ = learning.presses([character("=")])?
-        assert learning.state.offers_guidance()
-        let _ = learning.presses([character("b")])?
-        assert !learning.state.offers_guidance() && learning.asked(.Organisation(.CountJump))
-        let learnt = Stage.with_codes(three(), .Over)?
-        let _ = learnt.presses([character("="), character("b")])?
-        assert !learnt.asked(.Organisation(.CountJump))
+        let stage = Stage.with_codes(three())?
+        let _ = stage.presses([character("=")])?
+        let begun = stage.state.now
+        assert stage.state.jump_hints() is .None && stage.state.wakes_at() is .Some(moment) && moment.ns <= begun.ns + 1_000_000_000
+        stage.clock += 1_000
+        stage.send(.TimePassed)?
+        assert stage.state.jump_hints() is .Some(_) && stage.state.waiting.hints_due() is .None
+        let _ = stage.presses([character("b")])?
+        assert stage.state.jump_hints() is .None && !stage.asked(.Organisation(.CountJump))
+    }
+}
+
+test "the hint of the next agent is quiet when none needs you" {
+    provide { client.ByteStream.Memory } {
+        for (status, standing) in [(contract.agent.Status.Waiting, presenting.jumping.Standing.Offered), (.Idle, .Faded)] {
+            let stage = Stage.with_codes([tab(1, 0, .Agent(.Claude), .Idle), tab(2, 1, .Agent(.Claude), status)])?
+            let _ = stage.presses([character("=")])?
+            stage.clock += 1_000
+            stage.send(.TimePassed)?
+            assert [hint.standing for hint in stage.state.jump_hints() ?? [] if hint.meaning == .GoToNeed] == [standing]
+        }
     }
 }
 
 test "the search over sessions finds one by the words of its name and shows it" {
     provide { client.ByteStream.Memory } {
-        let stage = Stage.with_codes(three(), .Over)?
+        let stage = Stage.with_codes(three())?
         assert stage.presses([character("="), character("/")])? == [.Hold, .Search]
         assert stage.state.panel == .Seeking && stage.effects.contains(.FocusOn(gui.agents.seeking_field(seeker_id())))
         stage.send(.SeekingUsed(.Typed("3")))?
@@ -98,16 +117,17 @@ test "the search over sessions finds one by the words of its name and shows it" 
 
 priv fn host_event(kind: u32, mods: u32, a: i32, b: i32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 0 } }
 
-test "what counts is the character typed, never a composed text, and a chord is not the prefix" {
+test "what counts is the character typed, never a composed text, and a shortcut goes by its name" {
     let equals: i32 = 61
     assert press_for_jumping(host_event(ui.engine.EV_TEXT, 0, 0, equals), "") == .Some(character("="))
     assert press_for_jumping(host_event(ui.engine.EV_TEXT, ui.engine.MOD_REPEAT, 0, equals), "") == .Some(presenting.jumping.Press { key: .Character("="), stroke: .Repeated })
     assert press_for_jumping(host_event(ui.engine.EV_COMMIT, 0, 0, 0), "=") == .Some(character("="))
     assert press_for_jumping(host_event(ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, 0, 0), "=") == .Some(fresh(.Other))
     assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, equals, 0), "").is_none()
-    assert press_for_jumping(host_event(ui.engine.EV_KEY, CONTROL, equals, 0), "") == .Some(fresh(.Other))
+    assert press_for_jumping(host_event(ui.engine.EV_KEY, CONTROL, 98, 0), "") == .Some(fresh(.Chord("Ctrl+B")))
     assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_TAB, 0), "") == .Some(fresh(.Tab))
     assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_SPACE, 0), "") == .Some(character(" "))
-    assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_ENTER, 0), "") == .Some(fresh(.Other))
+    assert press_for_jumping(host_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_ENTER, 0), "") == .Some(fresh(.Chord("Enter")))
+    assert press_for_jumping(host_event(ui.engine.EV_MODS, CONTROL, 0, 0), "").is_none()
     assert press_for_jumping(host_event(ui.engine.EV_KEY_UP, 0, equals, 0), "").is_none()
 }
