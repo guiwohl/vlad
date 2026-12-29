@@ -1,0 +1,116 @@
+namespace gui.crypt
+
+priv const ROOM_SEEN: ui.Size = ui.Size { w: 1_300.0, h: 800.0 }
+
+priv fn session(number: u64, name: str) -> Session {
+    Session { tab: contract.TabId { number }, terminal: contract.TerminalId { number: number + 100 }, name: name.clone(), program: .Agent(.Claude), status: .Idle, life: .Running }
+}
+
+priv fn wall_of(names: [[str]]) -> Contents {
+    let number: u64 = 0
+    let groups: Vec<Group> = []
+    for at in 0..names.len {
+        let sessions: Vec<Session> = []
+        for name in names[at] {
+            number += 1
+            sessions.push(session(number, name))
+        }
+        groups.push(Group { space: contract.SpaceId { number: at + 1 }, name: "space ${at + 1}", sessions })
+    }
+    Contents { groups, room: ROOM_SEEN, fit: Fit { heading: 32.0, gap: 12.0, widest: 700.0 } }
+}
+
+priv fn number_of(tab: Option<contract.TabId>) -> u64 { if tab is .Some(held) { held.number } else { 0 } }
+
+priv fn opened(contents: Contents) -> State {
+    let state = State.away()
+    state.open(.Some(contract.TabId { number: 2 }), contents)
+    state
+}
+
+test "the wall opens on the session the person was in" {
+    let state = opened(wall_of([["plan", "tests"], ["site"]]))
+    assert state.is_on() && number_of(state.cursor()) == 2 && number_of(state.focus()) == 2
+}
+
+test "arrows walk and enter goes into the session under the cursor" {
+    let contents = wall_of([["plan", "tests"], ["site"]])
+    let state = opened(contents)
+    assert state.receive(.Walked(.Left), contents) == []
+    assert number_of(state.cursor()) == 1
+    assert state.receive(.Entered, contents) == [.Dive(contract.TabId { number: 1 })]
+}
+
+test "typing leaves only the sessions with those words, and the cursor on one of them" {
+    let contents = wall_of([["plan", "tests"], ["site", "tests of the site"]])
+    let state = opened(contents)
+    for letter in ["s", "i", "t"] { let _ = state.receive(.Typed(letter), contents) }
+    assert state.words() == "sit"
+    let shown = state.shown(contents)
+    assert shown.len() == 1 && shown[0].sessions.len() == 2 && number_of(state.cursor()) == 3
+    let _ = state.receive(.Erased, contents)
+    assert state.words() == "si"
+}
+
+test "a space is found by its own name with everything in it" {
+    let contents = wall_of([["plan", "tests"], ["site"]])
+    let state = opened(contents)
+    for letter in ["2"] { let _ = state.receive(.Typed(letter), contents) }
+    assert state.shown(contents).len() == 1 && state.shown(contents)[0].sessions[0].name == "site"
+}
+
+test "escape clears the words first and leaves after" {
+    let contents = wall_of([["plan", "tests"]])
+    let state = opened(contents)
+    let _ = state.receive(.Typed("p"), contents)
+    assert state.receive(.Escaped, contents) == [] && state.words() == ""
+    assert state.receive(.Escaped, contents) == [.Leave]
+}
+
+test "enter does nothing when no session has the words" {
+    let contents = wall_of([["plan"]])
+    let state = opened(contents)
+    for letter in ["z", "z"] { let _ = state.receive(.Typed(letter), contents) }
+    assert state.receive(.Entered, contents) == [] && state.cursor() is .None
+    let _ = state.receive(.Escaped, contents)
+    assert number_of(state.cursor()) == 1
+}
+
+test "a session that is gone gives the cursor to one that is there" {
+    let state = opened(wall_of([["plan", "tests"], ["site"]]))
+    state.settle(wall_of([["plan"], ["site"]]))
+    assert number_of(state.cursor()) == 1
+}
+
+test "walking to a session below the window brings it into sight, and the wheel stops at the end" {
+    let names: [str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+    let contents = Contents { room: ui.Size { w: 600.0, h: 400.0 }, ..wall_of([names, names, names]) }
+    let state = opened(contents)
+    for _ in 0..30 { let _ = state.receive(.Walked(.Down), contents) }
+    let wall = state.arrangement(contents)
+    let at = state.place_of_cursor(contents) ?? 0
+    assert state.offset() > 0.0 && wall.cells[at].y + wall.cells[at].h <= state.offset() + 400.0
+    let _ = state.receive(.Scrolled(-100_000.0), contents)
+    assert state.offset() == wall.height - 400.0
+    let _ = state.receive(.Scrolled(100_000.0), contents)
+    assert state.offset() == 0.0
+}
+
+test "only the sessions in sight are watched, and none once the wall is left" {
+    let names: [str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+    let contents = Contents { room: ui.Size { w: 600.0, h: 400.0 }, ..wall_of([names, names, names]) }
+    let state = opened(contents)
+    let watched = state.in_sight(contents)
+    assert watched.contains(contract.TerminalId { number: 101 }) && watched.len() < 12
+    state.leave(.Some(contract.TabId { number: 1 }))
+    assert state.in_sight(contents).is_empty() && !state.is_on() && number_of(state.focus()) == 1
+}
+
+test "the menu and the new session are asked for where they belong" {
+    let contents = wall_of([["plan"], ["site"]])
+    let state = opened(contents)
+    let at = ui.canvas.Pt.new(40.0, 50.0)
+    assert state.receive(.MenuAsked { tab: contract.TabId { number: 2 }, at }, contents) == [.OpenMenu { tab: contract.TabId { number: 2 }, at }]
+    assert number_of(state.cursor()) == 2
+    assert state.receive(.NewSessionAsked(contract.SpaceId { number: 2 }), contents) == [.CreateSession(contract.SpaceId { number: 2 })]
+}
