@@ -18,7 +18,31 @@
 - **It works in a terminal too.** `vlad tui` shows the same sessions, over SSH as well.
 - **Markdown is edited on the finished page.** Or beside its source, with Vim keys if you like.
 - **Your limits stay in sight.** So do the tokens each project spent.
-- **It is small.** A native program of 25 MB, with no browser inside.
+- **It is small.** A native program of 27 MB, with no browser inside.
+
+## Next to the others
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/comparison-dark.svg">
+  <img src="docs/pictures/comparison-light.svg" alt="Package, time to open and memory at rest. With a window: Vlad 8.5 MB, 457 ms, 59 MB; Herdr app 40.1 MB, 820 ms, 93 MB; Orca 234.8 MB, 3.1 s, 778 MB. In a terminal: vlad tui 8.5 MB, 115 ms, 7.1 MB; Herdr 30.3 MB, 347 ms, 28 MB; tmux 0.6 MB, 40 ms, 4.8 MB.">
+</picture>
+
+| | Vlad | Herdr app | Herdr | Orca | Rex | tmux |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| Window on Linux | ✓ | ✓ | no | ✓ | no | no |
+| Works inside a terminal | ✓ | no | ✓ | – | – | ✓ |
+| Shows which agent waits for you | ✓ | ✓ | ✓ | ✓ | ✓ | – |
+| Code editor | ✓ | view only | – | ✓ | view only | – |
+| Markdown edited on the finished page | ✓ | – | – | ✓ | – | – |
+| Git changes | ✓ | ✓ | – | ✓ | – | – |
+| Plan limits and tokens | ✓ | by a mod | – | ✓ | – | – |
+| Split panes | no | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Git worktrees | no | ✓ | ✓ | ✓ | – | – |
+| Plugins | no | ✓ | ✓ | ✓ | ✓ | – |
+| macOS | no | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+– means we did not find it in their documentation. Rex has no window for Linux, so it was not
+measured. [How we measured, and the sources](docs/comparison.md).
 
 ## Install
 
