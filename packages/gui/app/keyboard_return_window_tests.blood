@@ -1,0 +1,89 @@
+namespace gui.app
+
+@derive(Copy, Eq)
+priv enum Habit { ShortcutTwice, ClickBeside }
+
+priv fn Room.lives(mut room: Room, core: std.os.Fd, habit: Habit)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    match habit {
+        .ShortcutTwice => room.closes_the_finder_by_its_shortcut(core)?
+        .ClickBeside => room.clicks_beside_the_finder(core)?
+    }
+}
+
+priv fn is_lived(habit: Habit)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Stdio, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let folder = std.r#test.TempDir.new_in("/tmp", "vlad_keyboard")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let socket = folder.join("core.sock")?
+    let listener = std.sys.Unix.listen(socket, 1)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { client.ByteStream.UnixSocket(socket) } {
+        let shell = window_of("/home/ana")
+        take_turn(mut shell) { => client.CoreStart.Started }
+        let core = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move core)
+        std.sys.Net.set_nonblocking(core, true)?
+        let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+        room.settle(core)?
+        let _ = room.rest(400)
+        room.lives(core, habit)?
+        close_shell(mut room.shell)
+    }
+}
+
+priv fn Room.shows_second_terminal(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let snapshot = contract.terminal.Snapshot {
+        size: room.shell.state.screen.size_for_area(), title: .None, life: .Running,
+        replay: std.bytes.of_str("second"), next_output: contract.terminal.OutputOffset { bytes: 6 },
+    }
+    room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Terminal { terminal: terminal_of(2), snapshot } })?
+}
+
+priv fn Room.letter(mut room: Room, letter: i32) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: letter, t_ns: now().ns })
+}
+
+priv fn Room.notes(room: Room) -> str {
+    let .Some(written) = gui.app.editor.written(room.shell.state.connection, NOTES) else { return "" }
+    written.text().to_owned()
+}
+
+priv fn typed_in(terminal: u64) -> contract.Command { .Terminal { terminal: terminal_of(terminal), command: .Input([108]) } }
+
+priv fn Room.closes_the_finder_by_its_shortcut(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.open_notes(core, [])?
+    for _ in 0..2 { room.hits(core, CONTROL, 'p')? }
+    assert room.shell.state.panel == .Closed
+    room.types(core, 'x')?
+    assert room.notes() == "xhello"
+}
+
+@tag("processes")
+test "the shortcut that closes the file finder gives the keyboard back to the text" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { is_lived(.ShortcutTwice)? }
+}
+
+priv fn Room.clicks_beside_the_finder(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.open_notes(core, [])?
+    room.hits(core, CONTROL, 'p')?
+    let _ = room.rest(400)
+    room.press(ui.Rect { x: 960.0, y: 560.0, w: 20.0, h: 20.0 }, 0)
+    room.turn(core)?
+    assert room.shell.state.panel == .Closed
+    room.types(core, 'x')?
+    assert room.notes() == "xhello"
+}
+
+@tag("processes")
+test "a click beside the file finder gives the keyboard back to the text" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { is_lived(.ClickBeside)? }
+}
