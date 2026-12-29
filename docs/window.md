@@ -62,6 +62,12 @@ movement ends. The sidebar warns in words as well as in colour. Each space is kn
 its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. Only folders have an icon
 and a colour to choose.
 
+`sidebar.items` chooses how the tree looks. Lines are the compact tree with its guides. Cards give every session two
+lines: its name, then its program and what it does. A space is the heading of its cards, never a card around them, and
+becomes a card itself while it is folded. There are no guides; each level moves in by 8 px. The setting changes the
+drawing only: the pointer, the keyboard, dragging and the letters to jump by work the same. The heights of the rows
+differ, so `Arrangement` (`gui/sidebar`) alone knows where each row begins and ends, for both looks. The gap between two cards belongs half to each.
+
 ## Panels
 
 The last file, the usage and the settings float over the window. Each grows out of what opened it and returns there:
