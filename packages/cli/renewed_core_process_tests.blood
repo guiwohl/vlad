@@ -22,11 +22,15 @@ priv fn program_behind(process: u64) -> Option<std.sys.Stat> needs { std.sys.Fs 
 }
 
 priv fn core_process(trial: Trial) -> u64 needs { RemoteHost } fails { std.sys.IoError } {
-    let socket = std.sys.Unix.connect("${trial.folder}/vlad/clitrial/core.sock")?
+    process_behind("${trial.folder}/vlad/clitrial/core.sock")?
+}
+
+priv fn process_behind(path: str) -> u64 needs { RemoteHost } fails { std.sys.IoError } {
+    let socket = std.sys.Unix.connect(path)?
     let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
     std.sys.Net.close_quiet(move socket)
-    let .Some(found) = peer else { fail std.sys.io(.NotFound, "the core") }
-    let .Some(process) = found.pid() else { fail std.sys.io(.NotFound, "the core") }
+    let .Some(found) = peer else { fail std.sys.io(.NotFound, path) }
+    let .Some(process) = found.pid() else { fail std.sys.io(.NotFound, path) }
     process.to_u64()
 }
 
@@ -47,7 +51,7 @@ priv fn runs_what_is_at(process: u64, place: str) -> bool needs { std.sys.Fs, st
 
 @tag("processes")
 @timeout(ms: 900_000)
-test "a core whose program is replaced goes on as the new one by itself, and its terminals miss nothing" {
+test "a core whose program is replaced goes on as the new one by itself, its holder after it, and its terminals miss nothing" {
     provide { RemoteHost } {
         let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
         defer std.r#test.TempDir.close_quiet(move folder)
@@ -59,6 +63,7 @@ test "a core whose program is replaced goes on as the new one by itself, and its
         defer stop(trial)
         assert vlad(trial, ["space", "add", "web"], ["SHELL=${folder.path()}/counting"])?.code == 0
         let process = core_process(trial)?
+        let holding = holder_process(trial)?
 
         std.sys.write_text("${trial.folder}/broken", "#!/bin/false\n")?
         put_in_place("${trial.folder}/broken", trial.program)?
@@ -71,6 +76,7 @@ test "a core whose program is replaced goes on as the new one by itself, and its
         assert runs_what_is_at(process, trial.program)?
         assert vlad(trial, ["tab", "list"], [])?.said == before
         assert runs_what_is_at(core_process(trial)?, trial.program)?
+        assert holder_process(trial)? == holding && runs_what_is_at(holding, trial.program)?
         let seen = replay_of(trial, contract.TerminalId { number: 2 })
         for line in 1..901 { assert seen.contains("line $line\n") }
     }

@@ -10,20 +10,18 @@ namespace holder
 
 @derive(Copy, Eq) priv struct Edition { file: std.sys.FileId, changed_ns: i64 }
 
-pub fn standing_of_holder(residence: Residence, program: str) -> Standing
-    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let .Some(process) = process_listening_at(residence.socket_path()) else { return .Absent }
-    let wanted = edition_of(program)?
-    if edition_of("/proc/$process/exe")? == wanted { return .Same }
-    let written = std.sys.Fs.read_text(residence.standing_path()) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return .TooOld,
-    }
-    standing_told(written, process, wanted)
+pub fn standing_of_holder(residence: Residence, program: str) -> Standing needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(residence.socket_path())? { return .Absent }
+    let written: Option<str> = try std.sys.Fs.read_text(residence.standing_path())
+    let .Some(told) = written else { return .TooOld }
+    let running: Option<Edition> = try edition_of("/proc/${told.lines().get_cloned(0) ?? ""}/exe")
+    standing_told(told, running, edition_of(program)?)
 }
 
-priv fn standing_told(written: str, process: u32, wanted: Edition) -> Standing {
-    let lines = written.lines()
-    if lines.len() < 3 || lines[0] != "$process" { return .TooOld }
+priv fn standing_told(told: str, running: Option<Edition>, wanted: Edition) -> Standing {
+    let lines = told.lines()
+    if lines.len() < 3 || running.is_none() { return .TooOld }
+    if running == .Some(wanted) { return .Same }
     if lines[1] == name_of(wanted) { .Refused(lines[2].clone()) } else { .Renewable }
 }
 
@@ -42,18 +40,6 @@ priv fn edition_of(path: str) -> Edition needs { std.sys.Fs } fails { std.sys.Io
     let there = std.sys.Fs.stat_fd(opened)?
     let .Some(file) = there.file_id() else { fail std.sys.io(.Invalid, path) }
     Edition { file, changed_ns: there.changed.ns }
-}
-
-priv fn process_listening_at(path: str) -> Option<u32> needs { std.os.Libc } {
-    let reached = try std.os.unix_connect_nonblocking(path)
-    match move reached {
-        .Ok(socket) => {
-            let peer: Option<std.os.UnixPeer> = try std.os.unix_peer(socket)
-            std.os.close_quiet(move socket)
-            peer?.pid().map { move process => process.to_u32() }
-        },
-        .Err(_) => .None,
-    }
 }
 
 priv fn tell_standing(residence: Residence, refused: Option<(Edition, str)>) needs { std.sys.Fs, std.os.Libc } {

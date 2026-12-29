@@ -16,27 +16,55 @@ pub const QUIET_AWAITED_FOR_MS: u64 = 30_000
 @derive(Eq, Show) pub enum Errand {
     Look { known: Option<Candidate> }
     Rehearse { candidate: Candidate }
+    Compare { asker: Option<core.Asker> }
 }
 
 @derive(Eq, Show) pub enum Happening {
     Seen { candidate: Option<Candidate> }
     Rehearsed { candidate: Candidate }
     Unfit { candidate: Candidate, explanation: str }
+    Compared { asker: Option<core.Asker>, comparison: Comparison }
 }
 
+@derive(Eq, Show) pub struct Comparison {
+    pub program: str
+    pub successor: Option<Candidate>
+    pub terminals: contract.parts.Standing
+}
+
+@derive(Copy, Eq) priv enum Watch { Off, On }
+
+priv struct Unfit { candidate: Candidate, explanation: str }
+
 pub struct State {
+    priv watch: Watch
     priv look_at_ms: Option<u64>
     priv seen: Option<Candidate>
-    priv unfit: Option<Candidate>
+    priv unfit: Option<Unfit>
     priv ready: Option<Ready>
     priv typed_ms: Option<u64>
 }
 
 priv struct Ready { program: str, since_ms: u64 }
 
-pub fn State.unwatched() -> State { State { look_at_ms: .None, seen: .None, unfit: .None, ready: .None, typed_ms: .None } }
+pub fn State.unwatched() -> State {
+    State { watch: .Off, look_at_ms: .None, seen: .None, unfit: .None, ready: .None, typed_ms: .None }
+}
 
-pub fn State.begin(mut state: State) { state.look_at_ms = .Some(0) }
+pub fn State.begin(mut state: State) {
+    state.watch = .On
+    state.look_at_ms = .Some(0)
+}
+
+pub fn State.become_current(mut state: State, asker: core.Asker) -> core.Reaction {
+    if state.look_at_ms.is_some() && state.seen.is_none() { state.look_at_ms = .Some(0) }
+    core.Reaction.asking(.Errand(.Renewing(.Compare(.Some(asker)))))
+}
+
+pub fn State.terminals_found(state: State) -> core.Reaction {
+    if state.watch == .Off { return core.Reaction.none() }
+    core.Reaction.asking(.Errand(.Renewing(.Compare(.None))))
+}
 
 pub fn State.heard_typing(mut state: State, now_ms: u64) { state.typed_ms = .Some(now_ms) }
 
@@ -62,7 +90,7 @@ pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
 pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> core.Reaction {
     match happening {
         .Seen(candidate) => {
-            let is_settled = candidate.is_some() && candidate == state.seen && candidate != state.unfit
+            let is_settled = candidate.is_some() && candidate == state.seen && !is_unfit(state, candidate)
             state.seen = candidate.clone()
             if is_settled && candidate is .Some(settled) { return core.Reaction.asking(.Errand(.Renewing(.Rehearse(settled.clone())))) }
             state.look_at_ms = .Some(now_ms + LOOKED_EVERY_MS)
@@ -73,11 +101,34 @@ pub fn State.happened(mut state: State, happening: Happening, now_ms: u64) -> co
             core.Reaction.none()
         }
         .Unfit { candidate, explanation } => {
-            state.unfit = .Some(candidate.clone())
+            state.unfit = .Some(Unfit { candidate: candidate.clone(), explanation: explanation.clone() })
             state.look_at_ms = .Some(now_ms + LOOKED_EVERY_MS)
             core.Reaction.asking(.Note("the new program at ${candidate.path} is not used, and this one goes on: $explanation"))
         }
+        .Compared { asker, comparison } => compared(state, asker, comparison)
     }
+}
+
+priv fn compared(state: State, asker: Option<core.Asker>, comparison: Comparison) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    let core_standing = standing_of_core(state, comparison.successor)
+    if core_standing == .Current && comparison.terminals == .Renewing { reaction.then(core.Reaction.asking(.RenewHolder(comparison.program.clone()))) }
+    if asker is .Some(waiting) {
+        let parts = contract.parts.Parts { core: core_standing, terminals: comparison.terminals.clone() }
+        reaction.then(core.Reaction.answering(waiting, .Parts(parts)))
+    }
+    reaction
+}
+
+priv fn standing_of_core(state: State, successor: Option<Candidate>) -> contract.parts.Standing {
+    if successor.is_none() { return .Current }
+    if is_unfit(state, successor) && state.unfit is .Some(unfit) { return .Behind(.NewOneRefused(unfit.explanation.clone())) }
+    .Renewing
+}
+
+priv fn is_unfit(state: State, candidate: Option<Candidate>) -> bool {
+    let .Some(unfit) = state.unfit else { return false }
+    candidate is .Some(found) && found == unfit.candidate
 }
 
 priv fn quiet_at_ms(state: State, ready: Ready) -> u64 {
