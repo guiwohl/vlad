@@ -54,6 +54,7 @@ cat >"$wgpu_root/bin/wgpu-cc" <<'WRAPPER'
 #!/bin/sh
 prefix="$HOME/.local/wgpu-native"
 [ "$1" != -v ] || exec clang "$@"
+case "$(clang -dumpversion)" in 23.1.[0-6]) set -- -fno-vectorize "$@" ;; esac
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
 WRAPPER
 chmod +x "$wgpu_root/bin/wgpu-cc"
