@@ -1,0 +1,73 @@
+namespace gui.app
+
+priv fn omarchy_words(background: str, foreground: str) -> str {
+    let words = "background = \"$background\"\nforeground = \"$foreground\"\naccent = \"#3060c0\"\nselection = \"#8899aa\"\nmuted = \"#808080\"\n"
+    for name in ["red", "green", "yellow", "blue", "magenta", "cyan"] { words.push("$name = \"#707070\"\n") }
+    words
+}
+
+priv fn put_theme(home: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = "$home/.local/state/omarchy/current"
+    std.sys.Fs.make_dir_all("$current/next-theme")?
+    std.sys.Fs.write_atomic("$current/next-theme/colors.toml", words)?
+    if std.sys.Fs.exists("$current/theme")? { std.sys.Fs.remove_tree("$current/theme")? }
+    std.sys.Fs.rename("$current/next-theme", "$current/theme")?
+}
+
+@tag("processes")
+test "the desktop says that its theme moved, once for each time" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemStdio, gui.fonts.Installed } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_theme")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let home = "${folder.path()}"
+        put_theme(home, "one")?
+        provide { Desktop.Linux(home) } {
+            assert Desktop.theme_notices() is .Some(_) && !Desktop.theme_moved()
+            put_theme(home, "two")?
+            assert Desktop.theme_moved() && !Desktop.theme_moved()
+            assert Desktop.theme_text() == .Some("two")
+        }
+    }
+}
+
+test "a desktop without themes gives nothing to wait on" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemStdio, gui.fonts.Installed, Desktop.Linux("/nowhere") } {
+        assert Desktop.theme_notices() is .None && !Desktop.theme_moved()
+    }
+}
+
+priv const NOTICED_WITHIN: u64 = 100
+
+@tag("motion")
+test "a window sees a new theme of the desktop within a tenth of a second, blends to it and rests" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let home = "${folder.path()}"
+        put_theme(home, omarchy_words("#101010", "#f0f0f0"))?
+        provide { client.ByteStream.UnixSocket(path), Desktop.Linux(home) } {
+            let shell = window_of(home)
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(1_200)
+            let shown = room.shell.state.theme
+            put_theme(home, omarchy_words("#f4f4f4", "#101010"))?
+            let _ = room.rest(NOTICED_WITHIN)
+            assert room.shell.state.theme != shown && room.shell.state.theme != room.shell.state.goal_theme()
+            assert room.rest(700) > 15
+            assert room.shell.state.theme.appearance == .Light && room.shell.state.theme == room.shell.state.goal_theme()
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            let _ = room.rest(300)
+            assert room.rest(1_500) == 0
+            close_shell(mut room.shell)
+        }
+    }
+}

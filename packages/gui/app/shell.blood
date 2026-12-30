@@ -3,8 +3,6 @@ namespace gui.app
 @derive(Copy, Eq, Show)
 enum Ground { Chrome, Terminal }
 
-priv struct Line { descriptor: i32, wake: ui.FdWake }
-
 @derive(Copy, Eq, Show)
 priv enum Haste { None, WhenPaced, Now }
 
@@ -33,6 +31,7 @@ struct Shell {
     painted: Option<gui.theme.Appearance>
     theme_text: Option<str>
     theme_checked_at: Option<std.time.Instant>
+    theme_line: Option<Line>
     field_to_focus: Option<ui.Id>
     waiting_events: Vec<ui.engine.HostEvent>
     frames_waited: u32
@@ -59,8 +58,6 @@ const FOLLOWING_FRAME_TIME: u64 = 2_000_000
 priv const LONGEST_ANSWER: u64 = 700_000_000
 
 priv const UNSENT_PAUSE: u64 = 4_000_000
-
-priv const THEME_CHECK_PAUSE: u64 = 1_000_000_000
 
 fn now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
 
@@ -100,6 +97,7 @@ priv fn open_shell(home_directory: str, size: ui.Size, surface: Surface) -> Shel
         painted: .None,
         theme_text: .None,
         theme_checked_at: .None,
+        theme_line: .None,
         field_to_focus: .None,
         waiting_events: [],
         frames_waited: 0,
@@ -123,7 +121,8 @@ fn code_cell(window: ui.Window, preferences: Preferences) -> gui.text.Cell needs
 fn Shell.is_running(shell: Shell) -> bool { shell.window.is_open() && !shell.closing }
 
 priv fn close_shell(mut shell: Shell) needs { ui.WindowHost } {
-    shell.forget_line()
+    hang_up(mut shell.line)
+    hang_up(mut shell.theme_line)
     shell.release_retired()
     if shell.state.editor.picture is .Some(shown) && shown.picture is .Some(picture) { shell.window.release_image(picture.image) }
     for image in shell.state.editor.page_pictures { shell.window.release_image(image) }
@@ -194,33 +193,6 @@ priv fn Shell.pane_changed(shell: Shell) -> bool {
     pane.dirty || pane.has_pending_snapshot() || pane.has_pending_media_sync()
 }
 
-priv fn Shell.theme_due(shell: Shell, now: std.time.Instant) -> std.time.Instant {
-    if shell.theme_checked_at is .Some(checked) { after(checked, THEME_CHECK_PAUSE) } else { now }
-}
-
-priv fn Shell.check_theme(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
-    let moment = now()
-    if moment < shell.theme_due(moment) { return }
-    shell.theme_checked_at = .Some(moment)
-    shell.check_date()
-    let text = Desktop.theme_text()
-    if text == shell.theme_text { return }
-    shell.theme_text = text.clone()
-    let .Some(colours) = text else {
-        shell.tell(.DesktopThemeRead(.None))
-        return
-    }
-    match (try gui.theme.Palette.from_omarchy(colours)) {
-        .Ok(palette) => shell.tell(.DesktopThemeRead(.Some(palette)))
-        .Err(_) => shell.tell(.DesktopThemeUnreadable)
-    }
-}
-
-priv fn Shell.check_date(mut shell: Shell) needs { std.sys.Clock } {
-    let read: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })
-    if read is .Some(moment) { shell.state.learn_date(moment.date) }
-}
-
 priv fn Shell.hear_core(mut shell: Shell, start_core: || -> client.CoreStart from { start_core })
     needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop }
 {
@@ -236,23 +208,8 @@ priv fn Shell.hear_core(mut shell: Shell, start_core: || -> client.CoreStart fro
         if change is .StatusChanged { line_changed = true }
         shell.tell(.CoreChanged(change.clone()))
     }
-    if line_changed { shell.forget_line() }
-    shell.watch_line()
-}
-
-priv fn Shell.watch_line(mut shell: Shell) needs { ui.WindowHost, client.ByteStream } {
-    let descriptor = client.ByteStream.descriptor()
-    if shell.line is .Some(line) && descriptor == .Some(line.descriptor) && line.wake.rearm() { return }
-    shell.forget_line()
-    let .Some(number) = descriptor else { return }
-    if shell.window.watch_fd(number) is .Some(wake) { shell.line = .Some(Line { descriptor: number, wake }) }
-}
-
-fn Shell.forget_line(mut shell: Shell) needs { ui.WindowHost } {
-    if std.mem.replace(mut shell.line, .None) is .Some(line) {
-        let wake = line.wake
-        wake.close()
-    }
+    if line_changed { hang_up(mut shell.line) }
+    listen_on(client.ByteStream.descriptor(), mut shell.line, shell.window)
 }
 
 fn Shell.draw_frame(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {

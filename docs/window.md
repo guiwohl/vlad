@@ -59,7 +59,8 @@ Tabs are put in order in the tree of the sidebar: by dragging, or with Alt and t
 A click anywhere on a folder or a space folds and unfolds it; a space without tabs is opened instead. Enter goes to
 the space, as does "Go to space" in its menu. A folder that closes over the space in use carries the selection. Its counters and its closed icon arrive when the
 movement ends. The sidebar warns in words as well as in colour. Each space is known by
-its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. Only folders have an icon
+its avatar, a drawing its name alone decides; `appearance.space_avatars` chooses the family. With Bots, the first of them, the
+light of the visor also tells whether the space works, waits for you or has ended something you have not seen. Only folders have an icon
 and a colour to choose.
 
 `sidebar.items` chooses how the spaces look. Lines are the compact tree with its guides. Cards are not a tree: nothing
@@ -261,7 +262,15 @@ window draws "Starting" meanwhile and shows what a failed start said.
 
 ## The desktop
 
-`Desktop` is the way out: addresses, the bell, font files and the theme file, which is read once a second.
+`Desktop` is the way out: addresses, the bell, font files and the theme file. The system tells the window when a file moves in
+Omarchy's folder `current` (`folder_watch.blood`), so a new theme is seen at once; it is also read once a second, for a folder
+that cannot be watched. On a notice only a readable theme counts, for the file may be missing between two moves.
+`Repainting` then blends from the colours on screen to `goal_theme`. Only colours change on the way; the text is laid out
+again once, at the end.
+
+`desktop_motion` asks the portal (`org.freedesktop.portal.Settings`) over the session bus whether the person wants less motion, and
+hears when that changes. `reduced-motion` or animations that are turned off mean Reduced. The window waits on its descriptor
+and never on an answer. `session_bus` is the small client that it shares with `folder_picker`.
 
 A font never keeps the window from opening. `gui.fonts.Faces` tries the family that was asked for, then its nearest
 weight, then the face already in use, then the generic family, then any sans-serif. A card names the family that is

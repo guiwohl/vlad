@@ -1,0 +1,77 @@
+namespace desktop_motion
+
+priv fn value_of(kind: str, number: u32) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    put_value(mut body, kind, number)
+    body
+}
+
+priv fn put_value(mut body: std.bytes.Bytes, kind: str, number: u32) {
+    session_bus.put_signature(mut body, "v")
+    session_bus.put_signature(mut body, kind)
+    session_bus.put_number(mut body, number)
+}
+
+priv fn answered(reply_to: u32, kind: str, number: u32) -> Vec<u8> {
+    session_bus.message_from_bus(session_bus.Told { kind: 2, reply_to, path: "", member: "", signature: "v", body: value_of(kind, number) })
+}
+
+priv fn changed(namespace_of: str, name: str, kind: str, number: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    session_bus.put_text(mut body, namespace_of)
+    session_bus.put_text(mut body, name)
+    session_bus.put_signature(mut body, kind)
+    session_bus.put_number(mut body, number)
+    session_bus.message_from_bus(session_bus.Told { kind: 4, reply_to: 0, path: "/org/freedesktop/portal/desktop", member: "SettingChanged", signature: "ssv", body })
+}
+
+priv fn asked() -> Conversation {
+    let conversation = Conversation.opening(1000)
+    let _ = try conversation.hear(b"OK 0123\r\n")
+    let _ = try conversation.hear(session_bus.text_from_bus(session_bus.HELLO, "s", ":1.42"))
+    conversation
+}
+
+test "changes are listened for before the settings are asked for" {
+    let conversation = Conversation.opening(1000)
+    conversation.hear(b"OK 0123\r\n")?
+    conversation.talk.to_say.clear()
+    conversation.hear(session_bus.text_from_bus(session_bus.HELLO, "s", ":1.42"))?
+    let members = [said.member.clone() for said in session_bus.messages_in(conversation.talk.to_say.view_of())?]
+    assert members == ["AddMatch", "Read", "Read"]
+}
+
+test "a desktop that asks for less motion, or that turned its animations off, is heard" {
+    let accessible = asked()
+    accessible.hear(answered(REDUCED_MOTION, "u", 1))?
+    assert accessible.wish() == .Reduced
+    let still = asked()
+    still.hear(answered(ANIMATIONS, "b", 0))?
+    assert still.wish() == .Reduced
+}
+
+test "a desktop without a wish, or without the settings, moves in full" {
+    let conversation = asked()
+    assert conversation.wish() == .Full
+    conversation.hear(session_bus.refusal_from_bus(REDUCED_MOTION))?
+    conversation.hear(answered(ANIMATIONS, "b", 1))?
+    assert conversation.wish() == .Full
+    conversation.hear(answered(REDUCED_MOTION, "u", 0))?
+    assert conversation.wish() == .Full
+}
+
+test "a wish that changes while the window is open is heard, and other settings are not" {
+    let conversation = asked()
+    conversation.hear(changed("org.freedesktop.appearance", "reduced-motion", "u", 1))?
+    assert conversation.wish() == .Reduced
+    conversation.hear(changed("org.freedesktop.appearance", "color-scheme", "u", 0))?
+    assert conversation.wish() == .Reduced
+    conversation.hear(changed("org.freedesktop.appearance", "reduced-motion", "u", 0))?
+    assert conversation.wish() == .Full
+}
+
+test "a value of another kind says nothing" {
+    let conversation = asked()
+    conversation.hear(answered(REDUCED_MOTION, "s", 1))?
+    assert conversation.wish() == .Full
+}

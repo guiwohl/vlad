@@ -33,6 +33,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 | Arrive | panels, menus | spring, 200 ms, overshoot under 1 %, at rest by 260 ms |
 | Leave | the same things going away | 160 ms, always quicker than arriving |
 | Tell | bars, charts and figures reaching their value | spring, 200 ms, staggered by 18 ms over the first five, once per opening |
+| Repaint | the colours of another desktop theme | 420 ms, no overshoot |
 
 - Panels grow out of what opened them (a row, a card, a button) and return into it. The finished panel, with its
   content, is scaled evenly from the height of that row while its centre travels to the middle; the
@@ -46,7 +47,9 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - The Agents and the Editor views stand side by side. The one that comes is there from the first frame, alone, and slides its last 12 points; nothing of the other stays to fade, so two texts never lie over each other; turned back halfway, it goes on from where it was. With reduced motion it fades in on the ground.
 - A call for attention opens a ring three times, 1.2 s each, and rests. It is not repeated for an agent that already waited when it came into view.
 - Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
-- Reduced motion turns all of it into a fade of 90 ms.
+- The meters of the sidebar are read once a second and stay out of the way: a new reading is there in one frame. Only another level, or ten points or more, rolls, and nothing rolls within a second of typing.
+- Another theme of the desktop arrives as a blend of every colour, those of the terminal and of Markdown pages included, and goes on from the colours on screen when a third one comes. The first theme is simply there, and programs in terminals hear of the new one once, at the start.
+- Reduced motion turns all of it into a fade of 90 ms. It follows the desktop unless the person chooses Full or Reduced; a desktop that does not answer means Full.
 - Nothing is drawn while nothing moves. A mark that turns without end is drawn 30 times a second, and 10 times while the window has no focus. A frame of a movement costs less than 4 ms on this machine.
 
 ## Agents
@@ -61,8 +64,25 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 
 An avatar comes from the name alone: trimmed and in lower case it seeds a generator, which picks the hue and the parts
 of the drawing, so the same name is the same avatar on every computer and a new name is a new one. Three tones of one
-hue, fixed for dark and for light grounds. `packages/avatars` holds the nine families; its golden test holds what the
-approved drafts gave for twenty names in each. A drawn avatar is kept until its name, family, size or ground changes.
+hue, fixed for dark and for light grounds. `packages/avatars` holds the ten families; its golden test holds what the
+approved drafts gave for twenty names in each of the nine that are drawings only. A drawn avatar is kept until its name, family, size or ground changes.
+
+Bots, the family of who never chose one, are heads of machines: one hard outline, a dark visor and one part in the
+colour of the name, on a mass that is grey with a little of that colour. The visor tells what the space does, and only
+its light changes, never the head. The light repeats what the marks in the rows say, and is never the only place to
+read it.
+
+| The space | The light |
+|---|---|
+| has a tab that waits for the person | steady, in the amber of waiting |
+| else, has a tab that works | near white; a brighter beam crosses it now and then |
+| else, has a tab that ended and was not seen | steady, in the green of finished |
+| else | almost out |
+
+One light fades into the next in 200 ms, also when motion is reduced. Only one visor is crossed at a time, and each one
+no more often than every five seconds. A beam waits until the person has not typed for a second. There are none in a
+window without the focus, with the sidebar hidden or with reduced motion, and a window where nobody works is not woken
+for them. The other families stay still.
 
 While a space is named, its avatar stands beside the field at 48 px. Every letter fades the old one out and the new one
 in within 90 ms, also when motion is reduced; the last letter always wins, so typing never waits.

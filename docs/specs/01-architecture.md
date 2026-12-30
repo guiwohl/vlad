@@ -87,12 +87,14 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
-| `avatars` | The drawing a name gives a space, in nine families, and the mark of Vlad | nothing of ours |
-| `folder_picker` | Asking the desktop for folders through its portal, over the session bus | nothing of ours |
-| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker` |
+| `avatars` | The drawing a name gives a space, in ten families, and the mark of Vlad | nothing of ours |
+| `session_bus` | The small client of the session bus: its address, its messages, one line to it | nothing of ours |
+| `folder_picker` | Asking the desktop for folders through its portal, over the session bus | `session_bus` |
+| `desktop_motion` | Hearing from the desktop's portal how much motion the person wants | `session_bus` |
+| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker`, `desktop_motion` |
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
-| `window` | The entry point of `vlad-window` | `client`, `contract`, `folder_picker`, `gui`, `renewal` |
+| `window` | The entry point of `vlad-window` | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `renewal`, `session_bus` |
 | `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `core`, `gui`, `holder`, `renewal` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 
