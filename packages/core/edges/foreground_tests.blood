@@ -4,26 +4,21 @@ priv const FIRST_TALK: str = "0199a1b2-0000-7000-8000-000000000001"
 
 priv const SECOND_TALK: str = "0199a1b2-0000-7000-8000-000000000002"
 
-priv fn a_shell_with(leader: u64, words: str, environment: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for folder in ["/proc/10", "/proc/$leader/fd", "/proc/$leader/task/$leader", "/me/.claude/sessions"] { std.sys.Fs.make_dir_all(folder)? }
-    std.sys.write_text("/proc/10/stat", status_of(10, leader))?
-    std.sys.write_text("/proc/$leader/stat", status_of(leader, leader))?
-    std.sys.write_text("/proc/$leader/cmdline", words)?
-    std.sys.write_text("/proc/$leader/environ", environment)?
-    std.sys.Fs.symlink("/work/site", "/proc/10/cwd")?
+priv const MARKED: machine.Beginning = machine.Beginning.Mark { text: "777" }
+
+priv fn running(leader: u64, words: [str], environment: [str]) -> Told {
+    Told { leader, words: words.to_vec(), environment: environment.to_vec(), beginning: MARKED, child_files: [] }
 }
 
-priv fn status_of(process: u64, leader: u64) -> str { "$process (a (b) c) S 1 10 10 34816 $leader 4194304 0 0 0 0 1 2 3 4 20 0 1 0 777 5 6" }
-
 priv fn keep_session(process: u64, started: str, talk: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/me/.claude/sessions")?
     std.sys.write_text("/me/.claude/sessions/$process.json", "{\"sessionId\":\"$talk\",\"procStart\":\"$started\",\"new\":[1]}")?
 }
 
-priv fn talk_seen() -> Option<str> needs { std.sys.Fs } { look_at_foreground(10)?.conversation }
+priv fn talk_seen() -> Option<str> needs { std.sys.Env, std.sys.Fs, machine.Processes } { look_at_foreground(10)?.conversation }
 
 test "what runs in the foreground of a terminal, and the folder of its shell, are found through the first process" {
-    provide { std.sys.MemFs } {
-        a_shell_with(42, "vim\0a b.md\0", "")?
+    provide { std.sys.MemFs, std.sys.Env.Test, machine.Processes.Told(running(42, ["vim", "a b.md"], [])) } {
         let .Some(seen) = look_at_foreground(10) else { fail std.NotFound {} }
         assert seen.seat == .Guest && seen.program == "vim" && seen.words == ["vim", "a b.md"]
         assert seen.directory == .Some("/work/site") && seen.conversation.is_none()
@@ -32,8 +27,7 @@ test "what runs in the foreground of a terminal, and the folder of its shell, ar
 }
 
 test "a shell that waits for a command is its own program" {
-    provide { std.sys.MemFs } {
-        a_shell_with(10, "-zsh\0", "")?
+    provide { std.sys.MemFs, std.sys.Env.Test, machine.Processes.Told(running(10, ["-zsh"], [])) } {
         let .Some(seen) = look_at_foreground(10) else { fail std.NotFound {} }
         assert seen.seat == .OwnProgram
     }
@@ -44,25 +38,43 @@ test "a program run by a script runner goes by the name of its script" {
 }
 
 test "Claude typed in a shell tells its conversation, also after moving to another one" {
-    provide { std.sys.MemFs } {
-        a_shell_with(42, "claude\0--resume\0$FIRST_TALK\0", "HOME=/me\0")?
+    provide { std.sys.MemFs, std.sys.Env.Test, machine.Processes.Told(running(42, ["claude", "--resume", FIRST_TALK], ["HOME=/me"])) } {
         assert talk_seen() == .Some(FIRST_TALK)
         keep_session(42, "777", SECOND_TALK)?
         assert talk_seen() == .Some(SECOND_TALK)
     }
 }
 
+test "where a program's own environment is hidden, Claude's folder is looked for in the home of Vlad" {
+    let home = std.sys.EnvMap.from_in(.Exact, [("HOME", "/me")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move home), machine.Processes.Told(running(42, ["claude"], [])) } {
+        keep_session(42, "777", SECOND_TALK)?
+        assert talk_seen() == .Some(SECOND_TALK)
+    }
+}
+
 test "a session kept by a former process with the same number is not taken" {
-    provide { std.sys.MemFs } {
-        a_shell_with(42, "claude\0", "HOME=/me\0")?
+    provide { std.sys.MemFs, std.sys.Env.Test, machine.Processes.Told(running(42, ["claude"], ["HOME=/me"])) } {
         keep_session(42, "500", SECOND_TALK)?
         assert talk_seen().is_none()
     }
 }
 
+test "where a process tells only when it began, a session written before that is not taken" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-session")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("42.json")?
+        std.sys.write_text(path, "{}")?
+        let written = std.sys.Fs.stat(path)?.modified.ns
+        assert was_kept_by(.Moment(written - 1), path, .None) && !was_kept_by(.Moment(written + 1), path, .Some("777"))
+        assert !was_kept_by(.Moment(0), "$path.gone", .None)
+    }
+}
+
 test "a session that is damaged or names no conversation is passed over" {
-    provide { std.sys.MemFs } {
-        a_shell_with(42, "claude\0", "CLAUDE_CONFIG_DIR=/me/.claude\0")?
+    provide { std.sys.MemFs, std.sys.Env.Test, machine.Processes.Told(running(42, ["claude"], ["CLAUDE_CONFIG_DIR=/me/.claude"])) } {
+        std.sys.Fs.make_dir_all("/me/.claude/sessions")?
         for damaged in ["", "[1", "[]", "{\"sessionId\":7,\"procStart\":\"777\"}"] {
             std.sys.write_text("/me/.claude/sessions/42.json", damaged)?
             assert talk_seen().is_none()
@@ -73,11 +85,7 @@ test "a session that is damaged or names no conversation is passed over" {
 }
 
 test "Codex tells its conversation by the record it, or the program it runs, has open" {
-    provide { std.sys.MemFs } {
-        a_shell_with(42, "node\0/opt/bin/codex.js\0", "")?
-        std.sys.write_text("/proc/42/task/42/children", "43 ")?
-        std.sys.Fs.make_dir_all("/proc/43/fd")?
-        std.sys.Fs.symlink("/me/.codex/sessions/2026/12/28/rollout-2026-12-28T10-00-00-$FIRST_TALK.jsonl", "/proc/43/fd/12")?
-        assert talk_seen() == .Some(FIRST_TALK)
-    }
+    let record = "/me/.codex/sessions/2026/12/28/rollout-2026-12-28T10-00-00-$FIRST_TALK.jsonl"
+    let told = Told { child_files: [record], ..running(42, ["node", "/opt/bin/codex.js"], []) }
+    provide { std.sys.MemFs, std.sys.Env.Test, machine.Processes.Told(told) } { assert talk_seen() == .Some(FIRST_TALK) }
 }

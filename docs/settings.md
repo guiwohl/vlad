@@ -8,7 +8,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
-| `appearance.theme` | Theme | `omarchy` | one of omarchy, dark, light | Which colours Vlad uses. Omarchy follows the desktop theme and changes with it. |
+| `appearance.theme` | Theme | Linux only: `omarchy`<br>macOS only: `system` | Linux only: one of omarchy, dark, light<br>macOS only: one of system, dark, light | Linux only: Which colours Vlad uses. Omarchy follows the desktop theme and changes with it.<br>macOS only: Which colours Vlad uses. Follow system is light or dark as macOS is, and changes with it. |
 | `appearance.accent_source` | Accent colour | `theme` | one of theme, custom | Whether the accent comes from the theme or is the custom accent. |
 | `appearance.custom_accent` | Custom accent | `#7aa2f7` | a colour written as #rrggbb | The accent used when the accent colour is set to custom. |
 | `appearance.interface_font` | Interface font | `sans-serif` | the name of a font family | The font of menus, tabs and the sidebar. |

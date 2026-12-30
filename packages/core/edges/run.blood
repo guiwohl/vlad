@@ -16,7 +16,7 @@ priv const LEAVING_CORE_AWAITED_FOR: std.time.Duration = std.time.Duration { ns:
 
 @derive(Copy, Eq) priv enum Attention { ToNewPrograms, ToNothingNew }
 
-pub bundle RunHost = { Host, core.meters.DiskSys, releases.Publisher, std.sys.Env, std.sys.Random, std.tasks.Tasks, std.sys.ProcSys }
+pub bundle RunHost = { Host, core.MachineHost, releases.Publisher, std.sys.Env, std.sys.Random, std.tasks.Tasks, std.sys.ProcSys }
 
 @derive(Eq, Show) pub enum RunError {
     Location { error: LocationError }
@@ -47,7 +47,7 @@ pub fn run(holder_command: HolderCommand, own_arguments: [str]) -> Ending needs 
 }
 
 priv fn run_once(locations: Locations, holder_command: HolderCommand, attention: Attention) -> Ending
-    needs { Host, core.meters.DiskSys, releases.Publisher, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { RunError } {
+    needs { Host, core.MachineHost, releases.Publisher, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { RunError } {
     let drawn = Drawn { last_identity: random_number()?, ids: core.organisation.ConversationIds.from(random_number()?, random_number()?), chance: random_number()? }
     let ended = try run_at(locations, drawn, holder_command, attention, surroundings_of_core())
     match move ended {
@@ -69,7 +69,7 @@ pub fn RunError.message(error: RunError) -> str {
 }
 
 priv fn run_at(locations: Locations, move drawn: Drawn, holder_command: HolderCommand, attention: Attention, surroundings: Surroundings) -> Ending
-    needs { Host, core.meters.DiskSys, releases.Publisher, std.sys.Env, std.tasks.Tasks } fails { RunError } {
+    needs { Host, core.MachineHost, releases.Publisher, std.sys.Env, std.tasks.Tasks } fails { RunError } {
     let claimed = claim(locations) catch { error => fail .System(error) }
     let .Some(lock) = move claimed else { return .AlreadyRunning }
     defer std.sys.Fs.Lock.release(move lock)
@@ -95,7 +95,7 @@ priv fn claim(locations: Locations) -> Option<std.sys.Fs.Lock> needs { std.sys.F
     .Some(move claimed)
 }
 
-priv fn serve(move server: Server, locations: Locations) -> Option<str> needs { Host, core.meters.DiskSys, releases.Publisher, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve(move server: Server, locations: Locations) -> Option<str> needs { Host, core.MachineHost, releases.Publisher, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let attended = try attend_with_workers(mut server, locations)
     let saved = try save_rest(mut server.served, locations)
     let successor = server.successor.clone()
@@ -105,14 +105,14 @@ priv fn serve(move server: Server, locations: Locations) -> Option<str> needs { 
     successor
 }
 
-priv fn open_server(locations: Locations, move drawn: Drawn, move link: HolderLink) -> Server needs { Host } fails { RunError } {
+priv fn open_server(locations: Locations, move drawn: Drawn, move link: HolderLink) -> Server needs { Host, machine.Kernel } fails { RunError } {
     let older_holder = look_for_older_holder(locations)
     if older_holder == .StillServing { record(locations, "a holder of another version still runs; its programs are left alone.") }
     open_server_with(locations, drawn, older_holder, move link) catch { error => fail .System(error) }
 }
 
 priv fn open_server_with(locations: Locations, move drawn: Drawn, older_holder: core.terminals.OlderHolder, move link: HolderLink) -> Server
-    needs { Host } fails { std.sys.IoError } {
+    needs { Host, machine.Kernel } fails { std.sys.IoError } {
     errdefer hang_up_on_holder(move link)
     let Drawn { last_identity, ids, .. } = drawn
     let saved = core.saved_terminals(locations)
@@ -141,7 +141,7 @@ priv fn open_server_with(locations: Locations, move drawn: Drawn, older_holder: 
 }
 
 priv fn attend_with_workers(mut server: Server, locations: Locations)
-    needs { Host, core.meters.DiskSys, releases.Publisher, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { Host, core.MachineHost, releases.Publisher, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let waker = server.poller.waker(std.sys.Token { raw: WORKERS })?
     let lanes = open_lanes()
     let results = std.sync.Channel.unbounded<core.Happening>()
@@ -187,7 +187,7 @@ priv fn have_finished(finished: std.sync.Channel<u64>) -> bool needs { std.sys.C
 }
 
 priv fn leave_workers_behind(mut served: core.Core, locations: Locations, was_saved: bool)
-    needs { core.meters.DiskSys, releases.Publisher, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    needs { core.MachineHost, releases.Publisher, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     note(locations, "work that does not end was left behind to stop.")
     let is_saved = (try save_rest(mut served, locations)).is_ok() && was_saved
     std.sys.Fs.remove(locations.socket()) catch { error => note(locations, "the socket could not be removed: $error") }
@@ -195,7 +195,7 @@ priv fn leave_workers_behind(mut served: core.Core, locations: Locations, was_sa
 }
 
 priv fn save_rest(mut served: core.Core, locations: Locations)
-    needs { core.meters.DiskSys, releases.Publisher, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { core.MachineHost, releases.Publisher, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let workshop = open_workshop()
     let is_kept = true
     for errand in served.unsaved() {
@@ -214,7 +214,7 @@ priv fn listen(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys
     listener
 }
 
-priv fn close_server(move server: Server, locations: Locations) needs { Host } {
+priv fn close_server(move server: Server, locations: Locations) needs { Host, machine.Kernel } {
     let Server { poller, listener, signals, settings, link, visitors, .. } = move server
     take_down_socket(locations)
     std.sys.Net.close_quiet(move listener)

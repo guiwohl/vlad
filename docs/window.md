@@ -323,6 +323,30 @@ the clipboard is read and four times a second while a notification stays open. N
 | A picture on the clipboard: first the kinds offered, then the best one | `wl-paste` |
 | A notification; opening it shows its tab, at most three open for one tab | `notify-send` |
 
+### On macOS
+
+Everything above has a second form, chosen when compiling: `Desktop.Mac` in `desktop_on_mac.blood`, `FolderPicker.Panel` and
+`DesktopMotion.Workspace`. They call AppKit through the package `mac_desktop`.
+
+| What | On Linux | On macOS |
+|---|---|---|
+| Theme that is followed | Omarchy's colours | Light and dark of the system |
+| Addresses, bell | `xdg-open`, `pw-play` | `open`, `afplay` |
+| Picture on the clipboard, notifications | Programs, as errands | Asked in the process, answered at once |
+| Folders | The portal | The panel of the system, which does not hold the window up |
+| Less motion | The portal | Accessibility settings |
+| Fonts | Fontconfig | Core Text |
+
+The system draws its three window controls into the window. `gui.tokens.title_strip` keeps a strip of 28 points free for them;
+on Linux it is nothing.
+
+Keys come with Control and Cmd told apart. `mac_keys.blood` leaves every Ctrl shortcut on Control and adds the habits of a Mac on
+Cmd: C, V, X, A, Z, S, F, T, W, comma, plus, minus, 0 and 1 to 9. A program in a terminal gets every Control key Vlad does not
+use. Cmd+Q closes the window; the sessions go on. A key a person chose wins over a habit.
+Links open with Cmd and a click as well, because Ctrl and a click are the second button of a Mac.
+
+A Mac tells its temperature to no ordinary program, so that meter is left out and the others close up.
+
 ## Pictures
 
 Pasting takes text first. Without text, the picture goes to the core: into a terminal it is saved and its path

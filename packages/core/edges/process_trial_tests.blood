@@ -8,7 +8,7 @@ priv const BUILT_IN: str = "build/core-trial"
 
 priv const A_MOMENT_NS: u64 = 1_000_000
 
-priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio }
+priv bundle TrialHost = { machine.Kernel, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio }
 
 @derive(Eq, Show) priv enum TrialError {
     Building { output: str }
@@ -31,6 +31,7 @@ priv linear struct Call {
 priv fn begin_trial(folder: str) -> Trial needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { TrialError, std.sys.IoError } {
     let program = built_core()?
     guard_trial(folder)?
+    std.sys.write_text("$folder/.profile", "PS1='> '\n")?
     let environment: Vec<str> = [
         "PATH=/usr/bin:/bin",
         "SHELL=/bin/sh",
@@ -65,15 +66,14 @@ priv fn is_up_to_date(program: str) -> bool needs { std.sys.Fs, std.sys.Process 
     changed.status == (std.sys.Exit.Code { code: 0 }) && changed.stdout.is_empty()
 }
 
-priv fn end_holder(trial: Trial) needs { std.sys.Unix, std.sys.Net, std.sys.Process } {
+priv fn end_holder(trial: Trial) needs { std.sys.Unix, std.sys.Net, std.sys.Process, machine.Kernel } {
     let reached = try std.sys.Unix.connect(holder_socket(trial))
     match move reached {
         .Ok(socket) => {
             let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
+            let process: Option<u64> = if peer is .Some(found) { machine.process_of(found, socket) } else { .None }
             std.sys.Net.close_quiet(move socket)
-            let .Some(found) = peer else { return }
-            let .Some(process) = found.pid() else { return }
-            let _ = try std.sys.Process.kill(process.to_u64(), 9)
+            if process is .Some(holder) { let _ = try std.sys.Process.kill(holder, 9) }
         }
         .Err(_) => {}
     }
@@ -97,7 +97,7 @@ priv fn serve_in(trial: Trial) -> std.sys.IoChild needs { std.sys.Process } fail
 }
 
 priv fn call_core(trial: Trial) -> Call
-    needs { std.sys.Unix, Calling } fails { TrialError, std.sys.IoError } {
+    needs { std.sys.Unix, machine.Kernel, Calling } fails { TrialError, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + SOON_NS
     loop {
         let reached = try std.sys.Unix.connect("${trial.folder}/vlad/trial/core.sock")
@@ -114,7 +114,7 @@ priv fn call_core(trial: Trial) -> Call
 }
 
 priv fn introduce(trial: Trial, move socket: std.os.Fd) -> Call
-    needs { std.sys.Unix, Calling } fails { TrialError, std.sys.IoError } {
+    needs { std.sys.Unix, machine.Kernel, Calling } fails { TrialError, std.sys.IoError } {
     let core = process_behind(socket)
     let call = Call {
         socket: move socket,
@@ -134,9 +134,9 @@ priv fn introduce(trial: Trial, move socket: std.os.Fd) -> Call
     call
 }
 
-priv fn process_behind(socket: std.os.Fd) -> u64 needs { std.sys.Unix } {
+priv fn process_behind(socket: std.os.Fd) -> u64 needs { std.sys.Unix, machine.Kernel } {
     let peer = std.sys.Unix.peer(socket) catch { std.sys.IoError { .. } => return 0 }
-    (peer.pid() ?? 0).to_u64()
+    machine.process_of(peer, socket) ?? 0
 }
 
 priv fn greet_core(mut call: Call) needs { Calling } fails { TrialError, std.sys.IoError } {
@@ -152,11 +152,25 @@ priv fn hang_up(move call: Call) needs { std.sys.Net } {
 
 priv fn say(mut call: Call, message: contract.ClientMessage) needs { Calling } fails { TrialError, std.sys.IoError } {
     call.last_said = "$message"
-    let frame = contract.frame(message.encode()) catch { contract.FrameTooLarge { .. } => fail witnessed(call, .Severed("a frame of a fair size")) }
-    std.sys.Net.send(call.socket, frame) catch {
+    let framed = contract.frame(message.encode()) catch { contract.FrameTooLarge { .. } => fail witnessed(call, .Severed("a frame of a fair size")) }
+    send_whole(call.socket, std.bytes.Bytes.from_vec(move framed)) catch {
         error => {
             explain(call, "nothing could be said: $error")
             fail error
+        }
+    }
+}
+
+priv fn send_whole(socket: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    let sent: u64 = 0
+    while sent < frame.len() {
+        sent += std.sys.Net.send_from(socket, frame, sent) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) || std.sys.Clock.now() > deadline { fail std.sys.IoError { kind, path } }
+                std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS / 10))
+                0
+            }
         }
     }
 }

@@ -1,20 +1,31 @@
 namespace core.edges
 
 priv const GUARD: str = r#"
-while [ -d "/proc/$1" ] && [ -d "$2" ]; do sleep 0.1; done
+started_by_the_trial() {
+    if [ -d /proc/self ]; then
+        for process in /proc/[0-9]*; do
+            if tr '\0' '\n' 2>/dev/null < "$process/environ" | grep -qxF "XDG_RUNTIME_DIR=$1"; then echo "${process#/proc/}"; fi
+        done
+    else
+        seen=$(ps -axEww -o pid=,command=)
+        printf '%s\n' "$seen" | grep -F "XDG_RUNTIME_DIR=$1 " | awk '{ print $1 }'
+    fi
+}
+while kill -0 "$1" 2>/dev/null && [ -d "$2" ]; do sleep 0.1; done
 left=some
 while [ -n "$left" ]; do
     left=
-    for process in /proc/[0-9]*; do
-        if tr '\0' '\n' 2>/dev/null < "$process/environ" | grep -qxF "XDG_RUNTIME_DIR=$2"; then
-            kill -9 "${process#/proc/}" 2>/dev/null && left=some
-        fi
+    for process in $(started_by_the_trial "$2"); do
+        kill -9 "$process" 2>/dev/null && left=some
     done
     [ -z "$left" ] || sleep 0.05
 done
 "#
 
-priv const START: str = "setsid sh -c \"$$1\" guard \"$$PPID\" \"$$2\" </dev/null >/dev/null 2>&1 &"
+priv const START: str = r#"
+apart() { if command -v setsid >/dev/null; then exec setsid "$@"; else exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$@"; fi; }
+apart sh -c "$1" guard "$PPID" "$2" </dev/null >/dev/null 2>&1 &
+"#
 
 priv fn guard_trial(folder: str) needs { std.sys.Stdio, std.sys.Process } fails { TrialError, std.sys.IoError } {
     let arguments: Vec<str> = ["-c", START, "start", GUARD, folder.clone()]
@@ -31,13 +42,14 @@ priv fn await_absence(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
 }
 
 @tag("processes")
+@target(os: "linux")
 @timeout(ms: 60_000)
 test "whatever a trial started ends when its test is gone" {
     provide { TrialHost } {
         let folder = std.r#test.TempDir.with_prefix("vlad-guard")?
         defer std.r#test.TempDir.close_quiet(move folder)
-        let dying = "env XDG_RUNTIME_DIR=\"$$2\" setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $$!; sh -c '$START' start \"$$1\" \"$$2\"; true"
-        let arguments: Vec<str> = ["-c", dying, "test", GUARD, folder.path().clone()]
+        let dying = "env XDG_RUNTIME_DIR=\"$$2\" setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $!; sh -c \"$3\" start \"$1\" \"$2\"; true"
+        let arguments: Vec<str> = ["-c", dying, "test", GUARD, folder.path().clone(), START]
         let died = std.sys.Process.run_status(std.sys.Command { args: arguments, ..std.sys.command("sh") })?
         let left = "/proc/${died.stdout.trim()}"
         await_absence(left)?
