@@ -43,7 +43,7 @@ so it almost never needs an update.
 | Program | Holds | Needs |
 |---|---|---|
 | `vlad` | The commands, the core, the holder, the bridge and the terminal interface | The C library only, so it runs on a server |
-| `vlad-window` | The desktop window | wgpu, Wayland and the font libraries |
+| `vlad-window` | The desktop window | On Linux wgpu, Wayland and the font libraries; on macOS only the system |
 
 `vlad` starts `vlad-window`, found beside itself and then on `PATH`, as a process apart from the terminal. The
 prompt returns once the window says it is up. A window that is not installed, or lacks a library, is
@@ -80,22 +80,24 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `vim` | Keys to editing commands | `documents` |
 | `usage` | Meter readings, agent limits and token history, from text to figures | nothing of ours |
 | `cursor_request` | Whether a program has asked for a cursor shape, read from its output | nothing of ours |
-| `project` | Files, watching and git of one directory | nothing of ours |
-| `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | nothing of ours |
-| `holder` | The holder process and its protocol | `renewal` |
-| `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `project`, `renewal` |
-| `client` | Connection, reconnection, the local copy of the state | `contract`, `settings` |
+| `project` | Files, watching and git of one directory | `machine`, `ordering` |
+| `machine` | What the operating system tells and does: processes, private folders, shared memory, the trash; one form for Linux, one for macOS | nothing of ours |
+| `mac_desktop` | The calls to AppKit and Core Text: light and dark, less motion, the folder panel, the names of fonts | nothing of ours |
+| `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | `machine` |
+| `holder` | The holder process and its protocol | `machine`, `renewal` |
+| `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `machine`, `project`, `renewal` |
+| `client` | Connection, reconnection, the local copy of the state | `contract`, `machine`, `settings` |
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
 | `avatars` | The drawing a name gives a space, in ten families, and the mark of Vlad | nothing of ours |
 | `session_bus` | The small client of the session bus: its address, its messages, one line to it | nothing of ours |
-| `folder_picker` | Asking the desktop for folders through its portal, over the session bus | `session_bus` |
-| `desktop_motion` | Hearing from the desktop's portal how much motion the person wants | `session_bus` |
-| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker`, `desktop_motion` |
+| `folder_picker` | Asking the desktop for folders through its portal, over the session bus | `mac_desktop`, `session_bus` |
+| `desktop_motion` | Hearing from the desktop's portal how much motion the person wants | `mac_desktop`, `session_bus` |
+| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker`, `desktop_motion`, `mac_desktop` |
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
-| `window` | The entry point of `vlad-window` | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `renewal`, `session_bus` |
-| `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `core`, `gui`, `holder`, `renewal` |
+| `window` | The entry point of `vlad-window` | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `mac_desktop`, `machine`, `renewal`, `session_bus` |
+| `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `core`, `gui`, `holder`, `machine`, `renewal` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 
 The table is data: `architecture.toml` holds it and `guard` fails the build when a manifest disagrees.
