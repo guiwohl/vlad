@@ -51,10 +51,7 @@ install: build
 [macos]
 install: bundle
     mkdir -p "$HOME/Applications" "$HOME/.local/bin"
-    rm -rf "$HOME/Applications/Vlad.app.new"
-    cp -R build/Vlad.app "$HOME/Applications/Vlad.app.new"
-    rm -rf "$HOME/Applications/Vlad.app"
-    mv "$HOME/Applications/Vlad.app.new" "$HOME/Applications/Vlad.app"
+    packaging/mac/replace.sh build/Vlad.app "$HOME/Applications/Vlad.app"
     ln -sfn "$HOME/Applications/Vlad.app/Contents/MacOS/vlad" "$HOME/.local/bin/vlad"
 
 [linux]
