@@ -2,10 +2,12 @@ namespace gui.sidebar
 
 priv struct Desk { stage: Stage, scene: ui.Scene<Event>, shell: ui.FakeShell }
 
-priv fn Desk.with(contents: Contents) -> Desk {
-    let desk = Desk { stage: Stage { state: drafted(contents), contents: contents.clone(), requests: [] }, scene: ui.Scene.open<Event>(4096, 1000.0, 800.0), shell: ui.FakeShell {} }
+priv fn Desk.with(contents: Contents) -> Desk { Desk.showing(changing_folder(contents), .Directory, contents) }
+
+priv fn Desk.showing(move state: State, field: Field, contents: Contents) -> Desk {
+    let desk = Desk { stage: Stage { state, contents: contents.clone(), requests: [] }, scene: ui.Scene.open<Event>(4096, 1000.0, 800.0), shell: ui.FakeShell {} }
     desk.redraw()
-    desk.scene.input_with(mut desk.stage, .Focus { id: field_id(.Directory) }, draw_stage, hear)
+    desk.scene.input_with(mut desk.stage, .Focus { id: field_id(field) }, draw_stage, hear)
     desk
 }
 
@@ -31,10 +33,10 @@ priv fn form_id() -> ui.Id { gui.parts.modal_body(over_id()).child("form") }
 
 priv fn choose_id() -> ui.Id { form_id().child("Folder").child("block").child("entry").child("choose") }
 
-test "Tab goes from the folder to its button, the name and the answers" {
+test "Tab goes from the folder to its button and the answers" {
     let desk = Desk.with(sample_contents()?)
     let answers = form_id().child("answers")
-    for expected in [choose_id(), field_id(.Name), answers.child("cancel"), answers.child("act")] {
+    for expected in [choose_id(), answers.child("cancel"), answers.child("act")] {
         desk.presses(.Tab)
         assert desk.scene.focused() == expected
     }
@@ -42,10 +44,11 @@ test "Tab goes from the folder to its button, the name and the answers" {
 
 test "Enter does what the button under the keyboard says, and sends the form from a field" {
     let desk = Desk.with(sample_contents()?)
+    desk.hears(.Typed { field: .Directory, text: "" })
     desk.presses(.Tab)
     desk.presses(.Enter)
-    assert desk.stage.requests == [Request.PickFolder(.NewSpace)] && standing_of(desk.stage.state) == .Some(.Open)
-    desk.scene.input_with(mut desk.stage, .Focus { id: field_id(.Name) }, draw_stage, hear)
+    assert desk.stage.requests == [Request.PickFolder(FolderWish { space: contract.SpaceId { number: 10 } })] && standing_of(desk.stage.state) == .Some(.Open)
+    desk.scene.input_with(mut desk.stage, .Focus { id: field_id(.Directory) }, draw_stage, hear)
     desk.presses(.Enter)
     assert standing_of(desk.stage.state) == .Some(.Faulty(.DirectoryMissing)) && desk.scene.focused() == field_id(.Directory)
     desk.scene.input_with(mut desk.stage, .Focus { id: form_id().child("answers").child("cancel") }, draw_stage, hear)
@@ -59,11 +62,13 @@ test "Escape closes the form" {
     assert !desk.stage.state.has_something_open()
 }
 
-test "the keyboard goes to the name once the folder is known" {
-    let desk = Desk.with(sample_contents()?)
-    assert drafting_field(over_id(), desk.stage.state) == field_id(.Directory)
-    desk.hears(.FolderFound { wish: .NewSpace, finding: .Found("/work/garden") })
-    assert drafting_field(over_id(), desk.stage.state) == field_id(.Name)
+test "a new space shows its name and nothing else to fill in" {
+    let contents = sample_contents()?
+    let desk = Desk.showing(drafted(contents), .Name, contents)
+    assert drafting_field(over_id(), desk.stage.state) == field_id(.Name) && desk.scene.rect_of(field_id(.Name)) is .Some(_)
+    assert desk.scene.rect_of(field_id(.Directory)) is .None && desk.scene.rect_of(choose_id()) is .None
+    desk.presses(.Enter)
+    assert standing_of(desk.stage.state) == .Some(.Faulty(.NameMissing)) && desk.scene.focused() == field_id(.Name)
 }
 
 test "a core on another machine is given a path and no button" {
@@ -73,28 +78,12 @@ test "a core on another machine is given a path and no button" {
 
 test "nothing in the form moves when it has something to say" {
     let desk = Desk.with(sample_contents()?)
-    let places = [form_id(), field_id(.Directory), field_id(.Name), form_id().child("answers")]
+    let places = [form_id(), field_id(.Directory), form_id().child("answers")]
     let before = [desk.scene.rect_of(place) for place in places]
-    desk.hears(.FolderFound { wish: .NewSpace, finding: .NoPicker })
-    assert [desk.scene.rect_of(place) for place in places] == before
-    desk.hears(.Submitted)
+    desk.hears(.FolderFound { wish: FolderWish { space: contract.SpaceId { number: 10 } }, finding: .NoPicker })
     assert [desk.scene.rect_of(place) for place in places] == before
     desk.hears(.Typed { field: .Directory, text: "/work/garden" })
     desk.hears(.Submitted)
     desk.hears(.DraftRefused("That place no longer exists."))
     assert [desk.scene.rect_of(place) for place in places] == before
-}
-
-priv fn face_id(name: str) -> ui.Id { form_id().child("Name").child("creature").child("face $name") }
-
-test "the creature beside the name is the one of the name as it stands, letter by letter" {
-    let desk = Desk.with(sample_contents()?)
-    let creature = form_id().child("Name").child("creature")
-    let .Some(empty) = desk.scene.rect_of(creature) else { assert false }
-    assert empty.w == 48.0 && empty.h == 48.0
-    for name in ["g", "ga", "garden"] {
-        desk.hears(.Typed { field: .Name, text: name.clone() })
-        let .Some(shown) = desk.scene.rect_of(face_id(name).child("mark")) else { assert false }
-        assert shown.w == 48.0 && desk.scene.rect_of(creature) == .Some(empty)
-    }
 }

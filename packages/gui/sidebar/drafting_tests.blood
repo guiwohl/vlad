@@ -1,108 +1,89 @@
 namespace gui.sidebar
 
+priv const VLADS_FOLDER: FolderWish = FolderWish { space: contract.SpaceId { number: 10 } }
+
 fn drafted(contents: Contents) -> State {
     let state = State.new()
     let _ = state.receive(.Began(.NewSpace), contents)
     state
 }
 
+fn changing_folder(contents: Contents) -> State {
+    let state = State.new()
+    walk_to(mut state, contents, 1)
+    let _ = perform(mut state, contents, .ChangeDirectory)
+    state
+}
+
 fn types(mut state: State, contents: Contents, field: Field, text: str) { let _ = state.receive(.Typed { field, text: text.clone() }, contents) }
 
 fn finds(mut state: State, contents: Contents, path: str) -> Vec<Request> {
-    state.receive(.FolderFound { wish: .NewSpace, finding: .Found(path.clone()) }, contents)
+    state.receive(.FolderFound { wish: VLADS_FOLDER, finding: .Found(path.clone()) }, contents)
 }
 
-fn written(state: State) -> (str, str) {
-    let .Drafting { draft: .Space { name, directory, .. }, .. } = state.surface else { return ("no form", "") }
-    (name.text(), directory.clone())
+fn written(state: State) -> str {
+    match state.surface {
+        .Drafting { draft: .Space { name, .. }, .. } => name.clone(),
+        .Drafting { draft: .Directory { directory, .. }, .. } => directory.clone(),
+        _ => "no form",
+    }
 }
 
 fn standing_of(state: State) -> Option<Standing> { if state.surface is .Drafting { standing, .. } { .Some(standing.clone()) } else { .None } }
 
 priv fn castle() -> Request {
-    .Organise(.CreateSpace { name: "castle", directory: contract.Path { text: "/home/ada/castle" }, place: item_place(.None, 2) })
+    .Organise(.CreateSpace { name: "castle", directory: contract.Path { text: "/home/ada" }, place: item_place(.None, 2) })
 }
 
-test "a new space needs a whole folder and a name" {
+priv fn vlad_in(path: str) -> Request {
+    .Organise(.SetDirectory { space: VLADS_FOLDER.space, directory: contract.Path { text: path.clone() } })
+}
+
+test "a new space asks for a name only and starts in the home of the person" {
     let contents = sample_contents()?
     let state = drafted(contents)
-    assert state.receive(.Submitted, contents) == [Request.Focus(.DialogField)] && standing_of(state) == .Some(.Faulty(.DirectoryMissing))
-    types(mut state, contents, .Directory, "castle")
-    let _ = state.receive(.Submitted, contents)
-    assert standing_of(state) == .Some(.Faulty(.DirectoryNotAbsolute)) && written(state) == ("", "castle")
-    types(mut state, contents, .Directory, "/")
-    let _ = state.receive(.Submitted, contents)
-    assert standing_of(state) == .Some(.Faulty(.NameMissing))
-    types(mut state, contents, .Directory, "~/castle")
+    assert state.receive(.Submitted, contents) == [Request.Focus(.DialogField)] && standing_of(state) == .Some(.Faulty(.NameMissing))
+    types(mut state, contents, .Name, " castle ")
+    assert standing_of(state) == .Some(.Open) && state.receive(.FolderAsked, contents).is_empty()
     assert state.receive(.Submitted, contents) == [castle()]
 }
 
-test "the name comes from the folder and follows it" {
+test "another folder of a space is a whole path" {
     let contents = sample_contents()?
-    let state = drafted(contents)
-    for (typed, name) in [("/work/garden", "garden"), ("/work/north shore/", "north shore"), ("~", "ada"), ("~/site", "site"), ("/", ""), ("site", ""), ("", "")] {
+    let state = changing_folder(contents)
+    for (typed, problem) in [("", DraftProblem.DirectoryMissing), ("castle", .DirectoryNotAbsolute)] {
         types(mut state, contents, .Directory, typed)
-        assert written(state) == (name.clone(), typed.clone())
+        let _ = state.receive(.Submitted, contents)
+        assert standing_of(state) == .Some(.Faulty(problem)) && written(state) == typed
     }
-    assert finds(mut state, contents, "/home/ada/paper") == [Request.Focus(.DialogField)]
-    assert written(state) == ("paper", "~/paper")
-}
-
-test "a name the person typed is never overwritten, and one that was cleared is filled in again" {
-    let contents = sample_contents()?
-    let state = drafted(contents)
-    types(mut state, contents, .Name, "castle")
-    let _ = finds(mut state, contents, "/work/garden")
-    assert written(state) == ("castle", "/work/garden")
-    types(mut state, contents, .Directory, "/work/paper")
-    assert written(state) == ("castle", "/work/paper")
-    types(mut state, contents, .Name, "")
-    assert written(state) == ("", "/work/paper")
-    let _ = finds(mut state, contents, "/work/garden")
-    assert written(state) == ("garden", "/work/garden")
-}
-
-test "the faces that are fading are the last ones left, and never the one that is shown" {
-    let contents = sample_contents()?
-    let state = drafted(contents)
-    for name in ["g", "ga", "gar", "Gar "] { types(mut state, contents, .Name, name) }
-    assert state.faces_left == ["g", "ga"]
-    types(mut state, contents, .Name, "ga")
-    assert state.faces_left == ["g", "gar"]
-    let _ = finds(mut state, contents, "/work/garden")
-    assert state.faces_left == ["g", "gar"]
-}
-
-test "a folder that was chosen opens the form when nothing is open, and leaves another form alone" {
-    let contents = sample_contents()?
-    let state = State.new()
-    assert finds(mut state, contents, "/work/garden") == [Request.Focus(.DialogField)] && written(state) == ("garden", "/work/garden")
-    let _ = state.receive(.Dismissed, contents)
-    let _ = state.receive(.Began(.NewFolder), contents)
-    types(mut state, contents, .Name, "clients")
-    assert finds(mut state, contents, "/work/garden").is_empty()
-    assert state.surface is .Drafting { draft: .Folder { name, .. }, .. } && name == "clients"
+    types(mut state, contents, .Directory, "~/castle")
+    assert state.receive(.Submitted, contents) == [vlad_in("/home/ada/castle")]
 }
 
 test "changing the folder of a space picks for that space only" {
     let contents = sample_contents()?
+    let state = changing_folder(contents)
+    assert written(state) == "~/vlad" && state.receive(.FolderAsked, contents) == [Request.PickFolder(VLADS_FOLDER)]
+    let elsewhere = FolderWish { space: contract.SpaceId { number: 11 } }
+    assert state.receive(.FolderFound { wish: elsewhere, finding: .Found("/work/garden") }, contents).is_empty()
+    assert finds(mut state, contents, "/home/ada/paper") == [Request.Focus(.DialogField)] && written(state) == "~/paper"
+    assert state.receive(.Submitted, contents) == [vlad_in("/home/ada/paper")]
+}
+
+test "a folder that was chosen leaves another form alone, and opens none" {
+    let contents = sample_contents()?
     let state = State.new()
-    walk_to(mut state, contents, 1)
-    let _ = perform(mut state, contents, .ChangeDirectory)
-    assert state.surface is .Drafting { draft: .Directory { directory, .. }, .. } && directory == "~/vlad"
-    let wish = FolderWish.FolderOf(contract.SpaceId { number: 10 })
-    assert state.receive(.FolderAsked, contents) == [Request.PickFolder(wish)]
-    assert finds(mut state, contents, "/work/garden").is_empty()
-    let _ = state.receive(.FolderFound { wish, finding: .Found("/work/garden") }, contents)
-    assert state.receive(.Submitted, contents) == [Request.Organise(.SetDirectory { space: contract.SpaceId { number: 10 }, directory: contract.Path { text: "/work/garden" } })]
+    assert finds(mut state, contents, "/work/garden").is_empty() && !state.has_something_open()
+    let _ = state.receive(.Began(.NewSpace), contents)
+    types(mut state, contents, .Name, "clients")
+    assert finds(mut state, contents, "/work/garden").is_empty() && written(state) == "clients"
 }
 
 test "without a picker the form stays, says so and waits for a path" {
     let contents = sample_contents()?
-    let state = drafted(contents)
-    types(mut state, contents, .Name, "castle")
-    let _ = state.receive(.FolderFound { wish: .NewSpace, finding: .NoPicker }, contents)
-    assert standing_of(state) == .Some(.WithoutPicker) && written(state) == ("castle", "")
+    let state = changing_folder(contents)
+    let _ = state.receive(.FolderFound { wish: VLADS_FOLDER, finding: .NoPicker }, contents)
+    assert standing_of(state) == .Some(.WithoutPicker) && written(state) == "~/vlad"
     types(mut state, contents, .Directory, "/work/castle")
     assert standing_of(state) == .Some(.Open)
 }
@@ -110,11 +91,11 @@ test "without a picker the form stays, says so and waits for a path" {
 test "the form is sent once, stays until the core answers and keeps every word when it is refused" {
     let contents = sample_contents()?
     let state = drafted(contents)
-    types(mut state, contents, .Directory, "~/castle")
+    types(mut state, contents, .Name, "castle")
     assert state.receive(.Submitted, contents) == [castle()]
-    assert state.receive(.Submitted, contents).is_empty() && written(state) == ("castle", "~/castle")
+    assert state.receive(.Submitted, contents).is_empty() && written(state) == "castle"
     assert state.receive(.DraftRefused("That place no longer exists."), contents) == [Request.Focus(.DialogField)]
-    assert standing_of(state) == .Some(.Refused("That place no longer exists.")) && written(state) == ("castle", "~/castle")
+    assert standing_of(state) == .Some(.Refused("That place no longer exists.")) && written(state) == "castle"
     assert state.receive(.Submitted, contents) == [castle()]
     let _ = state.receive(.DraftAccepted, contents)
     assert !state.has_something_open()
@@ -125,5 +106,5 @@ test "an answer that comes late closes no other form" {
     let state = drafted(contents)
     types(mut state, contents, .Name, "castle")
     assert state.receive(.DraftAccepted, contents).is_empty() && state.receive(.DraftRefused("No."), contents).is_empty()
-    assert written(state) == ("castle", "") && standing_of(state) == .Some(.Open)
+    assert written(state) == "castle" && standing_of(state) == .Some(.Open)
 }
