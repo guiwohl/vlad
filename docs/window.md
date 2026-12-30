@@ -339,6 +339,7 @@ on Linux it is nothing.
 Keys come with Control and Cmd told apart. `mac_keys.blood` leaves every Ctrl shortcut on Control and adds the habits of a Mac on
 Cmd: C, V, X, A, Z, S, F, T, W, comma, plus, minus, 0 and 1 to 9. A program in a terminal gets every Control key Vlad does not
 use. Cmd+Q closes the window; the sessions go on. A key a person chose wins over a habit.
+Links open with Cmd and a click as well, because Ctrl and a click are the second button of a Mac.
 
 A Mac tells its temperature to no ordinary program, so that meter is left out and the others close up.
 
