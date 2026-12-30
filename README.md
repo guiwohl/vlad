@@ -6,13 +6,15 @@
 </p>
 
 <p align="center">
-  Vlad is an agents manager and code editor for Linux<br>
+  Vlad is an agents manager and code editor for Linux and macOS<br>
   Written in <a href="https://github.com/anomalyco/blood">blood</a>
 </p>
 
 <p align="center">
-  <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> in the making &nbsp;·&nbsp; <b>Windows</b> coming soon
+  <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> beta &nbsp;·&nbsp; <b>Windows</b> coming soon
 </p>
+
+https://github.com/user-attachments/assets/23aca22a-cf94-47b1-bef5-0de93913879a
 
 <h1></h1>
 
@@ -44,7 +46,7 @@
 | Split panes | no | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Git worktrees | no | ✓ | ✓ | ✓ | – | – |
 | Plugins | no | ✓ | ✓ | ✓ | ✓ | – |
-| macOS | in the making | ✓ | ✓ | ✓ | ✓ | ✓ |
+| macOS | beta | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 – means we did not find it in their documentation. Rex has no window for Linux, so it was not
 measured. [How we measured, and the sources](docs/comparison.md).
@@ -55,7 +57,7 @@ measured. [How we measured, and the sources](docs/comparison.md).
 git clone https://github.com/guiwohl/vlad && cd vlad && just install
 ```
 
-There is no package yet, so this builds it. [What the build needs](docs/install.md).
+A one-line install is on its way. Until then, this builds it on Linux or macOS. [What the build needs](docs/install.md).
 
 ## Use
 
