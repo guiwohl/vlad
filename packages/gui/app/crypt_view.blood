@@ -1,0 +1,97 @@
+namespace gui.app
+
+fn crypt_id() -> ui.Id { ui.key("window").child("crypt") }
+
+fn crypt_wall_id() -> ui.Id { crypt_id().child("sessions").child("wall") }
+
+fn crypt_share(state: State, mut v: ui.View<Message>) -> f32 {
+    ui.clamp01(v.spring("crypt share", if state.crypt.is_on() { 1.0 } else { 0.0 }, motion.Token { enter: gui.crypt.ZOOM, exit: gui.crypt.ZOOM }))
+}
+
+fn State.flies(state: State, far: f32) -> bool { far > 0.0 && state.view == .Agents && state.focus_place() is .Some(_) }
+
+priv fn State.focus_place(state: State) -> Option<ui.Rect> {
+    let tab = state.crypt.focus()?
+    state.crypt.place_of(tab, state.crypt_contents(), state.theme.measure)
+}
+
+priv fn State.stage_of_flight(state: State) -> ui.Rect {
+    let gap = gui.tokens.PANE_GAP
+    let beside = if state.sidebar_shown == .Visible { state.sidebar_width() + gap } else { 0.0 }
+    let left = if state.preferences.sidebar.side == .Left { gap + beside } else { gap }
+    ui.Rect.new(left, gap, state.window_size.w - 2.0 * gap - beside, state.window_size.h - 2.0 * gap)
+}
+
+fn show_crypt(state: State, mut v: ui.View<Message>, far: f32) {
+    let flight = gui.crypt.Flight { far, stage: state.stage_of_flight() }
+    let look = state.parts_look()
+    let fading = gui.motion.moving(ui.Style {}, .Touch, .Reduced)
+    let style = v.style(if look.motion == .Full { ui.Style {} } else { fading })
+    v.stack("crypt", ui.Box { h: .Fill, style }) { mut v =>
+        let contents = state.crypt_contents()
+        let width = state.cell_width()
+        let setting = gui.crypt.Setting { window: state.window_size, flight, family: state.preferences.space_avatars, look }
+        v.scope("sessions", { move event: gui.crypt.Event => Message.CryptUsed(event) }) { mut v =>
+            gui.crypt.show_wall(mut v, "wall", state.crypt, contents, setting) { mut v, terminal, room, far => show_rows(state, mut v, terminal, room, width, far) }
+        }
+        if contents.groups.is_empty() { show_empty_crypt(state, mut v, far) }
+        if state.flies(far) && state.focus_place() is .Some(place) { show_flying_top(state, mut v, flight, place) }
+    }
+}
+
+priv fn show_rows<Shown>(state: State, mut v: ui.View<Shown>, terminal: contract.TerminalId, room: ui.Size, width: f32, far: f32) {
+    let is_open = state.watched_terminal == .Some(terminal)
+    let seen = state.glimpses.find_index({ glimpse => glimpse.terminal == terminal && glimpse.screen.is_live() })
+    let ended = if is_open && state.ending() is .Some(_) { ending_height(state) * (1.0 - far) } else { 0.0 }
+    let left = ui.Size { w: room.w, h: ui.nonneg_f32(room.h - ended) }
+    let ground = state.theme.surface
+    if is_open && state.screen.is_live() && (far < 1.0 || seen is .None) {
+        gui.terminal.show_newest(mut v, "newest", state.screen, left, rows_scale(mut v, state.screen.natural_width(), width, far), ground)
+        if ended > 0.0 { v.col("ending room", ui.Box { h: .Fixed(ended), style: v.style(ui.Style { bg: .Some(state.theme.raised.ink()) }) }) { mut _ => () } }
+        return
+    }
+    let .Some(at) = seen else { return }
+    let glimpse = state.glimpses[at]
+    gui.terminal.show_newest(mut v, "newest", glimpse.screen, left, rows_scale(mut v, glimpse.natural_width(), width, far) / glimpse.scale, ground)
+}
+
+priv fn rows_scale<Shown>(mut v: ui.View<Shown>, natural_width: f32, width: f32, far: f32) -> f32 {
+    let resting = gui.motion.travel(mut v, "rows scale", gui.crypt.scale_for(width, natural_width), .Move)
+    gui.motion.between(1.0, resting, far)
+}
+
+fn show_stand_in(state: State, mut v: ui.View<Message>) -> gui.motion.Presence {
+    let .Some(area) = state.screen.area else { return .Away }
+    for glimpse in state.glimpses {
+        if state.watched_terminal != .Some(glimpse.terminal) || !glimpse.screen.is_live() { continue }
+        gui.terminal.show_newest(mut v, "stand in", glimpse.screen, area, 1.0 / glimpse.scale, state.theme.surface)
+        return .Here
+    }
+    .Away
+}
+
+priv fn show_flying_top(state: State, mut v: ui.View<Message>, flight: gui.crypt.Flight, place: ui.Rect) {
+    let opacity = gui.crypt.near_share(flight.far)
+    if opacity <= 0.0 { return }
+    let at = flight.focus_at(place)
+    let room = ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }
+    v.stack("flying top", room) { mut v =>
+        v.col("row", ui.Box { w: .Fixed(at.w), h: .Hug, style: v.style(ui.Style { opacity, clip_children: true }) }) { mut v =>
+            show_top_row(state, mut v, flight.stage.w, 0) { _ => () }
+        }
+    }
+}
+
+priv fn show_empty_crypt(state: State, mut v: ui.View<Message>, far: f32) {
+    let style = v.style(ui.Style { opacity: far })
+    v.col("empty", ui.Box { h: .Fill, style }) { mut v =>
+        let nothing = gui.agents.Situation { icon: .Space(.Layers), title: "No session is alive", text: "Every terminal and agent you open stands here, side by side." }
+        gui.agents.show_situation(mut v, state.theme, state.preferences.motion, nothing) { mut v =>
+            if state.current_space() is .Some(_) {
+                gui.agents.button(mut v, "terminal", state.theme, "New terminal", .Primary, Message.NewTabAsked(.Shell))
+            } else {
+                gui.agents.button(mut v, "space", state.theme, "Choose a folder", .Primary, Message.FolderOfSpaceAsked)
+            }
+        }
+    }
+}

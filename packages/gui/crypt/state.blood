@@ -24,14 +24,16 @@ pub enum Event {
     Scrolled { points: f32 }
     MenuAsked { tab: contract.TabId, at: ui.canvas.Pt }
     NewSessionAsked { space: contract.SpaceId }
+    OptionsAsked
     LeaveAsked
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Request {
     Dive { tab: contract.TabId }
     OpenMenu { tab: contract.TabId, at: ui.canvas.Pt }
     CreateSession { space: contract.SpaceId }
+    OpenOptions
     Leave
 }
 
@@ -50,12 +52,15 @@ pub fn State.offset(state: State) -> f32 { state.offset }
 pub fn State.open(mut state: State, from: Option<contract.TabId>, contents: Contents) {
     state = State { mode: .On, focus: from, cursor: from, leaps: state.leaps + 1, ..State.away() }
     state.settle(contents)
+    state.reveal_cursor(contents)
 }
 
 pub fn State.leave(mut state: State, into: Option<contract.TabId>) {
     state.mode = .Away
     state.focus = into
 }
+
+pub fn State.fit(mut state: State, contents: Contents) { if state.is_on() { state.reveal_cursor(contents) } }
 
 pub fn State.shown(state: State, contents: Contents) -> Vec<Group> { with_words(contents.groups, state.words) }
 
@@ -67,8 +72,9 @@ pub fn State.settle(mut state: State, contents: Contents) {
     let sessions = sessions_of(state.shown(contents))
     if !sessions.any({ session => state.cursor == .Some(session.tab) }) {
         state.cursor = if sessions.is_empty() { .None } else { .Some(sessions[0].tab) }
+        state.reveal_cursor(contents)
     }
-    state.reveal_cursor(contents)
+    state.offset = std.num.min(state.offset, ui.nonneg_f32(state.arrangement(contents).height - contents.room.h))
 }
 
 pub fn State.receive(mut state: State, event: Event, contents: Contents) -> Vec<Request> {
@@ -82,6 +88,7 @@ pub fn State.receive(mut state: State, event: Event, contents: Contents) -> Vec<
         .Scrolled(points) => { state.scroll(points, contents); [] }
         .MenuAsked { tab, at } => { state.cursor = .Some(tab); [.OpenMenu { tab, at }] }
         .NewSessionAsked(space) => [.CreateSession(space)]
+        .OptionsAsked => [.OpenOptions]
         .LeaveAsked => [.Leave]
     }
 }
@@ -99,11 +106,24 @@ fn State.place_of_cursor(state: State, contents: Contents) -> Option<u64> {
     sessions_of(state.shown(contents)).find_index { session => state.cursor == .Some(session.tab) }
 }
 
+pub fn State.leaps(state: State) -> u64 { state.leaps }
+
+fn State.origin(state: State, measure: gui.tokens.Measure) -> ui.canvas.Pt { ui.canvas.Pt.new(gui.tokens.SPACE_LARGE, measure.strip()) }
+
+pub fn State.place_of(state: State, tab: contract.TabId, contents: Contents, measure: gui.tokens.Measure) -> Option<ui.Rect> {
+    let sessions = sessions_of(state.shown(contents))
+    let at = sessions.find_index { session => session.tab == tab }?
+    let cell = state.arrangement(contents).cells[at]
+    let origin = state.origin(measure)
+    .Some(ui.Rect.new(origin.x + cell.x, origin.y + cell.y - state.offset, cell.w, cell.h))
+}
+
 priv fn State.look_for(mut state: State, words: str, contents: Contents) {
     state.words = words.clone()
     if words.trim().is_empty() { state.words = "" }
     state.offset = 0.0
     state.settle(contents)
+    state.reveal_cursor(contents)
 }
 
 priv fn State.walk(mut state: State, way: Way, contents: Contents) {
@@ -120,7 +140,7 @@ priv fn State.reveal_cursor(mut state: State, contents: Contents) {
         let cell = wall.cells[at]
         let highest = cell.y + cell.h - contents.room.h
         let lowest = cell.y - contents.fit.heading
-        state.offset = if state.offset > lowest { lowest } else { std.num.max(state.offset, highest) }
+        state.offset = std.num.max(std.num.min(state.offset, lowest), highest)
     }
     state.offset = std.num.clamp(state.offset, 0.0, furthest)
 }
@@ -132,8 +152,11 @@ priv fn State.scroll(mut state: State, points: f32, contents: Contents) {
 }
 
 priv fn without_last_letter(words: str) -> str {
-    let letters = words.chars()
     let kept = ""
-    for at in 0..letters.len().saturating_sub(1) { kept.push(std.text.from_scalar(letters[at])) }
+    let last = ""
+    for scalar in words.chars() {
+        kept.push(last)
+        last = std.text.from_scalar(scalar)
+    }
     kept
 }

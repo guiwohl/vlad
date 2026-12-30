@@ -33,6 +33,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 | Arrive | panels, menus | spring, 200 ms, overshoot under 1 %, at rest by 260 ms |
 | Leave | the same things going away | 160 ms, always quicker than arriving |
 | Tell | bars, charts and figures reaching their value | spring, 200 ms, staggered by 18 ms over the first five, once per opening |
+| Zoom | between the open terminal and the wall of the Crypt | spring, 280 ms, no overshoot, at rest by about 320 ms |
 | Repaint | the colours of another desktop theme | 420 ms, no overshoot |
 
 - Panels grow out of what opened them (a row, a card, a button) and return into it. The finished panel, with its
@@ -42,6 +43,7 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - Everything in a panel is at rest at most 450 ms after the key, stagger included.
 - The first moving frame is on screen within one frame of the key.
 - Movements start from the present position and speed, so a second key press reverses them without a jump.
+- The zoom of the Crypt is one number that carries the pane, its letters, the sidebar and the other cells, nearest first. The session gone into is drawn last, so nothing passes over it, and it lands as the terminal itself. Rims are lit only at rest: a light that travels for working, a slow breath for waiting, still for finished.
 - Selection is one shape that travels, not two rows that blink. Its fill is barely above the ground with a trace of the accent, and hover is quieter still. In a floating panel or menu the chosen row is 1.2 to 1 against the panel, in dark and in light, for it is what Enter takes. Selected text in pages and terminals has its own, stronger colour.
 - The selection of the sidebar never falls behind the keys. A single key moves it with Touch; a repeated key, or a second one within 120 ms, finds it in its place at once; the pointer moves it with Move.
 - The Agents and the Editor views stand side by side. The one that comes is there from the first frame, alone, and slides its last 12 points; nothing of the other stays to fade, so two texts never lie over each other; turned back halfway, it goes on from where it was. With reduced motion it fades in on the ground.

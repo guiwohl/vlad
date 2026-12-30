@@ -100,6 +100,35 @@ form is gone, a card tells it. "Change folder…" of a space uses the same field
 With no space yet, the window shows the mark of Vlad, one sentence and "Choose a folder", which opens the picker at once
 and then the filled form, so Enter makes the space. Meters and limits keep their room empty until they are known.
 
+## The Crypt
+
+`keys.crypt` (Ctrl+Shift+A), "Crypt" in the three dots, or the jump key and then a full stop show every session on one wall.
+The key is free in Vlad, in shells and in Claude Code, and A is for all. The same key, Escape or the cross return to where the person was. The window opens the way it was closed: the mode is kept in `appearance.opens_on`, as the width of the sidebar is kept in a setting.
+
+| On the wall | |
+|---|---|
+| Arrows | Walk to the nearest session that way |
+| Enter, or a click | Goes into the session |
+| Typing | Keeps the sessions with those words in their name or the name of their space; Backspace takes a letter back, Escape all of them |
+| Right press | The menu the session has in the sidebar. Renaming goes into the session and offers its name there |
+| The plus beside a space | A new session in it |
+
+`gui/crypt` holds the rules without drawing: `Arrangement` finds the columns that give the largest cell, and scrolls when
+cells would be smaller than can be read; `Camera` says where everything stands on the way between the terminal and the wall;
+`neighbour` walks. The order is the order of the sidebar and never follows a status.
+
+The movement is one number, from 0 at the terminal to 1 at the wall, so it turns back from wherever it is. The rectangle of
+the open session goes from its pane to its cell while its letters go from their size to between 0.5 and 0.65 of it. The sidebar folds by the
+same number. The open terminal keeps its size, and so do all the others: nothing on the wall resizes a program, takes its
+lead or marks it as seen. With reduced motion the two pictures fade into each other and the rims are still.
+
+Every cell in sight has a `Glimpse`: a screen fed by the subject of that name in [the contract](specs/02-contract.md), with its
+letters set at the size they rest at. Cells out of sight are not followed, and leaving ends all of it. The rows of the session
+entered stay until its own terminal has been replayed. A core that does not know the subject leaves the cells with names and states.
+
+Working has a light that travels along the rim, waiting an amber rim that breathes, finished a still green one. The words in
+the caption say the same.
+
 ## Panels
 
 The last file, the usage and the settings float over the window. Each grows out of what opened it and returns there:

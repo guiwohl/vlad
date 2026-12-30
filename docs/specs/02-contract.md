@@ -10,7 +10,7 @@ colours or layout. One exception: a window tells how its terminals look, because
 - **Event**: the core tells what happened, in the past tense. Nobody replies.
 - **Snapshot**: the full state of one subject at a revision. Sent on subscribe and after a gap.
 
-Subjects: `organisation` (spaces and tabs), `terminal`, `document`, `tree`, `git`, `settings`,
+Subjects: `organisation` (spaces and tabs), `terminal`, `glimpse`, `document`, `tree`, `git`, `settings`,
 `meters`, `usage`, `jumping`, `editor folders`, and `folder tree` and `folder git` for each of those. A client subscribes to what it shows and pays for nothing else.
 
 ## Rules
@@ -36,6 +36,11 @@ Terminal output travels as the original bytes with their offset. That is already
 terminal understands, and each client draws it natively. Attaching sends a replayable snapshot of the
 screen and history, then the bytes after it. The size is the one of the client that last used the
 terminal.
+
+`Glimpse` is the light way to watch many terminals: the snapshot is the screen as it is now, without
+history, and then the same events as `Terminal`. It needs no `Attach`, so watching never resizes a program,
+never takes its lead and never marks it as seen. It came with 2.5. Under an older core it is not asked for,
+and a client shows the names and states it has from `organisation` without rows.
 
 ## Documents
 

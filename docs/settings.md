@@ -18,6 +18,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `appearance.scale` | Scale | `1.0` | a number from 0.75 to 1.6 in steps of 0.05 | Enlarges or shrinks everything, on top of the display scale. |
 | `appearance.motion` | Motion | `desktop` | one of desktop, full, reduced | How much the interface animates. Reduced keeps only what carries meaning. |
 | `appearance.scroll_inertia` | Scroll inertia | `true` | true or false | A flick on the touchpad keeps scrolling and slows down by itself. Reduced motion turns it off too. |
+| `appearance.opens_on` | Opens on | `session` | one of session, crypt | What the window shows when it opens: one session, or the Crypt with all of them. Turning the Crypt on or off sets it. |
 
 ## Terminal
 
@@ -131,6 +132,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.toggle_sidebar` | Sidebar | `Ctrl+Shift+E` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or hides the sidebar. |
 | `keys.focus_sidebar` | Focus sidebar | `Ctrl+Shift+S` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Moves the keyboard to the sidebar and back. |
 | `keys.breadcrumb` | Breadcrumb | `Ctrl+Shift+B` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Lists the tabs of the space, or the open files, at the top of the window. |
+| `keys.crypt` | Crypt | `Ctrl+Shift+A` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows every session on one wall, or goes back to the one you were in. |
 | `keys.usage` | Usage | `Ctrl+Shift+U` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the usage page. |
 | `keys.settings` | Settings | `Ctrl+,` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Shows or leaves the settings. |
 | `keys.new_terminal` | New terminal | `Ctrl+Shift+T` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Opens a terminal in a new tab. |

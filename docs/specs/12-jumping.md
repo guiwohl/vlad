@@ -13,6 +13,7 @@ The prefix is `Ctrl+B`, the one of tmux, and it waits without a time limit. Belo
 | `P` `Tab` | The session shown before this one; again to come back |
 | `P` `Space` | The next agent that needs the person: waiting first, then finished and unseen, oldest first |
 | `P` `/` | Search by name over all sessions |
+| `P` `.` | [The Crypt](../window.md#the-crypt), with every session on one wall; only in the window |
 | `P` `Escape`, or a key without a meaning | Nothing; the key does not reach the program |
 
 - It works only while a terminal of the Agents view has the keyboard. In the editor, the last file, a Markdown
@@ -49,7 +50,7 @@ The prefix is `Ctrl+B`, the one of tmux, and it waits without a time limit. Belo
 - After the first key of a code of two, the others fade.
 - The jump is immediate: the session is on the next frame, and the selection travels behind it.
 - When no key follows for a second, a panel at the foot, centred beside the letters, says what can be pressed: a letter,
-  `Space`, `Tab`, `/`, the prefix again, `Escape`. A quick jump never shows it. It explains the letters once and names no
+  `Space`, `Tab`, `/`, `.` in the window, the prefix again, `Escape`. A quick jump never shows it. It explains the letters once and names no
   session. It leaves with the waiting, and the first letter of a code of two keeps it.
 - What would do nothing now is quiet and keeps its place: `Space` when no agent needs the person, and all but the letter
   and `Escape` after the first letter of two.
