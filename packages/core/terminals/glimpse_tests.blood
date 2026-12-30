@@ -1,0 +1,59 @@
+namespace core
+
+priv fn glimpses_in(messages: Vec<contract.CoreMessage>) -> Vec<contract.terminal.Event> {
+    [event.clone() for message in messages if message is .Event { event: .Glimpse { event, .. }, .. }]
+}
+
+priv fn screen_glimpsed(messages: Vec<contract.CoreMessage>) -> Option<contract.terminal.Snapshot> {
+    for message in messages { if message is .Snapshot { state: .Glimpse { snapshot, .. }, .. } { return .Some(snapshot.clone()) } }
+    .None
+}
+
+test "a glimpse shows the screen as it is now without its history, then what is printed" {
+    let process = two_at_a_terminal()
+    for line in 0..60 { let _ = prints(mut process, line * 10, "line ${line + 100}\r\n", 0) }
+    let _ = say(mut process, SECOND, .Subscribe(.Glimpse(terminal(2))), 0)
+    let .Some(snapshot) = screen_glimpsed(heard(mut process, SECOND)) else { fail std.NotFound {} }
+    let replay = std.text.from_utf8_lossy(snapshot.replay)
+    assert replay.contains("line 159") && !replay.contains("line 101")
+    assert snapshot.next_output.bytes == 600
+    let _ = prints(mut process, 600, "newer", 0)
+    let expected: contract.terminal.Event = .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 600 }, bytes: std.bytes.of_str("newer") }
+    assert glimpses_in(heard(mut process, SECOND)) == [expected]
+    assert glimpses_in(heard(mut process, FIRST)).is_empty()
+}
+
+test "a glimpse neither resizes a terminal nor sees what its agent finished" {
+    let process = two_at_a_terminal()
+    let _ = ask(mut process, FIRST, 3, at_terminal(.Attach(WIDE)), 0)
+    let before = organisation_of(mut process)
+    let requests = say(mut process, SECOND, .Subscribe(.Glimpse(terminal(2))), 0)
+    let _ = heard(mut process, SECOND)
+    assert requests.is_empty() && terminal_seen(mut process)?.size == WIDE
+    assert organisation_of(mut process) == before
+}
+
+test "a glimpse of a terminal that is gone is answered with its absence" {
+    let process = two_at_a_terminal()
+    let _ = say(mut process, SECOND, .Subscribe(.Glimpse(terminal(9))), 0)
+    assert heard(mut process, SECOND) == [.Absent(.Glimpse(terminal(9)))]
+}
+
+priv fn endings_told(messages: Vec<contract.CoreMessage>) -> Vec<Vec<contract.TerminalId>> {
+    let told: Vec<Vec<contract.TerminalId>> = []
+    for message in messages { if message is .Snapshot { state: .Endings(terminals), .. } { told.push(terminals.clone()) } }
+    told
+}
+
+test "whoever asks hears at once which terminals have ended, and again when one ends or starts anew" {
+    let process = two_at_a_terminal()
+    let _ = say(mut process, SECOND, .Subscribe(.Endings), 0)
+    assert endings_told(heard(mut process, SECOND)) == [[]]
+    let _ = prints(mut process, 0, "still working", 0)
+    assert endings_told(heard(mut process, SECOND)).is_empty()
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 0)
+    assert endings_told(heard(mut process, SECOND)) == [[terminal(2)]]
+    assert endings_told(heard(mut process, FIRST)).is_empty()
+    let _ = ask(mut process, FIRST, 9, at_terminal(.Restart), 0)
+    assert endings_told(heard(mut process, SECOND)) == [[]]
+}

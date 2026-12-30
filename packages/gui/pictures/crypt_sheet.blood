@@ -1,0 +1,134 @@
+namespace gui.pictures.window_sheet
+
+@derive(Copy, Eq, Show)
+pub enum Wall { Three, Nine, Twenty, Filtered, NothingFound, Empty, Still, Coming }
+
+pub fn Wall.name(wall: Wall) -> str {
+    match wall {
+        .Three => "three"
+        .Nine => "nine"
+        .Twenty => "twenty"
+        .Filtered => "filtered"
+        .NothingFound => "nothing-found"
+        .Empty => "empty"
+        .Still => "still"
+        .Coming => "coming"
+    }
+}
+
+priv const WALL_WINDOW: ui.Size = ui.Size { w: 1440.0, h: 900.0 }
+
+priv const ZOOM_FILM: gui.pictures.Film = gui.pictures.Film { frames: 12, step_milliseconds: 32, columns: 3 }
+
+priv const SETTLED: u64 = 700_000_000
+
+priv fn Wall.sessions(wall: Wall) -> u64 {
+    match wall {
+        .Three => 3
+        .Twenty => 20
+        .Empty => 0
+        _ => 9
+    }
+}
+
+fn Stage.gather(mut stage: Stage, sessions: u64, size: ui.Size) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    stage.connect(wall_tabs(sessions), wall_spaces(if sessions == 0 { 3 } else { sessions }))?
+    stage.send(.WindowSized(size))
+    let sidebar = stage.state.preferences.sidebar.width
+    stage.send(.TerminalPlaced(ui.Size { w: size.w - sidebar - 3.0 * gui.tokens.PANE_GAP, h: size.h - 2.0 * gui.tokens.PANE_GAP - gui.agents.trail_height(gui.tokens.Measure.standard()) }))
+    let ended = [contract.TerminalId { number: number + 100 } for number in 1..sessions + 1 if has_ended(number)]
+    stage.core_says(first(.Endings(ended)))?
+    if sessions == 0 { return }
+    stage.replay(sample_rows(1), .Running)?
+}
+
+priv fn has_ended(number: u64) -> bool { number % 9 == 0 }
+
+priv fn Stage.go_on(mut stage: Stage, nanoseconds: u64) {
+    stage.now = std.time.Instant { ns: stage.now.ns + nanoseconds }
+    stage.send(.TimePassed)
+}
+
+fn Stage.show_glimpses(mut stage: Stage, sessions: u64) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge } {
+    let size = stage.state.screen.size_for_area()
+    for number in 1..sessions + 1 {
+        let rows = sample_rows(number)
+        let life: contract.terminal.Life = if has_ended(number) { .Ended(.Exited(0)) } else { .Running }
+        let snapshot = contract.terminal.Snapshot { size, title: .None, life, replay: std.bytes.of_str(rows), next_output: contract.terminal.OutputOffset { bytes: rows.len() } }
+        stage.core_says(first(.Glimpse { terminal: contract.TerminalId { number: number + 100 }, snapshot }))?
+    }
+}
+
+fn on_the_wall(sessions: u64, theme: gui.theme.Theme, window: ui.Window, size: ui.Size) -> Stage needs { ui.WindowHost, client.ByteStream, client.MemoryCore } {
+    let cell = gui.app.Preferences.standard().terminal.cell(window)
+    let stage = Stage.new(cell, gui.text.Cell.measured(window, gui.app.Preferences.standard().editing.options.font_size))
+    stage.state.clock = gui.pictures.sidebar_samples.NOW
+    stage.state.theme = theme
+    try { stage.gather(sessions, size)? } catch { contract.FrameTooLarge => assert false }
+    stage.state.screen.dress(stage.state.look(), stage.now)
+    stage
+}
+
+priv fn Stage.open_wall(mut stage: Stage, sessions: u64) needs { client.ByteStream, client.MemoryCore } {
+    stage.send(.Pressed(.TurnCrypt))
+    stage.exchange()
+    try { stage.show_glimpses(sessions)? } catch { contract.FrameTooLarge => assert false }
+}
+
+pub fn render_wall(wall: Wall, theme: gui.theme.Theme, scale: ui.BackingScale) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
+    let window = ui.Window.open(WALL_WINDOW.w, WALL_WINDOW.h, "picture", if theme.appearance == .Dark { .Dark } else { .Light }, ui.SurfaceMode.Headless { scale })
+    if !window.is_open() { fail gui.pictures.RenderError.NoGraphics }
+    defer window.close()
+    gui.pictures.load_picture_fonts(mut window)?
+    provide { client.ByteStream.Memory } {
+        let stage = on_the_wall(wall.sessions(), theme, window, WALL_WINDOW)
+        if wall == .Still { stage.state.preferences.motion = .Reduced }
+        stage.open_wall(if wall == .Coming { 1 } else { wall.sessions() })
+        let typed = if wall == .Filtered { "the" } else if wall == .NothingFound { "zebra" } else { "" }
+        for scalar in typed.chars() { stage.send(.CryptUsed(.Typed(std.text.from_scalar(scalar)))) }
+        let scene = ui.Scene.new<gui.app.Message>(WALL_WINDOW.w, WALL_WINDOW.h)
+        scene.prefer(stage.state.preferences.motion.preference())
+        for moment in 1..4u64 {
+            stage.go_on(SETTLED)
+            stage.show(mut scene, mut window, moment * SETTLED)
+        }
+    }
+    gui.pictures.photograph(window)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Zoom { Out, In, Reversed, Faded }
+
+pub fn Zoom.name(zoom: Zoom) -> str {
+    match zoom {
+        .Out => "out"
+        .In => "in"
+        .Reversed => "reversed"
+        .Faded => "faded"
+    }
+}
+
+pub fn zoom_film(zoom: Zoom, theme: gui.theme.Theme) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
+    let window = ui.Window.open(WALL_WINDOW.w, WALL_WINDOW.h, "film", if theme.appearance == .Dark { .Dark } else { .Light }, ui.SurfaceMode.Headless { scale: .Scale1x })
+    if !window.is_open() { fail gui.pictures.RenderError.NoGraphics }
+    defer window.close()
+    gui.pictures.load_picture_fonts(mut window)?
+    let shots: Vec<image.Image> = []
+    provide { client.ByteStream.Memory } {
+        let stage = on_the_wall(9, theme, window, WALL_WINDOW)
+        if zoom == .Faded { stage.state.preferences.motion = .Reduced }
+        let scene = ui.Scene.new<gui.app.Message>(WALL_WINDOW.w, WALL_WINDOW.h)
+        scene.prefer(stage.state.preferences.motion.preference())
+        if zoom == .In { stage.open_wall(9) }
+        for early in 0..3 { stage.show(mut scene, mut window, ZOOM_FILM.moment(0) - REST + early * REST / 3) }
+        for frame in 0..ZOOM_FILM.frames {
+            if frame == 1 && zoom == .In { stage.send(.CryptUsed(.Chosen(contract.TabId { number: 6 }))) }
+            if frame == 1 && zoom != .In { stage.open_wall(9) }
+            if frame == 5 && zoom == .Reversed { stage.send(.CryptUsed(.Escaped)) }
+            if frame > 1 { stage.go_on(ZOOM_FILM.moment(frame) - ZOOM_FILM.moment(frame - 1)) }
+            stage.show(mut scene, mut window, ZOOM_FILM.moment(frame))
+            shots.push(gui.pictures.photograph(window)?)
+        }
+    }
+    gui.pictures.side_by_side(shots, ZOOM_FILM.columns)
+}

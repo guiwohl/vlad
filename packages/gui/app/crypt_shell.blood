@@ -1,0 +1,59 @@
+namespace gui.app
+
+fn Shell.crypt_takes(mut shell: Shell, event: ui.engine.HostEvent) -> bool needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    if !shell.state.wall_has_keyboard() { return false }
+    if event.kind == ui.engine.EV_PREEDIT || event.kind == ui.engine.EV_KEY_UP { return true }
+    let committed = if event.kind == ui.engine.EV_COMMIT { shell.composed_text(event) } else { "" }
+    let .Some(used) = event_on_the_wall(event, committed) else { return false }
+    shell.tell(.CryptUsed(used))
+    true
+}
+
+fn event_on_the_wall(event: ui.engine.HostEvent, committed: str) -> Option<gui.crypt.Event> {
+    match event.kind {
+        ui.engine.EV_TEXT => .Some(.Typed(std.text.from_scalar(event.b.to_u32())))
+        ui.engine.EV_COMMIT => .Some(.Typed(committed.clone()))
+        ui.engine.EV_KEY => key_on_the_wall(event)
+        _ => .None
+    }
+}
+
+priv fn key_on_the_wall(event: ui.engine.HostEvent) -> Option<gui.crypt.Event> {
+    let held = ui.terminal.mods_from_host(event.mods)
+    if held.ctrl || held.alt || held.super_key || held.shift { return .None }
+    match event.a {
+        ui.engine.HOST_KEY_LEFT => .Some(.Walked(.Left))
+        ui.engine.HOST_KEY_RIGHT => .Some(.Walked(.Right))
+        ui.engine.HOST_KEY_UP => .Some(.Walked(.Up))
+        ui.engine.HOST_KEY_DOWN => .Some(.Walked(.Down))
+        ui.engine.HOST_KEY_ENTER => .Some(.Entered)
+        ui.engine.HOST_KEY_ESCAPE => .Some(.Escaped)
+        ui.engine.HOST_KEY_BACKSPACE => .Some(.Erased)
+        _ => .None
+    }
+}
+
+fn Shell.glimpse_changed(shell: Shell) -> bool {
+    shell.state.glimpses.any { glimpse => glimpse.screen.pane.dirty || glimpse.screen.pane.has_pending_snapshot() || glimpse.screen.pane.has_pending_media_sync() }
+}
+
+fn Shell.prepare_glimpses(mut shell: Shell) needs { ui.WindowHost } {
+    for glimpse in mut shell.state.glimpses {
+        if glimpse.screen.pane.has_pending_snapshot() { glimpse.screen.pane.flush_snapshot() }
+        if glimpse.screen.pane.has_pending_media_sync() { glimpse.screen.pane.sync_gpu_media(mut shell.window) }
+        if glimpse.screen.pane.dirty { shell.scene.invalidate() }
+        glimpse.screen.pane.dirty = false
+    }
+}
+
+fn Shell.mark_glimpses_presented(mut shell: Shell) { for glimpse in mut shell.state.glimpses { glimpse.screen.pane.mark_presented() } }
+
+fn Shell.release_glimpses(mut shell: Shell) needs { ui.WindowHost } {
+    for glimpse in mut shell.state.glimpses { glimpse.screen.pane.release_gpu_media(mut shell.window) }
+}
+
+fn Shell.mind_crypt(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {
+    let size = shell.window_size()
+    if size.w > 0.0 && size != shell.state.window_size { shell.tell(.WindowSized(size)) }
+    if shell.scene.rect_of(crypt_id()) is .None && shell.state.holds_spent_glimpses() { shell.tell(.CryptLanded) }
+}
