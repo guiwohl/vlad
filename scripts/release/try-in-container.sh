@@ -10,7 +10,7 @@ if command -v apt-get >/dev/null; then
         libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libfreetype6 libharfbuzz0b libfontconfig1 \
         fonts-dejavu-core libvulkan1 mesa-vulkan-drivers >/dev/null
 elif command -v dnf >/dev/null; then
-    dnf install -yq libwayland-client libxkbcommon libxcb freetype harfbuzz fontconfig dejavu-sans-mono-fonts \
+    dnf install -yq util-linux libwayland-client libxkbcommon libxcb freetype harfbuzz fontconfig dejavu-sans-mono-fonts \
         dejavu-sans-fonts vulkan-loader mesa-vulkan-drivers >/dev/null
 else
     pacman -Syu --noconfirm --needed --quiet wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig ttf-dejavu \
