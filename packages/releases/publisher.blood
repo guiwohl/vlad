@@ -1,0 +1,69 @@
+namespace releases
+
+pub const HOME_OF_RELEASES: str = "https://github.com/guiwohl/vlad/releases"
+
+@derive(Eq, Show) pub enum Place {
+    Bulletin
+    Signature
+    Package { version: str, file: str }
+}
+
+@derive(Eq, Show) pub struct Unreachable { pub explanation: str }
+
+@derive(Copy, Eq, Show) pub enum Reach { TheInternet, OnlyThisMachine }
+
+pub shareable service Publisher {
+    fn keys() -> Vec<str>
+    fn own_version() -> str
+    fn read(place: Place, from: u64, most: u64) -> Vec<u8> fails { Unreachable }
+}
+
+pub fn Place.address(place: Place, home: str) -> str {
+    match place {
+        .Bulletin => "$home/latest/download/latest.json"
+        .Signature => "$home/latest/download/latest.json.sig"
+        .Package { version, file } => "$home/download/v$version/$file"
+    }
+}
+
+pub layer Publisher.GitHub(version: str): Publisher needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn keys() -> Vec<str> { KEYS.to_vec() }
+    fn own_version() -> str { version.clone() }
+    fn read(place: Place, from: u64, most: u64) -> Vec<u8> fails { Unreachable } { fetch(HOME_OF_RELEASES, .TheInternet, place, from, most)? }
+}
+
+pub layer Publisher.At(home: str, reach: Reach, keys: Vec<str>, version: str): Publisher
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn keys() -> Vec<str> { keys.clone() }
+    fn own_version() -> str { version.clone() }
+    fn read(place: Place, from: u64, most: u64) -> Vec<u8> fails { Unreachable } { fetch(home, reach, place, from, most)? }
+}
+
+priv const USER_AGENT: str = "vlad"
+
+priv const WHOLE_PIECE_WITHIN_MS: u64 = 60_000
+
+priv const STANDSTILL_MS: u64 = 15_000
+
+priv fn fetch(home: str, reach: Reach, place: Place, from: u64, most: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Unreachable } {
+    let request = request_for(home, place, from, most)?
+    let is_local = reach == .OnlyThisMachine
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: is_local, allow_private_ips: is_local }) } {
+        let reply = http.execute_with_redirects(request, http.RedirectConfig { max_redirects: 5 }) catch {
+            problem => fail Unreachable { explanation: problem.describe() }
+        }
+        let is_answer = if place is .Package { .. } { reply.status == 206 || (reply.status == 200 && from == 0) } else { reply.status == 200 }
+        if !is_answer { fail Unreachable { explanation: "the server answered ${reply.status}" } }
+        reply.bytes().to_vec()
+    }
+}
+
+priv fn request_for(home: str, place: Place, from: u64, most: u64) -> http.ClientRequest fails { Unreachable } {
+    let timeout = http.ClientTimeout { total_ms: WHOLE_PIECE_WITHIN_MS, idle_ms: STANDSTILL_MS, headers_ms: STANDSTILL_MS, ..http.ClientTimeout.default() }
+    let plain = http.ClientRequest.get(place.address(home)).with_timeout(timeout).with_max_response_bytes(most)
+    try {
+        let named = plain.with_header("User-Agent", USER_AGENT)?
+        if place is .Package { .. } { named.with_header("Range", "bytes=$from-${from + most - 1}")? } else { named }
+    } catch { _ => fail Unreachable { explanation: "the request could not be written" } }
+}

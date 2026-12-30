@@ -171,6 +171,10 @@ same twice and may be executed, `UpdateWatch` runs it once with `--rehearse`: it
 | Ends well | Shows the card "Update ready", and "Update now" in the three dots for as long as it is so |
 | Fails, or takes more than 10 s | Says so once, and does not try that file again |
 
+A version that the core has fetched is offered by the same card, with what is new. Its click asks the core to put the programs
+in place, and the window goes on by itself once its own was tried. If that fails, the window has the core bring the former
+programs back. The window that returns as the new version says so once.
+
 Nothing happens until the person asks. Then the window waits up to 2 s for the core to confirm what was typed, looks at the
 file once more and executes it. A refusal at any point leaves the running window and is told by a card.
 
@@ -225,7 +229,7 @@ and the time. There is no kind for usage, limits, processor, memory, disk or tem
 |---|---|---|
 | Brief | 2 s | copied |
 | Quiet | 4 s | committed, picture saved elsewhere |
-| News | 8 s | agent finished, nothing pasted, link not found or refused, font missing, theme unreadable, something refused |
+| News | 8 s | agent finished, updated, a version is out, nothing pasted, link not found or refused, font missing, theme unreadable, something refused |
 | Needs you | 20 s | agent waiting, conflict, typing lost, core back, older version |
 | Standing | until used or put away | update ready |
 | Failure | 30 s | not updated, not copied, not saved, file unreachable, settings unreadable, terminals lost |

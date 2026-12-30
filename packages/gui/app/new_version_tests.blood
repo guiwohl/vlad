@@ -1,0 +1,94 @@
+namespace gui.app
+
+priv fn news() -> contract.updates.News { contract.updates.News { version: "0.2.0", changes: ["Jump to any session with one key.", "Faster start."] } }
+
+priv fn Stage.core_stands(mut stage: Stage, number: u64, standing: contract.updates.Standing) needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.core_says(.Snapshot { revision: contract.Revision { number }, state: .Updates(standing.clone()) })?
+}
+
+priv fn Stage.asked_of_core(stage: Stage, command: contract.updates.Command) -> bool { stage.asked(.Updates(command.clone())) }
+
+priv fn Stage.newest_title(stage: Stage) -> str { if stage.state.cards.newest() is .Some(card) { card.title.clone() } else { "" } }
+
+test "a version that is ready is one card with what is new, and one click takes it to the end" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.answers_everything()?
+        stage.core_stands(2, .Ready(news()))?
+        assert stage.state.cards.newest() == .Some(gui.notifications.Card {
+            kind: .UpdateReady, title: "Update ready", detail: "0.2.0: Jump to any session with one key. Faster start.", click: .UpdateNow,
+        })
+        stage.send(.CardUsed(.Opened(0)))?
+        assert stage.asked_of_core(.Place) && !stage.effects.contains(.BecomeNew)
+        stage.answers_everything()?
+        stage.core_stands(3, .Placed(news()))?
+        stage.send(.InstalledProgramSeen(.Ready))?
+        assert stage.effects.contains(.BecomeNew) && stage.state.cards.held.is_empty()
+    }
+}
+
+test "the same news told again is no second card" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.core_stands(2, .Ready(news()))?
+        stage.send(.CardUsed(.Dismissed(0)))?
+        stage.core_stands(3, .Ready(news()))?
+        assert stage.state.cards.held.is_empty()
+        stage.send(.MoreOptionsAsked)?
+        assert offered_options(stage.state).contains("Update now")
+    }
+}
+
+test "a new window that cannot start sends the version before back" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.answers_everything()?
+        stage.core_stands(2, .Ready(news()))?
+        stage.send(.CardUsed(.Opened(0)))?
+        stage.answers_everything()?
+        stage.core_stands(3, .Placed(news()))?
+        stage.send(.InstalledProgramSeen(.Unfit("The new version could not start: a library is missing.")))?
+        assert stage.newest_title() == "Not updated"
+        assert stage.asked_of_core(.RefuseNew("The new version could not start: a library is missing."))
+    }
+}
+
+test "a version that could not be put in place says why, once" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.core_stands(2, .Failed("There is no room left on the disk."))?
+        assert stage.state.cards.held.is_empty()
+        stage.core_stands(3, .Ready(news()))?
+        stage.send(.CardUsed(.Opened(0)))?
+        stage.core_stands(4, .Failed("There is no room left on the disk."))?
+        assert stage.newest_title() == "Not updated" && stage.state.cards.held.len() == 1
+    }
+}
+
+test "the window that came back as the new version says so and lets the former one go" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.state.own_version = "0.2.0"
+        stage.core_stands(2, .Placed(news()))?
+        assert stage.newest_title() == "Vlad is now 0.2.0" && stage.asked_of_core(.KeepNew)
+    }
+}
+
+test "a copy the installer did not put there is told of a version and changes nothing" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.core_stands(2, .Out(news()))?
+        assert stage.newest_title() == "Vlad 0.2.0 is out"
+        stage.send(.MoreOptionsAsked)?
+        assert !offered_options(stage.state).contains("Update now")
+    }
+}
+
+test "a core on another machine never changes the programs here" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_files([])?
+        stage.state.core_place = .AnotherMachine
+        stage.core_stands(2, .Ready(news()))?
+        assert stage.state.cards.held.is_empty()
+    }
+}

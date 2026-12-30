@@ -117,8 +117,8 @@ log, and does not try the same file again.
 
 A holder from before this existed cannot do it. It goes on until its terminals end or the computer restarts.
 
-`vlad update` asks for all of this now, waits up to ten seconds, and says that everything is current, or which part is not
-and why. It downloads nothing: there is no release to download yet. See [Updates and return](specs/11-updates-and-return.md).
+`vlad update` first takes a new version if one is out, then asks for all of this now, waits up to ten seconds, and says that
+everything is current, or which part is not and why. See [Updates and return](specs/11-updates-and-return.md).
 
 ## After a power cut
 

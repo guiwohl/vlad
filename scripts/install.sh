@@ -1,0 +1,197 @@
+#!/bin/sh
+set -eu
+
+releases=${VLAD_RELEASES:-https://github.com/guiwohl/vlad/releases}
+programs=$HOME/.local/bin
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+state=${XDG_STATE_HOME:-$HOME/.local/state}/vlad
+applications=$HOME/Applications
+receipt=$state/installed
+files=$state/installed-files
+entry=$data/applications/vlad.desktop
+icon=$data/icons/hicolor/scalable/apps/vlad.svg
+
+fail() {
+    echo "vlad: $*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'WORDS'
+Installs Vlad for you alone, without root.
+
+  sh install.sh               install the newest version, or bring this one up to it
+  sh install.sh --replace     the same, also over a copy that something else put there
+  sh install.sh --uninstall   take away what this installer put there
+WORDS
+}
+
+sum_of() {
+    if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
+}
+
+fetch() {
+    case $1 in
+        https://*) curl -fsSL --proto '=https' --retry 3 -A vlad -o "$2" "$1" ;;
+        *) curl -fsSL --retry 3 -A vlad -o "$2" "$1" ;;
+    esac || fail "$1 could not be fetched. Nothing was changed."
+}
+
+find_target() {
+    case $(uname -s) in
+        Linux | Darwin) ;;
+        MINGW* | MSYS* | CYGWIN*) fail "Windows is not supported yet. It is coming soon." ;;
+        *) fail "$(uname -s) is not supported. Vlad runs on Linux and macOS." ;;
+    esac
+    case $(uname -sm) in
+        "Linux x86_64")
+            grep -qw avx2 /proc/cpuinfo || fail "this processor is too old for Vlad. It needs AVX2, which processors have since about 2013."
+            target=linux-x86_64
+            ;;
+        "Darwin arm64") target=macos-arm64 ;;
+        Darwin*) fail "this Mac is not supported. Vlad needs one with Apple silicon." ;;
+        *) fail "a $(uname -m) processor is not supported on Linux yet. Vlad needs x86_64." ;;
+    esac
+}
+
+listed() {
+    [ -f "$files" ] || return 0
+    while IFS= read -r line; do
+        [ -n "$line" ] && printf '%s\n' "$line"
+    done <"$files"
+}
+
+is_ours() {
+    [ -f "$receipt" ] && grep -qxF "program $(sum_of "$1") $1" "$receipt"
+}
+
+refuse_foreign() {
+    [ "$replace" = yes ] && return 0
+    for program in "$programs/vlad" "$programs/vlad-window"; do
+        if [ -e "$program" ] || [ -L "$program" ]; then
+            is_ours "$program" || is_our_link "$program" ||
+                fail "$program was not put there by this installer, so it stays. To replace it, run the installer with --replace."
+        fi
+    done
+}
+
+is_our_link() {
+    [ -L "$1" ] && [ "$(readlink "$1")" = "$applications/Vlad.app/Contents/MacOS/${1##*/}" ]
+}
+
+put() {
+    mkdir -p "$(dirname "$3")"
+    cp "$2" "$3.new"
+    chmod "$1" "$3.new"
+    mv -f "$3.new" "$3"
+}
+
+tell_version() {
+    "$1" --version 2>"$downloads/reason" ||
+        fail "the new version does not start on this system, so nothing was changed. The system says: $(head -n 1 "$downloads/reason")"
+}
+
+install_linux() {
+    said=$(tell_version "$unpacked/bin/vlad")
+    version=${said##* }
+    if ! "$unpacked/bin/vlad-window" --version >/dev/null 2>"$downloads/reason"; then
+        echo "vlad: the window does not start here yet: $(head -n 1 "$downloads/reason")" >&2
+        echo "vlad: in a terminal everything works: vlad tui" >&2
+    fi
+    mkdir -p "$state"
+    chmod 700 "$state"
+    put 755 "$unpacked/bin/vlad-window" "$programs/vlad-window"
+    put 755 "$unpacked/bin/vlad" "$programs/vlad"
+    sed "s|^Exec=.*|Exec=\"$programs/vlad\" %f|" "$unpacked/share/applications/vlad.desktop" >"$downloads/vlad.desktop"
+    put 644 "$downloads/vlad.desktop" "$entry"
+    put 644 "$unpacked/share/icons/hicolor/scalable/apps/vlad.svg" "$icon"
+    printf 'installed by vlad 1\nversion %s\nprogram %s %s\nprogram %s %s\n' "$version" \
+        "$(sum_of "$programs/vlad-window")" "$programs/vlad-window" "$(sum_of "$programs/vlad")" "$programs/vlad" >"$receipt.new"
+    mv -f "$receipt.new" "$receipt"
+    printf '%s\n' "$entry" "$icon" >"$files"
+}
+
+install_macos() {
+    [ -d "$unpacked/Vlad.app" ] || fail "the archive does not hold Vlad.app. Nothing was changed."
+    said=$(tell_version "$unpacked/Vlad.app/Contents/MacOS/vlad")
+    version=${said##* }
+    mkdir -p "$applications" "$programs" "$state"
+    chmod 700 "$state"
+    rm -rf "$applications/.Vlad.app.new"
+    cp -R "$unpacked/Vlad.app" "$applications/.Vlad.app.new"
+    rm -rf "$applications/Vlad.app"
+    mv "$applications/.Vlad.app.new" "$applications/Vlad.app"
+    for name in vlad vlad-window; do
+        rm -f "$programs/$name"
+        ln -s "$applications/Vlad.app/Contents/MacOS/$name" "$programs/$name"
+    done
+    printf '%s\n' "$applications/Vlad.app" "$programs/vlad" "$programs/vlad-window" >"$files"
+}
+
+install() {
+    command -v curl >/dev/null || fail "curl is needed to fetch Vlad, and it is not here."
+    find_target
+    refuse_foreign
+    downloads=$(mktemp -d)
+    trap 'rm -rf "$downloads"' EXIT
+    trap 'exit 130' INT TERM HUP
+    archive=vlad-$target.tar.gz
+    fetch "$releases/latest/download/SHA256SUMS" "$downloads/SHA256SUMS"
+    fetch "$releases/latest/download/$archive" "$downloads/$archive"
+    wanted=$(sed -n "s/^\([0-9a-f]\{64\}\)  $archive\$/\1/p" "$downloads/SHA256SUMS")
+    [ -n "$wanted" ] || fail "the newest version has nothing for this system. Nothing was changed."
+    [ "$(sum_of "$downloads/$archive")" = "$wanted" ] || fail "what arrived is damaged. Nothing was changed. Try again."
+    unpacked=$downloads/unpacked
+    mkdir "$unpacked"
+    tar -xzf "$downloads/$archive" -C "$unpacked"
+    case $target in
+        linux-*) install_linux ;;
+        macos-*) install_macos ;;
+    esac
+    case :$PATH: in
+        *:"$programs":*) echo "Vlad $version is installed. Open it with: vlad" ;;
+        *) echo "Vlad $version is installed. Open it from your applications, or with: $programs/vlad" ;;
+    esac
+}
+
+remove_program() {
+    [ -e "$1" ] || return 0
+    if is_ours "$1"; then rm -f "$1"; else echo "vlad: $1 is no longer the one this installer put there, so it stays." >&2; fi
+}
+
+uninstall() {
+    [ -f "$receipt" ] || [ -f "$files" ] || fail "nothing here was put there by this installer."
+    remove_program "$programs/vlad"
+    remove_program "$programs/vlad-window"
+    rm -f "$programs/.vlad.former" "$programs/.vlad-window.former" "$programs/.vlad.new" "$programs/.vlad-window.new"
+    listed | while IFS= read -r path; do
+        case $path in
+            "$entry" | "$icon") rm -f "$path" ;;
+            "$programs/vlad" | "$programs/vlad-window") if is_our_link "$path"; then rm -f "$path"; fi ;;
+            "$applications/Vlad.app") rm -rf "$path" ;;
+        esac
+    done
+    rm -rf "$state/updates"
+    rm -f "$receipt" "$files"
+    echo "Vlad is taken away. Your settings and sessions stay in ${XDG_CONFIG_HOME:-$HOME/.config}/vlad and $state."
+}
+
+main() {
+    [ -n "${HOME:-}" ] || fail "HOME is not set."
+    replace=no
+    case ${1:-} in
+        "") install ;;
+        --replace)
+            replace=yes
+            install
+            ;;
+        --uninstall) uninstall ;;
+        --help | -h) usage ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"

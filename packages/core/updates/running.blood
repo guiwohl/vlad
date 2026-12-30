@@ -1,0 +1,111 @@
+namespace core.updates
+
+pub const PIECE_BYTES: u64 = 2_097_152
+
+priv const REMOVED: str = " (deleted)"
+
+pub fn run(errand: Errand, state_folder: str) -> Happening needs { releases.Publisher, std.sys.Fs, std.sys.Process } {
+    let house = releases.Storehouse { state_folder: state_folder.clone() }
+    match errand {
+        .Recall => recall(house)
+        .Look => look(house)
+        .Fetch(offer) => fetch(house, offer)
+        .Prepare(offer) => prepare(house, offer)
+        .Place(offer) => place(house, offer)
+        .KeepNew => {
+            house.forget_former()
+            .NewKept
+        }
+        .RefuseNew => try {
+            house.refuse_new()?
+            .NewRefused
+        } catch { releases.Trouble { explanation } => .RefusingFailed(explanation) }
+    }
+}
+
+priv fn recall(house: releases.Storehouse) -> Happening needs { releases.Publisher, std.sys.Fs, std.sys.Process } {
+    let known = house.recall(releases.Publisher.keys())
+    let placed: Option<contract.updates.News> = .None
+    let change: Option<releases.Memory> = try house.remember_change()
+    if change is .Some(.Changed(made)) && made.to == releases.Publisher.own_version() {
+        tell_it_answered(house)
+        placed = .Some(news_of_change(made.to, known))
+    }
+    let begun: Option<Offer> = if known is .Some(release) { offer_in(house, release) } else { .None }
+    let origin: Origin = if own_receipt(house).is_some() { .ThisInstaller } else { .SomethingElse }
+    let own_begun = if origin == .ThisInstaller { begun } else { Option<Offer>.None }
+    .Recalled(Memory { origin, placed, begun: own_begun })
+}
+
+priv fn tell_it_answered(house: releases.Storehouse) needs { std.sys.Fs } { house.has_answered() catch { releases.Trouble { .. } => return } }
+
+priv fn news_of_change(version: str, known: Option<releases.Release>) -> contract.updates.News {
+    if known is .Some(release) && release.version == version { return news_of(release) }
+    contract.updates.News { version: version.clone(), changes: [] }
+}
+
+priv fn look(house: releases.Storehouse) -> Happening needs { releases.Publisher, std.sys.Fs, std.sys.Process } {
+    let keys = releases.Publisher.keys()
+    if keys.is_empty() { return .Looked(.None) }
+    try {
+        let bulletin = releases.Publisher.read(.Bulletin, 0, releases.LARGEST_BULLETIN)?
+        let signature = releases.Publisher.read(.Signature, 0, releases.LARGEST_BULLETIN)?
+        let release = releases.read_release(bulletin, signature, keys)?
+        let offer = offer_in(house, release)
+        if offer is .Some(_) { house.remember(bulletin, signature)? }
+        .Looked(offer)
+    } catch {
+        releases.Unreachable { explanation } => .LookFailed { cause: .Unreachable, explanation: unreachable(explanation) }
+        releases.Trouble { explanation } => .LookFailed { cause: .Unreachable, explanation }
+        distrust => .LookFailed { cause: .NotTrusted, explanation: distrust.explanation() }
+    }
+}
+
+priv fn offer_in(house: releases.Storehouse, release: releases.Release) -> Option<Offer> needs { releases.Publisher, std.sys.Fs, std.sys.Process } {
+    let own = releases.Version.parse(releases.Publisher.own_version())?
+    let .Newer(package) = release.weigh(own, releases.own_target()) else { return .None }
+    if house.has_refused(release.version) { return .None }
+    let origin: Origin = if own_receipt(house).is_some() { .ThisInstaller } else { .SomethingElse }
+    .Some(Offer { release: release.clone(), package, origin })
+}
+
+priv fn own_receipt(house: releases.Storehouse) -> Option<releases.Receipt> needs { std.sys.Fs, std.sys.Process } {
+    let own: Option<str> = try std.sys.Process.self_path()
+    let path = own?
+    releases.receipt_of_own_copy(house.state_folder, path.strip_suffix(REMOVED) ?? path)
+}
+
+priv fn fetch(house: releases.Storehouse, offer: Offer) -> Happening needs { releases.Publisher, std.sys.Fs } {
+    house.keep_only(offer.package)
+    let received = house.received(offer.package)
+    if received == offer.package.bytes { return .Fetched { offer: offer.clone(), received } }
+    let place: releases.Place = .Package { version: offer.release.version.clone(), file: offer.package.file.clone() }
+    try {
+        let piece = releases.Publisher.read(place, received, std.num.min(PIECE_BYTES, offer.package.bytes - received))?
+        if piece.is_empty() { return .FetchFailed(unreachable("nothing more came")) }
+        .Fetched { offer: offer.clone(), received: house.add(offer.package, piece)? }
+    } catch {
+        releases.Unreachable { explanation } => .FetchFailed(unreachable(explanation))
+        releases.Trouble { explanation } => .FetchFailed(explanation)
+    }
+}
+
+priv fn prepare(house: releases.Storehouse, offer: Offer) -> Happening needs { std.sys.Fs, std.sys.Process } {
+    let .Some(receipt) = own_receipt(house) else { return .PrepareFailed(NOT_OURS) }
+    try {
+        house.prepare(offer.release, offer.package, receipt)?
+        .Prepared(offer.clone())
+    } catch { releases.Trouble { explanation } => .PrepareFailed(explanation) }
+}
+
+priv fn place(house: releases.Storehouse, offer: Offer) -> Happening needs { std.sys.Fs, std.sys.Process } {
+    let .Some(receipt) = own_receipt(house) else { return .PlacingFailed { offer: offer.clone(), explanation: NOT_OURS } }
+    try {
+        house.put_in_place(receipt, offer.release)?
+        .PutInPlace(offer.clone())
+    } catch { releases.Trouble { explanation } => .PlacingFailed { offer: offer.clone(), explanation } }
+}
+
+priv const NOT_OURS: str = "These programs are no longer the ones the installer put there, so they were left alone."
+
+priv fn unreachable(reason: str) -> str { "The place where new versions are published could not be reached: $reason." }

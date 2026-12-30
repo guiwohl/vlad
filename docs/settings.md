@@ -123,6 +123,12 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `files.excluded` | Excluded names | `.git, .DS_Store` | a list of texts | Names that never appear in the tree. |
 | `files.large_file_limit` | Large file limit | `10` | a whole number from 1 to 512 | The size in megabytes above which a file is not opened as text. |
 
+## Updates
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `updates.check` | Look for new versions | `true` | true or false | Looks once a day whether a new version of Vlad is out and gets it ready. Nothing changes until you say so, and nothing about you is sent. |
+
 ## Shortcuts
 
 | Key | Name | Default | Accepted | What it does |

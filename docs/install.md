@@ -1,6 +1,53 @@
 # Install Vlad
 
-Vlad is built from source on Linux. You need:
+```sh
+curl -fsSL https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.sh | sh
+```
+
+It asks nothing and needs no root. It works once the first version is published on the
+[releases page](https://github.com/guiwohl/vlad/releases); until then, [build it](#build-it-yourself).
+
+| System | What it needs |
+|---|---|
+| Linux, x86_64 with AVX2 | glibc 2.39 or newer, such as Ubuntu 24.04, Fedora 40 or Arch, and a graphics driver with Vulkan |
+| macOS, Apple silicon | In the making. The installer already knows where `Vlad.app` goes |
+| Windows | Coming soon |
+
+On Linux it puts `vlad` and `vlad-window` in `~/.local/bin` and Vlad among your applications. On macOS it puts `Vlad.app` in
+`~/Applications` and a link to `vlad` in `~/.local/bin`. It checks that what arrived is whole, and that it starts, before it
+changes anything.
+
+If macOS refuses to open Vlad, go to System Settings, Privacy & Security, and choose Open Anyway.
+
+The window uses libraries every Linux desktop has: Wayland, xkbcommon, xcb, FreeType, HarfBuzz and Fontconfig. If one is
+missing, the installer names it, and `vlad tui` works without it.
+
+## Updates
+
+Vlad looks once a day whether a new version is out, fetches it and tries it. Then it shows one line, "Update ready", with
+what is new. One click changes to it, and so does `vlad update`. Your sessions go on. Nothing is installed without you.
+
+- Turn looking off with `vlad config set updates.check false`. `vlad update` still looks when you ask.
+- The look is a plain download from GitHub. It says nothing about you or your machine beyond what any download shows.
+- A version is taken only when it carries the signature of Vlad and is newer than yours.
+- If the new version does not start or does not answer, the one before stays or comes back.
+
+A copy that this installer did not put there is never changed. Vlad only says that a version is out.
+
+[What happens inside](specs/11-updates-and-return.md#a-new-version).
+
+## Take it out
+
+```sh
+vlad core stop
+curl -fsSL https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.sh | sh -s -- --uninstall
+```
+
+Your settings and sessions stay in `~/.config/vlad` and `~/.local/state/vlad`.
+
+## Build it yourself
+
+On Linux, with:
 
 - [Blood](https://github.com/anomalyco/blood) 0.0.26
 - [just](https://just.systems)
@@ -14,8 +61,7 @@ just install
 vlad doctor
 ```
 
-`just install` puts `vlad` and `vlad-window` in `~/.local/bin`, and Vlad among your applications.
-`vlad doctor` says what is missing. `just uninstall` takes the programs out.
+`vlad doctor` says what is missing. `just uninstall` takes the programs out. To update, pull and run `just install` again.
+Your agents go on: [what happens then](how-it-works.md#replacing-the-core).
 
-To update, pull and run `just install` again. Your agents go on:
-[what happens then](how-it-works.md#replacing-the-core).
+To go from a build of your own to the published one, add `--replace`: `... | sh -s -- --replace`.

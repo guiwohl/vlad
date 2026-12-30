@@ -1,0 +1,108 @@
+namespace releases
+
+@derive(Eq, Show) pub struct Storehouse { pub state_folder: str }
+
+fn Storehouse.folder(house: Storehouse) -> str { "${house.state_folder}/updates" }
+
+fn Storehouse.bulletin(house: Storehouse) -> str { "${house.folder()}/latest.json" }
+
+fn Storehouse.signature(house: Storehouse) -> str { "${house.folder()}/latest.json.sig" }
+
+fn Storehouse.archive(house: Storehouse, package: Package) -> str { "${house.folder()}/${package.sha256}.part" }
+
+fn Storehouse.ready(house: Storehouse) -> str { "${house.folder()}/ready" }
+
+pub fn Storehouse.remember(house: Storehouse, bulletin: Vec<u8>, signature: Vec<u8>) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.make_dir_all(house.folder())?
+        std.sys.Fs.write(house.signature(), signature)?
+        std.sys.Fs.write(house.bulletin(), bulletin)?
+    } catch { error => fail trouble_with(house.bulletin(), error) }
+}
+
+pub fn Storehouse.recall(house: Storehouse, keys: [str]) -> Option<Release> needs { std.sys.Fs } {
+    let bulletin: Option<Vec<u8>> = try std.sys.Fs.read(house.bulletin())
+    let signature: Option<Vec<u8>> = try std.sys.Fs.read(house.signature())
+    let read: Option<Release> = try read_release(bulletin?, signature?, keys)
+    read
+}
+
+pub fn Storehouse.received(house: Storehouse, package: Package) -> u64 needs { std.sys.Fs } {
+    let path = house.archive(package)
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(facts) = found else { return 0 }
+    if facts.len <= package.bytes { return facts.len }
+    drop_file(path)
+    0
+}
+
+pub fn Storehouse.add(house: Storehouse, package: Package, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { Trouble } {
+    let before = house.received(package)
+    if bytes.len() > package.bytes - before { fail trouble("The new version is larger than it says, so it was left alone.") }
+    try {
+        std.sys.Fs.make_dir_all(house.folder())?
+        let file = std.sys.Fs.open(house.archive(package), .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, bytes)?
+    } catch { error => fail trouble_with(house.archive(package), error) }
+    before + bytes.len()
+}
+
+pub fn Storehouse.clear(house: Storehouse) needs { std.sys.Fs } {
+    drop_folder(house.ready())
+    house.drop_archives_but("")
+}
+
+pub fn Storehouse.keep_only(house: Storehouse, package: Package) needs { std.sys.Fs } { house.drop_archives_but("${package.sha256}.part") }
+
+fn Storehouse.drop_archives_but(house: Storehouse, kept: str) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(house.folder()) ?? [] {
+        if entry.name.ends_with(".part") && entry.name != kept { drop_file("${house.folder()}/${entry.name}") }
+    }
+}
+
+pub fn Storehouse.prepare(house: Storehouse, release: Release, package: Package, installed: Receipt) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let path = house.archive(package)
+    let archive = std.sys.Fs.read(path) catch { error => fail trouble_with(path, error) }
+    if archive.len() != package.bytes || sum_of(archive) != package.sha256 {
+        drop_file(path)
+        fail trouble("The new version arrived damaged, so it was thrown away.")
+    }
+    let programs = programs_in(archive)?
+    put_aside(house.ready(), programs) catch { error => fail trouble_with(house.ready(), error) }
+    for program in installed.programs {
+        if version_told_by(program.path).is_none() { continue }
+        let name = name_of(program.path)
+        if version_told_by("${house.ready()}/$name") != .Some(release.version.clone()) {
+            fail trouble("The new version does not start on this system, so this one stays.")
+        }
+    }
+}
+
+priv fn put_aside(folder: str, programs: Vec<Unpacked>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+    std.sys.Fs.make_dir_all(folder)?
+    for program in programs {
+        let file = std.sys.Fs.open("$folder/${program.name}", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, program.bytes)?
+        std.sys.set_file_mode(file, PROGRAM_MODE)?
+    }
+}
+
+priv const PROGRAM_MODE: u32 = 0o755
+
+priv const ANSWERS_WITHIN_NS: u64 = 10_000_000_000
+
+priv fn version_told_by(program: str) -> Option<str> needs { std.sys.Process } {
+    let asking = std.sys.Command { args: ["--version"], cwd: "/", timeout_ns: ANSWERS_WITHIN_NS, ..std.sys.command(program) }
+    let ended: Option<std.sys.Output> = try std.sys.Process.run_status(asking)
+    let said = ended?
+    if said.status != .Code(0) { return .None }
+    let words = said.stdout.trim().split(" ")
+    .Some(words[words.len() - 1].clone())
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return } }
+
+priv fn drop_folder(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return } }

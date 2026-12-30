@@ -1,0 +1,185 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - CHANGELOG.md
+      - packages/contract/identity.blood
+      - packages/releases/**
+      - packaging/**
+      - scripts/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_FLAGS: --frozen
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck scripts/*.sh scripts/release/*.sh
+      - id: version
+        run: |
+          version=$(scripts/release/version.sh)
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag $GITHUB_REF_NAME and the program, which says $version, do not agree."
+            exit 1
+          fi
+
+  tests:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - run: just test --skip-tag processes --skip-tag motion --skip-tag pace --skip-tag pictures
+
+  linux-x86_64:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - run: |
+          BLOOD_CC=$(scripts/release/static-graphics.sh)
+          export BLOOD_CC
+          just build
+          [ "$(build/vlad --version)" = "vlad $VERSION" ]
+          [ "$(build/vlad-window --version)" = "vlad-window $VERSION" ]
+          mkdir archives
+          scripts/release/pack-linux.sh build archives/vlad-linux-x86_64.tar.gz
+          ls -l build archives
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: archives/vlad-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  bulletin:
+    needs: [version, linux-x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x86_64
+          path: release
+      - run: scripts/release/bulletin.sh "$VERSION" release
+      - run: cat release/latest.json release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: release
+          if-no-files-found: error
+          retention-days: 3
+
+  containers:
+    needs: bulletin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:24.04", "fedora:latest", "archlinux:latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: shelf/latest/download
+      - env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/shelf:/shelf:ro" -v "$PWD/scripts:/scripts:ro" "$IMAGE" \
+            sh /scripts/release/try-in-container.sh /shelf /scripts/install.sh
+
+  mac-installer:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/release/try-on-mac.sh
+
+  sign:
+    needs: [tests, bulletin, containers, mac-installer]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: release
+      - if: github.event_name == 'pull_request'
+        run: scripts/release/sign.sh release/latest.json rehearse
+      - if: github.ref_type == 'tag'
+        env:
+          VLAD_RELEASE_KEY: ${{ secrets.VLAD_RELEASE_KEY }}
+        run: scripts/release/sign.sh release/latest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          retention-days: 3
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: [version, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          jq -r '.news[] | "- " + .' release/latest.json >notes.md
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Vlad $VERSION" --notes-file notes.md

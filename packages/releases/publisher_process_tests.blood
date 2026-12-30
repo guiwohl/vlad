@@ -1,0 +1,50 @@
+namespace releases
+
+priv bundle WireHost = {
+    std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live,
+    std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks,
+}
+
+priv fn heard_request(line: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let received = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(line, mut received, 65_536)? == 0 { break }
+        if (std.text.from_utf8(received.view_of().to_vec()) ?? "").ends_with("\r\n\r\n") { break }
+    }
+    std.text.from_utf8(received.view_of().to_vec()) ?? ""
+}
+
+priv fn serve_once(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let line = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move line)
+    let request = heard_request(line)?
+    std.sys.Net.send(line, std.bytes.of_str(reply))?
+    request
+}
+
+@tag("processes")
+test "a piece is asked for by its place, says nothing but the name vlad, and follows where the server sends it" {
+    provide { WireHost } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let home = "http://127.0.0.1:$port/releases"
+        let (first, second, piece) = scope {
+            let server = fork {
+                let first = serve_once(listener, "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") ?? ""
+                let second = serve_once(listener, "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef") ?? ""
+                (first, second)
+            }
+            let piece = provide { Publisher.At(home, .OnlyThisMachine, Vec.new<str>(), "0.1.0") } {
+                try Publisher.read(.Package { version: "0.2.0", file: "vlad.tar.gz" }, 3, 100)
+            }
+            let (first, second) = std.tasks.Task.join_ok(move server)
+            (first, second, piece)
+        }
+        assert piece == .Ok(std.bytes.of_str("def"))
+        assert first.starts_with("GET /releases/download/v0.2.0/vlad.tar.gz HTTP/1.1\r\n") && second.starts_with("GET /elsewhere ")
+        let told = std.text.ascii_lower_str(first)
+        assert told.contains("range: bytes=3-102\r\n") && told.contains("user-agent: vlad\r\n")
+        for private in ["cookie", "authorization", "referer", "accept-language"] { assert !told.contains(private) }
+    }
+}
