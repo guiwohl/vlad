@@ -3,7 +3,9 @@
 ## Organisation
 
 Spaces hold tabs; folders hold spaces and nest. A tab is one terminal. Spaces have a name and a
-working directory, and their name decides their avatar. Folders have a name, an icon and a colour. Everything can be reordered by dragging and by keyboard.
+working directory, and their name decides their avatar. A new space asks for its name only and has the home of the person as its
+directory. A new tab starts in the directory of the tab of that space the person is looking at; if none is on the screen, in the
+one of the newest tab of the space; if the space has no tab, in its own directory. A directory that is gone gives way to the home. Folders have a name, an icon and a colour. Everything can be reordered by dragging and by keyboard.
 Closing the window ends nothing; closing a tab asks first when a program is still working.
 
 ## Status
