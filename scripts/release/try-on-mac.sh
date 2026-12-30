@@ -10,6 +10,7 @@ unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_RUNTIME_DIR VLAD_INSTANCE
 app=$HOME/Applications/Vlad.app
 vlad=$HOME/.local/bin/vlad
 leave() {
+    cat "$HOME/.local/state/vlad/core.log" 2>/dev/null || true
     "$vlad" core stop --stop-working-agents 2>/dev/null || true
     rm -rf "$HOME"
 }
