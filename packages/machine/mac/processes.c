@@ -1,5 +1,7 @@
 #include <errno.h>
 #include <libproc.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +12,8 @@
 
 #define NANOSECONDS_IN_A_SECOND 1000000000LL
 #define NANOSECONDS_IN_A_MICROSECOND 1000LL
+#define LOOKS_WHILE_A_PROGRAM_IS_REPLACED 20
+#define MICROSECONDS_BETWEEN_LOOKS 500
 
 typedef struct {
     char *bytes;
@@ -114,12 +118,23 @@ int64_t vlad_machine_children(int32_t process, uint8_t *into, size_t room) {
     return (int64_t)length;
 }
 
+static bool first_region(pid_t process, struct proc_regionwithpathinfo *program) {
+    if (proc_pidinfo(process, PROC_PIDREGIONPATHINFO, 0, program, sizeof *program) != (int)sizeof *program) return false;
+    if (program->prp_vip.vip_vi.vi_stat.vst_ino != 0) return true;
+    errno = ENOENT;
+    return false;
+}
+
 int32_t vlad_machine_program_file(int32_t process, uint64_t *device, uint64_t *number, int64_t *changed_ns) {
     struct proc_regionwithpathinfo program;
     pid_t asked = process == 0 ? getpid() : process;
-    if (proc_pidinfo(asked, PROC_PIDREGIONPATHINFO, 0, &program, sizeof program) != (int)sizeof program) return refuse(errno);
+    int looks = 0;
+    while (!first_region(asked, &program)) {
+        int reason = errno;
+        if (kill(asked, 0) != 0 || ++looks == LOOKS_WHILE_A_PROGRAM_IS_REPLACED) return refuse(reason);
+        usleep(MICROSECONDS_BETWEEN_LOOKS);
+    }
     const struct vinfo_stat *file = &program.prp_vip.vip_vi.vi_stat;
-    if (file->vst_ino == 0) return refuse(ENOENT);
     *device = file->vst_dev;
     *number = file->vst_ino;
     *changed_ns = file->vst_ctime * NANOSECONDS_IN_A_SECOND + file->vst_ctimensec;

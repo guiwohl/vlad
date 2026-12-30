@@ -7,6 +7,8 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/proc_info.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define ALREADY_ENDED 1u
@@ -94,4 +96,15 @@ int32_t vlad_machine_end_of_output(int32_t process) {
     free(held);
     if (found < 0) errno = ENOENT;
     return found;
+}
+
+int32_t vlad_machine_peer_process(int32_t socket) {
+    pid_t process = 0;
+    socklen_t length = sizeof process;
+    if (getsockopt(socket, SOL_LOCAL, LOCAL_PEERPID, &process, &length) != 0) return -1;
+    if (process <= 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    return process;
 }
