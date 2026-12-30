@@ -36,7 +36,7 @@ test "a piece is asked for by its place, says nothing but the name vlad, and fol
                 (first, second)
             }
             let piece = provide { Publisher.At(home, .OnlyThisMachine, Vec.new<str>(), "0.1.0") } {
-                try Publisher.read(.Package { version: "0.2.0", file: "vlad.tar.gz" }, 3, 100)
+                try Publisher.piece("0.2.0", "vlad.tar.gz", 3, 100)
             }
             let (first, second) = std.tasks.Task.join_ok(move server)
             (first, second, piece)
@@ -46,5 +46,38 @@ test "a piece is asked for by its place, says nothing but the name vlad, and fol
         let told = std.text.ascii_lower_str(first)
         assert told.contains("range: bytes=3-102\r\n") && told.contains("user-agent: vlad\r\n")
         for private in ["cookie", "authorization", "referer", "accept-language"] { assert !told.contains(private) }
+    }
+}
+
+priv const NOT_THERE_REPLY: str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+priv const BROKEN_REPLY: str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+priv const FULL_REPLY: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+
+priv fn newest_when_served(replies: Vec<str>) -> Result<Option<Announcement>, Unreachable> needs { WireHost } fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { for reply in replies { let _ = try serve_once(listener, reply) } }
+        let newest = provide { Publisher.At("http://127.0.0.1:$port", .OnlyThisMachine, Vec.new<str>(), "0.1.0") } { try Publisher.newest() }
+        std.tasks.Task.join_ok(move server)
+        newest
+    }
+}
+
+@tag("processes")
+test "a place where nothing is published yet has no newest version, and that is no failure" {
+    provide { WireHost } { assert newest_when_served([NOT_THERE_REPLY])? == .Ok(.None) }
+}
+
+@tag("processes")
+test "a newest version is its list and its signature, and without either the place counts as out of reach" {
+    provide { WireHost } {
+        let whole = std.bytes.of_str("abc")
+        assert newest_when_served([FULL_REPLY, FULL_REPLY])? == .Ok(.Some(Announcement { bulletin: whole.clone(), signature: whole }))
+        assert newest_when_served([FULL_REPLY, NOT_THERE_REPLY])? == .Err(Unreachable { explanation: "the server answered 404" })
+        assert newest_when_served([BROKEN_REPLY])? == .Err(Unreachable { explanation: "the server answered 503" })
     }
 }

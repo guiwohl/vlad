@@ -61,7 +61,8 @@ flowchart LR
 
 | What goes wrong | What happens |
 |---|---|
-| No network | Nothing is said; the next try is an hour later |
+| No network | Nothing is said; the next try is an hour later. `vlad update` still renews the core and the terminals, says that the look failed, and exits 1 |
+| Nothing is published yet | The same as nothing newer |
 | The setting is off | Nothing is looked for, unless `vlad update` asks |
 | Not signed, wrongly signed | Left alone, and noted in the log |
 | The same version or an older one | Nothing |

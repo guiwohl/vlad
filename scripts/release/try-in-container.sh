@@ -34,7 +34,9 @@ trap 'vlad core stop --stop-working-agents || true; cat "$HOME/.local/state/vlad
 vlad space add web /tmp
 vlad tab open web
 vlad tab list
-vlad update
+said=$(vlad update 2>&1) || true
+printf '%s\n' "$said"
+printf '%s\n' "$said" | grep -q "the core and the terminals run the program on disk"
 grep -q '^Exec="'"$HOME"'/.local/bin/vlad" %f$' "$HOME/.local/share/applications/vlad.desktop"
 sh "$installer"
 vlad core stop --stop-working-agents

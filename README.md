@@ -14,6 +14,8 @@
   <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> beta &nbsp;·&nbsp; <b>Windows</b> coming soon
 </p>
 
+https://github.com/user-attachments/assets/23aca22a-cf94-47b1-bef5-0de93913879a
+
 <h1></h1>
 
 - **Your agents outlive the window.** They also survive a crash of Vlad and an update of it.

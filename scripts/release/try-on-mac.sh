@@ -41,7 +41,9 @@ fi
 "$vlad" space add web /private/tmp
 "$vlad" tab open web
 "$vlad" tab list
-"$vlad" update
+said=$("$vlad" update 2>&1) || true
+printf '%s\n' "$said"
+printf '%s\n' "$said" | grep -q "the core and the terminals run the program on disk"
 "$vlad" core stop --stop-working-agents
 
 echo changed >>"$app/Contents/MacOS/vlad"
