@@ -6,12 +6,12 @@
 </p>
 
 <p align="center">
-  Vlad is an agents manager and code editor for Linux<br>
+  Vlad is an agents manager and code editor for Linux and macOS<br>
   Written in <a href="https://github.com/anomalyco/blood">blood</a>
 </p>
 
 <p align="center">
-  <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> in the making &nbsp;·&nbsp; <b>Windows</b> coming soon
+  <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> beta &nbsp;·&nbsp; <b>Windows</b> coming soon
 </p>
 
 <h1></h1>
@@ -44,7 +44,7 @@
 | Split panes | no | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Git worktrees | no | ✓ | ✓ | ✓ | – | – |
 | Plugins | no | ✓ | ✓ | ✓ | ✓ | – |
-| macOS | in the making | ✓ | ✓ | ✓ | ✓ | ✓ |
+| macOS | beta | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 – means we did not find it in their documentation. Rex has no window for Linux, so it was not
 measured. [How we measured, and the sources](docs/comparison.md).
@@ -52,10 +52,13 @@ measured. [How we measured, and the sources](docs/comparison.md).
 ## Install
 
 ```sh
-git clone https://github.com/guiwohl/vlad && cd vlad && just install
+curl -fsSL https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.sh | sh
 ```
 
-There is no package yet, so this builds it. [What the build needs](docs/install.md).
+It asks nothing and needs no root. New versions are offered in the window and installed with one click.
+[What it needs, and how to build it yourself](docs/install.md).
+
+On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet.
 
 ## Use
 
@@ -77,9 +80,8 @@ vlad                                  # open the window
 
 ## Before you try it
 
-This is version 0.1. It runs on Linux today; macOS is being built and Windows comes after it.
-There are no plugins, on purpose. If you want
-panes you can split any way you like, tmux is still the better choice.
+This is version 0.1. Linux is ready, macOS is a beta and Windows comes after them.
+There are no plugins, on purpose. If you want panes you can split any way you like, tmux is still the better choice.
 
 ## Learn more
 

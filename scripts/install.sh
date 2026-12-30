@@ -6,6 +6,8 @@ programs=$HOME/.local/bin
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 state=${XDG_STATE_HOME:-$HOME/.local/state}/vlad
 applications=$HOME/Applications
+app=$applications/Vlad.app
+inside=$app/Contents/MacOS
 receipt=$state/installed
 files=$state/installed-files
 entry=$data/applications/vlad.desktop
@@ -62,11 +64,18 @@ listed() {
 }
 
 is_ours() {
-    [ -f "$receipt" ] && grep -qxF "program $(sum_of "$1") $1" "$receipt"
+    [ -f "$1" ] && [ -f "$receipt" ] && grep -qxF "program $(sum_of "$1") $1" "$receipt"
+}
+
+app_is_ours() {
+    is_ours "$inside/vlad" && is_ours "$inside/vlad-window"
 }
 
 refuse_foreign() {
     [ "$replace" = yes ] && return 0
+    if [ "$target" = macos-arm64 ] && { [ -e "$app" ] || [ -L "$app" ]; }; then
+        app_is_ours || fail "$app was not put there by this installer, so it stays. To replace it, run the installer with --replace."
+    fi
     for program in "$programs/vlad" "$programs/vlad-window"; do
         if [ -e "$program" ] || [ -L "$program" ]; then
             is_ours "$program" || is_our_link "$program" ||
@@ -76,7 +85,7 @@ refuse_foreign() {
 }
 
 is_our_link() {
-    [ -L "$1" ] && [ "$(readlink "$1")" = "$applications/Vlad.app/Contents/MacOS/${1##*/}" ]
+    [ -L "$1" ] && [ "$(readlink "$1")" = "$inside/${1##*/}" ]
 }
 
 put() {
@@ -91,6 +100,17 @@ tell_version() {
         fail "the new version does not start on this system, so nothing was changed. The system says: $(head -n 1 "$downloads/reason")"
 }
 
+forget_update_under_way() {
+    rm -f "$state/updates/change" "$programs/.vlad.former" "$programs/.vlad-window.former" "$programs/.vlad.new" "$programs/.vlad-window.new"
+    rm -rf "$applications/.Vlad.app.other"
+}
+
+write_receipt() {
+    printf 'installed by vlad 1\nversion %s\nprogram %s %s\nprogram %s %s\n' "$version" \
+        "$(sum_of "$1/vlad-window")" "$1/vlad-window" "$(sum_of "$1/vlad")" "$1/vlad" >"$receipt.new"
+    mv -f "$receipt.new" "$receipt"
+}
+
 install_linux() {
     said=$(tell_version "$unpacked/bin/vlad")
     version=${said##* }
@@ -100,32 +120,41 @@ install_linux() {
     fi
     mkdir -p "$state"
     chmod 700 "$state"
+    forget_update_under_way
     put 755 "$unpacked/bin/vlad-window" "$programs/vlad-window"
     put 755 "$unpacked/bin/vlad" "$programs/vlad"
     sed "s|^Exec=.*|Exec=\"$programs/vlad\" %f|" "$unpacked/share/applications/vlad.desktop" >"$downloads/vlad.desktop"
     put 644 "$downloads/vlad.desktop" "$entry"
     put 644 "$unpacked/share/icons/hicolor/scalable/apps/vlad.svg" "$icon"
-    printf 'installed by vlad 1\nversion %s\nprogram %s %s\nprogram %s %s\n' "$version" \
-        "$(sum_of "$programs/vlad-window")" "$programs/vlad-window" "$(sum_of "$programs/vlad")" "$programs/vlad" >"$receipt.new"
-    mv -f "$receipt.new" "$receipt"
+    write_receipt "$programs"
     printf '%s\n' "$entry" "$icon" >"$files"
 }
 
 install_macos() {
-    [ -d "$unpacked/Vlad.app" ] || fail "the archive does not hold Vlad.app. Nothing was changed."
-    said=$(tell_version "$unpacked/Vlad.app/Contents/MacOS/vlad")
+    arrived=$unpacked/Vlad.app
+    [ -d "$arrived" ] || fail "the archive does not hold Vlad.app. Nothing was changed."
+    codesign --verify --deep --strict "$arrived" 2>"$downloads/reason" ||
+        fail "macOS does not accept what arrived. Nothing was changed. The system says: $(head -n 1 "$downloads/reason")"
+    said=$(tell_version "$arrived/Contents/MacOS/vlad")
     version=${said##* }
+    tell_version "$arrived/Contents/MacOS/vlad-window" >/dev/null
     mkdir -p "$applications" "$programs" "$state"
     chmod 700 "$state"
-    rm -rf "$applications/.Vlad.app.new"
-    cp -R "$unpacked/Vlad.app" "$applications/.Vlad.app.new"
-    rm -rf "$applications/Vlad.app"
-    mv "$applications/.Vlad.app.new" "$applications/Vlad.app"
+    forget_update_under_way
+    rm -rf "$applications/.Vlad.app.new" "$applications/.Vlad.app.former"
+    cp -R "$arrived" "$applications/.Vlad.app.new"
+    if [ -e "$app" ] || [ -L "$app" ]; then mv "$app" "$applications/.Vlad.app.former"; fi
+    if ! mv "$applications/.Vlad.app.new" "$app"; then
+        [ ! -e "$applications/.Vlad.app.former" ] || mv "$applications/.Vlad.app.former" "$app"
+        fail "$app could not be put in place. The one before stays."
+    fi
+    rm -rf "$applications/.Vlad.app.former"
     for name in vlad vlad-window; do
         rm -f "$programs/$name"
-        ln -s "$applications/Vlad.app/Contents/MacOS/$name" "$programs/$name"
+        ln -s "$inside/$name" "$programs/$name"
     done
-    printf '%s\n' "$applications/Vlad.app" "$programs/vlad" "$programs/vlad-window" >"$files"
+    write_receipt "$inside"
+    printf '%s\n' "$programs/vlad" "$programs/vlad-window" >"$files"
 }
 
 install() {
@@ -154,6 +183,11 @@ install() {
     esac
 }
 
+remove_app() {
+    grep -qF " $inside/vlad" "$receipt" 2>/dev/null && [ -e "$app" ] || return 0
+    if app_is_ours; then rm -rf "$app"; else echo "vlad: $app is no longer the one this installer put there, so it stays." >&2; fi
+}
+
 remove_program() {
     if [ -L "$1" ] || [ ! -e "$1" ]; then return 0; fi
     if is_ours "$1"; then rm -f "$1"; else echo "vlad: $1 is no longer the one this installer put there, so it stays." >&2; fi
@@ -163,12 +197,12 @@ uninstall() {
     [ -f "$receipt" ] || [ -f "$files" ] || fail "nothing here was put there by this installer."
     remove_program "$programs/vlad"
     remove_program "$programs/vlad-window"
-    rm -f "$programs/.vlad.former" "$programs/.vlad-window.former" "$programs/.vlad.new" "$programs/.vlad-window.new"
+    remove_app
+    forget_update_under_way
     listed | while IFS= read -r path; do
         case $path in
             "$entry" | "$icon") rm -f "$path" ;;
             "$programs/vlad" | "$programs/vlad-window") if is_our_link "$path"; then rm -f "$path"; fi ;;
-            "$applications/Vlad.app") rm -rf "$path" ;;
         esac
     done
     rm -rf "$state/updates"

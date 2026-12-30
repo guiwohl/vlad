@@ -83,8 +83,36 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  macos-arm64:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - run: |
+          just bundle
+          for program in vlad vlad-window; do
+            said=$("build/Vlad.app/Contents/MacOS/$program" --version)
+            echo "$program says $said, and $VERSION is expected"
+            [ "${said##* }" = "$VERSION" ]
+          done
+          mkdir archives
+          scripts/release/pack-mac.sh build/Vlad.app archives/vlad-macos-arm64.tar.gz
+          ls -l build/Vlad.app/Contents/MacOS archives
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: archives/vlad-macos-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
   bulletin:
-    needs: [version, linux-x86_64]
+    needs: [version, linux-x86_64, macos-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -95,7 +123,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-x86_64
+          pattern: "{linux-x86_64,macos-arm64}"
+          merge-multiple: true
           path: release
       - run: scripts/release/bulletin.sh "$VERSION" release
       - run: cat release/latest.json release/SHA256SUMS
@@ -129,14 +158,20 @@ jobs:
             sh /scripts/release/try-in-container.sh /shelf /scripts/install.sh
 
   mac-installer:
-    needs: version
+    needs: [version, bulletin]
     runs-on: macos-15
     timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: scripts/release/try-on-mac.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: shelf/latest/download
+      - run: scripts/release/try-on-mac.sh "$PWD/shelf" "$VERSION"
 
   sign:
     needs: [tests, bulletin, containers, mac-installer]

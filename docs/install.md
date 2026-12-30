@@ -4,20 +4,19 @@
 curl -fsSL https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.sh | sh
 ```
 
-It asks nothing and needs no root. It works once the first version is published on the
-[releases page](https://github.com/guiwohl/vlad/releases); until then, [build it](#build-it-yourself).
+It asks nothing and needs no root.
 
 | System | What it needs |
 |---|---|
 | Linux, x86_64 with AVX2 | glibc 2.39 or newer, such as Ubuntu 24.04, Fedora 40 or Arch, and a graphics driver with Vulkan |
-| macOS, Apple silicon | In the making. The installer already knows where `Vlad.app` goes |
+| macOS 15 or newer, Apple silicon | Nothing more. This is a beta |
 | Windows | Coming soon |
 
 On Linux it puts `vlad` and `vlad-window` in `~/.local/bin` and Vlad among your applications. On macOS it puts `Vlad.app` in
 `~/Applications` and a link to `vlad` in `~/.local/bin`. It checks that what arrived is whole, and that it starts, before it
 changes anything.
 
-If macOS refuses to open Vlad, go to System Settings, Privacy & Security, and choose Open Anyway.
+On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet. If macOS refuses to open it, go to System Settings, Privacy & Security, and choose Open Anyway.
 
 The window uses libraries every Linux desktop has: Wayland, xkbcommon, xcb, FreeType, HarfBuzz and Fontconfig. If one is
 missing, the installer names it, and `vlad tui` works without it.
@@ -31,8 +30,10 @@ what is new. One click changes to it, and so does `vlad update`. Your sessions g
 - The look is a plain download from GitHub. It says nothing about you or your machine beyond what any download shows.
 - A version is taken only when it carries the signature of Vlad and is newer than yours.
 - If the new version does not start or does not answer, the one before stays or comes back.
+- On macOS all of `Vlad.app` is replaced at once.
 
-A copy that this installer did not put there is never changed. Vlad only says that a version is out.
+A copy that this installer did not put there is never changed: Vlad only says that a version is out, and the installer stops
+unless you add `--replace`.
 
 [What happens inside](specs/11-updates-and-return.md#a-new-version).
 

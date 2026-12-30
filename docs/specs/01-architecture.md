@@ -84,8 +84,9 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `machine` | What the operating system tells and does: processes, private folders, shared memory, the trash; one form for Linux, one for macOS | nothing of ours |
 | `mac_desktop` | The calls to AppKit and Core Text: light and dark, less motion, the folder panel, the names of fonts | nothing of ours |
 | `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | `machine` |
+| `releases` | Reading and checking a published version, fetching it, putting it in place and bringing the former one back | nothing of ours |
 | `holder` | The holder process and its protocol | `machine`, `renewal` |
-| `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `machine`, `project`, `renewal` |
+| `core` | Use cases, storage, processes, git; wires the domains | domains, `contract`, `holder`, `machine`, `project`, `releases`, `renewal` |
 | `client` | Connection, reconnection, the local copy of the state | `contract`, `machine`, `settings` |
 | `presenting` | What a person is told, without drawing it: figures of meters and limits, token history, rows and questions of spaces, the selected tab, search in text, words of Vim keys | `contract`, `vim` |
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
@@ -97,7 +98,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
 | `window` | The entry point of `vlad-window` | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `mac_desktop`, `machine`, `renewal`, `session_bus` |
-| `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `core`, `gui`, `holder`, `machine`, `renewal` |
+| `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `contract`, `core`, `gui`, `holder`, `machine`, `releases`, `renewal` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 
 The table is data: `architecture.toml` holds it and `guard` fails the build when a manifest disagrees.

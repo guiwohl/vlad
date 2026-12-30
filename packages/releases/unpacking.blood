@@ -2,23 +2,28 @@ namespace releases
 
 priv const LARGEST_UNPACKED: u64 = 536_870_912
 
+priv const DEEPEST: u64 = 8
+
+priv const MOST_FILES: u64 = 256
+
 priv const DAMAGED: str = "The new version is not packed as Vlad packs it, so it was left alone."
 
-struct Unpacked { name: str, bytes: Vec<u8> }
+struct Unpacked { path: str, bytes: Vec<u8> }
 
-fn programs_in(archive: [u8]) -> Vec<Unpacked> fails { Trouble } {
+fn unpacked(archive: [u8], shape: Shape) -> Vec<Unpacked> fails { Trouble } {
     let whole = std.compress.gzip.decompress(archive, LARGEST_UNPACKED) catch { _ => fail trouble(DAMAGED) }
-    let found = try { picked_from(whole)? } catch {
+    let found = try { picked_from(whole, shape)? } catch {
         Trouble { explanation } => fail trouble(explanation)
         _ => fail trouble(DAMAGED)
     }
     for name in PROGRAMS {
-        if !found.any({ program => program.name == name }) { fail trouble("The new version lacks a program, so it was left alone.") }
+        let wanted = if shape == .Bundle { "$BUNDLE/$PROGRAMS_IN_BUNDLE/$name" } else { name }
+        if !found.any({ file => file.path == wanted }) { fail trouble("The new version lacks a program, so it was left alone.") }
     }
     found
 }
 
-priv fn picked_from(whole: [u8]) -> Vec<Unpacked> fails { tar.Error, Trouble } {
+priv fn picked_from(whole: [u8], shape: Shape) -> Vec<Unpacked> fails { tar.Error, Trouble } {
     let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: LARGEST_UNPACKED, ..tar.Options.extract() })
     reader.push(whole)
     let found: Vec<Unpacked> = []
@@ -27,11 +32,10 @@ priv fn picked_from(whole: [u8]) -> Vec<Unpacked> fails { tar.Error, Trouble } {
         match reader.next()? {
             .Entry(header) => {
                 if header.kind != .Regular && header.kind != .Directory { fail trouble("The new version holds a link, so it was left alone.") }
-                for name in PROGRAMS {
-                    if header.kind == .Regular && header.path == "bin/$name" {
-                        found.push(Unpacked { name: name.clone(), bytes: [] })
-                        is_wanted = true
-                    }
+                if header.kind == .Regular && place_for(header.path, shape) is .Some(path) {
+                    if found.len() == MOST_FILES { fail trouble(DAMAGED) }
+                    found.push(Unpacked { path, bytes: [] })
+                    is_wanted = true
                 }
             }
             .Data { at, len } => if is_wanted { found[found.len() - 1].bytes.append_copy(reader.buffer()[at..at + len].to_vec()) }
@@ -41,4 +45,19 @@ priv fn picked_from(whole: [u8]) -> Vec<Unpacked> fails { tar.Error, Trouble } {
     }
     reader.expect_end()?
     found
+}
+
+priv fn place_for(path: str, shape: Shape) -> Option<str> {
+    match shape {
+        .Program => {
+            for name in PROGRAMS { if path == "bin/$name" { return .Some(name.clone()) } }
+            .None
+        }
+        .Bundle => if path.starts_with("$BUNDLE/Contents/") && is_plain(path) { .Some(path.clone()) } else { .None }
+    }
+}
+
+priv fn is_plain(path: str) -> bool {
+    let parts = path.split("/")
+    parts.len() <= DEEPEST && !parts.any({ part => part.is_empty() || part.starts_with(".") })
 }
