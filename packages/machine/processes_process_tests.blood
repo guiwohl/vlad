@@ -1,0 +1,83 @@
+namespace machine
+
+priv bundle Real = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, Kernel, std.os.Libc }
+
+priv const SOON_NS: u64 = 10_000_000_000
+
+priv fn wait_for(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while !(std.sys.Fs.exists(path) ?? false) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn holds_file(files: Vec<str>, name: str) -> bool { files.any({ path => path.ends_with(name) }) }
+
+@tag("processes")
+test "a running program tells its words, environment, folder, beginning, children and open files" {
+    provide { Real } { provide { Processes.Running } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-machine")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = std.sys.Fs.resolve(folder.path())?
+        let command = std.sys.Command {
+            args: ["-c", "cd '$place'; exec 9>held.txt; sleep 60 & echo > ready; wait", "a word"],
+            env: .Some(["PATH=/usr/bin:/bin", "GREETING=hello there"]),
+            ..std.sys.command("/bin/sh"),
+        }
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        wait_for("$place/ready")
+        let process = std.sys.IoChild.pid(child).to_u64()
+        let words = Processes.words(process)
+        let environment = Processes.environment(process)
+        let there = Processes.folder(process)
+        let beginning = Processes.beginning(process)
+        let children = Processes.children(process)
+        let files = Processes.open_files(process)
+        let own = try own_edition()
+        let same = try edition_run_by(std.os.current_pid())
+        std.sys.IoChild.abort(move child)
+
+        assert words.len() == 4 && words[3] == "a word"
+        assert !environment.is_empty()
+        assert there == .Some(place) && beginning.is_some()
+        assert children.len() == 1 && holds_file(files, "/held.txt")
+        assert own? == same?
+    } }
+}
+
+@tag("processes")
+test "a watch tells the end of a program, also of one that had already ended" {
+    provide { Real } {
+        let child = std.sys.spawn_io(std.sys.Command { args: ["-c", "read line"], ..std.sys.command("/bin/sh") }, std.sys.SpawnOptions.piped())?
+        let process = std.sys.IoChild.pid(child).to_i32()
+        let told: Option<bool> = try watched_end(process, mut child)
+        let ended = std.sys.IoChild.close(move child)?
+        assert told == .Some(true) && ended.status == .Code(0)
+    }
+}
+
+priv fn watched_end(process: i32, mut child: std.sys.IoChild) -> bool needs { Kernel, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let running = exit_watch_of(process)?
+    defer std.os.close_quiet(move running)
+    let before = tells_an_end(running, 0)
+    let _ = std.sys.IoChild.write_some(mut child, b"\n")?
+    let after = tells_an_end(running, 10_000)
+    let late = exit_watch_of(process)?
+    defer std.os.close_quiet(move late)
+    !before && after && tells_an_end(late, 10_000)
+}
+
+priv fn tells_an_end(watch: std.os.Fd, patience_ms: i32) -> bool needs { std.os.Libc } {
+    let watched = std.os.poll_batch_fd(watch.borrow(), std.os.POLLIN)
+    let ready = std.os.Libc.poll(mut watched, std.ffi.CNfds.from_u64(1), patience_ms) ?? 0
+    ready > 0
+}
+
+@tag("processes")
+test "an unnamed file keeps what is written and is seen by nobody" {
+    provide { Real } {
+        let file = unnamed_file()?
+        defer std.os.close_quiet(move file)
+        std.sys.Fs.write_all(file, b"kept")?
+        let read = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_at(file, 0, 4, mut read)? == 4 && std.bytes.eq(read.view_of(), "kept")
+    }
+}
