@@ -41,7 +41,9 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - Everything in a panel is at rest at most 450 ms after the key, stagger included.
 - The first moving frame is on screen within one frame of the key.
 - Movements start from the present position and speed, so a second key press reverses them without a jump.
-- Selection is one shape that travels, not two rows that blink. Its fill is barely above the ground with a trace of the accent, and hover is quieter still. Selected text in pages and terminals has its own, stronger colour.
+- Selection is one shape that travels, not two rows that blink. Its fill is barely above the ground with a trace of the accent, and hover is quieter still. In a floating panel or menu the chosen row is 1.2 to 1 against the panel, in dark and in light, for it is what Enter takes. Selected text in pages and terminals has its own, stronger colour.
+- The selection of the sidebar never falls behind the keys. A single key moves it with Touch; a repeated key, or a second one within 120 ms, finds it in its place at once; the pointer moves it with Move.
+- The Agents and the Editor views stand side by side. The one that comes is there from the first frame, alone, and slides its last 12 points; nothing of the other stays to fade, so two texts never lie over each other; turned back halfway, it goes on from where it was. With reduced motion it fades in on the ground.
 - A call for attention opens a ring three times, 1.2 s each, and rests. It is not repeated for an agent that already waited when it came into view.
 - Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
 - Reduced motion turns all of it into a fade of 90 ms.
@@ -54,12 +56,19 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - Top of the sidebar: the name of the view with its actions. Then the computer: processor, memory, temperature
   and disk in one row of four, each an icon and a figure over a thin bar. Then the limit that matters most, with
   its bar, a mark where an even pace would be, and one line that says where it is heading.
+- A card that waits for the person is warm amber in light and keeps the tint of the theme's own yellow in dark. Its words stay at 4.5 to 1 or more, also under the pointer.
 - The tree has faint guides that bend into each child and end at the last one, as the program `tree` draws them, the avatar of each space and the logo of each agent.
 
 An avatar comes from the name alone: trimmed and in lower case it seeds a generator, which picks the hue and the parts
 of the drawing, so the same name is the same avatar on every computer and a new name is a new one. Three tones of one
 hue, fixed for dark and for light grounds. `packages/avatars` holds the nine families; its golden test holds what the
 approved drafts gave for twenty names in each. A drawn avatar is kept until its name, family, size or ground changes.
+
+While a space is named, its avatar stands beside the field at 48 px. Every letter fades the old one out and the new one
+in within 90 ms, also when motion is reduced; the last letter always wins, so typing never waits.
+
+The mark of Vlad is drawn from the outline in `packaging/vlad.svg`, in its red `#e5383b`, which means nothing else. It
+shows at 72 px when there is no space yet, and does not move.
 
 ## Panels
 

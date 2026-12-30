@@ -1,0 +1,109 @@
+namespace cli
+
+priv const PRETEND_AGENT: str = r#"
+folder=$1
+report() { printf '{"session_id":"0199a1b2-0000-7000-8000-000000000001"}' | sh -c "$1" >> "$folder/said" 2>&1; }
+ask() {
+    printf '\033]0;* Pretend\007'
+    report "$ASKING" &
+    printf '\r\n%s  > yes    no' "$1"
+}
+listen() {
+    while IFS= read -r -s -N1 key; do
+        case $key in
+            $'\r'|$'\n') return ;;
+            $'\033') read -r -s -N2 -t 0.05 rest || return ;;
+        esac
+        printf '\r%s    yes  > no' "$1"
+    done
+}
+report "$WORKING"
+ask "Run it?"
+listen "Run it?"
+touch "$folder/answered"
+turn=0
+while [ ! -e "$folder/tool-may-end" ] && [ $turn -lt 600 ]; do
+    turn=$((turn+1))
+    printf '\rRunning %s' "$turn"
+    sleep 0.1
+done
+report "$TOOL_ENDED"
+ask "And this?"
+listen "And this?"
+printf '\r\nInterrupted'
+while IFS= read -r -s -N1 key; do :; done
+"#
+
+priv const TOLD_WITHIN_NS: u64 = 20_000_000_000
+
+priv const LONG_ENOUGH_TO_BE_WRONG_NS: u64 = 3_000_000_000
+
+priv fn installed_as_vlad(folder: str) -> Trial needs { RemoteHost } fails { std.sys.IoError } {
+    let built = built_in(folder)?
+    let trial = Trial { folder: built.folder.clone(), program: "$folder/bin/vlad" }
+    std.sys.Fs.make_dir_all("$folder/bin")?
+    put_in_place(built.program, trial.program)?
+    trial
+}
+
+priv fn command_on(settings: std.json.Value, event: str) -> str {
+    let .Some(command) = command_of(entry_on(settings, event)) else { return "no hook on $event" }
+    command
+}
+
+priv fn pretend_agent_in(trial: Trial) needs { RemoteHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    assert vlad(trial, ["agent", "hooks", "install", "claude"], [])?.code == 0
+    let settings = std.json.Value.parse(std.sys.Fs.read_text("${trial.folder}/.claude/settings.json")?)?
+    let hooks: Vec<str> = []
+    for (name, event) in [("WORKING", "UserPromptSubmit"), ("ASKING", "PermissionRequest"), ("TOOL_ENDED", "PostToolUse")] {
+        hooks.push("$name=${single_quoted(command_on(settings, event))}")
+    }
+    std.sys.write_text("${trial.folder}/pretend", "${std.text.join(hooks, "\n")}\n$PRETEND_AGENT")?
+    assert vlad(trial, ["space", "add", "web"], [])?.code == 0
+    assert vlad(trial, ["tab", "open", "web"], [])?.code == 0
+    assert vlad(trial, ["tab", "send", "2", "exec /bin/bash -c 'exec -a claude /bin/bash ${trial.folder}/pretend ${trial.folder}'"], [])?.code == 0
+}
+
+priv fn becomes(trial: Trial, status: str) -> bool needs { RemoteHost } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + TOLD_WITHIN_NS
+    while std.sys.Clock.now() < deadline {
+        if vlad(trial, ["tab", "list"], [])?.said.contains(status) { return true }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000))
+    }
+    false
+}
+
+priv fn stays(trial: Trial, status: str) -> bool needs { RemoteHost } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + LONG_ENOUGH_TO_BE_WRONG_NS
+    while std.sys.Clock.now() < until {
+        if !vlad(trial, ["tab", "list"], [])?.said.contains(status) { return false }
+        std.sys.Clock.sleep(std.time.nanos(50_000_000))
+    }
+    true
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a tab waits from the moment its agent asks until the person answers, not until the tool ends" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = installed_as_vlad(folder.path())?
+        defer stop(trial)
+        pretend_agent_in(trial)?
+        assert becomes(trial, "waiting")?
+        assert vlad(trial, ["tab", "send", "2", "\u{1b}[B", "--no-enter"], [])?.code == 0
+        assert stays(trial, "waiting")?
+
+        assert vlad(trial, ["tab", "send", "2", ""], [])?.code == 0
+        assert becomes(trial, "working")?
+        assert std.sys.Fs.exists("${trial.folder}/answered")? && stays(trial, "working")?
+
+        std.sys.write_text("${trial.folder}/tool-may-end", "")?
+        assert becomes(trial, "waiting")? && stays(trial, "waiting")?
+
+        assert vlad(trial, ["tab", "send", "2", "\u{1b}", "--no-enter"], [])?.code == 0
+        assert becomes(trial, "finished")? && stays(trial, "finished")?
+        assert std.sys.Fs.read_text("${trial.folder}/said")? == ""
+    }
+}

@@ -19,6 +19,36 @@ Status is decided by the core from, in order: what the agent reports through its
 (`vlad agent report`), terminal notifications and titles, then the foreground process and its output.
 Colour never carries a status alone.
 
+### When a question is answered
+
+No agent has a hook for "the person has answered", so the core decides it from what it sees. A wait told by a
+hook ends in one of these ways:
+
+| What happens | Status |
+|---|---|
+| The agent reports again, or leaves | What it reports |
+| An answer is typed, and the title turns from its mark of rest to its mark of work | Working, at once |
+| An answer is typed, and the program then prints for 1.5 s without a pause of 1.2 s | Working |
+| Escape or Ctrl+C is typed, and the program then prints nothing for 1.2 s | Finished |
+
+An answer is Enter, a digit from 1 to 9, Escape or Ctrl+C, and in Codex also `y`, `a` and `p`. Other typing, arrows,
+pastes, redraws and echoes answer nothing. The 1.5 s count from the last key. What is printed counts only if the
+program had been quiet for 1.2 s before the answer: a program that turns a spinner while it asks proves nothing by turning
+it. An answer followed by a pause is forgotten, because the next question of the same dialog looks just like that. A new
+question starts from nothing.
+
+A late "not waiting" is preferred to a false one. So these stay waiting until the next report of the agent:
+
+- an answer given within 1.2 s of the question, unless the title tells it;
+- "No" chosen from the list with Enter or a digit, when the turn ends there: it cannot be told from a second question;
+- an answer given outside the terminal, as from a phone.
+
+Escape or Ctrl+C typed while an agent works ends its turn by the same rule, because an interrupted turn reports nothing.
+Claude Code from 2.1.335 has an `Interrupt` hook; it is not installed, because older versions greet it with a warning.
+
+A report of work ends a wait even when it comes from another tool or helper of the same agent that runs beside the
+question; the notification of Claude brings the wait back about six seconds after the last key.
+
 A notification of any other program (OSC 9, 777 or 99) marks its tab as finished until the tab is viewed. Its
 words, cut to one line, reach the desktop while the window is not in front, unless `terminal.notifications` is
 off; the terminal interface tells them in its message line. A client older than contract 2.2 shows the mark once

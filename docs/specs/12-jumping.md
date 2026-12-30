@@ -43,8 +43,9 @@ The prefix is `Ctrl+B`, the one of tmux, and it waits without a time limit. Belo
 - After the prefix the letter of every session appears in the place of its icon, without moving anything, at once.
   Agents that need the person keep their mark.
 - Folded folders open for as long as the letters are shown, and close again after the jump. A hidden sidebar
-  shows itself the same way. If the list is longer than the window, it is packed so that all letters are seen;
-  letters out of sight still work.
+  shows itself the same way. If the list is longer than the window, it is packed so that all letters are seen:
+  a panel over the window, as high as what it holds, with as few columns as fit and each space's sessions under its
+  avatar and name. A space that goes on in the next column is named again there. Letters out of sight still work.
 - After the first key of a code of two, the others fade.
 - The jump is immediate: the session is on the next frame, and the selection travels behind it.
 - When no key follows for a second, a panel at the foot, centred beside the letters, says what can be pressed: a letter,
