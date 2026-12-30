@@ -1,8 +1,13 @@
 namespace gui.app
 
-pub struct Glimpse { pub terminal: contract.TerminalId, pub screen: gui.terminal.Screen, pub life: contract.terminal.Life, pub scale: f32 }
+pub struct Glimpse { pub terminal: contract.TerminalId, pub screen: gui.terminal.Screen, pub life: contract.terminal.Life, pub scale: f32, pub attention: gui.terminal.Attention }
 
-fn Glimpse.natural_width(glimpse: Glimpse) -> f32 { glimpse.screen.natural_width() / glimpse.scale }
+fn Glimpse.text_size(glimpse: Glimpse) -> ui.Size {
+    let shown = glimpse.screen.text_size()
+    ui.Size { w: shown.w / glimpse.scale, h: shown.h / glimpse.scale }
+}
+
+fn Glimpse.look(glimpse: Glimpse, look: gui.terminal.Look) -> gui.terminal.Look { gui.terminal.Look { attention: glimpse.attention, ..look.shrunk(glimpse.scale) } }
 
 fn State.crypt_contents(state: State) -> gui.crypt.Contents {
     let natural = if state.screen.area is .Some(area) { area.w } else { state.window_size.w }
@@ -15,6 +20,7 @@ fn State.crypt_contents(state: State) -> gui.crypt.Contents {
 
 priv fn State.has_ended(state: State, terminal: contract.TerminalId) -> bool {
     let mirror = state.connection.mirror()
+    if mirror.has_ended(terminal) { return true }
     if mirror.terminal(terminal) is .Some(held) && held.life is .Ended(_) { return true }
     state.glimpses.any { glimpse => glimpse.terminal == terminal && glimpse.life is .Ended(_) }
 }
@@ -42,6 +48,7 @@ fn State.turn_crypt(mut state: State) {
     state.panel = .Closed
     state.more = .None
     state.keyboard = .Work
+    state.wall_scale = WallScale.unread()
     let contents = state.crypt_contents()
     state.crypt.open(from, contents)
     state.remember_opening(.Crypt)
@@ -96,6 +103,7 @@ fn State.follow_crypt(mut state: State) {
         state.watch_glimpses([])
     }
     state.scale_glimpses()
+    state.fade.turn(state.crypt.is_on(), state.preferences.motion, state.now)
 }
 
 priv fn State.watch_glimpses(mut state: State, in_sight: [contract.TerminalId]) {
@@ -109,7 +117,7 @@ priv fn State.watch_glimpses(mut state: State, in_sight: [contract.TerminalId]) 
         if !state.glimpses.any({ glimpse => glimpse.terminal == terminal }) {
             let screen = gui.terminal.Screen.empty(state.look())
             screen.await_replay(state.now)
-            state.glimpses.push(Glimpse { terminal, screen, life: .Running, scale: 1.0 })
+            state.glimpses.push(Glimpse { terminal, screen, life: .Running, scale: 1.0, attention: .Elsewhere })
         }
         if !state.connection.mirror().subjects().contains(.Glimpse(terminal)) { state.connection.follow(.Glimpse(terminal)) }
     }
@@ -141,7 +149,7 @@ fn State.replay_glimpse(mut state: State, terminal: contract.TerminalId, replay:
     let now = state.now
     for glimpse in mut state.glimpses {
         if glimpse.terminal != terminal { continue }
-        let _ = glimpse.screen.replay(size, replay, look.shrunk(glimpse.scale), now)
+        let _ = glimpse.screen.replay(size, replay, glimpse.look(look), now)
         glimpse.life = life
     }
 }
@@ -174,27 +182,5 @@ fn State.glimpses_wake_at(state: State) -> Option<std.time.Instant> {
 fn State.dress_glimpses(mut state: State) {
     let look = state.look()
     let now = state.now
-    for glimpse in mut state.glimpses { glimpse.screen.dress(look.shrunk(glimpse.scale), now) }
-}
-
-fn State.cell_width(state: State) -> f32 {
-    let contents = state.crypt_contents()
-    let cells = state.crypt.arrangement(contents).cells
-    if cells.is_empty() { contents.room.w } else { gui.crypt.width_for_rows(cells[0].w) }
-}
-
-priv fn State.scale_glimpses(mut state: State) {
-    if state.glimpses.is_empty() { return }
-    let width = state.cell_width()
-    let is_on = state.crypt.is_on()
-    let entered = state.watched_terminal
-    let look = state.look()
-    let now = state.now
-    for glimpse in mut state.glimpses {
-        let is_entered = !is_on && entered == .Some(glimpse.terminal)
-        let wanted = if is_entered { 1.0 } else if is_on { gui.crypt.scale_for(width, glimpse.natural_width()) } else { glimpse.scale }
-        if !glimpse.screen.is_live() || glimpse.scale == wanted { continue }
-        glimpse.scale = wanted
-        glimpse.screen.dress(look.shrunk(wanted), now)
-    }
+    for glimpse in mut state.glimpses { glimpse.screen.dress(glimpse.look(look), now) }
 }

@@ -1,0 +1,115 @@
+namespace gui.app
+
+priv fn cell_id(number: u64) -> ui.Id { crypt_wall_id().child("ground").child("around").child("session $number").child("cell") }
+
+priv fn Room.cell(room: Room, number: u64) -> ui.Rect {
+    let .Some(place) = room.shell.scene.rect_of(cell_id(number)) else { assert false }
+    place
+}
+
+priv fn Room.opens_the_wall(mut room: Room, core: std.os.Fd)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    room.hits(core, CONTROL | SHIFT, 'a')?
+    let _ = room.rest(600)
+    room.turn(core)?
+    assert room.shell.state.crypt.is_on() && room.shell.scene.rect_of(terminal_id()) is .None
+}
+
+priv fn Room.typed_in_a_program(room: Room) -> bool {
+    room.told.any { message => message is .Command { command: .Terminal { command: .Input(_), .. }, .. } | .Command { command: .Terminal { command: .Resize(_), .. }, .. } }
+}
+
+@derive(Copy, Eq, Show)
+priv enum WallHabit { TheShortcut, AClick, ARightClick, TheWheel }
+
+priv fn Room.uses_the_wall(mut room: Room, core: std.os.Fd, habit: WallHabit)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.ByteStream, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    if habit == .TheWheel {
+        let many = organisation_with([tab(number, number.to_u32() - 1, .Shell, .Idle) for number in 1..31u64])
+        room.says(core, .Snapshot { revision: contract.Revision { number: 2 }, state: .Organisation(many) })?
+    }
+    room.told.clear()
+    room.opens_the_wall(core)?
+    match habit {
+        .TheShortcut => {
+            assert room.told.contains(.Subscribe(.Glimpse(terminal_of(2))))
+            room.hits(core, CONTROL | SHIFT, 'a')?
+            let _ = room.rest(600)
+            assert !room.shell.state.crypt.is_on() && room.shell.state.current_tab_id() == .Some(id(1))
+            assert room.shell.scene.rect_of(terminal_id()) is .Some(_) && room.shell.scene.rect_of(crypt_id()) is .None
+        }
+        .AClick => {
+            room.press(room.cell(2), 0)
+            room.turn(core)?
+            assert !room.shell.state.crypt.is_on() && room.shell.state.current_tab_id() == .Some(id(2))
+            assert room.told.contains(.Subscribe(.Terminal(terminal_of(2))))
+        }
+        .ARightClick => {
+            let place = room.cell(2)
+            room.press(place, RIGHT_BUTTON)
+            let _ = room.rest(300)
+            assert room.shell.state.crypt.is_on() && room.shell.state.crypt.cursor() == .Some(id(2))
+            let .Some(rename) = room.shell.scene.rect_of(menu_row_id(1)) else { assert false }
+            assert rename.x >= place.x + place.w / 3.0 - 1.0 && rename.y > place.y + place.h / 2.0
+            room.press(rename, 0)
+            let _ = room.rest(600)
+            assert !room.shell.state.crypt.is_on() && room.shell.state.current_tab_id() == .Some(id(2)) && room.shell.state.trail.renaming is .Some(_)
+        }
+        .TheWheel => {
+            assert room.shell.state.crypt.offset() == 0.0
+            let first = room.cell(1)
+            room.points_at(first)
+            room.flicks(-120.0)
+            let _ = room.rest(300)
+            assert room.shell.state.crypt.is_on()
+                && room.shell.state.crypt.offset() > 0.0 && room.shell.scene.rect_of(cell_id(1)) is .None
+            room.flicks(400.0)
+            let _ = room.rest(300)
+            assert room.shell.state.crypt.offset() == 0.0 && room.cell(1) == first
+        }
+    }
+    assert !room.typed_in_a_program()
+}
+
+priv fn wall_is_used(habit: WallHabit)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let folder = std.r#test.TempDir.new_in("/tmp", "vlad_window")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let path = folder.join("core.sock")?
+    let listener = std.sys.Unix.listen(path, 1)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { client.ByteStream.UnixSocket(path) } {
+        let shell = window_of("/home/ana")
+        take_turn(mut shell) { => client.CoreStart.Started }
+        let core = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move core)
+        std.sys.Net.set_nonblocking(core, true)?
+        let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+        room.settle(core)?
+        room.uses_the_wall(core, habit)?
+        close_shell(mut room.shell)
+    }
+}
+
+@tag("processes")
+test "Ctrl+Shift+A pressed in the window opens the wall and closes it again, and no program hears of it" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { wall_is_used(.TheShortcut)? }
+}
+
+@tag("processes")
+test "a click on a cell goes into its session" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { wall_is_used(.AClick)? }
+}
+
+@tag("processes")
+test "a right click on a cell opens its menu where the pointer is, and its name is offered in the session" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { wall_is_used(.ARightClick)? }
+}
+
+@tag("processes")
+test "the wheel moves a wall that is taller than the window, and stops at its ends" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Desktop.Silent } { wall_is_used(.TheWheel)? }
+}

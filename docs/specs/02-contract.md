@@ -42,6 +42,9 @@ history, and then the same events as `Terminal`. It needs no `Attach`, so watchi
 never takes its lead and never marks it as seen. It came with 2.5. Under an older core it is not asked for,
 and a client shows the names and states it has from `organisation` without rows.
 
+`Endings` came with it: the terminals whose program has ended, sent whole at once and again whenever a program ends or
+starts anew. A client knows with it that a session has ended before it has seen anything of its screen.
+
 ## Documents
 
 An edit is a replacement of a range at a revision. The client shows it at once and reconciles with the
