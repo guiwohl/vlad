@@ -14,4 +14,4 @@ Vlad keeps coding agents alive and visible, and lets one person read and write M
 ## Not in version 1
 
 Running or debugging code, a terminal inside the editor, rich editing of source code, PDF, Word and
-EPUB previews, plugins, macOS, Windows. SSH is designed for, not built.
+EPUB previews, plugins, Windows. SSH is designed for, not built.
