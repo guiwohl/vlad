@@ -1,0 +1,37 @@
+namespace gui.app
+
+priv const COMMITTED: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_COMMIT, mods: ui.engine.COMMIT_COMPOSED, a: 0, b: 0, t_ns: 0 }
+
+@tag("processes")
+test "on a Mac text is composed where the terminal has its cursor, and only while it has the keyboard" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_composing")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            let .Some(area) = room.shell.scene.rect_of(terminal_id()) else { assert false }
+            let .Some(place) = room.shell.input_place(.MacOs) else { assert false }
+            let cell = room.shell.state.screen.pane.metrics
+            assert place.x == area.x + cell.pad_x + 19.0 * cell.cell_w && place.y == area.y + cell.pad_y
+            assert room.shell.input_place(.Linux) is .None
+            for keyboard in [Keyboard.Recorder, Keyboard.Sidebar] {
+                room.shell.state.keyboard = keyboard
+                assert room.shell.input_place(.MacOs) is .None
+            }
+            room.shell.state.keyboard = .Work
+            room.shell.committed = .Some("á")
+            room.shell.take_text(COMMITTED)
+            room.turn(core)?
+            assert room.asked(.Terminal { terminal: terminal_of(1), command: .Input(std.bytes.of_str("á")) })
+        }
+    }
+}
