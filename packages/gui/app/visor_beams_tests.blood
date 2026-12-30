@@ -1,0 +1,91 @@
+namespace gui.app
+
+priv fn Stage.with_working_spaces(count: u64) -> Stage needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_tabs([])?
+    let working = contract.organisation.Snapshot { folders: [], spaces: [], tabs: [], documents: [] }
+    for at in 1..=count {
+        let own = contract.SpaceId { number: at }
+        working.spaces.push(contract.organisation.Space { space: own, place: contract.organisation.ItemPlace { parent: .None, index: at.to_u32() }, ..space() })
+        working.tabs.push(contract.organisation.Tab { place: contract.organisation.TabPlace { space: own, index: 0 }, ..tab(at, 0, .Agent(.Claude), .Working) })
+    }
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 2 }, state: .Organisation(working) })?
+    stage.revision = 2
+    stage
+}
+
+@derive(Copy, Eq, Show)
+priv struct SentBeam { space: contract.SpaceId, at: u64 }
+
+priv fn Stage.crossings_during(mut stage: Stage, milliseconds: u64) -> Vec<SentBeam> needs { client.ByteStream, client.MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let crossings: Vec<SentBeam> = []
+    let end = stage.clock + milliseconds
+    while stage.clock < end {
+        stage.clock += 50
+        let sent = stage.state.beams.sent
+        stage.send(.TimePassed)?
+        if stage.state.beams.sent != sent && stage.state.beams.last is .Some(space) { crossings.push(SentBeam { space, at: stage.clock }) }
+    }
+    crossings
+}
+
+test "the light crosses one visor at a time and each one no more often than every five seconds" {
+    provide { client.ByteStream.Memory } {
+        for count in [1u64, 3, 9] {
+            let stage = Stage.with_working_spaces(count)?
+            let crossings = stage.crossings_during(60_000)?
+            assert crossings.len() >= 6 * count
+            for at in 1..crossings.len() {
+                assert crossings[at].at - crossings[at - 1].at >= 500
+                for before in 0..at { assert crossings[before].space != crossings[at].space || crossings[at].at - crossings[before].at >= 4_900 }
+            }
+        }
+    }
+}
+
+test "a visor waits to be crossed while the person types" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_working_spaces(1)?
+        for _ in 0..40 {
+            stage.state.typed_at = .Some(after_ms(stage.clock))
+            assert stage.crossings_during(400)?.is_empty()
+        }
+        assert stage.crossings_during(1_500)?.len() == 1
+    }
+}
+
+test "no visor is crossed, and nobody is woken for it, when it would not be seen or is not wanted" {
+    provide { client.ByteStream.Memory } {
+        let elsewhere = Stage.with_working_spaces(2)?
+        assert elsewhere.state.beams.next_at is .Some(_)
+        elsewhere.send(.FocusMoved(.Elsewhere))?
+        assert elsewhere.state.beams.next_at is .None && elsewhere.crossings_during(20_000)?.is_empty()
+        let hidden = Stage.with_working_spaces(2)?
+        hidden.send(.Pressed(.ToggleSidebar))?
+        assert hidden.state.beams.next_at is .None && hidden.crossings_during(20_000)?.is_empty()
+        let still = Stage.with_working_spaces(2)?
+        still.send(.DesktopMotionTold(.Reduced))?
+        assert still.state.beams.next_at is .None && still.crossings_during(20_000)?.is_empty()
+    }
+}
+
+test "a window where nobody works is not woken by its visors" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_working_spaces(1)?
+        stage.happens(.TabStatusChanged { tab: id(1), status: .Idle })?
+        assert stage.state.beams.next_at is .None && stage.crossings_during(20_000)?.is_empty()
+    }
+}
+
+test "the heading of a space on the wall is crossed with the sidebar hidden, and shows what its mark in the sidebar shows" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_working_spaces(2)?
+        stage.send(.Pressed(.ToggleSidebar))?
+        stage.send(.Pressed(.TurnCrypt))?
+        assert stage.crossings_during(10_000)?.len() >= 2
+        let .Some(organisation) = stage.state.organisation() else { assert false }
+        for group in stage.state.crypt_contents().groups {
+            assert group.signal == gui.sidebar.Signal.of(organisation, group.space, stage.state.sidebar_contents().beams_across)
+            assert group.signal.activity == .Working
+        }
+    }
+}
