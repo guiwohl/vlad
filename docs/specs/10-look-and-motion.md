@@ -5,7 +5,7 @@ pleasure to look at and to use. It wins over older words about looks in the othe
 
 ## Principles
 
-1. Calm first. One ground, hairlines, small text, a lot of air between groups and little inside them.
+1. Calm first. A dark room lit by the work inside it: a serious, precise instrument, never cute. Small text, a lot of air between groups and little inside them.
 2. Colour is information. Avatars of spaces and icons of agents carry their own colour, in the tree and the breadcrumb only while the agent works; levels carry theirs; the rest is ink.
 3. Everything that appears comes from somewhere, and goes back there.
 4. Motion never makes a person wait. Input is accepted during every movement, and a movement can be reversed halfway.
@@ -15,14 +15,52 @@ pleasure to look at and to use. It wins over older words about looks in the othe
 
 | Thing | Value |
 |---|---|
-| Interface text | 13, secondary 12, never thin |
+| Interface text | 13, secondary 12, never thin; the ladder is in [Type](#type) |
 | Row of a list | 24 high; compact 22 |
 | Icons | 16 in rows, 14 beside secondary words |
 | Spacing | 4, 8, 12, 16, 24, 32 |
 | Radius | 6 rows and controls, 10 cards inside a panel, 14 panels |
 | Lines | hairlines in the border colour at low strength |
 
-The sidebar and the content share the ground of the theme. A hairline divides them, not a block of gray.
+## Materials
+
+Every surface is lit from above and takes its colours from the theme, so any theme of the desktop works. `gui.theme.Material`
+says how a height looks and `gui.parts` draws it; no view sets its own shadow, rim or gradient.
+
+| Height | What stands there | How it is told |
+|---|---|---|
+| The room | the ground of the window and of the Crypt | the darkest tone, with the light of the space |
+| Veil | the sidebar | thin: the light of the room shows through |
+| Pane | terminals, pages, cells of the Crypt | solid, a brighter upper edge, a short shadow in the gap |
+| Control | buttons, fields, chosen rows | a slight fall of light and a fine rim; pressed, it sinks |
+| Floating | menus, the palette, dialogs, notices | the brightest rim and the only deep shadow |
+
+On paper the same heights are told by white sheets and real shadows. The large panels are a little darker than a menu, with
+the light of the room very low on their upper edge, so what they hold leads. The chosen session of the Crypt is the same pane, raised.
+
+## The light of the room
+
+Behind the panes stands a soft light in the strong tone of the avatar of the current space (`avatars.strong_colour_of`), from
+the side of the sidebar and as high as the space stands in the list. On the wall of the Crypt it belongs to the space of the chosen session.
+
+- It is atmosphere. Every hue has the same brightness, and none is much more colourful than another: violet and blue are held back.
+- The ground stays darker than every pane, and words on the sidebar keep the contrast of the theme where the light is strongest.
+- Another space brings its light over 600 ms, from the colours on screen, so walking quickly through the Crypt never flashes. Then it is still and draws nothing.
+- Colours of status are always stronger than the light, which passes under the rims of the Crypt.
+
+## Type
+
+| Role | Size | Used for |
+|---|---|---|
+| Display | 30 | the one figure or sentence of an empty place |
+| Title | 22 | the name of a page, a panel or the Crypt |
+| Heading | 17 | sections, the breadcrumb, the spaces of the Crypt |
+| Question | 18 | what is typed into the palette |
+| Body, Label | 13 | everything else; Label is medium |
+| Caption | 12 | secondary words |
+
+Sizes come from these roles only. The graphics library on Linux cannot ask a font for figures of one width, so columns of
+figures line up by their right edge.
 
 ## Motion
 
@@ -30,9 +68,10 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 |---|---|---|
 | Touch | hover, press, focus | 90 ms, ease out |
 | Move | selection sliding between rows, switches, disclosure | spring, 180 ms, no overshoot |
-| Arrive | panels, menus | spring, 200 ms, overshoot under 1 %, at rest by 260 ms |
+| Arrive | panels, menus | spring, 180 ms, no overshoot, at rest by 260 ms |
 | Leave | the same things going away | 160 ms, always quicker than arriving |
 | Tell | bars, charts and figures reaching their value | spring, 200 ms, staggered by 18 ms over the first five, once per opening |
+| Shine | the light of the room going to another space | spring, 600 ms, no overshoot |
 | Zoom | between the open terminal and the wall of the Crypt | spring, 280 ms, no overshoot, at rest by about 320 ms |
 | Repaint | the colours of another desktop theme | 420 ms, no overshoot |
 
@@ -40,6 +79,11 @@ The sidebar and the content share the ground of the theme. A hairline divides th
   content, is scaled evenly from the height of that row while its centre travels to the middle; the
   dimming of the rest, up to 40 % black, follows the same progress. The panel is opaque from 35 % of the way, so
   nothing reads through it. Content is laid out once, at full size.
+- Depth: behind a dialog, the palette or a large panel the window recedes to 0.985 of its size and the shade falls with the same progress. The terminal and the pages keep the size they had, so no program is resized.
+- While the window waits for its core at the start it stands back the same way, and steps forward once, in 160 ms. The keyboard never waits for it.
+- A menu grows out of the point or the word that opened it, and holds every key from its first frame.
+- Going to the next session, the content settles from below; to the one before, from above.
+- A colour that follows a spring frame by frame has no transition of its own: the library starts a transition again at every change, and the colour would wait and then jump.
 - Everything in a panel is at rest at most 450 ms after the key, stagger included.
 - The first moving frame is on screen within one frame of the key.
 - Movements start from the present position and speed, so a second key press reverses them without a jump.
@@ -53,6 +97,10 @@ The sidebar and the content share the ground of the theme. A hairline divides th
 - Another theme of the desktop arrives as a blend of every colour, those of the terminal and of Markdown pages included, and goes on from the colours on screen when a third one comes. The first theme is simply there, and programs in terminals hear of the new one once, at the start.
 - Reduced motion turns all of it into a fade of 90 ms. It follows the desktop unless the person chooses Full or Reduced; a desktop that does not answer means Full.
 - Nothing is drawn while nothing moves. A mark that turns without end is drawn 30 times a second, and 10 times while the window has no focus. A frame of a movement costs less than 4 ms on this machine.
+
+What keeps it so: the processor pays for each piece, about 4.5 µs, and the graphics for each large area covered twice. The light
+and the shadows of panes and cells are therefore a few coloured triangles in the node that is already there, never extra layers, and a
+pane has one background. A deep shadow of the library belongs to small surfaces and to the one panel that is open.
 
 ## Agents
 
