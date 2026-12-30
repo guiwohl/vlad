@@ -1,7 +1,7 @@
 set shell := ["sh", "-eu", "-c"]
 
 export PATH := env("HOME") / ".blood/bin:" + env("PATH")
-export BLOOD_CC := env("BLOOD_CC", env("HOME") / ".local/wgpu-native/bin/wgpu-cc")
+export BLOOD_CC := env("BLOOD_CC", if os() == "macos" { "clang" } else { env("HOME") / ".local/wgpu-native/bin/wgpu-cc" })
 
 blood := "blood " + env("BLOOD_FLAGS", "")
 
