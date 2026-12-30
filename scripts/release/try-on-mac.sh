@@ -15,6 +15,7 @@ leave() {
     rm -rf "$HOME"
 }
 trap leave EXIT
+mkdir -p "$HOME/Library/Application Support"
 
 refuses() {
     if sh scripts/install.sh; then
