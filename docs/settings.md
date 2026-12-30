@@ -119,7 +119,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 |---|---|---|---|---|
 | `files.hidden` | Hidden files | `shown` | one of shown, hidden | Whether files whose names start with a dot appear in the tree. |
 | `files.ignored` | Git ignored files | `dimmed` | one of shown, dimmed, hidden | How files that git ignores appear in the tree. |
-| `files.sort_order` | Sort order | `folders_first` | one of folders_first, mixed | How the tree orders its entries. |
+| `files.sort_order` | Sort order | `type` | one of type, mixed, name_descending, extension | How the tree orders its entries. By type, hidden folders come first, then folders, hidden files and files. |
 | `files.excluded` | Excluded names | `.git, .DS_Store` | a list of texts | Names that never appear in the tree. |
 | `files.large_file_limit` | Large file limit | `10` | a whole number from 1 to 512 | The size in megabytes above which a file is not opened as text. |
 
