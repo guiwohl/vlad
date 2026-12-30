@@ -1,0 +1,58 @@
+namespace cli
+
+priv const FETCHED_WITHIN_NS: u64 = 900_000_000_000
+
+priv const ANSWERS_WITHIN_NS: u64 = 10_000_000_000
+
+fn new_version_taken() -> contract.updates.Standing needs { Reach } fails { Failure } {
+    if (try ask_core(.Updates(.Look), PATIENCE_OF_A_PERSON_NS)) is .Err(_) { return .Unknown }
+    let deadline = std.sys.Clock.now() + FETCHED_WITHIN_NS
+    let found = settled_before(deadline)?
+    if found is .Ready(_) {
+        let _ = ask_core(.Updates(.Place), PATIENCE_OF_A_PERSON_NS)?
+        settled_before(deadline)?
+    } else { found }
+}
+
+fn make_sure_it_answers(news: contract.updates.News) needs { Reach } fails { Failure } {
+    let deadline = std.sys.Clock.now() + ANSWERS_WITHIN_NS
+    loop {
+        match standing_of_updates()? {
+            .Placed(_) | .Current | .Out(_) | .Fetching { .. } | .Ready(_) => return
+            .Failed(explanation) => fail not_done(explanation)
+            .Unknown | .Looking | .Placing(_) => if std.sys.Clock.now() >= deadline { fail not_done("Vlad ${news.version} did not answer, so the version before is back.") }
+        }
+        std.sys.Clock.sleep(std.time.nanos(ASKED_EVERY_NS))
+    }
+}
+
+priv fn settled_before(deadline: u64) -> contract.updates.Standing needs { Reach } fails { Failure } {
+    loop {
+        let standing = standing_of_updates()?
+        if !is_under_way(standing) { return standing }
+        if std.sys.Clock.now() >= deadline { fail not_done("The new version is still being fetched; run vlad update again later.") }
+        std.sys.Clock.sleep(std.time.nanos(ASKED_EVERY_NS))
+    }
+}
+
+priv fn standing_of_updates() -> contract.updates.Standing needs { Reach } fails { Failure } {
+    match look_at(.Updates)? {
+        .Updates(standing) => standing
+        _ => .Unknown
+    }
+}
+
+fn is_under_way(standing: contract.updates.Standing) -> bool { standing is .Looking | .Fetching { .. } | .Placing(_) }
+
+fn words_for(standing: contract.updates.Standing) -> Option<str> fails { Failure } {
+    match standing {
+        .Unknown | .Looking | .Current | .Fetching { .. } | .Placing(_) | .Ready(_) => .None
+        .Out(news) => .Some("Vlad ${news.version} is out. The installer did not put this copy there, so update it the way you installed it.")
+        .Placed(news) => {
+            let lines: Vec<str> = ["Vlad ${news.version} is in place."]
+            for change in news.changes { lines.push("- $change") }
+            .Some(std.text.join(lines, "\n"))
+        }
+        .Failed(explanation) => fail not_done(explanation.clone())
+    }
+}

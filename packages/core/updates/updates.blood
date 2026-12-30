@@ -1,0 +1,227 @@
+namespace core.updates
+
+pub const FIRST_LOOK_MS: u64 = 180_000
+
+pub const LOOKED_EVERY_MS: u64 = 86_400_000
+
+pub const TRIED_AGAIN_MS: u64 = 3_600_000
+
+pub const SPREAD_MS: u64 = 1_800_000
+
+@derive(Copy, Eq, Show) pub enum Checks { Daily, OnlyWhenAsked }
+
+@derive(Copy, Eq, Show) pub enum Origin { ThisInstaller, SomethingElse }
+
+@derive(Copy, Eq, Show) pub enum Cause { Unreachable, NotTrusted }
+
+@derive(Eq, Show) pub struct Offer { pub release: releases.Release, pub package: releases.Package, pub origin: Origin }
+
+@derive(Eq, Show) pub struct Memory {
+    pub origin: Origin
+    pub placed: Option<contract.updates.News>
+    pub begun: Option<Offer>
+    pub unanswered: Option<str> = .None
+}
+
+@derive(Eq, Show) pub enum Errand {
+    Recall
+    Look
+    Fetch { offer: Offer }
+    Prepare { offer: Offer }
+    Place { offer: Offer }
+    KeepNew
+    RefuseNew
+}
+
+@derive(Eq, Show) pub enum Happening {
+    Recalled { memory: Memory }
+    NothingToFollow
+    Looked { offer: Option<Offer> }
+    LookFailed { cause: Cause, explanation: str }
+    Fetched { offer: Offer, received: u64 }
+    FetchFailed { explanation: str }
+    Prepared { offer: Offer }
+    PrepareFailed { explanation: str }
+    PutInPlace { offer: Offer }
+    PlacingFailed { offer: Offer, explanation: str }
+    NewKept
+    NewRefused
+    RefusingFailed { explanation: str }
+}
+
+@derive(Copy, Eq) priv enum Pursuit { Resting, ByItself, ForAPerson }
+
+pub struct State {
+    priv standing: contract.updates.Standing
+    priv offer: Option<Offer>
+    priv origin: Origin
+    priv pursuit: Pursuit
+    priv look_at_ms: Option<u64>
+    priv spread_ms: u64
+    priv is_recalling: bool
+    priv has_taken_over: bool
+}
+
+pub fn State.unwatched() -> State {
+    State { standing: .Unknown, offer: .None, origin: .SomethingElse, pursuit: .Resting, look_at_ms: .None, spread_ms: 0, is_recalling: false, has_taken_over: false }
+}
+
+pub fn State.begin(mut state: State, chance: u64) -> core.Reaction {
+    state.spread_ms = chance % SPREAD_MS
+    state.is_recalling = true
+    asking(.Recall)
+}
+
+pub fn State.standing(state: State) -> contract.updates.Standing { state.standing.clone() }
+
+pub fn State.next_deadline(state: State, checks: Checks) -> Option<u64> {
+    if checks == .Daily && state.pursuit == .Resting { state.look_at_ms } else { .None }
+}
+
+pub fn State.time_passed(mut state: State, checks: Checks, now_ms: u64) -> core.Reaction {
+    let .Some(due_ms) = state.next_deadline(checks) else { return core.Reaction.none() }
+    if due_ms > now_ms { return core.Reaction.none() }
+    state.look_at_ms = .None
+    state.pursuit = .ByItself
+    let reaction = if state.standing is .Placed(_) { asking(.KeepNew) } else { core.Reaction.none() }
+    reaction.then(asking(.Look))
+    reaction
+}
+
+pub fn State.obey(mut state: State, command: contract.updates.Command, asker: core.Asker) -> core.Reaction {
+    let reaction = core.Reaction.answering(asker, .Nothing)
+    match command {
+        .Look => if state.may_look_when_asked() {
+            if state.standing is .Placed(_) { reaction.then(asking(.KeepNew)) }
+            if state.pursuit == .Resting && !state.is_recalling { reaction.then(asking(.Look)) }
+            if state.pursuit == .Resting || state.standing is .Unknown | .Current | .Placed(_) | .Failed(_) { reaction.then(state.stand(.Looking)) }
+            state.pursuit = .ForAPerson
+        }
+        .Place => {
+            if state.standing is .Placing(_) | .Placed(_) { return reaction }
+            if !(state.standing is .Ready(_)) || state.offer.is_none() { return refused(asker, "No new version is ready.") }
+            let .Some(offer) = state.offer.clone() else { return reaction }
+            reaction.then(state.stand(.Placing(news_of(offer.release))))
+            reaction.then(asking(.Place(offer)))
+        }
+        .KeepNew => if state.standing is .Placed(_) { reaction.then(asking(.KeepNew)) }
+        .RefuseNew(explanation) => {
+            if !(state.standing is .Placed(_)) { return refused(asker, "The version before is no longer kept.") }
+            reaction.then(state.refuse_new(explanation))
+        }
+    }
+    reaction
+}
+
+pub fn State.new_program_failed(mut state: State, explanation: str) -> core.Reaction {
+    if state.standing is .Placed(_) { state.refuse_new("The new version could not take over: $explanation. The version before is back.") } else { core.Reaction.none() }
+}
+
+pub fn State.happened(mut state: State, happening: Happening, checks: Checks, now_ms: u64) -> core.Reaction {
+    match happening {
+        .Recalled(memory) => state.recall(memory, checks, now_ms)
+        .NothingToFollow => core.Reaction.none()
+        .Looked(found) => {
+            let .Some(offer) = found else {
+                state.offer = .None
+                return state.rest(.Current, now_ms + LOOKED_EVERY_MS)
+            }
+            if state.standing is .Ready(news) && news.version == offer.release.version { return state.rest(state.standing(), now_ms + LOOKED_EVERY_MS) }
+            state.origin = offer.origin
+            if offer.origin == .SomethingElse { return state.rest(.Out(news_of(offer.release)), now_ms + LOOKED_EVERY_MS) }
+            state.pursue(offer, 0)
+        }
+        .LookFailed { cause, explanation } => {
+            let reaction = if cause == .NotTrusted { core.Reaction.asking(.Note(explanation.clone())) } else { core.Reaction.none() }
+            reaction.then(state.give_up(explanation, now_ms + if cause == .NotTrusted { LOOKED_EVERY_MS } else { TRIED_AGAIN_MS }))
+            reaction
+        }
+        .Fetched { offer, received } => {
+            if state.pursuit == .ByItself && checks == .OnlyWhenAsked { return state.rest(.Unknown, now_ms + TRIED_AGAIN_MS) }
+            state.pursue(offer, received)
+        }
+        .FetchFailed(explanation) => state.give_up(explanation, now_ms + TRIED_AGAIN_MS)
+        .Prepared(offer) => {
+            state.offer = .Some(offer.clone())
+            state.rest(.Ready(news_of(offer.release)), now_ms + LOOKED_EVERY_MS)
+        }
+        .PrepareFailed(explanation) => {
+            let reaction = core.Reaction.asking(.Note(explanation.clone()))
+            reaction.then(state.give_up(explanation, now_ms + LOOKED_EVERY_MS))
+            reaction
+        }
+        .PutInPlace(offer) => {
+            state.offer = .None
+            state.stand(.Placed(news_of(offer.release)))
+        }
+        .PlacingFailed { explanation, .. } => {
+            state.offer = .None
+            let reaction = core.Reaction.asking(.Note(explanation.clone()))
+            reaction.then(state.rest(.Failed(explanation.clone()), now_ms + TRIED_AGAIN_MS))
+            reaction
+        }
+        .NewKept => if state.standing is .Placed(_) { state.stand(.Current) } else { core.Reaction.none() }
+        .NewRefused => core.Reaction.none()
+        .RefusingFailed(explanation) => core.Reaction.asking(.Note(explanation.clone()))
+    }
+}
+
+priv fn State.recall(mut state: State, memory: Memory, checks: Checks, now_ms: u64) -> core.Reaction {
+    state.is_recalling = false
+    state.origin = memory.origin
+    state.has_taken_over = memory.placed is .Some(_)
+    if memory.placed is .Some(news) { return state.rest(.Placed(news.clone()), now_ms + LOOKED_EVERY_MS) }
+    if memory.unanswered is .Some(version) { return state.rest(.Failed("Vlad $version did not answer, so the version before is back."), now_ms + FIRST_LOOK_MS) }
+    if state.pursuit == .ForAPerson { return state.look_for_a_person(now_ms) }
+    state.look_at_ms = .Some(now_ms + FIRST_LOOK_MS + state.spread_ms)
+    let .Some(offer) = memory.begun else { return core.Reaction.none() }
+    if checks == .OnlyWhenAsked { return core.Reaction.none() }
+    state.pursuit = .ByItself
+    state.pursue(offer, 0)
+}
+
+priv fn State.look_for_a_person(mut state: State, now_ms: u64) -> core.Reaction {
+    if state.origin == .ThisInstaller { asking(.Look) } else { state.rest(.Unknown, now_ms + FIRST_LOOK_MS) }
+}
+
+priv fn State.pursue(mut state: State, offer: Offer, received: u64) -> core.Reaction {
+    let reaction = state.stand(.Fetching { news: news_of(offer.release), received, size: offer.package.bytes })
+    reaction.then(asking(if received >= offer.package.bytes { .Prepare(offer.clone()) } else { .Fetch(offer.clone()) }))
+    reaction
+}
+
+priv fn State.give_up(mut state: State, explanation: str, look_at_ms: u64) -> core.Reaction {
+    if state.standing is .Ready(_) | .Out(_) { return state.rest(state.standing(), look_at_ms) }
+    state.rest(if state.pursuit == .ForAPerson { .Failed(explanation.clone()) } else { .Unknown }, look_at_ms)
+}
+
+priv fn State.refuse_new(mut state: State, explanation: str) -> core.Reaction {
+    let reaction = state.stand(.Failed(explanation.clone()))
+    reaction.then(core.Reaction.asking(.Note(explanation.clone())))
+    reaction.then(asking(.RefuseNew))
+    reaction
+}
+
+priv fn State.rest(mut state: State, standing: contract.updates.Standing, look_at_ms: u64) -> core.Reaction {
+    state.pursuit = .Resting
+    state.look_at_ms = .Some(look_at_ms + state.spread_ms)
+    state.stand(standing)
+}
+
+priv fn State.stand(mut state: State, standing: contract.updates.Standing) -> core.Reaction {
+    if state.standing == standing { return core.Reaction.none() }
+    state.standing = standing.clone()
+    core.Reaction { renewed: [.Updates], ..core.Reaction.none() }
+}
+
+priv fn State.may_look_when_asked(state: State) -> bool {
+    (state.is_recalling || state.origin == .ThisInstaller) && !(state.standing is .Ready(_) | .Placing(_)) && (state.has_taken_over || !(state.standing is .Placed(_)))
+}
+
+priv fn asking(errand: Errand) -> core.Reaction { core.Reaction.asking(.Errand(.Updates(errand.clone()))) }
+
+priv fn refused(asker: core.Asker, explanation: str) -> core.Reaction { core.Reaction.refusing(asker, core.refusal(.Missing, explanation.clone())) }
+
+fn news_of(release: releases.Release) -> contract.updates.News {
+    contract.updates.News { version: release.version.clone(), changes: release.news.clone() }
+}

@@ -1,0 +1,59 @@
+namespace releases
+
+pub const LARGEST_PACKAGE: u64 = 157_286_400
+
+pub const LARGEST_BULLETIN: u64 = 65_536
+
+@derive(Eq, Show, std.Json) pub struct Package { pub target: str, pub file: str, pub bytes: u64, pub sha256: str }
+
+@derive(Eq, Show, std.Json) pub struct Release { pub version: str, pub date: str, pub news: Vec<str>, pub packages: Vec<Package> }
+
+@derive(Eq, Show) pub enum Distrust {
+    NotSigned
+    Unreadable { reason: str }
+}
+
+@derive(Eq, Show) pub enum Verdict {
+    NothingNewer
+    NothingForThisSystem
+    Newer { package: Package }
+}
+
+pub fn Distrust.explanation(distrust: Distrust) -> str {
+    match distrust {
+        .NotSigned => "The list of versions does not carry the signature of Vlad, so it was left alone."
+        .Unreadable(reason) => "The list of versions cannot be read: $reason."
+    }
+}
+
+pub fn read_release(bulletin: [u8], signature: [u8], keys: [str]) -> Release fails { Distrust } {
+    if !is_signed_by_any(bulletin, signature, keys) { fail .NotSigned }
+    let text = std.text.from_utf8(bulletin.to_vec()) catch { std.Malformed { .. } => fail .Unreadable("it is not text") }
+    let release = std.json.decode<Release>(text) catch { std.json.Bad { .. } => fail .Unreadable("it is not what a release looks like") }
+    if Version.parse(release.version).is_none() { fail .Unreadable("\"${release.version}\" is not a version") }
+    for package in release.packages {
+        if !is_plain_name(package.file) { fail .Unreadable("a file has a name that is not allowed") }
+        if package.bytes == 0 || package.bytes > LARGEST_PACKAGE { fail .Unreadable("a file has a size that is not allowed") }
+        if package.sha256.len() != 64 || !std.enc.is_lower_hex(package.sha256) { fail .Unreadable("a file has no sum") }
+    }
+    release
+}
+
+pub fn Release.weigh(release: Release, own: Version, target: str) -> Verdict {
+    let .Some(offered) = Version.parse(release.version) else { return .NothingNewer }
+    if !offered.is_newer_than(own) { return .NothingNewer }
+    for package in release.packages {
+        if package.target == target { return .Newer(package.clone()) }
+    }
+    .NothingForThisSystem
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.starts_with(".") { return false }
+    for at in 0..name.len() {
+        let letter = name.byte(at)
+        let is_plain = std.text.is_ascii_alpha(letter) || (letter >= '0' && letter <= '9') || letter == '-' || letter == '_' || letter == '.'
+        if !is_plain { return false }
+    }
+    true
+}

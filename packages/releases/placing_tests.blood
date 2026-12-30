@@ -1,0 +1,219 @@
+namespace releases
+
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live }
+
+priv struct OwnCopy { house: Storehouse, bin: str }
+
+priv fn script(words: str) -> str { "#!/bin/sh\necho $words\n" }
+
+priv fn home_with(folder: str, version: str) -> OwnCopy needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = OwnCopy { house: Storehouse { state_folder: "$folder/state" }, bin: "$folder/bin" }
+    std.sys.Fs.make_dir_all(at.bin)?
+    std.sys.Fs.make_dir_all(at.house.state_folder)?
+    for name in PROGRAMS { program_at("${at.bin}/$name", script("$name $version"))? }
+    std.sys.write_text(receipt_path(at.house.state_folder), receipt_for(at, version).text())?
+    at
+}
+
+priv fn program_at(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, 0o755)?
+}
+
+priv fn receipt_for(at: OwnCopy, version: str) -> Receipt {
+    Receipt { version: version.clone(), programs: [
+        Installed { path: "${at.bin}/$name", sha256: sum_of(std.bytes.of_str(script("$name $version"))) } for name in PROGRAMS
+    ] }
+}
+
+priv fn archive_of(entries: Vec<(tar.Header, str)>) -> Vec<u8> fails { tar.Error } {
+    let packed: Vec<u8> = []
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    for (header, text) in entries { writer.write_entry(header, std.bytes.of_str(text), mut packed)? }
+    writer.finish(mut packed)?
+    std.compress.gzip.compress(packed)
+}
+
+priv fn program_entry(name: str, version: str) -> (tar.Header, str) {
+    let text = script("$name $version")
+    (tar.Header { mode: 0o755, ..tar.Header.file("bin/$name", text.len()) }, text)
+}
+
+priv fn good_archive(version: str) -> Vec<u8> fails { tar.Error } {
+    archive_of([(tar.Header.dir("bin"), ""), program_entry("vlad", version), program_entry("vlad-window", version), (tar.Header.file("share/icon.svg", 1), "x")])?
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn runs(at: OwnCopy, version: str) -> bool needs { std.sys.Fs } {
+    text_at("${at.bin}/vlad") == script("vlad $version") && text_at("${at.bin}/vlad-window") == script("vlad-window $version")
+}
+
+priv fn is_tidy(at: OwnCopy) -> bool needs { std.sys.Fs } { (std.sys.Fs.list(at.bin) ?? []).len() == 2 }
+
+priv fn staged(at: OwnCopy, version: str) -> Release needs { std.sys.Fs } fails { std.sys.IoError, tar.Error, Trouble } {
+    let archive = good_archive(version)?
+    put_aside(at.house.ready(), unpacked(archive, .Program)?)?
+    release_of(version, archive)
+}
+
+test "a receipt says what the installer put there, and nothing else is a receipt" {
+    let receipt = Receipt { version: "0.1.0", programs: [Installed { path: "/home/a b/bin/$name", sha256: sum_of(b"x") } for name in PROGRAMS] }
+    assert Receipt.read(receipt.text()) == .Some(receipt.clone())
+    for text in ["", "installed by vlad 1\n", receipt.text().replace("vlad 1", "vlad 2"), receipt.text().replace("/home", "home"), receipt.text().replace("vlad-window", "vlad-door")] {
+        assert Receipt.read(text).is_none()
+    }
+}
+
+test "only the copy the installer put there counts as its own" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-receipt")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        let state = at.house.state_folder.clone()
+        assert receipt_of_own_copy(state, "${at.bin}/vlad") == .Some(receipt_for(at, "0.1.0"))
+        assert receipt_of_own_copy(state, "/elsewhere/vlad").is_none()
+        program_at("${at.bin}/vlad", "built by hand")?
+        assert receipt_of_own_copy(state, "${at.bin}/vlad").is_none()
+        std.sys.Fs.remove(receipt_path(state))?
+        assert receipt_of_own_copy(state, "${at.bin}/vlad").is_none()
+    }
+}
+
+test "a new version takes the place of the former one, which is kept until the new one has answered" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-place")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        at.house.put_in_place(receipt_for(at, "0.1.0"), staged(at, "0.2.0")?)?
+        assert runs(at, "0.2.0") && !is_tidy(at)
+        assert receipt_of_own_copy(at.house.state_folder, "${at.bin}/vlad") == .Some(receipt_for(at, "0.2.0"))
+        assert at.house.remember_change()? is .Changed(_)
+        at.house.forget_former()
+        assert is_tidy(at) && at.house.remember_change()? == .NothingChanged
+    }
+}
+
+test "a new version that is refused gives way to the former one and is not offered again" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-refuse")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        at.house.put_in_place(receipt_for(at, "0.1.0"), staged(at, "0.2.0")?)?
+        at.house.refuse_new()?
+        assert runs(at, "0.1.0") && is_tidy(at) && at.house.has_refused("0.2.0") && !at.house.has_refused("0.3.0")
+        assert receipt_of_own_copy(at.house.state_folder, "${at.bin}/vlad") == .Some(receipt_for(at, "0.1.0"))
+    }
+}
+
+test "a power cut between the two programs leaves the former version" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-cut")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        at.house.put_in_place(receipt_for(at, "0.1.0"), staged(at, "0.2.0")?)?
+        program_at("${at.bin}/vlad", script("vlad 0.1.0"))?
+        assert at.house.remember_change()? == .BroughtBack
+        assert runs(at, "0.1.0") && is_tidy(at) && !at.house.has_refused("0.2.0")
+    }
+}
+
+test "a new core that starts again and again without answering gives way to the former one" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-starts")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        at.house.put_in_place(receipt_for(at, "0.1.0"), staged(at, "0.2.0")?)?
+        assert at.house.count_start("0.1.0").is_none()
+        for _ in 0..MOST_STARTS { assert at.house.count_start("0.2.0").is_none() }
+        assert at.house.count_start("0.2.0") == .Some("${at.bin}/vlad") && runs(at, "0.1.0")
+
+        at.house.put_in_place(receipt_for(at, "0.1.0"), staged(at, "0.3.0")?)?
+        at.house.has_answered()?
+        for _ in 0..MOST_STARTS + 2 { assert at.house.count_start("0.3.0").is_none() }
+        assert runs(at, "0.3.0")
+    }
+}
+
+test "without the right to write, or without room, the former version stays whole" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-denied")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        let release = staged(at, "0.2.0")?
+        for (kind, words) in [(std.sys.IoKind.Denied, "may not write"), (std.sys.IoKind.Other { code: std.os.ENOSPC }, "no room left")] {
+            provide { CopyRefused(kind) } {
+                let refused = try at.house.put_in_place(receipt_for(at, "0.1.0"), release)
+                assert refused is .Err(problem) && problem.explanation.contains(words)
+            }
+            assert runs(at, "0.1.0") && is_tidy(at)
+        }
+    }
+}
+
+priv layer CopyRefused(kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail std.sys.io(kind, from) }
+    ..
+}
+
+test "pieces that arrive one by one become the whole, and a cut one goes on where it stopped" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-pieces")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let house = Storehouse { state_folder: folder.path().clone() }
+        let package = release_of("0.2.0", b"abcdef").packages[0].clone()
+        assert house.received(package) == 0 && house.add(package, b"abc")? == 3
+        assert house.received(package) == 3 && house.add(package, b"def")? == 6
+        assert (try house.add(package, b"g")) is .Err(_) && house.received(package) == 6
+        house.clear()
+        assert house.received(package) == 0
+    }
+}
+
+test "an archive with a link, a path outside, a cut end, too few programs or no order at all is refused" {
+    let whole = good_archive("0.2.0")?
+    let bad: Vec<Vec<u8>> = [
+        archive_of([program_entry("vlad", "0.2.0"), (tar.Header.symlink("bin/vlad-window", "/bin/sh"), "")])?,
+        archive_of([program_entry("vlad", "0.2.0"), program_entry("vlad-window", "0.2.0"), (tar.Header.hardlink("bin/other", "bin/vlad"), "")])?,
+        archive_of([program_entry("vlad", "0.2.0"), program_entry("vlad-window", "0.2.0"), (tar.Header.file("../evil", 1), "x")])?,
+        archive_of([program_entry("vlad", "0.2.0"), program_entry("vlad-window", "0.2.0"), (tar.Header.file("/etc/evil", 1), "x")])?,
+        archive_of([program_entry("vlad", "0.2.0")])?,
+        whole[..whole.len() / 2].to_vec(),
+        std.bytes.of_str("not an archive"),
+    ]
+    for archive in bad { assert (try unpacked(archive, .Program)) is .Err(_) }
+    let names = [file.path.clone() for file in unpacked(whole, .Program)?]
+    assert names == ["vlad", "vlad-window"]
+}
+
+test "an archive whose sum is wrong is thrown away" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-sum")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        let archive = good_archive("0.2.0")?
+        let release = release_of("0.2.0", archive)
+        let damaged = archive.clone()
+        damaged[40] = damaged[40] ^ 1
+        let _ = at.house.add(release.packages[0], damaged)?
+        assert (try at.house.prepare(release, release.packages[0], receipt_for(at, "0.1.0"))) is .Err(problem) && problem.explanation.contains("damaged")
+        assert at.house.received(release.packages[0]) == 0
+    }
+}
+
+@tag("processes")
+test "a version is ready only when its programs start and tell that version" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-try")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = home_with(folder.path(), "0.1.0")?
+        for (told, is_fit) in [("0.2.0", true), ("0.1.0", false)] {
+            let archive = good_archive(told)?
+            let release = release_of("0.2.0", archive)
+            let _ = at.house.add(release.packages[0], archive)?
+            assert (try at.house.prepare(release, release.packages[0], receipt_for(at, "0.1.0"))).is_ok() == is_fit
+        }
+    }
+}

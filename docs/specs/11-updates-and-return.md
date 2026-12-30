@@ -27,9 +27,58 @@ restart, and find their sessions where they were: after an update, a crash, a lo
 - Every part names its version and what it understands. Unknown messages are refused one by one, never by
   closing the connection.
 - A program replaced on disk by any means (package, `just install`) is noticed and offered the same way.
-- A downloaded version is checked against its published sum before it replaces anything, and the former
-  programs are kept until the new ones have answered. Looking for a new version happens once a day, sends
-  nothing about the person, and can be turned off.
+- A version Vlad fetched itself goes through the same door; see below.
+
+## A new version
+
+The core alone looks, never the window. It reads two plain files, `latest.json` and `latest.json.sig`, from the newest
+release: a few minutes after it starts, then once a day with some spread, while `updates.check` is on.
+
+```mermaid
+flowchart LR
+    Look -->|signed, newer, for this system| Fetch
+    Fetch -->|whole, sum right| Try
+    Try -->|both programs tell the version| Ready
+    Ready -->|a person says so| Place
+    Place -->|they answer| Done
+    Place -->|they do not| Former[Former version]
+```
+
+- The signature is Ed25519 over the bytes of `latest.json`. A sum protects against damage, the signature against a changed
+  release. Two public keys may be compiled in, so that the key can change. Without one, Vlad never looks.
+- The archive arrives in pieces of 2 MiB in `updates/` of the state folder, never more than the list says and never more than
+  150 MiB. A broken download goes on where it stopped.
+- On Linux only `bin/vlad` and `bin/vlad-window` are taken from the archive, by those exact names; on macOS only plain files
+  under `Vlad.app/Contents`. A link or a path that leaves the archive refuses all of it.
+- The installer leaves a receipt, `installed` in the state folder: version, path and sum of both programs. Vlad replaces them
+  only while the receipt names the running program and both sums still fit. Every other copy is only told of a version.
+- Each new program is written beside the former one, which gets a second name. Then a journal, `updates/change`, is on disk
+  before the first of two renames.
+- On macOS the whole `Vlad.app` is written beside the former one and checked with `codesign --verify`. Then both change
+  places in one step, so there is never a moment without a `Vlad.app`. This is the only difference; it lives in `units.blood`.
+- As the core gives way, the former program stays behind for a moment as `vlad core mind`. It waits until the new core has
+  answered, for up to 30 seconds.
+
+| What goes wrong | What happens |
+|---|---|
+| No network | Nothing is said; the next try is an hour later. `vlad update` still renews the core and the terminals, says that the look failed, and exits 1 |
+| Nothing is published yet | The same as nothing newer |
+| The setting is off | Nothing is looked for, unless `vlad update` asks |
+| Not signed, wrongly signed | Left alone, and noted in the log |
+| The same version or an older one | Nothing |
+| The sum is wrong | Thrown away; fetched anew at the next look |
+| Longer than the list says | Left alone |
+| No room, or no right to write | The former version stays, and the person who clicked reads why |
+| Power cut between the two renames | The next start brings the former programs back |
+| The new core cannot be executed | The former one goes on and its programs come back |
+| The new core ends at once, or does not answer | The former program that minds it brings the former version back and starts it |
+| The new core ends three times before it answers | The fourth start brings the former one back |
+| The new window cannot draw | The core brings the former programs back |
+
+A version that was refused is not offered again. The former programs are kept until the new window has opened, or for a day.
+
+If the power goes in the moment between the new core starting and answering, and that core cannot count its own starts, nothing
+is left to bring the former version back. Running the installer again repairs it.
 
 ## Return after the end of everything
 

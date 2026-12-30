@@ -32,7 +32,7 @@ This is the compressed download for Linux on x86-64.
 
 | | Size | What it is |
 |---|--:|---|
-| Vlad | 8.5 MB | An estimate: both programs and wgpu-native, packed with zstd. There is no package yet |
+| Vlad | 12.1 MB | The published archive, 0.1.0: both programs, with wgpu-native inside |
 | Herdr app | 40.1 MB | The app and its core, 0.1.21 |
 | Orca | 234.8 MB | The rpm, its smallest Linux package, 1.4.326 |
 | Herdr | 30.3 MB | The published program, which is not compressed |

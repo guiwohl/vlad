@@ -27,7 +27,7 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad agent report working\|waiting\|finished [claude\|codex]` | Called by hooks; a named agent gives its conversation on standard input |
 | `vlad agent usage [--chain COMMAND]` | Called by Claude's status line |
 | `vlad agent hooks show\|install\|remove [claude\|codex]` | Connects the agents to vlad |
-| `vlad update` | Brings the core and the terminals to the program on disk, renews the [hooks](#hooks) of connected agents, and says so or which part stays behind and why; exits 1 when one does. Downloads nothing |
+| `vlad update` | Looks for a new version, puts it in place and says what is new, if the [installer](install.md#updates) put this copy there. Then brings the core and the terminals to the program on disk, renews the [hooks](#hooks) of connected agents, and says so or which part stays behind and why; exits 1 when one does, or when it could not look |
 | `vlad doctor` | Checks socket, versions, hooks, fonts and the graphics library |
 
 With `VLAD_HOST=user@host` every command acts on the core of that machine, through `ssh`; see

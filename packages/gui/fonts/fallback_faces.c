@@ -18,6 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !HB_VERSION_ATLEAST(10, 4, 0)
+#define hb_ft_font_get_ft_face hb_ft_font_get_face
+#endif
 
 #define FALLBACK_LIMIT 254u
 #define REMEMBERED_CHARACTERS 4096u

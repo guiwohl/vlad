@@ -1,0 +1,102 @@
+namespace releases
+
+pub const HOME_OF_RELEASES: str = "https://github.com/guiwohl/vlad/releases"
+
+@derive(Eq, Show) pub struct Announcement { pub bulletin: Vec<u8>, pub signature: Vec<u8> }
+
+@derive(Eq, Show) pub struct Unreachable { pub explanation: str }
+
+@derive(Copy, Eq, Show) pub enum Reach { TheInternet, OnlyThisMachine }
+
+pub shareable service Publisher {
+    fn keys() -> Vec<str>
+    fn own_version() -> str
+    fn newest() -> Option<Announcement> fails { Unreachable }
+    fn piece(version: str, file: str, from: u64, most: u64) -> Vec<u8> fails { Unreachable }
+}
+
+priv enum Place {
+    Bulletin
+    Signature
+    Package { version: str, file: str, from: u64 }
+}
+
+priv fn Place.address(place: Place, home: str) -> str {
+    match place {
+        .Bulletin => "$home/latest/download/latest.json"
+        .Signature => "$home/latest/download/latest.json.sig"
+        .Package { version, file, .. } => "$home/download/v$version/$file"
+    }
+}
+
+pub layer Publisher.GitHub(version: str): Publisher needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn keys() -> Vec<str> { KEYS.to_vec() }
+    fn own_version() -> str { version.clone() }
+    fn newest() -> Option<Announcement> fails { Unreachable } { newest_at(HOME_OF_RELEASES, .TheInternet)? }
+    fn piece(version: str, file: str, from: u64, most: u64) -> Vec<u8> fails { Unreachable } { piece_at(HOME_OF_RELEASES, .TheInternet, version, file, from, most)? }
+}
+
+pub layer Publisher.At(home: str, reach: Reach, keys: Vec<str>, version: str): Publisher
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn keys() -> Vec<str> { keys.clone() }
+    fn own_version() -> str { version.clone() }
+    fn newest() -> Option<Announcement> fails { Unreachable } { newest_at(home, reach)? }
+    fn piece(version: str, file: str, from: u64, most: u64) -> Vec<u8> fails { Unreachable } { piece_at(home, reach, version, file, from, most)? }
+}
+
+priv const USER_AGENT: str = "vlad"
+
+priv const WHOLE_PIECE_WITHIN_MS: u64 = 60_000
+
+priv const STANDSTILL_MS: u64 = 15_000
+
+priv const WHOLE_FILE: u16 = 200
+
+priv const PART_OF_FILE: u16 = 206
+
+priv const NOTHING_THERE: u16 = 404
+
+priv struct Reply { status: u16, body: Vec<u8> }
+
+priv fn newest_at(home: str, reach: Reach) -> Option<Announcement>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Unreachable } {
+    let reply = reply_from(home, reach, .Bulletin, LARGEST_BULLETIN)?
+    if reply.status == NOTHING_THERE { return .None }
+    let bulletin = reply.whole()?
+    let signature = reply_from(home, reach, .Signature, LARGEST_BULLETIN)?.whole()?
+    .Some(Announcement { bulletin, signature })
+}
+
+priv fn piece_at(home: str, reach: Reach, version: str, file: str, from: u64, most: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Unreachable } {
+    let reply = reply_from(home, reach, .Package { version: version.clone(), file: file.clone(), from }, most)?
+    if reply.status == PART_OF_FILE { reply.body.clone() } else if from == 0 { reply.whole()? } else { fail reply.unexpected() }
+}
+
+priv fn Reply.whole(reply: Reply) -> Vec<u8> fails { Unreachable } {
+    if reply.status != WHOLE_FILE { fail reply.unexpected() }
+    reply.body.clone()
+}
+
+priv fn Reply.unexpected(reply: Reply) -> Unreachable { Unreachable { explanation: "the server answered ${reply.status}" } }
+
+priv fn reply_from(home: str, reach: Reach, place: Place, most: u64) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Unreachable } {
+    let request = request_for(home, place, most)?
+    let is_local = reach == .OnlyThisMachine
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: is_local, allow_private_ips: is_local }) } {
+        let reply = http.execute_with_redirects(request, http.RedirectConfig { max_redirects: 5 }) catch {
+            problem => fail Unreachable { explanation: problem.describe() }
+        }
+        Reply { status: reply.status, body: reply.bytes().to_vec() }
+    }
+}
+
+priv fn request_for(home: str, place: Place, most: u64) -> http.ClientRequest fails { Unreachable } {
+    let timeout = http.ClientTimeout { total_ms: WHOLE_PIECE_WITHIN_MS, idle_ms: STANDSTILL_MS, headers_ms: STANDSTILL_MS, ..http.ClientTimeout.default() }
+    let plain = http.ClientRequest.get(place.address(home)).with_timeout(timeout).with_max_response_bytes(most)
+    try {
+        let named = plain.with_header("User-Agent", USER_AGENT)?
+        if place is .Package { from, .. } { named.with_header("Range", "bytes=$from-${from + most - 1}")? } else { named }
+    } catch { _ => fail Unreachable { explanation: "the request could not be written" } }
+}

@@ -1,0 +1,76 @@
+namespace releases
+
+priv const SEED: [u8; 32] = [7u8; 32]
+
+priv const OTHER_SEED: [u8; 32] = [8u8; 32]
+
+priv const LINUX: str = "linux-x86_64"
+
+priv fn key_of(seed: [u8; 32]) -> str { std.enc.base64_str(std.crypto.ed25519_public(seed), .Standard) }
+
+priv fn signed(bulletin: str, seed: [u8; 32]) -> Vec<u8> {
+    std.bytes.of_str("${std.enc.base64_str(std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(bulletin)), .Standard)}\n")
+}
+
+priv fn release_of(version: str, bytes: [u8]) -> Release {
+    let package = Package { target: LINUX, file: "vlad-linux-x86_64.tar.gz", bytes: bytes.len(), sha256: sum_of(bytes) }
+    Release { version: version.clone(), date: "2026-12-30", news: ["Jump to any session with one key."], packages: [package] }
+}
+
+priv fn bulletin_of(release: Release) -> str { std.json.encode(release) }
+
+priv fn read(bulletin: str, signature: [u8], keys: [str]) -> Result<Release, Distrust> { try read_release(std.bytes.of_str(bulletin), signature, keys) }
+
+test "a release signed by a key of Vlad is read, also by the second key" {
+    let bulletin = bulletin_of(release_of("0.2.0", b"abc"))
+    assert read(bulletin, signed(bulletin, SEED), [key_of(SEED)]) == .Ok(release_of("0.2.0", b"abc"))
+    assert read(bulletin, signed(bulletin, OTHER_SEED), [key_of(SEED), key_of(OTHER_SEED)]).is_ok()
+}
+
+test "a signature made with openssl is understood" {
+    let keys: [str; 1] = ["JxfFmj1B1M2NCaM6UovPLxFXbOCe5Tx34CYFGZLDkDU="]
+    let signature = std.bytes.of_str("HBdGM+Bab4ycPlvm9+nalOozi2lHqbF5TwY0wI0sPAUOxBv4rmyEQa7dQoRwvHPAY8AOQ9tVT/BIJqiqtGLkBg==")
+    assert is_signed_by_any(b"a list of versions", signature, keys)
+    assert !is_signed_by_any(b"another list of versions", signature, keys)
+}
+
+test "a release that is unsigned, signed by a stranger or changed after signing is not taken" {
+    let bulletin = bulletin_of(release_of("0.2.0", b"abc"))
+    let signature = signed(bulletin, SEED)
+    for (words, marks, keys) in [
+        (bulletin.clone(), Vec.new<u8>(), [key_of(SEED)]),
+        (bulletin.clone(), std.bytes.of_str("not a signature"), [key_of(SEED)]),
+        (bulletin.clone(), signed(bulletin, OTHER_SEED), [key_of(SEED)]),
+        ("$bulletin ", signature.clone(), [key_of(SEED)]),
+        (bulletin.replace("0.2.0", "0.3.0"), signature.clone(), [key_of(SEED)]),
+    ] {
+        assert read(words, marks, keys) == .Err(.NotSigned)
+    }
+    assert read(bulletin, signature, Vec.new<str>()) == .Err(.NotSigned)
+}
+
+test "a signed release with a file outside its own folder, without a sum or without limits is refused" {
+    let good = release_of("0.2.0", b"abc")
+    for package in [
+        Package { file: "../vlad", ..good.packages[0].clone() }, Package { file: ".hidden", ..good.packages[0].clone() },
+        Package { sha256: "abc", ..good.packages[0].clone() }, Package { bytes: LARGEST_PACKAGE + 1, ..good.packages[0].clone() },
+        Package { bytes: 0, ..good.packages[0].clone() },
+    ] {
+        let bulletin = bulletin_of(Release { packages: [package.clone()], ..good.clone() })
+        assert read(bulletin, signed(bulletin, SEED), [key_of(SEED)]) is .Err(.Unreadable(_))
+    }
+    let nameless = bulletin_of(release_of("next", b"abc"))
+    assert read(nameless, signed(nameless, SEED), [key_of(SEED)]) is .Err(.Unreadable(_))
+}
+
+test "a release may say more than this version understands" {
+    let bulletin = bulletin_of(release_of("0.2.0", b"abc")).replace("{\"version\"", "{\"mood\":\"good\",\"version\"")
+    assert read(bulletin, signed(bulletin, SEED), [key_of(SEED)]).is_ok()
+}
+
+test "only a newer version for this system is offered" {
+    let own = Version { major: 0, minor: 2, patch: 0 }
+    assert release_of("0.2.1", b"a").weigh(own, LINUX) is .Newer(_)
+    assert release_of("0.2.0", b"a").weigh(own, LINUX) == .NothingNewer && release_of("0.1.9", b"a").weigh(own, LINUX) == .NothingNewer
+    assert release_of("0.2.1", b"a").weigh(own, "plan9-mips") == .NothingForThisSystem
+}

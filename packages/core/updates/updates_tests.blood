@@ -1,0 +1,136 @@
+namespace core.updates
+
+priv const NOW_MS: u64 = 1_000_000
+
+priv const ASKER: core.Asker = core.Asker { client: contract.ClientId { number: 1 }, request: contract.RequestId { number: 1 } }
+
+priv fn offer_of(version: str, origin: Origin) -> Offer {
+    let package = releases.Package { target: "linux-x86_64", file: "vlad.tar.gz", bytes: 10, sha256: "00" }
+    Offer { release: releases.Release { version: version.clone(), date: "2026-01-02", news: ["Faster."], packages: [package.clone()] }, package, origin }
+}
+
+priv fn news(version: str) -> contract.updates.News { contract.updates.News { version: version.clone(), changes: ["Faster."] } }
+
+priv fn errands_of(reaction: core.Reaction) -> Vec<Errand> {
+    let errands: Vec<Errand> = []
+    for request in reaction.requests { if request is .Errand(.Updates(errand)) { errands.push(errand.clone()) } }
+    errands
+}
+
+priv fn begun(origin: Origin, checks: Checks) -> State {
+    let state = State.unwatched()
+    assert errands_of(state.begin(0)) == [Errand.Recall]
+    let _ = state.happened(.Recalled(Memory { origin, placed: .None, begun: .None }), checks, NOW_MS)
+    state
+}
+
+priv fn looking() -> State {
+    let state = begun(.ThisInstaller, .Daily)
+    assert errands_of(state.time_passed(.Daily, NOW_MS + FIRST_LOOK_MS)) == [Errand.Look]
+    state
+}
+
+priv fn ready() -> State {
+    let state = looking()
+    let offer = offer_of("0.2.0", .ThisInstaller)
+    assert errands_of(state.happened(.Looked(.Some(offer.clone())), .Daily, NOW_MS)) == [Errand.Fetch(offer.clone())]
+    assert errands_of(state.happened(.Fetched { offer: offer.clone(), received: 4 }, .Daily, NOW_MS)) == [Errand.Fetch(offer.clone())]
+    assert state.standing() == .Fetching { news: news("0.2.0"), received: 4, size: 10 }
+    assert errands_of(state.happened(.Fetched { offer: offer.clone(), received: 10 }, .Daily, NOW_MS)) == [Errand.Prepare(offer.clone())]
+    let _ = state.happened(.Prepared(offer), .Daily, NOW_MS)
+    state
+}
+
+test "the first look comes a few minutes after the start and the next a day later" {
+    let state = looking()
+    assert state.next_deadline(.Daily).is_none()
+    let _ = state.happened(.Looked(.None), .Daily, NOW_MS)
+    assert state.standing() == .Current && state.next_deadline(.Daily) == .Some(NOW_MS + LOOKED_EVERY_MS)
+}
+
+test "with the setting off nothing is ever looked for by itself" {
+    let state = begun(.ThisInstaller, .OnlyWhenAsked)
+    assert state.next_deadline(.OnlyWhenAsked).is_none()
+    assert errands_of(state.time_passed(.OnlyWhenAsked, NOW_MS + 10 * LOOKED_EVERY_MS)).is_empty()
+}
+
+test "being offline is silent and tried again within the hour" {
+    let state = looking()
+    let reaction = state.happened(.LookFailed { cause: .Unreachable, explanation: "no network" }, .Daily, NOW_MS)
+    assert reaction.requests.is_empty() && reaction.notices.is_empty() && state.standing() == .Unknown
+    assert state.next_deadline(.Daily) == .Some(NOW_MS + TRIED_AGAIN_MS)
+}
+
+test "a found version is fetched, made ready, and put in place only when a person says so" {
+    let state = ready()
+    assert state.standing() == .Ready(news("0.2.0"))
+    let reaction = state.obey(.Place, ASKER)
+    assert errands_of(reaction) == [Errand.Place(offer_of("0.2.0", .ThisInstaller))] && reaction.renewed == [contract.Subject.Updates]
+    assert errands_of(state.obey(.Place, ASKER)).is_empty()
+    let _ = state.happened(.PutInPlace(offer_of("0.2.0", .ThisInstaller)), .Daily, NOW_MS)
+    assert state.standing() == .Placed(news("0.2.0"))
+}
+
+test "a copy the installer did not put there is only told of a version" {
+    let state = begun(.SomethingElse, .Daily)
+    let _ = state.time_passed(.Daily, NOW_MS + FIRST_LOOK_MS)
+    let reaction = state.happened(.Looked(.Some(offer_of("0.2.0", .SomethingElse))), .Daily, NOW_MS)
+    assert errands_of(reaction).is_empty() && state.standing() == .Out(news("0.2.0"))
+    assert state.obey(.Place, ASKER).replies[0].outcome is .Refused(_)
+    assert errands_of(state.obey(.Look, ASKER)).is_empty()
+}
+
+test "a new program that cannot take over is refused, and the version before comes back" {
+    let state = ready()
+    let _ = state.obey(.Place, ASKER)
+    let _ = state.happened(.PutInPlace(offer_of("0.2.0", .ThisInstaller)), .Daily, NOW_MS)
+    assert errands_of(state.new_program_failed("it does not answer")) == [Errand.RefuseNew]
+    assert state.standing() is .Failed(explanation) && explanation.contains("does not answer")
+    let untouched = ready()
+    assert errands_of(untouched.new_program_failed("built by hand")).is_empty()
+}
+
+test "a person who asks before the core remembers its copy is answered once it does" {
+    let state = State.unwatched()
+    let _ = state.begin(0)
+    assert errands_of(state.obey(.Look, ASKER)).is_empty() && state.standing() == .Looking
+    let recalled = Happening.Recalled(Memory { origin: .ThisInstaller, placed: .None, begun: .None })
+    assert errands_of(state.happened(recalled, .OnlyWhenAsked, NOW_MS)) == [Errand.Look]
+    let _ = state.happened(.LookFailed { cause: .Unreachable, explanation: "no network" }, .OnlyWhenAsked, NOW_MS)
+    assert state.standing() == .Failed("no network")
+}
+
+test "asking again after a new version took over keeps it and looks for the next" {
+    let state = State.unwatched()
+    let _ = state.begin(0)
+    let _ = state.happened(.Recalled(Memory { origin: .ThisInstaller, placed: .Some(news("0.2.0")), begun: .None }), .Daily, NOW_MS)
+    assert errands_of(state.obey(.Look, ASKER)) == [Errand.KeepNew, Errand.Look] && state.standing() == .Looking
+    let _ = state.happened(.NewKept, .Daily, NOW_MS)
+    assert state.standing() == .Looking
+}
+
+test "a version that did not answer is told to whoever asks, and is not looked for again at once" {
+    let state = State.unwatched()
+    let _ = state.begin(0)
+    let _ = state.obey(.Look, ASKER)
+    let back = Memory { origin: .ThisInstaller, placed: .None, begun: .None, unanswered: .Some("0.2.0") }
+    assert errands_of(state.happened(.Recalled(back), .Daily, NOW_MS)).is_empty()
+    assert state.standing() == .Failed("Vlad 0.2.0 did not answer, so the version before is back.")
+    assert state.next_deadline(.Daily) == .Some(NOW_MS + FIRST_LOOK_MS)
+}
+
+test "a core that nobody told to look answers without waiting" {
+    let state = State.unwatched()
+    let _ = state.obey(.Look, ASKER)
+    assert state.standing() == .Unknown
+}
+
+test "the version before is kept until the new one has answered, or for a day" {
+    let state = State.unwatched()
+    let _ = state.begin(0)
+    let _ = state.happened(.Recalled(Memory { origin: .ThisInstaller, placed: .Some(news("0.2.0")), begun: .None }), .Daily, NOW_MS)
+    assert state.next_deadline(.Daily) == .Some(NOW_MS + LOOKED_EVERY_MS)
+    assert errands_of(state.obey(.KeepNew, ASKER)) == [Errand.KeepNew]
+    let _ = state.happened(.NewKept, .Daily, NOW_MS)
+    assert state.standing() == .Current
+}

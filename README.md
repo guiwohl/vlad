@@ -25,13 +25,13 @@ https://github.com/user-attachments/assets/23aca22a-cf94-47b1-bef5-0de93913879a
 - **It works in a terminal too.** `vlad tui` shows the same sessions, over SSH as well.
 - **Markdown is edited on the finished page.** Or beside its source, with Vim keys if you like.
 - **Your limits stay in sight.** So do the tokens each project spent.
-- **It is small.** A native program of 27 MB, with no browser inside.
+- **It is small.** A native program in a 12 MB download, with no browser inside.
 
 ## Next to the others
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/comparison-dark.svg">
-  <img src="docs/pictures/comparison-light.svg" alt="Package, time to open and memory at rest. With a window: Vlad 8.5 MB, 457 ms, 59 MB; Herdr app 40.1 MB, 820 ms, 93 MB; Orca 234.8 MB, 3.1 s, 778 MB. In a terminal: vlad tui 8.5 MB, 115 ms, 7.1 MB; Herdr 30.3 MB, 347 ms, 28 MB; tmux 0.6 MB, 40 ms, 4.8 MB.">
+  <img src="docs/pictures/comparison-light.svg" alt="Package, time to open and memory at rest. With a window: Vlad 12.1 MB, 457 ms, 59 MB; Herdr app 40.1 MB, 820 ms, 93 MB; Orca 234.8 MB, 3.1 s, 778 MB. In a terminal: vlad tui 12.1 MB, 115 ms, 7.1 MB; Herdr 30.3 MB, 347 ms, 28 MB; tmux 0.6 MB, 40 ms, 4.8 MB.">
 </picture>
 
 | | Vlad | Herdr app | Herdr | Orca | Rex | tmux |
@@ -54,10 +54,13 @@ measured. [How we measured, and the sources](docs/comparison.md).
 ## Install
 
 ```sh
-git clone https://github.com/guiwohl/vlad && cd vlad && just install
+curl -fsSL https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.sh | sh
 ```
 
-A one-line install is on its way. Until then, this builds it on Linux or macOS. [What the build needs](docs/install.md).
+It asks nothing and needs no root. New versions are offered in the window and installed with one click.
+[What it needs, and how to build it yourself](docs/install.md).
+
+On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet.
 
 ## Use
 
@@ -79,9 +82,8 @@ vlad                                  # open the window
 
 ## Before you try it
 
-This is version 0.1. It runs on Linux today; macOS is being built and Windows comes after it.
-There are no plugins, on purpose. If you want
-panes you can split any way you like, tmux is still the better choice.
+This is version 0.1. Linux is ready, macOS is a beta and Windows comes after them.
+There are no plugins, on purpose. If you want panes you can split any way you like, tmux is still the better choice.
 
 ## Learn more
 

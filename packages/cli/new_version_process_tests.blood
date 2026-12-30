@@ -1,0 +1,256 @@
+namespace cli
+
+priv const TRIAL_SEED: [u8; 32] = [11u8; 32]
+
+priv const NEVER_READ: str = "/stop"
+
+priv bundle ShelfHost = { RemoteHost, std.tasks.PoolTasks }
+
+@derive(Copy, Eq) priv enum Form { Programs, Bundle }
+
+priv struct Installation { trial: Trial, base: str, shelf: str, form: Form }
+
+priv fn Form.packed(form: Form) -> str { if form == .Bundle { "Vlad.app" } else { "bin" } }
+
+priv fn Form.program(form: Form, name: str) -> str { if form == .Bundle { "Vlad.app/Contents/MacOS/$name" } else { "bin/$name" } }
+
+priv const MAKE_BUNDLE: str = "set -eu
+bundle=$$1/Vlad.app
+mkdir -p \"$$bundle/Contents/MacOS\" \"$$bundle/Contents/Resources\"
+printf '%s' \"$$3\" >\"$$bundle/Contents/Resources/version\"
+printf '<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>vlad-window</string><key>CFBundleIdentifier</key><string>vlad.trial</string></dict></plist>' >\"$$bundle/Contents/Info.plist\"
+for name in vlad vlad-window; do
+    program=$$bundle/Contents/MacOS/$$name
+    cp \"$$2\" \"$$program\"
+    if [ \"$$(uname)\" = Darwin ]; then codesign --force --identifier \"$$name-$$3\" --sign - \"$$program\"; else printf 'version %s' \"$$3\" >>\"$$program\"; fi
+done
+if [ \"$$(uname)\" = Darwin ]; then codesign --force --sign - \"$$bundle\"; fi
+"
+
+priv const MAKE_DUMB_PROGRAM: str = "if [ \"$$(uname)\" = Darwin ]; then echo 'int main(void) { return 1; }' | clang -x c - -o \"$$1\"; else printf '#!/bin/false\n' >\"$$1\"; chmod 755 \"$$1\"; fi"
+
+priv fn put_version(base: str, folder: str, form: Form, version: str) needs { TrialHost } fails { std.sys.IoError } {
+    if form == .Programs { return put_programs(base, "$folder/bin", version)? }
+    prepare("sh", ["-c", MAKE_BUNDLE.clone(), "sh", folder.clone(), base.clone(), version.clone()], "")?
+}
+
+priv fn Installation.state(place: Installation) -> str { "${place.trial.folder}/state/vlad/clitrial" }
+
+priv fn Installation.environment(place: Installation, port: u16) -> Vec<str> {
+    [
+        "SHELL=${place.trial.folder}/counting",
+        "VLAD_TRIAL_SHELF=http://127.0.0.1:$port",
+        "VLAD_TRIAL_KEY=${std.enc.base64_str(std.crypto.ed25519_public(TRIAL_SEED), .Standard)}",
+    ]
+}
+
+priv fn write_program(path: str, text: str) needs { TrialHost } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    prepare("chmod", ["755", path.clone()], "")?
+}
+
+priv fn put_programs(base: str, bin: str, version: str) needs { TrialHost } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(bin)?
+    prepare("sh", ["-c", "cat \"$$1\" > \"$$2\" && printf '\nversion of this trial: %s\n' \"$$3\" >> \"$$2\" && chmod 755 \"$$2\"", "sh", base.clone(), "$bin/vlad", version.clone()], "")?
+    write_program("$bin/vlad-window", "#!/bin/sh\necho vlad-window $version\n")?
+}
+
+priv fn installed_in(folder: str, form: Form) -> Installation needs { TrialHost } fails { std.sys.IoError } {
+    let base = "$folder/base"
+    let one_at_a_time = std.sys.Fs.lock_path(BUILD_CLAIM)?
+    defer std.sys.Fs.Lock.release(move one_at_a_time)
+    build("cli.from_shelf.main", base)?
+    let place = Installation { trial: Trial { folder: folder.clone(), program: "$folder/link-to-vlad" }, base, shelf: "$folder/shelf", form }
+    put_version(place.base, folder, form, "0.1.0")?
+    std.sys.Fs.symlink("$folder/${form.program("vlad")}", place.trial.program)?
+    write_program("$folder/counting", LONGER_COUNTING_SHELL)?
+    std.sys.Fs.make_dir_all(place.state())?
+    let programs: Vec<releases.Installed> = []
+    for name in ["vlad-window", "vlad"] {
+        let path = "$folder/${form.program(name)}"
+        programs.push(releases.Installed { sha256: std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?)), path })
+    }
+    std.sys.write_text(releases.receipt_path(place.state()), releases.Receipt { version: "0.1.0", programs }.text())?
+    place
+}
+
+priv fn publish(place: Installation, version: str) needs { TrialHost } fails { std.sys.IoError } {
+    let files = "${place.shelf}/download/v$version"
+    let bulletins = "${place.shelf}/latest/download"
+    for folder in [files.clone(), bulletins.clone()] { std.sys.Fs.make_dir_all(folder)? }
+    prepare("env", ["COPYFILE_DISABLE=1", "tar", "-czf", "$files/vlad.tar.gz", "-C", "${place.shelf}/$version", place.form.packed()], "")?
+    let archive = std.sys.Fs.read("$files/vlad.tar.gz")?
+    let package = releases.Package { target: releases.own_target(), file: "vlad.tar.gz", bytes: archive.len(), sha256: std.enc.hex_32(std.crypto.sha256(archive)) }
+    let bulletin = std.json.encode(releases.Release { version: version.clone(), date: "2026-01-02", news: ["Jump to any session with one key."], packages: [package] })
+    std.sys.write_text("$bulletins/latest.json", bulletin)?
+    std.sys.write_text("$bulletins/latest.json.sig", std.enc.base64_str(std.crypto.ed25519_sign_bytes(TRIAL_SEED, std.bytes.of_str(bulletin)), .Standard))?
+}
+
+priv fn serve_shelf(listener: std.os.Fd, shelf: str) needs { RemoteHost } {
+    loop {
+        let opened = try std.sys.Net.accept(listener)
+        let .Ok(line) = move opened else { return }
+        let asked = heard_by_shelf(line)
+        let path = asked.split(" ").get(1) ?? NEVER_READ
+        if path != NEVER_READ {
+            let written = try std.sys.Net.send(line, shelf_answer("$shelf$path", asked))
+            if written is .Err(problem) { std.sys.Stdio.eprintln("the shelf could not answer: $problem") }
+        }
+        std.sys.Net.close_quiet(move line)
+        if path == NEVER_READ { return }
+    }
+}
+
+priv fn heard_by_shelf(line: std.os.Fd) -> str needs { std.sys.Net } {
+    let received = std.bytes.Bytes.new()
+    loop {
+        let more: Option<u64> = try std.sys.Net.recv_upto(line, mut received, 65_536)
+        let text = std.text.from_utf8(received.view_of().to_vec()) ?? ""
+        if (more ?? 0) == 0 || text.ends_with("\r\n\r\n") { return text }
+    }
+}
+
+priv fn shelf_answer(path: str, asked: str) -> Vec<u8> needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(whole) = read else { return std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+    let (status, body) = match wanted_range(asked) {
+        .Some((from, last)) => ("206 Partial Content", whole[from..std.num.min(last + 1, whole.len())].to_vec())
+        .None => ("200 OK", whole)
+    }
+    let answer = std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    answer.append_move(body)
+    answer
+}
+
+priv fn wanted_range(asked: str) -> Option<(u64, u64)> {
+    for line in asked.split("\r\n") {
+        if !std.text.ascii_lower_str(line).starts_with("range: bytes=") { continue }
+        let ends = line[13..].clone().split("-")
+        let from: Option<u64> = try std.num.parse_u64(ends[0])
+        let last: Option<u64> = try std.num.parse_u64(ends[1])
+        return .Some((from?, last?))
+    }
+    .None
+}
+
+priv fn close_shelf(port: u16) needs { std.sys.Net } {
+    let opened = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)
+    let .Ok(line) = move opened else { return }
+    let _ = try std.sys.Net.send(line, std.bytes.of_str("GET $NEVER_READ HTTP/1.1\r\n\r\n"))
+    std.sys.Net.close_quiet(move line)
+}
+
+@target(os: "linux")
+@tag("processes")
+@timeout(ms: 900_000)
+test "vlad update goes from one version to the next while a program counts, and comes back from one that does not answer" {
+    provide { ShelfHost } { go_from_version_to_version_as(.Programs)? }
+}
+
+@target(os: "macos")
+@tag("processes")
+@timeout(ms: 900_000)
+test "vlad update replaces all of Vlad.app while a program counts, and brings it back from one that does not answer" {
+    provide { ShelfHost } { go_from_version_to_version_as(.Bundle)? }
+}
+
+@target(os: "linux")
+@tag("processes")
+@timeout(ms: 900_000)
+test "vlad update without a network still brings the core and the terminals to the program on disk, and says both" {
+    provide { ShelfHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = installed_in(folder.path(), .Programs)?
+        let environment = place.environment(port_nobody_answers()?)
+        defer stop(place.trial)
+        assert vlad(place.trial, ["space", "add", "web"], environment)?.code == 0
+        assert vlad(place.trial, ["tab", "open", "web"], environment)?.code == 0
+        let core_before = core_process(place.trial)?
+        let holder_before = holder_process(place.trial)?
+
+        put_version(place.base, "${place.trial.folder}/next", .Programs, "0.2.0")?
+        put_in_place("${place.trial.folder}/next/bin/vlad", "${place.trial.folder}/bin/vlad")?
+        let updated = vlad(place.trial, ["update"], environment)?
+        assert updated.code == 1 && updated.said == ""
+        assert updated.complained.contains("could not be reached") && updated.complained.ends_with(".\n$ALL_CURRENT\n")
+        assert core_process(place.trial)? == core_before && holder_process(place.trial)? == holder_before
+        assert runs_what_is_at(core_before, place.trial.program)? && runs_what_is_at(holder_before, place.trial.program)?
+    }
+}
+
+priv fn port_nobody_answers() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn go_from_version_to_version_as(form: Form) needs { ShelfHost } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let place = installed_in(folder.path(), form)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve_shelf(listener, place.shelf) }
+        let gone_through: Option<()> = try go_from_version_to_version(place, port)
+        close_shelf(port)
+        std.tasks.Task.join_ok(move server)
+        assert gone_through is .Some(_)
+    }
+}
+
+priv fn go_from_version_to_version(place: Installation, port: u16) needs { RemoteHost } fails { std.Malformed, std.sys.IoError } {
+    let environment = place.environment(port)
+    defer stop(place.trial)
+    assert vlad(place.trial, ["space", "add", "web"], environment)?.code == 0
+    assert vlad(place.trial, ["tab", "open", "web"], environment)?.code == 0
+    let core_before = core_process(place.trial)?
+    let holder_before = holder_process(place.trial)?
+    let unpublished = vlad(place.trial, ["update"], environment)?
+    assert unpublished.complained == "" && unpublished.code == 0 && unpublished.said == "$ALL_CURRENT\n"
+
+    put_version(place.base, "${place.shelf}/0.2.0", place.form, "0.2.0")?
+    publish(place, "0.2.0")?
+    let updated = vlad(place.trial, ["update"], environment)?
+    assert updated.complained == "" && updated.code == 0
+    assert updated.said == "Vlad 0.2.0 is in place.\n- Jump to any session with one key.\n$ALL_CURRENT\n"
+    assert core_process(place.trial)? == core_before && holder_process(place.trial)? == holder_before
+    assert runs_whole(place, "0.2.0", environment)?
+
+    put_version(place.base, "${place.shelf}/0.3.0", place.form, "0.3.0")?
+    make_dumb(place, "0.3.0")?
+    publish(place, "0.3.0")?
+    let refused = vlad(place.trial, ["update"], environment)?
+    assert refused.code == 1 && refused.complained.contains("does not start on this system")
+    assert core_process(place.trial)? == core_before && runs_whole(place, "0.2.0", environment)?
+
+    let silent = from_shelf.VERSION_WITHOUT_A_CORE.clone()
+    put_version(place.base, "${place.shelf}/$silent", place.form, silent)?
+    publish(place, silent)?
+    let brought_back = vlad(place.trial, ["update"], environment)?
+    assert brought_back.code == 1 && brought_back.complained.contains("Vlad $silent did not answer, so the version before is back.")
+    assert holder_process(place.trial)? == holder_before && runs_whole(place, "0.2.0", environment)?
+    assert vlad(place.trial, ["update"], environment)?.said == "$ALL_CURRENT\n"
+}
+
+priv fn make_dumb(place: Installation, version: str) needs { TrialHost } fails { std.sys.IoError } {
+    let folder = "${place.shelf}/$version"
+    prepare("sh", ["-c", MAKE_DUMB_PROGRAM.clone(), "sh", "$folder/${place.form.program("vlad")}"], "")?
+    if place.form == .Bundle && std.os.target() is .MacOs { prepare("codesign", ["--force", "--deep", "--sign", "-", "$folder/Vlad.app"], "")? }
+}
+
+priv fn runs_whole(place: Installation, version: str, environment: Vec<str>) -> bool needs { RemoteHost } fails { std.Malformed, std.sys.IoError } {
+    let is_told = vlad(place.trial, ["--version"], environment)?.said.contains(version)
+    let is_run = runs_what_is_at(core_process(place.trial)?, place.trial.program)? && runs_what_is_at(holder_process(place.trial)?, place.trial.program)?
+    let is_kept = std.sys.Fs.read_text(releases.receipt_path(place.state()))?.contains("version $version")
+    let seen = replay_of(place.trial, contract.TerminalId { number: 2 })
+    let has_counted = [line for line in 1..901 if !seen.contains("line $line\n")].is_empty()
+    let is_unmarked = std.os.linux() || !told_by("xattr", ["-lr", place.trial.folder.clone()])?.contains("com.apple.quarantine")
+    is_told && is_run && is_kept && has_counted && is_unmarked
+}
+
+priv fn told_by(program: str, words: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(std.sys.Command { args: words.clone(), ..std.sys.command(program) })?.stdout
+}

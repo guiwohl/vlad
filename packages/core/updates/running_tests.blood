@@ -1,0 +1,77 @@
+namespace core.updates
+
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live }
+
+priv const SEED: [u8; 32] = [7; 32]
+
+priv const ARCHIVE_BYTES: u64 = 5_000_000
+
+priv layer Shelf(bulletin: Vec<u8>, signature: Vec<u8>, archive: Vec<u8>): releases.Publisher {
+    fn keys() -> Vec<str> { [std.enc.base64_str(std.crypto.ed25519_public(SEED), .Standard)] }
+    fn own_version() -> str { "0.1.0" }
+    fn newest() -> Option<releases.Announcement> fails { releases.Unreachable } {
+        .Some(releases.Announcement { bulletin: bulletin.clone(), signature: signature.clone() })
+    }
+    fn piece(_version: str, _file: str, from: u64, most: u64) -> Vec<u8> fails { releases.Unreachable } {
+        archive[from..std.num.min(from + most, archive.len())].to_vec()
+    }
+}
+
+priv layer Offline: releases.Publisher {
+    fn keys() -> Vec<str> { [std.enc.base64_str(std.crypto.ed25519_public(SEED), .Standard)] }
+    fn own_version() -> str { "0.1.0" }
+    fn newest() -> Option<releases.Announcement> fails { releases.Unreachable } { fail releases.Unreachable { explanation: "no network" } }
+    fn piece(_version: str, _file: str, _from: u64, _most: u64) -> Vec<u8> fails { releases.Unreachable } { fail releases.Unreachable { explanation: "no network" } }
+}
+
+priv layer EmptyShelf: releases.Publisher {
+    fn keys() -> Vec<str> { [std.enc.base64_str(std.crypto.ed25519_public(SEED), .Standard)] }
+    fn own_version() -> str { "0.1.0" }
+    fn newest() -> Option<releases.Announcement> fails { releases.Unreachable } { .None }
+    fn piece(_version: str, _file: str, _from: u64, _most: u64) -> Vec<u8> fails { releases.Unreachable } { fail releases.Unreachable { explanation: "nothing is here" } }
+}
+
+priv fn bulletin_of(version: str, archive: [u8]) -> Vec<u8> {
+    let package = releases.Package { target: releases.own_target(), file: "vlad.tar.gz", bytes: archive.len(), sha256: std.enc.hex_32(std.crypto.sha256(archive)) }
+    std.bytes.of_str(std.json.encode(releases.Release { version: version.clone(), date: "2026-01-02", news: ["Faster."], packages: [package] }))
+}
+
+priv fn signed(bulletin: [u8]) -> Vec<u8> { std.bytes.of_str(std.enc.base64_str(std.crypto.ed25519_sign_bytes(SEED, bulletin), .Standard)) }
+
+priv fn archive() -> Vec<u8> { [7u8 for _ in 0..ARCHIVE_BYTES] }
+
+test "a newer signed version is found and its pieces are put together" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-look")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let bulletin = bulletin_of("0.2.0", archive())
+        provide { Shelf(bulletin, signed(bulletin), archive()) } {
+            let .Looked(.Some(offer)) = run(.Look, folder.path()) else { assert false }
+            assert offer.origin == .SomethingElse && offer.release.version == "0.2.0"
+            let pieces: Vec<u64> = []
+            let received: u64 = 0
+            while received < ARCHIVE_BYTES {
+                let .Fetched { received: so_far, .. } = run(.Fetch(offer.clone()), folder.path()) else { assert false }
+                pieces.push(so_far)
+                received = so_far
+            }
+            assert pieces == [PIECE_BYTES, 2 * PIECE_BYTES, ARCHIVE_BYTES]
+            assert run(.Prepare(offer), folder.path()) is .PrepareFailed(_)
+        }
+    }
+}
+
+test "the same version, an older one, nothing published yet, a wrong signature and no network bring nothing" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-look")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for version in ["0.1.0", "0.0.9"] {
+            let bulletin = bulletin_of(version, archive())
+            provide { Shelf(bulletin, signed(bulletin), archive()) } { assert run(.Look, folder.path()) == .Looked(.None) }
+        }
+        let bulletin = bulletin_of("0.2.0", archive())
+        provide { Shelf(bulletin, signed(b"something else"), archive()) } { assert run(.Look, folder.path()) is .LookFailed { cause: .NotTrusted, .. } }
+        provide { EmptyShelf } { assert run(.Look, folder.path()) == .Looked(.None) }
+        provide { Offline } { assert run(.Look, folder.path()) is .LookFailed { cause: .Unreachable, .. } }
+    }
+}

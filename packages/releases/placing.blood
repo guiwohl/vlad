@@ -1,0 +1,204 @@
+namespace releases
+
+priv const CHANGE_TITLE: str = "changed by vlad 1"
+
+priv const MOST_STARTS: u64 = 3
+
+@derive(Eq, Show) pub struct Replaced { pub path: str, pub former: str, pub new: str }
+
+@derive(Eq, Show) pub struct Change { pub from: str, pub to: str, pub starts: u64, pub programs: Vec<Replaced> }
+
+@derive(Eq, Show) pub enum Memory {
+    NothingChanged
+    Changed { change: Change }
+    BroughtBack
+}
+
+@derive(Copy, Eq, Show) enum Found { AllNew, AllFormer, Mixed }
+
+fn Storehouse.change_path(house: Storehouse) -> str { "${house.folder()}/change" }
+
+fn Storehouse.refused_path(house: Storehouse) -> str { "${house.folder()}/refused" }
+
+fn Change.units(change: Change) -> Vec<Unit> { units_with([program.path.clone() for program in change.programs]) }
+
+fn Change.text(change: Change) -> str {
+    let lines: Vec<str> = [CHANGE_TITLE.clone(), "from ${change.from}", "to ${change.to}", "starts ${change.starts}"]
+    for program in change.programs { lines.push("program ${program.former} ${program.new} ${program.path}") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn Change.read(text: str) -> Option<Change> {
+    let lines = text.lines()
+    if lines.len() != 4 + PROGRAMS.len() || lines[0] != CHANGE_TITLE { return .None }
+    let starts = number_in(after("starts ", lines[3])?)?
+    let programs: Vec<Replaced> = []
+    for line in lines.view_of()[4..] {
+        let written = after("program ", line)?
+        if written.len() < 131 || written.byte(130) != '/' { return .None }
+        programs.push(Replaced { former: written[..64].clone(), new: written[65..129].clone(), path: written[130..].clone() })
+    }
+    .Some(Change { from: after("from ", lines[1])?, to: after("to ", lines[2])?, starts, programs })
+}
+
+fn Storehouse.last_change(house: Storehouse) -> Option<Change> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(house.change_path())
+    Change.read(text?)
+}
+
+pub fn Storehouse.put_in_place(house: Storehouse, installed: Receipt, release: Release) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    house.forget_former()
+    let change = house.set_beside(installed, release) catch {
+        problem => {
+            for unit in installed.units() { unit.drop_neighbours() }
+            fail problem
+        }
+    }
+    try {
+        for unit in change.units() { unit.keep_former()? }
+        write_kept(house.change_path(), change.text())?
+        for unit in change.units() { unit.take_place()? }
+        write_kept(receipt_path(house.state_folder), change.receipt_of_new().text())?
+    } catch {
+        error => {
+            if house.last_change().is_some() { house.bring_back()? }
+            for unit in change.units() { unit.drop_neighbours() }
+            fail trouble_with(change.programs[0].path, error)
+        }
+    }
+    house.clear()
+}
+
+fn Storehouse.set_beside(house: Storehouse, installed: Receipt, release: Release) -> Change needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    for unit in installed.units() {
+        let beside = unit.new_beside()
+        unit.set_beside(unit.under(house.ready())) catch { error => fail trouble_with(beside, error) }
+        if !unit.is_sealed_at(beside) { fail trouble(NOT_WHOLE) }
+    }
+    let programs: Vec<Replaced> = []
+    for program in installed.programs {
+        let unit = unit_with(program.path)
+        let .Some(wanted) = sum_of_file(unit.program_at(unit.under(house.ready()), program.path)) else { fail trouble(NOT_THERE) }
+        if sum_of_file(unit.program_at(unit.new_beside(), program.path)) != .Some(wanted.clone()) { fail trouble(NOT_WHOLE) }
+        programs.push(Replaced { path: program.path.clone(), former: program.sha256.clone(), new: wanted })
+    }
+    Change { from: installed.version.clone(), to: release.version.clone(), starts: 0, programs }
+}
+
+priv const NOT_THERE: str = "The new version is no longer there; it is fetched again."
+
+priv const NOT_WHOLE: str = "The new version could not be copied whole, so this one stays."
+
+priv fn write_kept(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)?
+}
+
+fn Change.receipt_of_new(change: Change) -> Receipt {
+    Receipt { version: change.to.clone(), programs: [Installed { path: program.path.clone(), sha256: program.new.clone() } for program in change.programs] }
+}
+
+fn Change.receipt_of_former(change: Change) -> Receipt {
+    Receipt { version: change.from.clone(), programs: [Installed { path: program.path.clone(), sha256: program.former.clone() } for program in change.programs] }
+}
+
+fn Change.found_on_disk(change: Change) -> Found needs { std.sys.Fs } {
+    let new_ones: u64 = 0
+    let former_ones: u64 = 0
+    for program in change.programs {
+        let sum = sum_of_file(program.path)
+        if sum == .Some(program.new.clone()) { new_ones += 1 }
+        if sum == .Some(program.former.clone()) { former_ones += 1 }
+    }
+    if new_ones == change.programs.len() { return .AllNew }
+    if former_ones == change.programs.len() { .AllFormer } else { .Mixed }
+}
+
+pub fn Storehouse.remember_change(house: Storehouse) -> Memory needs { std.sys.Fs } fails { Trouble } {
+    let .Some(change) = house.last_change() else { return .NothingChanged }
+    match change.found_on_disk() {
+        .AllNew => {
+            write_kept(receipt_path(house.state_folder), change.receipt_of_new().text()) catch { error => fail trouble_with(house.state_folder, error) }
+            .Changed(change)
+        }
+        .AllFormer => {
+            house.forget_former()
+            .NothingChanged
+        }
+        .Mixed => {
+            if !change.has_every_former() {
+                house.forget_former()
+                return .NothingChanged
+            }
+            house.bring_back()?
+            .BroughtBack
+        }
+    }
+}
+
+fn Change.has_every_former(change: Change) -> bool needs { std.sys.Fs } {
+    for program in change.programs {
+        let is_in_place = sum_of_file(program.path) == .Some(program.former.clone())
+        let unit = unit_with(program.path)
+        if !is_in_place && sum_of_file(unit.program_at(unit.former_beside(), program.path)) != .Some(program.former.clone()) { return false }
+    }
+    true
+}
+
+fn Change.has_former_at(change: Change, unit: Unit) -> bool needs { std.sys.Fs } {
+    for program in change.programs {
+        if unit.has(program.path) && sum_of_file(program.path) != .Some(program.former.clone()) { return false }
+    }
+    true
+}
+
+pub fn Storehouse.bring_back(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
+    let .Some(change) = house.last_change() else {
+        fail trouble("The version before is no longer kept.")
+    }
+    if !change.has_every_former() { fail trouble("The version before is no longer kept.") }
+    try {
+        for unit in change.units() { if !change.has_former_at(unit) { unit.give_way()? } }
+        write_kept(receipt_path(house.state_folder), change.receipt_of_former().text())?
+    } catch { error => fail trouble_with(change.programs[0].path, error) }
+    house.forget_former()
+}
+
+pub fn Storehouse.refuse_new(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
+    let change = house.last_change()
+    house.bring_back()?
+    if change is .Some(refused) { write_kept(house.refused_path(), refused.to) catch { error => fail trouble_with(house.refused_path(), error) } }
+}
+
+pub fn Storehouse.forget_former(house: Storehouse) needs { std.sys.Fs } {
+    let .Some(change) = house.last_change() else { return }
+    drop_file(house.change_path())
+    for unit in change.units() { unit.drop_neighbours() }
+}
+
+pub fn Storehouse.has_refused(house: Storehouse, version: str) -> bool needs { std.sys.Fs } {
+    let refused: Option<str> = try std.sys.Fs.read_text(house.refused_path())
+    refused == .Some(version.clone())
+}
+
+pub fn Storehouse.count_start(house: Storehouse, own_version: str) -> Option<str> needs { std.sys.Fs } {
+    let change = house.last_change()?
+    if change.to != own_version || change.starts > MOST_STARTS { return .None }
+    if change.starts < MOST_STARTS {
+        let counted: Option<()> = try write_kept(house.change_path(), Change { starts: change.starts + 1, ..change }.text())
+        let _ = counted
+        return .None
+    }
+    let brought: Option<()> = try house.bring_back_unanswered()
+    let _ = brought?
+    change.main_program()
+}
+
+pub fn Storehouse.give_up_new(house: Storehouse, own_version: str) needs { std.sys.Fs } fails { Trouble } {
+    if house.last_change() is .Some(change) && change.to != own_version { house.refuse_new()? }
+}
+
+pub fn Storehouse.has_answered(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
+    let .Some(change) = house.last_change() else { return }
+    write_kept(house.change_path(), Change { starts: MOST_STARTS + 1, ..change }.text()) catch { error => fail trouble_with(house.change_path(), error) }
+}
