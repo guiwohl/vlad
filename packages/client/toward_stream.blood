@@ -4,7 +4,7 @@ priv const PLEASE_END: i32 = 15
 
 priv enum Passage {
     Shut
-    Socket { socket: std.os.Fd }
+    Socket { socket: std.os.Fd, core: Option<u64> }
     Command { running: CommandLine }
 }
 
@@ -30,7 +30,11 @@ pub layer ByteStream.Toward(place: CorePlace): ByteStream
 priv fn opened_line(place: CorePlace) -> Passage
     needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, machine.Kernel } fails { Unreachable } {
     match place {
-        .ThisMachine(socket) => .Socket(connected_socket(socket)?)
+        .ThisMachine(path) => {
+            let socket = connected_socket(path)?
+            let core = process_at(socket)
+            .Socket { socket, core }
+        }
         .Elsewhere(bridge) => .Command(started_line(bridge)?)
     }
 }
@@ -38,7 +42,7 @@ priv fn opened_line(place: CorePlace) -> Passage
 priv fn descriptor_of(passage: Passage) -> Option<i32> {
     match passage {
         .Shut => .None
-        .Socket(socket) => .Some(socket.borrow().raw_fd())
+        .Socket { socket, .. } => .Some(socket.borrow().raw_fd())
         .Command(running) => running.watched
     }
 }
@@ -46,9 +50,9 @@ priv fn descriptor_of(passage: Passage) -> Option<i32> {
 priv fn receive_toward(mut passage: Passage, mut into: std.bytes.Bytes) -> Arrival needs { std.sys.Net, std.sys.Process } fails { Broken } {
     match move std.mem.replace(mut passage, .Shut) {
         .Shut => .Ended
-        .Socket(socket) => {
+        .Socket { socket, core } => {
             let arrival = try receive_from(socket, mut into)
-            end_toward(std.mem.replace(mut passage, .Socket(move socket)))
+            end_toward(std.mem.replace(mut passage, .Socket { socket: move socket, core }))
             arrival?
         }
         .Command(running) => {
@@ -62,9 +66,9 @@ priv fn receive_toward(mut passage: Passage, mut into: std.bytes.Bytes) -> Arriv
 priv fn send_toward(mut passage: Passage, bytes: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net, std.sys.Process } fails { Broken } {
     match move std.mem.replace(mut passage, .Shut) {
         .Shut => fail not_open()
-        .Socket(socket) => {
+        .Socket { socket, core } => {
             let sent = try send_to(socket, bytes, from)
-            end_toward(std.mem.replace(mut passage, .Socket(move socket)))
+            end_toward(std.mem.replace(mut passage, .Socket { socket: move socket, core }))
             sent?
         }
         .Command(running) => {
@@ -75,17 +79,21 @@ priv fn send_toward(mut passage: Passage, bytes: std.bytes.Bytes, from: u64) -> 
     }
 }
 
-priv fn retire_toward(passage: Passage) needs { std.sys.Unix, std.sys.Process, machine.Kernel } fails { Broken } {
+priv fn retire_toward(passage: Passage) needs { std.sys.Process } fails { Broken } {
     match passage {
         .Shut => fail not_open()
-        .Socket(socket) => end_process_behind(socket)?
+        .Socket { core, .. } => end_core(core)?
         .Command(_) => fail Broken { explanation: "The core on that machine is older than this program. Update Vlad there, then open this program again." }
     }
 }
 
-priv fn end_process_behind(socket: std.os.Fd) needs { std.sys.Unix, std.sys.Process, machine.Kernel } fails { Broken } {
-    let peer = std.sys.Unix.peer(socket) catch { std.sys.IoError { kind, .. } => fail broken_because(kind) }
-    let .Some(process) = machine.process_of(peer, socket) else { fail Broken { explanation: "The older core cannot be told apart, so it was left running." } }
+priv fn process_at(socket: std.os.Fd) -> Option<u64> needs { std.sys.Unix, machine.Kernel } {
+    let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
+    machine.process_of(peer?, socket)
+}
+
+priv fn end_core(core: Option<u64>) needs { std.sys.Process } fails { Broken } {
+    let .Some(process) = core else { fail Broken { explanation: "The older core cannot be told apart, so it was left running." } }
     std.sys.Process.kill(process, PLEASE_END) catch {
         std.os.Errno { code } => {
             if code != std.os.ESRCH { fail Broken { explanation: "The older core could not be asked to leave (error $code)." } }
@@ -96,7 +104,7 @@ priv fn end_process_behind(socket: std.os.Fd) needs { std.sys.Unix, std.sys.Proc
 priv fn end_toward(move passage: Passage) needs { std.sys.Net, std.sys.Process } {
     match move passage {
         .Shut => {}
-        .Socket(socket) => std.sys.Net.close_quiet(move socket)
+        .Socket { socket, .. } => std.sys.Net.close_quiet(move socket)
         .Command(running) => end_line(move running)
     }
 }
