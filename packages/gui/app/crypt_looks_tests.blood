@@ -1,0 +1,66 @@
+namespace gui.app
+
+priv fn Stage.glimpse_of(stage: Stage, number: u64) -> u64 {
+    let .Some(at) = stage.state.glimpses.find_index({ glimpse => glimpse.terminal == terminal_of(number) }) else { assert false }
+    at
+}
+
+test "an ended session reads so from the first frame, before anything of its screen is there" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(four())?
+        stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Endings([terminal_of(4)]) })?
+        stage.send(.WindowSized(TALL_WINDOW))?
+        stage.send(.Pressed(.TurnCrypt))?
+        assert stage.is_ended_on_the_wall(4) && !stage.is_ended_on_the_wall(2)
+        assert !stage.state.glimpses.any({ glimpse => glimpse.screen.is_live() })
+    }
+}
+
+test "only the cursor of the chosen session is drawn in full" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.on_the_wall(four())?
+        for number in 1..5 { stage.glimpses(number, "ready")? }
+        let full = gui.terminal.colors(stage.state.theme).cursor
+        for (step, chosen) in [(gui.crypt.Way.Left, 1u64), (.Right, 2)] {
+            stage.send(.CryptUsed(.Walked(step)))?
+            for number in 1..5 { assert (stage.state.glimpses[stage.glimpse_of(number)].screen.pane.theme.cursor == full) == (number == chosen) }
+        }
+        stage.state.restyle()
+        assert stage.state.glimpses[stage.glimpse_of(1)].screen.pane.theme.cursor != full
+    }
+}
+
+test "every cell is set at one scale, and what a program prints later does not change it" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.on_the_wall(four())?
+        for number in 1..5 { stage.glimpses(number, "ready")? }
+        let share = stage.state.wall_scale.share
+        assert share == 0.65
+        let bytes = std.bytes.of_str(std.text.repeat("a line as wide as the screen of its program\r\n", 30))
+        for number in 1..5 { stage.tells(.Glimpse { terminal: terminal_of(number), event: .OutputProduced { offset: contract.terminal.OutputOffset { bytes: 5 }, bytes: bytes.clone() } })? }
+        for glimpse in stage.state.glimpses { assert glimpse.scale == share }
+    }
+}
+
+test "with reduced motion the terminal is still drawn while the wall fades in, and the wall while the terminal does" {
+    provide { client.ByteStream.Memory } {
+        let stage = Stage.with_tabs(four())?
+        stage.replays(1, "ready")?
+        stage.send(.DesktopMotionTold(.Reduced))?
+        stage.send(.WindowSized(CROSSED))?
+        let crossing = Crossing.of(stage.state)
+        crossing.scene.prefer(.Reduced)
+        for _ in 0..2 {
+            stage.send(.Pressed(.TurnCrypt))?
+            stage.clock += 32
+            stage.send(.TimePassed)?
+            crossing.pass(mut stage.state, 32)
+            assert crossing.scene.rect_of(terminal_id()) is .Some(_) && crossing.scene.rect_of(crypt_id()) is .Some(_) && crossing.fading() == 0
+            stage.clock += 400
+            stage.send(.TimePassed)?
+            crossing.pass(mut stage.state, 400)
+            assert crossing.scene.rect_of(terminal_id()).is_some() != stage.state.crypt.is_on() && crossing.scene.rect_of(crypt_id()).is_some() == stage.state.crypt.is_on()
+            assert stage.state.fade.draws_at() is .None
+        }
+    }
+}

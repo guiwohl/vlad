@@ -1,0 +1,186 @@
+namespace gui.app
+
+pub struct Glimpse { pub terminal: contract.TerminalId, pub screen: gui.terminal.Screen, pub life: contract.terminal.Life, pub scale: f32, pub attention: gui.terminal.Attention }
+
+fn Glimpse.text_size(glimpse: Glimpse) -> ui.Size {
+    let shown = glimpse.screen.text_size()
+    ui.Size { w: shown.w / glimpse.scale, h: shown.h / glimpse.scale }
+}
+
+fn Glimpse.look(glimpse: Glimpse, look: gui.terminal.Look) -> gui.terminal.Look { gui.terminal.Look { attention: glimpse.attention, ..look.shrunk(glimpse.scale) } }
+
+fn State.crypt_contents(state: State) -> gui.crypt.Contents {
+    let natural = if state.screen.area is .Some(area) { area.w } else { state.window_size.w }
+    let measure = state.theme.measure
+    let groups: Vec<gui.crypt.Group> = if state.organisation() is .Some(organisation) {
+        gui.crypt.groups_in(organisation, state.beams.across, { terminal => state.has_ended(terminal) })
+    } else { [] }
+    gui.crypt.Contents { groups, room: gui.crypt.room_in(state.window_size, measure), fit: gui.crypt.fit_for(natural, measure) }
+}
+
+priv fn State.has_ended(state: State, terminal: contract.TerminalId) -> bool {
+    let mirror = state.connection.mirror()
+    if mirror.has_ended(terminal) { return true }
+    if mirror.terminal(terminal) is .Some(held) && held.life is .Ended(_) { return true }
+    state.glimpses.any { glimpse => glimpse.terminal == terminal && glimpse.life is .Ended(_) }
+}
+
+@derive(Copy, Eq, Show)
+enum FirstView { Awaited, Chosen }
+
+fn State.open_as_left(mut state: State) {
+    if state.first_view == .Chosen || state.organisation() is .None || state.connection.mirror().settings() is .None { return }
+    state.first_view = .Chosen
+    if state.preferences.opens_on == .Crypt && state.view == .Agents && !state.crypt.is_on() { state.turn_crypt() }
+}
+
+priv fn State.remember_opening(mut state: State, opens_on: OpensOn) {
+    if state.preferences.opens_on == opens_on { return }
+    state.preferences.opens_on = opens_on
+    let name = if opens_on == .Crypt { "crypt" } else { "session" }
+    state.ask(.Settings(.Set { key: contract.settings.Key { name: "appearance.opens_on" }, value: .Text { text: name.clone() } }), .Other)
+}
+
+fn State.turn_crypt(mut state: State) {
+    if state.crypt.is_on() { return state.leave_crypt(state.current_tab_id()) }
+    let from: Option<contract.TabId> = if state.view == .Agents && state.page is .None { state.current_tab_id() } else { .None }
+    state.page = .None
+    state.panel = .Closed
+    state.more = .None
+    state.keyboard = .Work
+    state.wall_scale = WallScale.unread()
+    let contents = state.crypt_contents()
+    state.crypt.open(from, contents)
+    state.remember_opening(.Crypt)
+}
+
+fn State.leave_crypt(mut state: State, into: Option<contract.TabId>) {
+    if !state.crypt.is_on() { return }
+    state.crypt.leave(if state.view == .Agents { into } else { .None })
+    state.remember_opening(.Session)
+    if state.sidebar.tree_place.offset > 0.0 { state.effects.push(.ScrollOnceDrawn { area: state.scroll_area(.Spaces), offset: state.sidebar.tree_place.offset }) }
+}
+
+fn State.size_window(mut state: State, size: ui.Size) {
+    state.window_size = size
+    let contents = state.crypt_contents()
+    state.crypt.fit(contents)
+}
+
+fn State.use_crypt(mut state: State, event: gui.crypt.Event) {
+    if !state.crypt.is_on() { return }
+    let contents = state.crypt_contents()
+    for request in state.crypt.receive(event, contents) {
+        match request {
+            .Dive(tab) => state.select_tab(tab)
+            .OpenMenu { tab, at } => state.use_sidebar(.MenuWanted { node: .Tab(tab), at })
+            .CreateSession(space) => state.open_tab_in(space, .Shell)
+            .OpenOptions => state.turn_more_options()
+            .Leave => state.leave_crypt(state.current_tab_id())
+        }
+    }
+}
+
+fn State.wall_has_keyboard(state: State) -> bool { state.crypt.is_on() && state.keyboard == .Crypt }
+
+priv fn State.rename_from_the_wall(mut state: State) {
+    if !state.crypt.is_on() { return }
+    let .Some(.Tab(tab)) = state.sidebar.take_renaming() else { return }
+    state.select_tab(tab)
+    state.rename_current_tab()
+}
+
+fn State.follow_crypt(mut state: State) {
+    state.rename_from_the_wall()
+    let is_covered = state.page is .Some(_) || state.panel != .Closed || state.more is .Some(_)
+    if state.crypt.is_on() && state.keyboard == .Work && !is_covered { state.keyboard = .Crypt }
+    if state.keyboard == .Crypt && (is_covered || !state.crypt.is_on()) { state.keyboard = .Work }
+    if state.crypt.is_on() {
+        let contents = state.crypt_contents()
+        state.crypt.settle(contents)
+        state.watch_glimpses(state.crypt.in_sight(contents))
+    } else {
+        state.watch_glimpses([])
+    }
+    state.scale_glimpses()
+    state.fade.turn(state.crypt.is_on(), state.preferences.motion, state.now)
+}
+
+priv fn State.watch_glimpses(mut state: State, in_sight: [contract.TerminalId]) {
+    let watched = [glimpse.terminal for glimpse in state.glimpses]
+    for terminal in watched {
+        if in_sight.any({ seen => seen == terminal }) { continue }
+        if state.connection.mirror().subjects().contains(.Glimpse(terminal)) { state.connection.unfollow(.Glimpse(terminal)) }
+        if state.crypt.is_on() { state.drop_glimpse(terminal) }
+    }
+    for terminal in in_sight {
+        if !state.glimpses.any({ glimpse => glimpse.terminal == terminal }) {
+            let screen = gui.terminal.Screen.empty(state.look())
+            screen.await_replay(state.now)
+            state.glimpses.push(Glimpse { terminal, screen, life: .Running, scale: 1.0, attention: .Elsewhere })
+        }
+        if !state.connection.mirror().subjects().contains(.Glimpse(terminal)) { state.connection.follow(.Glimpse(terminal)) }
+    }
+}
+
+priv fn State.stands_in(state: State, glimpse: Glimpse) -> bool {
+    state.watched_terminal == .Some(glimpse.terminal) && glimpse.screen.is_live() && !state.screen.is_live()
+}
+
+fn State.holds_spent_glimpses(state: State) -> bool { !state.crypt.is_on() && state.glimpses.any({ glimpse => !state.stands_in(glimpse) }) }
+
+fn State.drop_spent_glimpses(mut state: State) {
+    if state.crypt.is_on() { return }
+    let spent = [glimpse.terminal for glimpse in state.glimpses if !state.stands_in(glimpse)]
+    for terminal in spent { state.drop_glimpse(terminal) }
+}
+
+priv fn State.drop_glimpse(mut state: State, terminal: contract.TerminalId) {
+    let .Some(at) = state.glimpses.find_index({ glimpse => glimpse.terminal == terminal }) else { return }
+    let Glimpse { screen, .. } = state.glimpses.remove(at) catch { std.NotFound { .. } => return }
+    state.screen.retire(move screen)
+}
+
+fn State.replay_glimpse(mut state: State, terminal: contract.TerminalId, replay: [u8]) {
+    let .Some(held) = state.connection.mirror().glimpse(terminal) else { return }
+    let size = held.size
+    let life = held.life
+    let look = state.look()
+    let now = state.now
+    for glimpse in mut state.glimpses {
+        if glimpse.terminal != terminal { continue }
+        let _ = glimpse.screen.replay(size, replay, glimpse.look(look), now)
+        glimpse.life = life
+    }
+}
+
+fn State.hear_glimpse(mut state: State, terminal: contract.TerminalId, event: contract.terminal.Event) {
+    let now = state.now
+    for glimpse in mut state.glimpses {
+        if glimpse.terminal != terminal { continue }
+        match event {
+            .OutputProduced { bytes, .. } => { let _ = glimpse.screen.show_output(bytes, now) }
+            .Resized(size) => glimpse.screen.adopt(size, now)
+            .Ended(how) => glimpse.life = .Ended(how)
+            .Restarted => glimpse.life = .Running
+            .TitleChanged(_) | .BellRang => ()
+        }
+    }
+}
+
+fn State.pass_glimpse_time(mut state: State) {
+    let now = state.now
+    for glimpse in mut state.glimpses { let _ = glimpse.screen.pass_time(now) }
+}
+
+fn State.glimpses_wake_at(state: State) -> Option<std.time.Instant> {
+    let soonest: Option<std.time.Instant> = .None
+    for glimpse in state.glimpses { if glimpse.screen.is_live() { soonest = gui.terminal.earliest(soonest, glimpse.screen.wakes_at(state.now)) } }
+    soonest
+}
+
+fn State.dress_glimpses(mut state: State) {
+    let look = state.look()
+    let now = state.now
+    for glimpse in mut state.glimpses { glimpse.screen.dress(glimpse.look(look), now) }
+}

@@ -1,0 +1,106 @@
+namespace gui.crypt
+
+@derive(Copy, Eq, Show)
+pub struct Fit { pub heading: f32, pub gap: f32, pub widest: f32 }
+
+@derive(Eq)
+pub struct Arrangement { pub cells: Vec<ui.Rect>, pub headings: Vec<ui.Rect>, pub height: f32 }
+
+const SMALLEST_WIDTH: f32 = 240.0
+
+const SMALLEST_HEIGHT: f32 = 124.0
+
+priv const SCROLLED_WIDTH: f32 = 340.0
+
+priv const TALLEST_SHARE: f32 = 0.72
+
+priv const SCROLLED_SHARE: f32 = 0.62
+
+@derive(Copy, Eq, Show)
+priv enum Start { NewSpace, Continued }
+
+@derive(Copy)
+priv struct Seat { group: u64, row: u64, column: u64 }
+
+priv struct Seating { seats: Vec<Seat>, starts: Vec<Start>, columns: u64 }
+
+priv fn seated(sizes: [u64], columns: u64) -> Seating {
+    let seats: Vec<Seat> = []
+    let starts: Vec<Start> = []
+    let taken = columns
+    let widest: u64 = 0
+    for group in 0..sizes.len {
+        let shares_a_row = !starts.is_empty() && starts[starts.len() - 1] == .NewSpace && taken + sizes[group] <= columns
+        if !shares_a_row {
+            starts.push(.NewSpace)
+            taken = 0
+        }
+        for _ in 0..sizes[group] {
+            if taken == columns {
+                starts.push(.Continued)
+                taken = 0
+            }
+            seats.push(Seat { group, row: starts.len() - 1, column: taken })
+            taken += 1
+            widest = std.num.max<u64>(widest, taken)
+        }
+    }
+    Seating { seats, starts, columns: widest }
+}
+
+priv fn Seating.headings_height(seating: Seating, fit: Fit) -> f32 {
+    let height: f32 = 0.0
+    for start in seating.starts { if start == .NewSpace { height += fit.heading } }
+    height + seating.starts.len().saturating_sub(1).to_f32() * fit.gap
+}
+
+priv fn column_width(columns: u64, room: ui.Size, fit: Fit) -> f32 {
+    std.num.min(std.f32.trunc((room.w - (columns - 1).to_f32() * fit.gap) / columns.to_f32()), fit.widest)
+}
+
+priv fn filling(sizes: [u64], columns: u64, room: ui.Size, fit: Fit) -> Option<ui.Size> {
+    let seating = seated(sizes, columns)
+    let w = column_width(columns, room, fit)
+    let free = room.h - seating.headings_height(fit)
+    let h = std.f32.trunc(std.num.min(free / seating.starts.len().to_f32(), w * TALLEST_SHARE))
+    if w < SMALLEST_WIDTH || h < SMALLEST_HEIGHT { .None } else { .Some(ui.Size { w, h }) }
+}
+
+pub fn Arrangement.of(sizes: [u64], room: ui.Size, fit: Fit) -> Arrangement {
+    let total: u64 = 0
+    for size in sizes { total += size }
+    if total == 0 { return Arrangement { cells: [], headings: [], height: 0.0 } }
+    let best: Option<(u64, ui.Size)> = .None
+    for columns in 1..total + 1 {
+        let .Some(size) = filling(sizes, columns, room, fit) else { continue }
+        let is_larger = if best is .Some((_, found)) { size.w * size.h > found.w * found.h } else { true }
+        if is_larger { best = .Some((columns, size)) }
+    }
+    if best is .Some((columns, size)) { return placed(seated(sizes, columns), size, room, fit) }
+    let columns = std.num.max<u64>(((room.w + fit.gap) / (SCROLLED_WIDTH + fit.gap)).to_u64(), 1)
+    let w = column_width(columns, room, fit)
+    placed(seated(sizes, columns), ui.Size { w, h: std.num.max(std.f32.trunc(w * SCROLLED_SHARE), SMALLEST_HEIGHT) }, room, fit)
+}
+
+priv fn placed(seating: Seating, size: ui.Size, room: ui.Size, fit: Fit) -> Arrangement {
+    let across = seating.columns.to_f32() * (size.w + fit.gap) - fit.gap
+    let height = seating.headings_height(fit) + seating.starts.len().to_f32() * size.h
+    let left = std.f32.trunc(ui.nonneg_f32(room.w - across) / 2.0)
+    let y = std.f32.trunc(ui.nonneg_f32(room.h - height) / 2.0)
+    let tops: Vec<f32> = []
+    for start in seating.starts {
+        if start == .NewSpace { y += fit.heading }
+        tops.push(y)
+        y += size.h + fit.gap
+    }
+    let cells = [ui.Rect.new(left + seat.column.to_f32() * (size.w + fit.gap), tops[seat.row], size.w, size.h) for seat in seating.seats]
+    let headings: Vec<ui.Rect> = []
+    for at in 0..cells.len() {
+        let group = seating.seats[at].group
+        let is_first_of_group = headings.len() == group
+        if is_first_of_group { headings.push(ui.Rect.new(cells[at].x, cells[at].y - fit.heading, size.w, fit.heading)) }
+        let is_beside_the_first = cells[at].y == headings[group].y + fit.heading
+        if is_beside_the_first { headings[group].w = cells[at].x + size.w - headings[group].x }
+    }
+    Arrangement { cells, headings, height: y - fit.gap }
+}
