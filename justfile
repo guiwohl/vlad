@@ -3,6 +3,8 @@ set shell := ["sh", "-eu", "-c"]
 export PATH := env("HOME") / ".blood/bin:" + env("PATH")
 export BLOOD_CC := env("BLOOD_CC", if os() == "macos" { "clang" } else { env("HOME") / ".local/wgpu-native/bin/wgpu-cc" })
 
+export TMPDIR := if os() == "macos" { "/private/tmp" } else { env("TMPDIR", "/tmp") }
+
 blood := "blood " + env("BLOOD_FLAGS", "")
 
 default:
