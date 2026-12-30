@@ -10,10 +10,15 @@
   Written in <a href="https://github.com/anomalyco/blood">blood</a>
 </p>
 
+<p align="center">
+  <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> in the making &nbsp;·&nbsp; <b>Windows</b> coming soon
+</p>
+
 <h1></h1>
 
 - **Your agents outlive the window.** They also survive a crash of Vlad and an update of it.
 - **You see who needs you.** A mark in the sidebar and a notification, the moment an agent stops to ask.
+- **Every session on one wall.** `Ctrl+Shift+A` opens the Crypt, where they all run side by side.
 - **Any session is two keys away.** Press `Ctrl+B`, then its letter.
 - **It works in a terminal too.** `vlad tui` shows the same sessions, over SSH as well.
 - **Markdown is edited on the finished page.** Or beside its source, with Vim keys if you like.
@@ -39,7 +44,7 @@
 | Split panes | no | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Git worktrees | no | ✓ | ✓ | ✓ | – | – |
 | Plugins | no | ✓ | ✓ | ✓ | ✓ | – |
-| macOS | no | ✓ | ✓ | ✓ | ✓ | ✓ |
+| macOS | in the making | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 – means we did not find it in their documentation. Rex has no window for Linux, so it was not
 measured. [How we measured, and the sources](docs/comparison.md).
@@ -56,7 +61,7 @@ There is no package yet, so this builds it. [What the build needs](docs/install.
 
 ```sh
 vlad agent hooks install              # agents tell Vlad when they need you
-vlad space add notes ~/notes          # a space is a folder and its sessions
+vlad space add notes ~/notes          # a space keeps sessions together
 vlad tab open notes --agent claude    # or codex, opencode
 vlad                                  # open the window
 ```
@@ -65,13 +70,15 @@ vlad                                  # open the window
 |---|---|
 | `Ctrl+B` then a letter | Go to that session |
 | `Ctrl+B` `Space` | Go to the next agent that needs you |
+| `Ctrl+Shift+A` | Open or close the Crypt |
 | `Ctrl+Shift+T` | New terminal |
 | `Ctrl+E` | Show or hide the last file |
 | `Ctrl+Q` | Switch between agents and editor |
 
 ## Before you try it
 
-This is version 0.1. It runs on Linux only and has no plugins, on purpose. If you want
+This is version 0.1. It runs on Linux today; macOS is being built and Windows comes after it.
+There are no plugins, on purpose. If you want
 panes you can split any way you like, tmux is still the better choice.
 
 ## Learn more
