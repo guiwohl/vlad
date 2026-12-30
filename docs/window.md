@@ -337,8 +337,11 @@ The system draws its three window controls into the window. `gui.tokens.title_st
 on Linux it is nothing.
 
 Keys come with Control and Cmd told apart. `mac_keys.blood` leaves every Ctrl shortcut on Control and adds the habits of a Mac on
-Cmd: C, V, X, A, Z, S, F, T, W, comma, plus, minus, 0 and 1 to 9. A program in a terminal gets every Control key Vlad does not
+Cmd: C, V, X, A, Z, S, F, T, W, comma, plus, minus and 0. Cmd+1 to 9 selects a tab, because Option and a digit writes a character. A program in a terminal gets every Control key Vlad does not
 use. Cmd+Q closes the window; the sessions go on. A key a person chose wins over a habit.
+Dead keys, Option characters and input methods reach a program only while macOS knows where text is typed. `composing.blood` tells it,
+each turn: the cursor of the terminal, of the page or of the wall, whichever has the keyboard. A field tells it by itself. Linux is told nothing.
+
 Links open with Cmd and a click as well, because Ctrl and a click are the second button of a Mac.
 
 A Mac tells its temperature to no ordinary program, so that meter is left out and the others close up.

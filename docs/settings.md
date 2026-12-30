@@ -140,15 +140,15 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.close_terminal` | Close terminal | `Ctrl+Shift+W` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Closes the selected terminal. |
 | `keys.next_tab` | Next tab | `Ctrl+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the next tab. |
 | `keys.previous_tab` | Previous tab | `Ctrl+Shift+Tab` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects the previous tab. |
-| `keys.go_to_tab_1` | Go to tab 1 | `Alt+1` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 1. |
-| `keys.go_to_tab_2` | Go to tab 2 | `Alt+2` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 2. |
-| `keys.go_to_tab_3` | Go to tab 3 | `Alt+3` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 3. |
-| `keys.go_to_tab_4` | Go to tab 4 | `Alt+4` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 4. |
-| `keys.go_to_tab_5` | Go to tab 5 | `Alt+5` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 5. |
-| `keys.go_to_tab_6` | Go to tab 6 | `Alt+6` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 6. |
-| `keys.go_to_tab_7` | Go to tab 7 | `Alt+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 7. |
-| `keys.go_to_tab_8` | Go to tab 8 | `Alt+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 8. |
-| `keys.go_to_tab_9` | Go to tab 9 | `Alt+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 9. |
+| `keys.go_to_tab_1` | Go to tab 1 | Linux only: `Alt+1`<br>macOS only: `Cmd+1` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 1. |
+| `keys.go_to_tab_2` | Go to tab 2 | Linux only: `Alt+2`<br>macOS only: `Cmd+2` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 2. |
+| `keys.go_to_tab_3` | Go to tab 3 | Linux only: `Alt+3`<br>macOS only: `Cmd+3` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 3. |
+| `keys.go_to_tab_4` | Go to tab 4 | Linux only: `Alt+4`<br>macOS only: `Cmd+4` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 4. |
+| `keys.go_to_tab_5` | Go to tab 5 | Linux only: `Alt+5`<br>macOS only: `Cmd+5` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 5. |
+| `keys.go_to_tab_6` | Go to tab 6 | Linux only: `Alt+6`<br>macOS only: `Cmd+6` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 6. |
+| `keys.go_to_tab_7` | Go to tab 7 | Linux only: `Alt+7`<br>macOS only: `Cmd+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 7. |
+| `keys.go_to_tab_8` | Go to tab 8 | Linux only: `Alt+8`<br>macOS only: `Cmd+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 8. |
+| `keys.go_to_tab_9` | Go to tab 9 | Linux only: `Alt+9`<br>macOS only: `Cmd+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 9. |
 | `keys.jump` | Jump key | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in a terminal | In a terminal, shows the letter of every session: press it, then the letter. Twice sends it once to the program. |
 | `keys.larger_text` | Larger terminal text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text larger. |
 | `keys.smaller_text` | Smaller terminal text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text smaller. |
