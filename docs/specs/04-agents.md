@@ -106,7 +106,7 @@ replaced by a new one. A start command that already chooses a conversation is le
 | Keys | Action |
 |---|---|
 | Ctrl+Q | Switch between Agents and Editor |
-| Alt+1…9 | Go to a tab |
+| Alt+1…9, on macOS Cmd+1…9 | Go to a tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next, previous tab |
 | Ctrl+Shift+T, Ctrl+Shift+W | New terminal, close terminal |
 | Ctrl+E | Show the last file, minimise it again |

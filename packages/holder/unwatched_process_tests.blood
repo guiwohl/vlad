@@ -1,0 +1,47 @@
+namespace holder
+
+priv fn unwatched_keeper(folder: str) -> Keeper needs { HolderHost } fails { ResidenceError, std.sys.IoError } {
+    let residence = Residence.under(folder, "unwatched")?
+    make_private_folder(residence)?
+    let .Some(lock) = try_lock(residence.lock_path())? else { fail std.sys.io(.Exists, folder) }
+    errdefer std.os.close_quiet(move lock)
+    let listener = listen_privately(residence.socket_path())?
+    errdefer std.os.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    new_keeper(Claim { residence, lock: move lock, listener: move listener }, move poller, Limits {}, [])
+}
+
+priv fn hold_without_watch(mut keeper: Keeper, script: str) needs { HolderHost } fails { std.sys.IoError } {
+    let program = start_program(AGENT, shell(script))?
+    if std.mem.take(mut program.exit_watch) is .Some(watch) { std.os.close_quiet(move watch) }
+    keeper.roster.admit(AGENT, program.pty.process.to_u32())
+    keeper.programs.push_linear(move program)
+}
+
+priv fn wait_for_end(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + WHILE_TESTING
+    let events: Vec<std.sys.PollEvent> = []
+    while keeper.programs.len_linear() > 0 && std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        renew_watches(mut keeper, now)?
+        let _ = std.sys.Poll.wait(mut keeper.poller, mut events, .Some(patience_left(keeper, .None, now) ?? RESTS_FOR_NS))?
+        for event in events { react(mut keeper, event)? }
+        finish_unwatched(mut keeper)?
+    }
+}
+
+@tag("processes")
+test "a program whose end cannot be watched is kept, and its end is noticed when its output closes" {
+    provide { HolderHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-holder")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let keeper = unwatched_keeper(folder.path())?
+        let held = try hold_without_watch(mut keeper, "echo here; sleep 0.2; exit 7")
+        let waited = try wait_for_end(mut keeper)
+        let summaries = keeper.roster.summaries()
+        dismiss(move keeper)
+        held?
+        waited?
+        assert summaries.len() == 1 && summaries[0].state == .Ended(.Exited(7))
+    }
+}

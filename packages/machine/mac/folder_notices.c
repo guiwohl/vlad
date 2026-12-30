@@ -56,10 +56,15 @@ typedef struct {
 
 static void tell(Watcher *watcher, uint32_t number, uint32_t told_as, const char *name);
 
+static void discard(Watcher *watcher) {
+    dispatch_release(watcher->queue);
+    free(watcher);
+}
+
 static void tell_again(Watcher *watcher) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, TELL_AGAIN_NS), watcher->queue, ^{
         if (watcher->write_end < 0) {
-            free(watcher);
+            discard(watcher);
             return;
         }
         watcher->has_lost = false;
@@ -297,6 +302,7 @@ int64_t vlad_machine_read_notices(uint64_t handle, uint8_t *into, uint64_t room)
 
 int32_t vlad_machine_close_notices(uint64_t handle) {
     Watcher *watcher = (Watcher *)(uintptr_t)handle;
+    __block bool tells_again = false;
     dispatch_sync(watcher->queue, ^{
         stop_listening(watcher);
         for (size_t at = 0; at < watcher->count; at++) free(watcher->folders[at].path);
@@ -306,9 +312,8 @@ int32_t vlad_machine_close_notices(uint64_t handle) {
         close(watcher->read_end);
         close(watcher->write_end);
         watcher->write_end = -1;
+        tells_again = watcher->has_lost;
     });
-    dispatch_async(watcher->queue, ^{
-        if (!watcher->has_lost) free(watcher);
-    });
+    if (!tells_again) discard(watcher);
     return 0;
 }

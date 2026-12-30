@@ -1,0 +1,58 @@
+namespace gui.app
+
+fn Shell.offer_input_place(mut shell: Shell, platform: settings.Platform) needs { ui.WindowHost } {
+    if shell.input_place(platform) is .Some(place) {
+        shell.writes_outside_fields = shell.window.set_ime_cursor(ui.ImeCursor.at(place, 0, 0))
+        return
+    }
+    if !shell.writes_outside_fields { return }
+    shell.writes_outside_fields = !shell.window.set_ime_cursor(shell.window.core.ime_cursor)
+}
+
+fn Shell.input_place(shell: Shell, platform: settings.Platform) -> Option<ui.Rect> {
+    if platform == .Linux || shell.state.keyboard == .Recorder { return .None }
+    if shell.state.wall_has_keyboard() { return shell.scene.rect_of(ui.key("window")) }
+    if shell.state.keyboard_reach() == .Terminal { return shell.place_in_terminal() }
+    let focused = shell.scene.focused()
+    if focused != shell.state.writing_id() { return .None }
+    let page = shell.scene.rect_of(focused)?
+    let caret = shell.state.caret_on_page() ?? ui.Rect { x: 0.0, y: 0.0, w: page.w, h: page.h }
+    .Some(ui.Rect { x: page.x + caret.x, y: page.y + caret.y, ..caret })
+}
+
+priv fn Shell.place_in_terminal(shell: Shell) -> Option<ui.Rect> {
+    if !(shell.state.screen.pane.overlay is .None) { return .None }
+    let area = shell.scene.rect_of(terminal_id())?
+    let cell = shell.state.screen.pane.metrics
+    let cursor = shell.state.screen.pane.term.cursor()
+    .Some(ui.Rect {
+        x: area.x + cell.pad_x + cursor.col.to_f32() * cell.cell_w,
+        y: area.y + cell.pad_y + cursor.row.to_f32() * cell.cell_h,
+        w: cell.cell_w,
+        h: cell.cell_h,
+    })
+}
+
+priv fn State.caret_on_page(state: State) -> Option<ui.Rect> {
+    let .Some(page) = state.editor.page else { return .None }
+    if state.writing_id() == state.rendered_id() { return if page.rendered is .Some(rendered) { rendered.caret_box() } else { .None } }
+    let .Some(text) = gui.app.editor.written(state.connection, page.document) else { return .None }
+    page.surface.caret_box(text)
+}
+
+priv const COMPOSED_AT_ONCE: u64 = 4096
+
+fn Shell.composed_text(mut shell: Shell, event: ui.engine.HostEvent) -> str needs { ui.WindowHost } {
+    let letters: Vec<u8> = Vec.filled(COMPOSED_AT_ONCE, 0u8)
+    if event.kind == ui.engine.EV_PREEDIT {
+        let shown = shell.window.ime_preedit(mut letters)
+        return composed_in(letters, shown)
+    }
+    if shell.committed is .Some(known) { return known.clone() }
+    let written = shell.window.ime_commit(mut letters)
+    let committed = composed_in(letters, written)
+    shell.committed = .Some(committed.clone())
+    committed
+}
+
+priv fn composed_in(letters: Vec<u8>, written: u64) -> str { std.text.from_utf8_lossy(letters.slice(0, std.num.min<u64>(written, COMPOSED_AT_ONCE))) }

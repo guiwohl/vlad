@@ -43,7 +43,7 @@ priv fn open_terminal(mut keeper: Keeper, terminal: TerminalId, command: Command
 }
 
 priv fn watch_exit_of(mut poller: std.sys.Poller, program: Program) needs { std.sys.Poll } fails { std.sys.IoError } {
-    let descriptor = program.exit_watch.borrow().raw_fd()
+    let .Some(descriptor) = exit_descriptor(program) else { return }
     std.sys.Poll.register(mut poller, descriptor, token_of(.Exit, descriptor), readable())?
 }
 
@@ -139,18 +139,33 @@ priv fn gather_piece(mut program: Program, mut roster: Roster, mut scratch: std.
 
 priv fn finish_program(mut keeper: Keeper, descriptor: i32) needs { HolderHost } fails { std.sys.IoError } {
     for at in 0..keeper.programs.len_linear() {
-        if keeper.programs[at].exit_watch.borrow().raw_fd() != descriptor { continue }
-        let .Some(status) = keeper.programs[at].pty.look_for_end() else { return }
-        gather_last_words(mut keeper.programs[at], mut keeper.roster, mut keeper.scratch)
-        std.sys.Poll.deregister(mut keeper.poller, descriptor)?
-        std.sys.Poll.deregister(mut keeper.poller, keeper.programs[at].pty.descriptor())?
-        let program = keeper.programs.swap_remove(at) catch { std.NotFound {} => return }
-        let terminal = program.terminal
-        let farewell = program.farewell
-        bury(move program)
-        settle_end(mut keeper, terminal, farewell, status)
+        if exit_descriptor(keeper.programs[at]) != .Some(descriptor) { continue }
+        let _ = finish_program_at(mut keeper, at)?
         return
     }
+}
+
+priv fn finish_unwatched(mut keeper: Keeper) needs { HolderHost } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < keeper.programs.len_linear() {
+        let has_ended = is_unwatched_and_silent(keeper.programs[at]) && finish_program_at(mut keeper, at)?
+        if !has_ended { at += 1 }
+    }
+}
+
+priv fn is_unwatched_and_silent(program: Program) -> bool { exit_descriptor(program).is_none() && program.pty.is_read_out }
+
+priv fn finish_program_at(mut keeper: Keeper, at: u64) -> bool needs { HolderHost } fails { std.sys.IoError } {
+    let .Some(status) = keeper.programs[at].pty.look_for_end() else { return false }
+    gather_last_words(mut keeper.programs[at], mut keeper.roster, mut keeper.scratch)
+    if exit_descriptor(keeper.programs[at]) is .Some(descriptor) { std.sys.Poll.deregister(mut keeper.poller, descriptor)? }
+    std.sys.Poll.deregister(mut keeper.poller, keeper.programs[at].pty.descriptor())?
+    let program = keeper.programs.swap_remove(at) catch { std.NotFound {} => return false }
+    let terminal = program.terminal
+    let farewell = program.farewell
+    bury(move program)
+    settle_end(mut keeper, terminal, farewell, status)
+    true
 }
 
 priv fn gather_last_words(mut program: Program, mut roster: Roster, mut scratch: std.bytes.Bytes)
