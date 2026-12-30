@@ -155,7 +155,7 @@ install() {
 }
 
 remove_program() {
-    [ -e "$1" ] || return 0
+    if [ -L "$1" ] || [ ! -e "$1" ]; then return 0; fi
     if is_ours "$1"; then rm -f "$1"; else echo "vlad: $1 is no longer the one this installer put there, so it stays." >&2; fi
 }
 
