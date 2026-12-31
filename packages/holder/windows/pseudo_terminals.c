@@ -231,6 +231,8 @@ static DWORD open_console(Terminal *terminal, uint32_t cells) {
     return SUCCEEDED(opened) ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
 }
 
+static void let_children_hear_control_c(void) { SetConsoleCtrlHandler(NULL, FALSE); }
+
 static DWORD start_in_console(Terminal *terminal, const wchar_t *program, wchar_t *line, const wchar_t *folder, wchar_t *environment) {
     wchar_t interpreter[MAX_PATH] = {0};
     STARTUPINFOEXW how = {.StartupInfo = {.cb = sizeof how, .dwFlags = STARTF_USESTDHANDLES}};
@@ -243,6 +245,7 @@ static DWORD start_in_console(Terminal *terminal, const wchar_t *program, wchar_
         program = interpreter;
     }
     DWORD manner = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    let_children_hear_control_c();
     bool is_started = CreateProcessW(program, line, NULL, NULL, FALSE, manner, environment, folder, &how.StartupInfo, &started);
     DWORD reason = is_started ? ERROR_SUCCESS : GetLastError();
     DeleteProcThreadAttributeList(how.lpAttributeList);
