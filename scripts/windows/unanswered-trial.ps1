@@ -77,6 +77,7 @@ try {
     Invoke-Vlad core, status
     if ((Read-Session 'after 0.8.0') -ne $before) { throw 'the session did not survive a slow version' }
     Assert-OneCore
+    Assert-NoConsole
     'A SLOW VERSION IS WAITED FOR'
 } catch {
     Show-Evidence

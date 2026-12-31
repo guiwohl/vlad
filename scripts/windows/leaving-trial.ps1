@@ -110,6 +110,7 @@ try {
     Wait-Outdated
     Invoke-Vlad tab, send, $last, 'exit 3'
     Start-AgainInInterface $last $next
+    Assert-NoConsole
     'THE ONLY PROGRAM OF AN OUTDATED HOLDER STARTS AGAIN'
 } catch {
     Show-Evidence

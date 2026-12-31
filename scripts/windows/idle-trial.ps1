@@ -37,6 +37,7 @@ try {
     $quiet = Measure-Idle 'without the meters'
     Save-Picture 'quiet'
     if ($quiet.Changes -gt 0 -or $quiet.Cost -gt 300) { throw 'an idle window draws' }
+    Assert-NoConsole
     'AN IDLE WINDOW DRAWS NOTHING'
 } catch {
     Show-Evidence

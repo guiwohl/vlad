@@ -2,6 +2,7 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 
 . "$PSScriptRoot/trial.ps1" -Program $Program
 . "$PSScriptRoot/screen.ps1" -Pictures $Pictures
+. "$PSScriptRoot/far-service.ps1"
 Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 
 $Machines = [ordered]@{ trial = '1'; oak = '2'; elm = '3' }
@@ -43,11 +44,24 @@ function Measure-Typing([string] $state) {
     Click-At 200 15
     $window = Get-Process -Id (Get-Keeper window.sock)
     $before = $window.TotalProcessorTime.TotalMilliseconds
+    Assert-InFront
     $waits = [EchoMeter]::Measure(340, 90, 640, 200, $Letters)
     $window.Refresh()
     $cost = ($window.TotalProcessorTime.TotalMilliseconds - $before) / $Letters
     "$state{0} from key to picture{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms, {4:N0} ms of processor for each key" -f ',', $waits[$Letters / 2], $waits[$Letters * 0.9], $waits[-1], $cost | Out-Host
     if ($waits[$Letters / 2] -gt 4000) { throw "nothing typed was seen with $state" }
+    $cost
+}
+
+function Wait-Rest {
+    $window = Get-Process -Id (Get-Keeper window.sock)
+    foreach ($attempt in 1..15) {
+        $before = $window.TotalProcessorTime
+        Start-Sleep -Seconds 3
+        $window.Refresh()
+        if (($window.TotalProcessorTime - $before).TotalMilliseconds -lt 100) { return }
+    }
+    throw 'the window with several machines never came to rest'
 }
 
 function Wait-Standing([string] $machine, [string] $words) {
@@ -88,21 +102,22 @@ try {
         Assert-Typed $machine 'together'
         Save-Picture "several-$machine"
     }
-    Measure-Typing 'with three machines'
+    $costOfOneKey = Measure-Typing 'with three machines'
     Invoke-Vlad machine, pause, elm
     Invoke-Vlad machine, connect, elm
     Wait-Standing elm 'Connected'
     Invoke-Vlad config, set, sidebar.sections, 'usage,spaces,files'
-    Start-Sleep -Seconds 5
+    Wait-Rest
     $window = Get-Process -Id (Get-Keeper window.sock)
     $before = $window.TotalProcessorTime.TotalMilliseconds
-    Start-Sleep -Seconds 10
+    $changes = [EchoMeter]::Changes(0, 0, 1024, 712, 10)
     $window.Refresh()
     $cost = $window.TotalProcessorTime.TotalMilliseconds - $before
     "with three machines and no meters, 10 idle seconds cost the window $cost ms of processor"
-    if ($cost -gt 750) { throw 'an idle window with several machines works' }
+    $changes
+    if ($cost -gt 3 * $costOfOneKey) { throw 'an idle window with several machines works' }
 
-    taskkill /T /F /PID $far.oak.Process | Out-Host
+    Stop-Far $far.oak.Service
     Start-Sleep -Seconds 3
     Save-Picture 'several-away'
     Assert-Typed trial 'alone'
@@ -110,7 +125,7 @@ try {
     'A MACHINE THAT WENT AWAY LEFT THE OTHERS AT WORK'
 
     Remove-Item -Recurse "$TrialHome\far\oak\sshd.log" -ErrorAction SilentlyContinue
-    $far.oak.Process = (Start-Process -PassThru -WindowStyle Hidden "$env:SystemRoot\System32\OpenSSH\sshd.exe" -ArgumentList '-D', '-E', "$TrialHome\far\oak\sshd.log", '-f', "$TrialHome\far\oak\sshd_config").Id
+    Start-Service $far.oak.Service
     Wait-Return oak
     Save-Picture 'several-back'
     'IT CAME BACK BY ITSELF'
@@ -144,13 +159,14 @@ try {
     }
     Save-Picture 'interface-oak'
     "the terminal interface typed on $(Wait-Text "$TrialHome\oak\interface.txt")"
+    Assert-NoConsole
     'SEVERAL MACHINES PROVEN'
 } catch {
     Save-Picture 'several-failure'
     Show-Evidence
     throw
 } finally {
-    foreach ($one in $far.Values) { Stop-Process -Id $one.Process -Force -ErrorAction SilentlyContinue }
+    foreach ($one in $far.Values) { Remove-Far $one.Service }
     Remove-Item "$env:ProgramData\ssh\ssh_config" -ErrorAction SilentlyContinue
     foreach ($machine in $Machines.Keys) {
         $Doors = "$TrialHome\Local\vlad\$machine"

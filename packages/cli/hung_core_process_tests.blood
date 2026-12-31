@@ -2,6 +2,10 @@ namespace cli
 
 priv const BACK_WITHIN_NS: u64 = 60_000_000_000
 
+priv const BEGUN_WITHIN_NS: u64 = 4_000_000_000
+
+priv const LOOKED_AT_EVERY: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+
 @target(os: "linux")
 @tag("processes")
 @timeout(ms: 900_000)
@@ -68,9 +72,63 @@ test "a new core that hangs at its first start after the computer went off gives
         assert vlad(place.trial, ["core", "start"], environment)?.code != 0
         std.sys.Fs.remove(terminals)?
         keep_asking_for_a_core(place, environment)?
-        assert vlad(place.trial, ["--version"], environment)?.said.contains("0.1.0")
+        assert is_brought_back(place, "0.1.0", environment)?
         assert runs_what_is_at(core_process(place.trial)?, place.trial.program)?
     }
+}
+
+priv fn is_brought_back(place: Installation, version: str, environment: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + NOTICED_WITHIN_NS
+    loop {
+        if vlad(place.trial, ["--version"], environment)?.said.contains(version) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(LOOKED_AT_EVERY)
+    }
+}
+
+@target(os: "linux")
+@tag("processes")
+@timeout(ms: 900_000)
+test "a start that still waited when its version was given up gives way to the version in place" {
+    provide { ShelfHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = installed_in(folder.path(), .Programs)?
+        let environment = place.environment(port_nobody_answers()?)
+        defer stop(place.trial)
+        assert vlad(place.trial, ["core", "start"], environment)?.code == 0
+        assert vlad(place.trial, ["core", "stop"], environment)?.code == 0
+        let hanging = from_shelf.VERSION_WHOSE_CORES_HANG.clone()
+        put_version(place.base, "${place.shelf}/$hanging", place.form, hanging)?
+        publish(place, hanging)?
+        put_in_place_before_the_computer_went_off(place, hanging)?
+
+        let claim = std.sys.Fs.lock_path("${folder.path()}/vlad/clitrial/core")?
+        scope {
+            let starting = fork { is_core_started(place, environment) }
+            let is_waiting = is_a_core_begun(place)
+            let given_up: Option<()> = try releases.Storehouse { state_folder: place.state() }.bring_back_unanswered()
+            std.sys.Fs.Lock.release(move claim)
+            let is_started = std.tasks.Task.join_ok(move starting)
+            assert is_waiting && given_up is .Some(_) && is_started
+        }
+        assert runs_what_is_at(core_process(place.trial)?, place.trial.program)?
+    }
+}
+
+priv fn is_a_core_begun(place: Installation) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + BEGUN_WITHIN_NS
+    loop {
+        let found = try std.sys.Process.run_status(std.sys.Command { args: ["-f", "${place.trial.folder}/bin/vlad core run"], ..std.sys.command("pgrep") })
+        if found is .Ok(answer) && answer.status == .Code(0) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(LOOKED_AT_EVERY)
+    }
+}
+
+priv fn is_core_started(place: Installation, environment: Vec<str>) -> bool needs { std.sys.Process } {
+    let started: Option<Ran> = try vlad(place.trial, ["core", "start"], environment)
+    started is .Some(ran) && ran.code == 0
 }
 
 priv fn put_in_place_before_the_computer_went_off(place: Installation, version: str) needs { RemoteHost } fails { releases.Trouble, std.Malformed, std.sys.IoError } {
