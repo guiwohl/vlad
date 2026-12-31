@@ -43,7 +43,7 @@ repository is that repository. Folders under `/tmp` are one project.
 - Money: tokens at the public API prices, from the dated table in `presenting/spending`. A model without a known price
   shows none. A cost the agent recorded itself is preferred, until the session goes on after it.
 - The share of a limit by project: the limit tells only a total, so its growth is divided by the use seen here.
-  What this computer does not explain is shown as Elsewhere.
+  What this machine does not explain is shown as Elsewhere.
 - The heading of a week: it counts the hours outside `usage.rest_from` and `usage.rest_until`.
 
 A limit that falls before its reset is believed only when a reading at least ten minutes later confirms it.
