@@ -1,0 +1,86 @@
+namespace client
+
+@derive(Eq, Show) pub struct Ended { pub code: u8, pub said: str, pub complained: str }
+
+pub service Errands {
+    fn begin(machine: contract.machines.Machine, command: BridgeCommand) fails { Unreachable };
+    fn feed(machine: contract.machines.Machine, bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken };
+    fn finish_feeding(machine: contract.machines.Machine);
+    fn ended(machine: contract.machines.Machine) -> Option<Ended>;
+    fn abandon(machine: contract.machines.Machine);
+}
+
+priv const NOT_ENDED_BY_ITSELF: u8 = 255
+
+priv const MOST_WORDS: u64 = 65_536
+
+priv struct RunningErrand { machine: contract.machines.Machine, child: std.sys.IoChild, said: std.bytes.Bytes, complained: std.bytes.Bytes }
+
+pub layer Errands.Live: Errands needs { std.sys.Process } {
+    let errands: Shared<Mutex<Vec<RunningErrand>>> = Shared.new_mutex<Vec<RunningErrand>>(Vec.new_linear<RunningErrand>())
+    defer release_errands(move errands)
+    fn begin(machine: contract.machines.Machine, command: BridgeCommand) fails { Unreachable } {
+        let child = std.sys.spawn_io(std.sys.Command { args: command.arguments.clone(), ..std.sys.command(command.program) }, std.sys.SpawnOptions.piped()) catch {
+            std.sys.IoError { kind, .. } => fail Unreachable.Failed("${command.program} could not be started: ${kind.message()}.")
+        }
+        errands.with_mutex { mut held => {
+            end_errand(mut held, machine)
+            held.push_linear(RunningErrand { machine, child: move child, said: std.bytes.Bytes.new(), complained: std.bytes.Bytes.new() })
+        } }
+    }
+    fn feed(machine: contract.machines.Machine, bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } {
+        errands.with_mutex { mut held => {
+            let .Some(at) = errand_of(held, machine) else { fail not_open() }
+            std.sys.IoChild.write_some(mut held[at].child, bytes.view_of()[from..bytes.len()]) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .WouldBlock { return 0 }
+                    fail Broken { explanation: kind.message() }
+                }
+            }
+        } }
+    }
+    fn finish_feeding(machine: contract.machines.Machine) {
+        errands.with_mutex { mut held => if errand_of(held, machine) is .Some(at) { std.sys.IoChild.close_stdin(mut held[at].child) } }
+    }
+    fn ended(machine: contract.machines.Machine) -> Option<Ended> {
+        errands.with_mutex { mut held => {
+            let .Some(at) = errand_of(held, machine) else { return .None }
+            let exit = heard_until_the_end(mut held[at])
+            if exit is .None { return .None }
+            let said = std.text.from_utf8_lossy(held[at].said.view_of())
+            let complained = std.text.from_utf8_lossy(held[at].complained.view_of())
+            end_errand(mut held, machine)
+            let code: u8 = if exit is .Some(.Code(number)) { number } else { NOT_ENDED_BY_ITSELF }
+            .Some(Ended { code, said, complained })
+        } }
+    }
+    fn abandon(machine: contract.machines.Machine) { errands.with_mutex { mut held => end_errand(mut held, machine) } }
+}
+
+priv fn errand_of(errands: Vec<RunningErrand>, machine: contract.machines.Machine) -> Option<u64> {
+    errands.find_index { errand => errand.machine == machine }
+}
+
+priv fn heard_until_the_end(mut errand: RunningErrand) -> Option<std.sys.Exit> {
+    let exit: Option<std.sys.Exit> = std.sys.IoChild.try_wait(mut errand.child) ?? .Some(.Unknown)
+    while errand.said.len() < MOST_WORDS && (std.sys.IoChild.read_stdout_within(mut errand.child, mut errand.said, 0) ?? 0) > 0 {}
+    while errand.complained.len() < MOST_WORDS && (std.sys.IoChild.read_stderr_within(mut errand.child, mut errand.complained, 0) ?? 0) > 0 {}
+    exit
+}
+
+priv fn end_errand(mut errands: Vec<RunningErrand>, machine: contract.machines.Machine) needs { std.sys.Process } {
+    let .Some(at) = errand_of(errands, machine) else { return }
+    match errands.try_remove(at) {
+        .Some(errand) => drop_errand(move errand)
+        .None => {}
+    }
+}
+
+priv fn drop_errand(move errand: RunningErrand) needs { std.sys.Process } {
+    let RunningErrand { machine: _, child, said: _, complained: _ } = move errand
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn release_errands(move errands: Shared<Mutex<Vec<RunningErrand>>>) needs { std.sys.Process } {
+    Shared.release_mutex_with(move errands) { move held => held.drain_with { move errand => drop_errand(move errand) } }
+}

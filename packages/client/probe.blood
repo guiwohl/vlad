@@ -1,0 +1,85 @@
+namespace client
+
+const LOOK_AROUND: str = r#"
+echo "vlad probe 1"
+echo "system $(uname -s)"
+echo "processor $(uname -m)"
+if grep -qw avx2 /proc/cpuinfo 2>/dev/null; then echo "feature avx2"; fi
+echo "library $(getconf GNU_LIBC_VERSION 2>/dev/null)"
+echo "home $HOME"
+for tool in tar gzip mktemp dd; do command -v "$tool" >/dev/null || echo "lacks $tool"; done
+command -v sha256sum >/dev/null || command -v shasum >/dev/null || echo "lacks sha256sum"
+for vlad in "$(command -v vlad)" "$HOME/.local/bin/vlad"; do
+    if [ -x "$vlad" ]; then echo "vlad $vlad"; break; fi
+done
+"#
+
+priv const OLDEST_LIBRARY: (u64, u64) = (2, 39)
+
+@derive(Eq, Show) struct Surroundings {
+    system: str
+    processor: str
+    has_avx2: bool
+    library: str
+    home: str
+    lacking: Vec<str>
+    vlad: Option<str>
+}
+
+@derive(Eq, Show) enum Suitability {
+    Suits { offer: Offer }
+    DoesNotSuit { explanation: str }
+}
+
+fn surroundings_in(text: str) -> Option<Surroundings> {
+    let lines = text.lines()
+    let start = lines.find_index { line => line == "vlad probe 1" }?
+    let found = Surroundings { system: "", processor: "", has_avx2: false, library: "", home: "", lacking: [], vlad: .None }
+    for line in lines.view_of()[start + 1..] {
+        let words = line.split(" ")
+        let rest = std.text.join(words.view_of()[1..].to_vec(), " ")
+        match words[0] {
+            "system" => { found.system = rest }
+            "processor" => { found.processor = rest }
+            "feature" => { found.has_avx2 = found.has_avx2 || rest == "avx2" }
+            "library" => { found.library = rest }
+            "home" => { found.home = rest }
+            "lacks" => found.lacking.push(rest)
+            "vlad" => { found.vlad = .Some(rest) }
+            _ => {}
+        }
+    }
+    if found.system.is_empty() || !found.home.starts_with("/") { .None } else { .Some(found) }
+}
+
+fn Surroundings.weigh(there: Surroundings) -> Suitability {
+    if there.vlad is .Some(path) && path != "${there.home}/.local/bin/vlad" {
+        return .DoesNotSuit("Vlad there is $path, which its installer did not put there. Update it the way it was installed.")
+    }
+    if there.objection() is .Some(explanation) { return .DoesNotSuit(explanation) }
+    if !there.lacking.is_empty() { return .DoesNotSuit("Installing needs ${std.text.join(there.lacking, ", ")}, which that machine lacks.") }
+    if there.system == "Darwin" { return .Suits(Offer { target: "macos-arm64", folder: "${there.home}/Applications" }) }
+    .Suits(Offer { target: "linux-x86_64", folder: "${there.home}/.local/bin" })
+}
+
+priv fn Surroundings.objection(there: Surroundings) -> Option<str> {
+    match there.system {
+        "Darwin" => if there.processor == "arm64" { .None } else { .Some("Vlad needs a Mac with Apple silicon, and this one has ${there.processor}.") }
+        "Linux" => {
+            if there.processor != "x86_64" { return .Some("Vlad needs an x86_64 processor on Linux, and this one is ${there.processor}.") }
+            if !there.has_avx2 { return .Some("Vlad needs a processor with AVX2, and this one is older.") }
+            if is_library_recent(there.library) { return .None }
+            let has = if there.library.is_empty() { "another C library" } else { there.library.clone() }
+            .Some("Vlad needs glibc ${OLDEST_LIBRARY.0}.${OLDEST_LIBRARY.1} or newer, and this machine has $has.")
+        }
+        _ => .Some("Vlad runs on Linux and macOS, and this machine runs ${there.system}.")
+    }
+}
+
+priv fn is_library_recent(library: str) -> bool {
+    let numbers = (library.strip_prefix("glibc ") ?? "").split(".")
+    if numbers.len() < 2 { return false }
+    let major = std.num.parse_u64(numbers[0]) ?? 0
+    let minor = std.num.parse_u64(numbers[1]) ?? 0
+    major > OLDEST_LIBRARY.0 || (major == OLDEST_LIBRARY.0 && minor >= OLDEST_LIBRARY.1)
+}

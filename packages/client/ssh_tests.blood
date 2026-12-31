@@ -1,0 +1,37 @@
+namespace client
+
+priv const FAR: contract.machines.Address = contract.machines.Address { host: "ana@faraway", port: .Some(2222) }
+
+test "a machine of the list is reached by ssh without questions and its address is never an option" {
+    let .Elsewhere(bridge) = place_at(FAR) else { assert false }
+    assert bridge.program == "ssh" && bridge.arguments.contains("BatchMode=yes")
+    let marker = bridge.arguments.find_index { word => word == "--" } ?? 0
+    assert bridge.arguments.view_of()[marker - 2..marker + 2].to_vec() == ["-p", "2222", "--", "ana@faraway"]
+    for command in [bridge, trusting(FAR, HostKey { kind: "ssh-ed25519", fingerprint: "SHA256:abc" }), asking_for_key(FAR), script_at(FAR)] {
+        assert !command.arguments.any { word => word.contains("StrictHostKeyChecking=no") || word.contains("accept-new") }
+    }
+}
+
+test "what ssh says decides what a person is offered" {
+    assert what_ssh_says("ssh ended: vlad was not found here") == .VladIsNotThere
+    assert what_ssh_says("ssh ended: No ED25519 host key is known for faraway.\nHost key verification failed.") == .KeyIsUnknown
+    assert what_ssh_says("ssh ended: ana@faraway: Permission denied (publickey).") == .KeyRefused
+    assert what_ssh_says("ssh ended: ssh: connect to host faraway port 22: Connection refused") == .Nothing("ssh: connect to host faraway port 22: Connection refused")
+}
+
+test "a key that changed is never taken for one that is only unknown" {
+    let said = "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nOffending ED25519 key in /home/ana/.ssh/known_hosts:3\nHost key verification failed."
+    let .KeyChanged(explanation) = what_ssh_says(said) else { assert false }
+    assert explanation.contains("known_hosts:3")
+}
+
+test "the fingerprint shown is the one of the machine ssh stopped at" {
+    let said = "debug1: Server host key: ssh-ed25519 SHA256:jump\r\ndebug1: Server host key: ssh-ed25519 SHA256:last\r\nHost key verification failed.\r\n"
+    assert key_shown_in(said) == .Some(HostKey { kind: "ssh-ed25519", fingerprint: "SHA256:last" })
+    assert key_shown_in("Host key verification failed.") == .None
+}
+
+test "the line that copies a key names the port only when there is one" {
+    assert copying_the_key(FAR) == "ssh-copy-id -p 2222 ana@faraway"
+    assert copying_the_key(contract.machines.Address { host: "faraway", port: .None }) == "ssh-copy-id faraway"
+}

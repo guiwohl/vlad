@@ -1,0 +1,133 @@
+namespace client
+
+priv const RECEIVE_AND_PLACE: str = r#"sh -c 'umask 077; folder=$(mktemp -d) || exit 1; trap "rm -rf \"$folder\"" EXIT; trap "exit 1" HUP INT TERM; dd bs=1 count=SCRIPT_BYTES of="$folder/place.sh" 2>/dev/null; cat >"$folder/vlad.tar.gz"; sh "$folder/place.sh" "$folder" WANTED_SUM'"#
+
+fn receiving_and_placing(sha256: str) -> str {
+    RECEIVE_AND_PLACE.replace("SCRIPT_BYTES", "${PUT_IN_PLACE.len()}").replace("WANTED_SUM", sha256)
+}
+
+fn version_placed(text: str) -> Option<str> {
+    for line in text.lines() { if line.starts_with("placed ") { return .Some(line[7..].clone()) } }
+    .None
+}
+
+const PUT_IN_PLACE: str = r#"
+set -eu
+folder=$1
+wanted=$2
+programs=$HOME/.local/bin
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+state=${XDG_STATE_HOME:-$HOME/.local/state}/vlad
+app=$HOME/Applications/Vlad.app
+inside=$app/Contents/MacOS
+receipt=$state/installed
+entry=$data/applications/vlad.desktop
+icon=$data/icons/hicolor/scalable/apps/vlad.svg
+arrived=$folder/unpacked
+
+fail() { echo "$*" >&2; exit 1; }
+
+sum_of() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1; }
+
+is_ours() { [ -f "$1" ] && [ -f "$receipt" ] && grep -qxF "program $(sum_of "$1") $1" "$receipt"; }
+
+is_our_link() { [ -L "$1" ] && [ "$(readlink "$1")" = "$inside/${1##*/}" ]; }
+
+refuse_foreign() {
+    for path in "$@"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            is_ours "$path" || is_our_link "$path" || fail "$path was not put there by the installer of Vlad, so it stays."
+        fi
+    done
+}
+
+learn_version() {
+    said=$("$1" --version 2>"$folder/reason") || fail "The new version does not start there: $(head -n 1 "$folder/reason")"
+    version=${said##* }
+}
+
+write_receipt() {
+    printf 'installed by vlad 1\nversion %s\nprogram %s %s\nprogram %s %s\n' "$version" \
+        "$(sum_of "$1/vlad-window")" "$1/vlad-window" "$(sum_of "$1/vlad")" "$1/vlad" >"$receipt.new"
+    mv -f "$receipt.new" "$receipt"
+}
+
+keep_former() {
+    for path in "$@"; do
+        rm -rf "$path.vlad-before"
+        if [ -e "$path" ] || [ -L "$path" ]; then cp -RpP "$path" "$path.vlad-before"; fi
+    done
+}
+
+bring_former_back() {
+    for path in "$@"; do
+        rm -rf "$path" "$path.vlad-arriving"
+        if [ -e "$path.vlad-before" ] || [ -L "$path.vlad-before" ]; then mv "$path.vlad-before" "$path"; fi
+    done
+}
+
+forget_former() { for path in "$@"; do rm -rf "$path.vlad-before"; done; }
+
+put() {
+    mkdir -p "$(dirname "$3")"
+    cp "$2" "$3.vlad-arriving"
+    chmod "$1" "$3.vlad-arriving"
+    mv -f "$3.vlad-arriving" "$3"
+}
+
+check_programs() {
+    refuse_foreign "$programs/vlad" "$programs/vlad-window"
+    learn_version "$arrived/bin/vlad"
+}
+
+place_programs() {
+    sed "s|^Exec=.*|Exec=\"$programs/vlad\" %f|" "$arrived/share/applications/vlad.desktop" >"$folder/vlad.desktop"
+    put 755 "$arrived/bin/vlad-window" "$programs/vlad-window"
+    put 755 "$arrived/bin/vlad" "$programs/vlad"
+    put 644 "$folder/vlad.desktop" "$entry"
+    put 644 "$arrived/share/icons/hicolor/scalable/apps/vlad.svg" "$icon"
+    write_receipt "$programs"
+    printf '%s\n' "$entry" "$icon" >"$state/installed-files"
+}
+
+check_app() {
+    refuse_foreign "$programs/vlad" "$programs/vlad-window"
+    if [ -e "$app" ]; then is_ours "$inside/vlad" || fail "$app was not put there by the installer of Vlad, so it stays."; fi
+    codesign --verify --deep --strict "$arrived/Vlad.app" 2>"$folder/reason" || fail "macOS does not accept what arrived: $(head -n 1 "$folder/reason")"
+    learn_version "$arrived/Vlad.app/Contents/MacOS/vlad"
+}
+
+place_app() {
+    mkdir -p "$HOME/Applications"
+    cp -R "$arrived/Vlad.app" "$app.vlad-arriving"
+    rm -rf "$app"
+    mv "$app.vlad-arriving" "$app"
+    for name in vlad vlad-window; do
+        rm -f "$programs/$name"
+        ln -s "$inside/$name" "$programs/$name"
+    done
+    write_receipt "$inside"
+    printf '%s\n' "$programs/vlad" "$programs/vlad-window" >"$state/installed-files"
+}
+
+[ "$(sum_of "$folder/vlad.tar.gz")" = "$wanted" ] || fail "What arrived is damaged."
+mkdir "$arrived"
+tar -xzf "$folder/vlad.tar.gz" -C "$arrived"
+mkdir -p "$programs" "$state"
+chmod 700 "$state"
+if [ "$(uname -s)" = Darwin ]; then kind=app; else kind=programs; fi
+"check_$kind"
+keep_former "$programs/vlad" "$programs/vlad-window" "$app" "$entry" "$icon" "$receipt" "$state/installed-files"
+set +e
+(set -e; "place_$kind")
+placed=$?
+set -e
+if [ "$placed" -ne 0 ]; then
+    bring_former_back "$programs/vlad" "$programs/vlad-window" "$app" "$entry" "$icon" "$receipt" "$state/installed-files"
+    exit 1
+fi
+forget_former "$programs/vlad" "$programs/vlad-window" "$app" "$entry" "$icon" "$receipt" "$state/installed-files"
+rm -f "$state/updates/change" "$programs/.vlad.former" "$programs/.vlad-window.former" "$programs/.vlad.new" "$programs/.vlad-window.new"
+"$programs/vlad" core start >/dev/null 2>&1 </dev/null || true
+echo "placed $version"
+"#
