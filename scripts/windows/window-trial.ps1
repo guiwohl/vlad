@@ -89,6 +89,9 @@ try {
     New-Item -ItemType Directory "$TrialHome\garden" | Out-Null
     Set-Content "$TrialHome\garden\roses.md" "# Roses`n`n- [ ] water them`n"
     Send-Keys "$TrialHome\garden~"
+    Start-Sleep -Seconds 1
+    Click-At 463 473
+    Start-Sleep -Seconds 2
     Save-Picture 'editor'
     if (-not (Select-String -Quiet 'garden' "$Doors\editor-folders.json")) { throw 'the chosen folder did not arrive' }
 
