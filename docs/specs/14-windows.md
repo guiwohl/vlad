@@ -11,6 +11,7 @@ process that keeps it. Any program of the computer can reach a port, so both sid
 
 - who connects asks the system which process keeps that port, and refuses one that is not the process in the file or not of
   the same person;
+- once connected it asks again, and hangs up if the port went to another program meanwhile, before a byte is said;
 - who accepts asks which process connected, and hangs up unless it is of the same person.
 
 The folder is private when none of the groups that hold everybody may enter it. A Vlad run as administrator and one that is not
@@ -26,10 +27,18 @@ it holds terminals**. It says so in its standing file, goes on as it was, and le
 is of the new version. The core and the window do become new: they start the new program and end themselves, so their process
 number changes.
 
+## A core on another machine
+
+`ssh.exe` speaks through pipes, and a pipe cannot wake a window. Two threads carry its bytes to a line that can, one line for
+each machine. The first time a machine is met, `ssh` asks `vlad.exe` itself whether it knows the key
+(`SSH_ASKPASS`): the answer is yes only for the fingerprint the person approved. No shell takes part.
+
+Windows as the machine that is reached is not supported: `vlad bridge` says so.
+
 ## Places
 
-Inside Vlad a path starts with `/` and is on the drive of the person's home: `/Users/ana/garden`. A folder on another drive
-cannot be a space or a folder of the editor yet. A junction inside the home leads there.
+Inside Vlad a path starts with `/`. On the drive of the person's home it is `/Users/ana/garden`; on another it names the drive
+first: `/D:/work`. Commands and the folder chooser also take `D:\work`; the path field of the sidebar takes only `/D:/work`.
 
 | On Linux | On Windows |
 |---|---|
@@ -40,23 +49,50 @@ cannot be a space or a folder of the editor yet. A junction inside the home lead
 
 Programs in a terminal get the environment of Windows, untouched.
 
+## Agents
+
+An agent installed by npm is a script, `claude.cmd`. The holder finds it by its name and runs it through `cmd`, and Vlad
+looks through that `cmd` at the program it carries. A word with a quote, a percent sign or a line break is refused for a
+script, because `cmd` would read it for itself.
+
+Claude runs a hook in Git Bash, or in PowerShell without it; Codex may use another shell. So the line of a hook has no word that
+they read differently: `C:/Users/ana/AppData/Local/Programs/Vlad/vlad.exe agent report working claude`. A path that needs quotes
+goes through `powershell -NoProfile -Command`, which costs each hook the start of a PowerShell. A status line of the
+person is kept in letters no shell reads (`--chain-encoded`) and runs in the shell that called Vlad.
+
+## Installing and updating
+
+A running `.exe` can be renamed, not replaced or deleted. So the program in use steps aside as `.vlad.exe.still-used-1`, the new
+one takes its name, and what stepped aside is deleted once nobody runs it: a holder may need it for days.
+The rest is [as elsewhere](11-updates-and-return.md#a-new-version), with `vlad-windows-x86_64.zip`.
+
+`scripts/install.ps1` writes the same receipt as `install.sh`, and beside it `installed-files`: the Start menu entry, the licence
+files and whether it was the one that added the folder to the `Path`. Taking Vlad out follows those two lists and nothing else.
+
+The runtime of C is linked in, because a Windows without developer tools may not have `VCRUNTIME140.dll`. The icon and the version
+of the programs come from their `package.blood`; the version there follows `PRODUCT_VERSION`.
+
 ## What is less than elsewhere
 
 - PowerShell does not tell the system when it changes folder, so Vlad knows only where a terminal started.
 - Temperature and the graphics card have no meter, and the files a program holds open are unknown.
-- The theme that follows the system is still called by its name on Linux in the settings.
-- The window learns of a core on another machine only once a second: a program's pipe cannot wake it.
-- Without a graphics card Windows draws with the processor, and each frame costs about half a second of it.
+- An idle window draws nothing by itself. A cursor that blinks draws twice a second for its first minute, and a meter each time its
+  reading changes. Without a graphics card Windows draws with the processor, and each frame costs up to half a second of it.
+- The programs carry no signature Windows knows: [what it says about that](../install.md#windows).
 - `ui.desktop` of Blood does not compile here: the compiler refuses the assembly in a header it includes. `windows_desktop`
   does that work.
 
 ## Proof
 
-`.github/workflows/windows.yml` builds both programs and runs two trials, each with its own home and instance.
+`.github/workflows/windows.yml` builds both programs and runs these trials, each with its own home and instance.
 
 | Trial | What it shows |
 |---|---|
 | `scripts/windows/session-trial.ps1` | One PowerShell stays the same process, with its variables, while the core is killed and started again, and while `vlad.exe` is replaced |
 | `scripts/windows/window-trial.ps1` | The window opens, takes accents, Ctrl+C, arrows and paste, follows light and dark, chooses a folder, and becomes new; its pictures are kept with the run |
+| `scripts/windows/remote-trial.ps1` | A core behind a real `sshd`: another fingerprint is refused, the approved one is kept, and typing is measured from the key to the picture: `ssh` added 2 ms to a median of 156 ms, nearly all of it drawing without a graphics card |
+| `scripts/windows/idle-trial.ps1` | Every change of the picture and the processor time over 30 seconds; without cursor and meters there is none |
+| `scripts/windows/agent-trial.ps1` | Stand-ins `claude.cmd` and `codex.cmd` start by name, and the lines of their hooks work in Git Bash, both PowerShells and `cmd` |
+| `scripts/windows/install-trial.ps1` | Installing, two updates with a live terminal, a stranger's signature, a version that does not answer, and taking it out, from a shelf with a throwaway key |
 
-The second one changes the theme of the account and moves the pointer. Run it only on a machine nobody is using.
+They change the theme of the account, move the pointer, and the last ones change `ssh` and the `Path`. They belong on a throwaway machine.

@@ -75,7 +75,7 @@ try {
     Publish-Version 0.1.0 own
 
     $sums = [IO.File]::ReadAllText("$Shelf\SHA256SUMS")
-    [IO.File]::WriteAllText("$Shelf\SHA256SUMS", $sums -replace '^.{8}', '00000000')
+    [IO.File]::WriteAllText("$Shelf\SHA256SUMS", ($sums -replace '^.{8}', '00000000'))
     if ((Invoke-Installer '') -or $Said -notmatch 'damaged' -or (Test-Path $Programs)) { throw 'a damaged archive was installed' }
     [IO.File]::WriteAllText("$Shelf\SHA256SUMS", $sums)
 

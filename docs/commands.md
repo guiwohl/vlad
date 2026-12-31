@@ -32,7 +32,7 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad config path\|edit` | Where the settings file is; opens it in `VISUAL` or `EDITOR` |
 | `vlad docs settings [FILE]` | Writes the settings reference, `docs/settings.md` unless told otherwise |
 | `vlad agent report working\|waiting\|finished [claude\|codex]` | Called by hooks; a named agent gives its conversation on standard input |
-| `vlad agent usage [--chain COMMAND]` | Called by Claude's status line |
+| `vlad agent usage [--chain COMMAND\|--chain-encoded LETTERS]` | Called by Claude's status line |
 | `vlad agent hooks show\|install\|remove [claude\|codex]` | Connects the agents to vlad |
 | `vlad update` | Looks for a new version, puts it in place and says what is new, if the [installer](install.md#updates) put this copy there. Then brings the core and the terminals to the program on disk, renews the [hooks](#hooks) of connected agents, and says so or which part stays behind and why; exits 1 when one does, or when it could not look |
 | `vlad doctor` | Checks socket, versions, hooks, fonts and the graphics library |
@@ -73,7 +73,8 @@ The core puts `VLAD_TERMINAL`, the number of the terminal, in every terminal it 
 `vlad agent report` and `vlad agent usage` always exit 0 and print nothing on standard output, so they
 never fail or slow the agent: outside a vlad terminal, or with no core, they do nothing.
 `vlad agent usage --chain COMMAND` gives COMMAND the same input and passes its output through, which
-keeps an existing status line working.
+keeps an existing status line working. On Windows the installed line has it as `--chain-encoded`, COMMAND in Base64, because no
+quotes there mean the same in every shell.
 
 `vlad agent hooks install` changes `~/.claude/settings.json` (or `CLAUDE_CONFIG_DIR`) and
 `~/.codex/hooks.json` (or `CODEX_HOME`). It keeps everything already there, leaves a copy of the file

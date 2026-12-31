@@ -57,6 +57,7 @@ flowchart LR
   before the first of two renames.
 - On macOS the whole `Vlad.app` is written beside the former one and checked with `codesign --verify`. Then both change
   places in one step, so there is never a moment without a `Vlad.app`. This is the only difference; it lives in `units.blood`.
+- On Windows the programs in use [step aside](14-windows.md#installing-and-updating) instead.
 - As the core gives way, the former program stays behind for a moment as `vlad core mind`. It waits until the new core has
   answered, for up to 30 seconds.
 
