@@ -90,16 +90,22 @@ The system goes on calling the running program by the name it was started with, 
 opens its own file when it starts and compares that one, and the holder writes which file it is beside its door.
 The new core is another process, so its number says nothing about it. The former core writes the number and the moment of birth of the
 one it starts, and each new core adds itself, in `updates/new-cores`; the pair is never given twice. The former program minds that
-list. Only the word that the version answered counts, not that somebody listens. While one of them lives it has the same 30 seconds as
-elsewhere, so a slow scan of a virus scanner costs nothing; given up, each is ended and seen gone before the files go back and the
-former core starts.
+list. Only the word that the version answered counts, not that somebody listens. It is written again until it stays, since a scanner may
+keep the file for a moment; a file that cannot be read is not taken for one that is gone. While one of the new cores lives it has the
+same 30 seconds as elsewhere, so a slow scan costs nothing. Given up, all are ended, and looked for again until none is left, before
+the files go back and the former core starts. If one cannot be ended within 15 seconds, the files stay as they are.
 `vlad update` says when open terminals stay with the version before; here that is no failure.
 The rest is [as elsewhere](11-updates-and-return.md#a-new-version), with `vlad-windows-x86_64.zip`.
 
 `scripts/install.ps1` writes the same receipt as `install.sh`, and beside it `installed-files`: the Start menu entry, the licence
 files and whether it was the one that added the folder to the `Path`. Before it moves anything it writes `installing`, the programs
 that come and those that were there, so an installer that is stopped anywhere is recognised by the next one, which finishes the work,
-and by `-Uninstall`. A step that fails puts both programs back. Taking Vlad out follows those lists and nothing else.
+and by `-Uninstall`. A step that fails puts both programs back, and the licence files, the
+Start menu entry and the `Path` as they were before that run. A program that cannot be put back stays beside its place as
+`.vlad.still-used-1.exe`, and the installer says where. Taking Vlad out follows those lists and nothing else.
+
+A terminal hears what is typed in pieces of at most 4096 bytes. Windows takes a key or a mark of a paste that is cut in two for other
+keys, so the holder never ends a piece inside one.
 
 The runtime of C is linked in, because a Windows without developer tools may not have `VCRUNTIME140.dll`. The icon and the version
 of the programs come from their `package.blood`; the version there follows `PRODUCT_VERSION`.
@@ -123,14 +129,14 @@ of the programs come from their `package.blood`; the version there follows `PROD
 | `scripts/windows/session-trial.ps1` | One PowerShell stays the same process, with its variables, while the core is killed and started again, and while `vlad.exe` is replaced |
 | `scripts/windows/window-trial.ps1` | The window opens, takes accents, Ctrl+C, arrows and paste, follows light and dark, chooses a folder, and becomes new; its pictures are kept with the run |
 | `scripts/windows/remote-trial.ps1` | A core behind a real `sshd`: another fingerprint is refused, the approved one is kept, and typing is measured from the key to the picture: `ssh` added 2 ms to a median of 156 ms, nearly all of it drawing without a graphics card |
-| `scripts/windows/several-trial.ps1` | This machine and two behind `sshd` in one window: each hears only what is typed for it, one goes away and returns by itself while the others work, and `vlad tui` shows all three |
+| `scripts/windows/several-trial.ps1` | This machine and two behind `sshd` in one window: each hears only what is typed for it, typing is measured once, one goes away and returns by itself while the others work, and `vlad tui` shows all three |
 | `scripts/windows/strangers-trial.ps1` | A second account of the computer, made for the trial and removed after it, is heard neither by the window, nor by the core, nor by the holder |
-| `scripts/windows/holder-trial.ps1` | What a script hears of words made to run something else, on the code of the holder itself |
+| `scripts/windows/holder-trial.ps1` | What a script hears of words made to run something else, and pastes and keys longer than one piece, on the code of the holder itself |
 | `scripts/windows/idle-trial.ps1` | Every change of the picture and the processor time over 30 seconds; without cursor and meters there is none |
 | `scripts/windows/agent-trial.ps1` | Stand-ins `claude.cmd` and `codex.cmd` start by name, and the lines of their hooks work in Git Bash, both PowerShells and `cmd` |
-| `scripts/windows/leaving-trial.ps1` | A core started from a tab outlives the tab, and an outdated holder leaves after its last terminal though its core was killed and came back |
+| `scripts/windows/leaving-trial.ps1` | A core started from a tab outlives the tab, and an outdated holder leaves after its last terminal though its core was killed and came back; its only program, once ended, starts again in the next holder |
 | `scripts/windows/install-trial.ps1` | Installing, two updates with a live terminal, a stranger's signature, a version that does not start, and taking it out, from a shelf with a throwaway key |
-| `scripts/windows/unanswered-trial.ps1` | A new core that ends at once, one that hangs before it listens and one that listens and never answers: each is ended, the former version answers again and a terminal lives through all; one that takes 15 seconds to begin is waited for |
-| `scripts/windows/broken-install-trial.ps1` | An installer whose second move or receipt fails changes nothing, and one stopped at work is finished by the next or taken out whole |
+| `scripts/windows/unanswered-trial.ps1` | A new core that ends at once, one that hangs before it listens, one that listens and never answers, and one that hangs while a client keeps asking for a core: each is ended, the former version answers again and a terminal lives through all; one that takes 15 seconds to begin is waited for |
+| `scripts/windows/broken-install-trial.ps1` | An installer whose second move or receipt fails changes nothing, not even files of others in its places; a program that cannot be put back is kept; and one stopped at work is finished by the next or taken out whole |
 
 They change the theme of the account, move the pointer, and the last ones change `ssh` and the `Path`. They belong on a throwaway machine.

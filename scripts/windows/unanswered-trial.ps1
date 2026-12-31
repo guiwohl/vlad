@@ -7,6 +7,15 @@ $asking = $null
 
 function Get-Cores { @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*vlad*.exe' -and $_.CommandLine -match '"?core"? "?run"?' }) }
 
+function Assert-OneCore {
+    foreach ($attempt in 1..40) {
+        $cores = Get-Cores
+        if ($cores.Count -eq 1) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "there are $($cores.Count) cores: $($cores.CommandLine)"
+}
+
 function Start-Asking {
     $line = "while (`$true) { & '$Program' core start *>> '$TrialHome\asked.log'; Start-Sleep -Milliseconds 200 }"
     Start-Process -PassThru -WindowStyle Hidden pwsh -ArgumentList '-NoProfile', '-Command', "`"$line`""
@@ -49,8 +58,7 @@ try {
         if ((Get-Keeper holder-1.sock) -ne $holder) { throw 'the holder did not stay' }
         if ($asking -and -not (Test-Path "$TrialHome\asked.log")) { throw 'nobody asked for a core' }
         Stop-Asking
-        $cores = Get-Cores
-        if ($cores.Count -ne 1) { throw "there are $($cores.Count) cores: $($cores.CommandLine)" }
+        Assert-OneCore
         "ENDED AND BACK: $($Failing[$version])"
     }
 
@@ -68,7 +76,7 @@ try {
     Assert-Version 0.8.0 'half a minute after a slow start'
     Invoke-Vlad core, status
     if ((Read-Session 'after 0.8.0') -ne $before) { throw 'the session did not survive a slow version' }
-    if ((Get-Cores).Count -ne 1) { throw 'there is more than one core' }
+    Assert-OneCore
     'A SLOW VERSION IS WAITED FOR'
 } catch {
     Show-Evidence

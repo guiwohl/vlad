@@ -19,6 +19,9 @@ enum {
     NUMBER_OF_KILL = 9,
     NUMBER_OF_TERMINATE = 15,
     PIECE_BYTES = 1 << 16,
+    KEYBOARD_BYTES = 4096,
+    LONGEST_KEY = 32,
+    REST_OF_KEY_WITHIN_US = 10000,
 };
 
 typedef struct Terminal {
@@ -34,6 +37,8 @@ typedef struct Terminal {
     LONG holders;
     uint32_t ended_by;
 } Terminal;
+
+static const char ESCAPE = 0x1b;
 
 static SRWLOCK guard = SRWLOCK_INIT;
 static Terminal *terminals = NULL;
@@ -86,17 +91,54 @@ static DWORD WINAPI carry_the_screen(void *given) {
     return 0;
 }
 
+static void write_keys(HANDLE keyboard, const char *keys, int count) {
+    DWORD written = 0;
+    for (DWORD from = 0; from < (DWORD)count; from += written) {
+        if (!WriteFile(keyboard, keys + from, (DWORD)count - from, &written, NULL)) break;
+    }
+}
+
+static bool is_whole_key(const char *key, int count) {
+    if (count < 2) return false;
+    if (key[1] == 'O') return count > 2;
+    if (key[1] != '[') return true;
+    for (int at = 2; at < count; at++) {
+        if (key[at] >= '@' && key[at] <= '~') return true;
+    }
+    return false;
+}
+
+static int whole_keys(const char *keys, int count) {
+    int start = count - 1;
+    while (start >= 0 && start >= count - LONGEST_KEY && keys[start] != ESCAPE) start--;
+    if (start < 0 || keys[start] != ESCAPE || is_whole_key(keys + start, count - start)) return count;
+    return start > 0 && keys[start - 1] == ESCAPE ? start - 1 : start;
+}
+
+static bool hears_more_soon(SOCKET line) {
+    fd_set lines = {.fd_count = 1, .fd_array = {line}};
+    struct timeval patience = {.tv_usec = REST_OF_KEY_WITHIN_US};
+    return select(0, &lines, NULL, NULL, &patience) != 0;
+}
+
 static DWORD WINAPI carry_the_keyboard(void *given) {
     Terminal *terminal = given;
-    char piece[4096];
+    char keys[KEYBOARD_BYTES];
+    int held = 0;
     for (;;) {
-        int count = recv(terminal->line, piece, sizeof piece, 0);
-        DWORD written = 0;
-        if (count <= 0) break;
-        for (DWORD from = 0; from < (DWORD)count; from += written) {
-            if (!WriteFile(terminal->keyboard, piece + from, (DWORD)count - from, &written, NULL)) break;
+        if (held > 0 && !hears_more_soon(terminal->line)) {
+            write_keys(terminal->keyboard, keys, held);
+            held = 0;
         }
+        int count = recv(terminal->line, keys + held, KEYBOARD_BYTES - held, 0);
+        if (count <= 0) break;
+        held += count;
+        int whole = held == 1 ? held : whole_keys(keys, held);
+        write_keys(terminal->keyboard, keys, whole);
+        held -= whole;
+        memmove(keys, keys + whole, (size_t)held);
     }
+    write_keys(terminal->keyboard, keys, held);
     let_go(terminal);
     return 0;
 }
