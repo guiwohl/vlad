@@ -24,7 +24,10 @@ priv fn State.learn_of_this_program(mut state: State, change: client.Change) {
 
 priv fn State.learn_at_hand(mut state: State, change: client.Change) {
     match change {
-        .StatusChanged => if state.connection().status() == .Connected { state.attach() }
+        .StatusChanged => {
+            if state.connection().status() == .Connected { state.attach() }
+            if state.connection().is_away() { state.early_typing = [] }
+        }
         .Loaded(.Document(document)) => state.adopt_document(document)
         .Loaded(_) | .GlimpseReplayed { .. } => ()
         .TerminalReplayed { terminal, replay } => state.replay_terminal(terminal, replay)
@@ -125,33 +128,37 @@ fn State.notice_seeing(mut state: State) {
 fn State.mark_seen(mut state: State) {
     let .Some(tab) = state.current_tab() else { return }
     state.seeing = .None
-    if tab.status == .Finished { state.organise(.MarkTabSeen(tab.tab), .Other) }
+    if tab.status == .Finished { state.organise(.MarkTabSeen(tab.tab), .Housekeeping) }
 }
 
 priv fn State.end_request(mut state: State, request: client.OnMachine<contract.RequestId>, fate: client.Fate) {
     let .Some(asked) = state.asked.remove(request) else { return }
+    if asked == .LookingThere {
+        if fate is .Answered(.Done(_)) { return state.follow_updates_there(request.machine) }
+        state.stop_updating_there(request.machine)
+    }
     match fate {
-        .Answered(.Done(answer)) => if request.machine == state.at_hand || asked == .AddingMachine { state.take_answer(asked, answer) }
+        .Answered(.Done(answer)) => if request.machine == state.at_hand || asked is .AddingMachine(_) { state.take_answer(asked, answer) }
         .Answered(.Refused(refusal)) => state.take_refusal(request.machine, asked, refusal)
-        .CoreIsOlder => if asked != .Other { state.tell(client.CORE_IS_OLDER) }
+        .CoreIsOlder => if asked != .Other && asked != .Housekeeping { state.tell(client.CORE_IS_OLDER) }
         .Unknown => if asked is .Typing(terminal) {
             if request.machine == state.at_hand && state.watched_terminal == .Some(terminal) { state.tell("The connection to the core broke. What was typed last may not have arrived.") }
-        } else if asked != .Other { state.tell_of(request.machine, "The connection broke before the core answered. Check the result and try again if needed.") }
+        } else if asked != .Other && asked != .Housekeeping { state.tell_of(request.machine, "The connection broke before the core answered. Check the result and try again if needed.") }
     }
 }
 
 priv fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answer) {
     match (asked, answer) {
         (.NewTab, .TabCreated { tab, .. }) => state.awaited_tab = .Some(tab)
-        (.NewSpace, .SpaceCreated(space)) => {
+        (.NewSpace(_), .SpaceCreated(space)) => {
             state.desk.choose_space(space)
             state.cursor = .Some(.Node(state.on_hand(presenting.spaces.Node.Space(space))))
         }
-        (.AddingMachine, .MachineAdded(machine)) => {
+        (.AddingMachine { asked_at }, .MachineAdded(machine)) => if !state.has_typed_since(asked_at) {
             state.focus = .List
             state.cursor = .Some(.Machine(.Another(machine)))
         }
-        (.OpenFile, .DocumentOpened(document)) => {
+        (.OpenFile { asked_at }, .DocumentOpened(document)) => if !state.has_typed_since(asked_at) {
             state.document = .Some(document)
             state.focus = .Main
         }
@@ -169,7 +176,7 @@ priv fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answe
 priv fn State.take_refusal(mut state: State, machine: contract.machines.Machine, asked: Asked, refusal: contract.Refusal) {
     match asked {
         .Closing(tab) => if refusal.kind == .Occupied { state.ask_to_close_on(client.OnMachine { machine, id: tab }) } else { state.tell_of(machine, refusal.explanation) }
-        .Typing(_) | .Other => if refusal.kind != .Missing && refusal.kind != .Stale { state.tell_of(machine, refusal.explanation) }
-        .NewTab | .NewSpace | .OpenFile | .Files(_) | .Request | .AddingMachine => state.tell_of(machine, refusal.explanation)
+        .Typing(_) | .Housekeeping | .Other => if refusal.kind != .Missing && refusal.kind != .Stale { state.tell_of(machine, refusal.explanation) }
+        .NewTab | .NewSpace(_) | .OpenFile(_) | .Files(_) | .Request | .LookingThere | .AddingMachine(_) => state.tell_of(machine, refusal.explanation)
     }
 }

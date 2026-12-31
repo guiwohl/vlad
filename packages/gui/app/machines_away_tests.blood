@@ -1,0 +1,221 @@
+namespace gui.app
+
+priv fn letter(typed: str) -> Message { .Typed(.Commit { text: typed.clone(), composed: false }) }
+
+priv fn Stage.at_a_terminal_there() -> Stage needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_two_machines([tab(1, 0, .Shell, .Idle)], [tab(1, 0, .Agent(.Claude), .Idle)])?
+    stage.replays(1, "ready")?
+    stage.send(.NewsOpened(there(id(1))))?
+    let size = stage.state.screen.size_for_area()
+    stage.forge_says(terminal_showing(1, "there", size))?
+    let _ = stage.told_on_forge()?
+    stage
+}
+
+priv fn Stage.loses_forge(mut stage: Stage) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    client.MemoryMachines.cut(FORGE)
+    stage.exchange()?
+}
+
+priv fn Stage.forge_returns_after(mut stage: Stage, milliseconds: u64, identity: u64) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.clock += milliseconds
+    client.MemoryMachines.listen(FORGE)
+    stage.exchange()?
+    stage.forge_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: identity } })?
+}
+
+priv fn Stage.says_forge_is_away(stage: Stage) -> bool { stage.state.cards.held.any { held => held.card.detail == "Forge is away." } }
+
+priv const AN_HOUR: u64 = 3_600_000
+
+test "typing at a machine that is away is refused at once and never delivered" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_a_terminal_there()?
+        stage.loses_forge()?
+        assert !stage.says_forge_is_away()
+        stage.send(letter("y"))?
+        stage.send(.TextPasted("rm -r build"))?
+        assert stage.says_forge_is_away() && stage.state.cards.held.len() == 1
+        stage.forge_returns_after(AN_HOUR, 77)?
+        assert !commands_in(stage.told_on_forge()?).any { command => command is .Terminal { command: .Input(_), .. } }
+    }
+}
+
+test "what was typed when the line dropped is not typed again when the machine returns" {
+    provide { client.Lines.Memory } {
+        for identity in [9u64, 77] {
+            let stage = Stage.at_a_terminal_there()?
+            stage.send(letter("y"))?
+            stage.exchange()?
+            stage.loses_forge()?
+            assert stage.state.cards.held.any { held => held.card.kind == .CoreReturned }
+            let _ = client.MemoryMachines.take_received(FORGE)
+            stage.forge_returns_after(AN_HOUR, identity)?
+            assert !commands_in(stage.told_on_forge()?).any { command => command is .Terminal { command: .Input(_), .. } }
+        }
+    }
+}
+
+test "closing a tab of a machine that is away is refused at once and never carried out" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_a_terminal_there()?
+        stage.loses_forge()?
+        stage.state.end_tab(there(id(1)), .End)
+        assert stage.says_forge_is_away()
+        stage.forge_returns_after(AN_HOUR, 77)?
+        assert !commands_in(stage.told_on_forge()?).any { command => command is .Organisation(.CloseTab { .. }) }
+    }
+}
+
+test "going round the tabs of a machine that is away says nothing of its own" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_a_terminal_there()?
+        stage.loses_forge()?
+        stage.send(.NewsOpened(here(id(1))))?
+        stage.send(.NewsOpened(there(id(1))))?
+        stage.send(.FocusMoved(.Elsewhere))?
+        assert !stage.says_forge_is_away()
+    }
+}
+
+test "a file of a machine that is away keeps its edits and is not closed later" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_text_left_there()?
+        stage.send(.DocumentCloseAsked(there(NOTES)))?
+        assert stage.says_forge_is_away()
+        stage.forge_returns_after(AN_HOUR, 9)?
+        stage.forge_says(notes_there())?
+        let commands = commands_in(stage.told_on_forge()?)
+        assert stage.text() == "xtheirs" && commands.any { command => command is .Document(.Act { .. }) }
+        assert !commands.any { command => command is .Document(.Act { action: .Close(_), .. }) }
+    }
+}
+
+priv fn notes_there() -> contract.CoreMessage {
+    let content: contract.document.Content = .Text(contract.document.EditableText { text: "theirs", standing: .Saved, selections: [] })
+    .Snapshot { revision: contract.Revision { number: 1 }, state: .Document { document: NOTES, snapshot: contract.document.Snapshot { path: path("/srv/notes.txt"), content } } }
+}
+
+priv fn Stage.with_text_left_there() -> Stage needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.at_a_terminal_there()?
+    let open = contract.organisation.OpenDocument { document: NOTES, path: path("/srv/notes.txt") }
+    stage.forge_says(.Snapshot { revision: contract.Revision { number: 5 }, state: .Organisation(contract.organisation.Snapshot { documents: [open], ..organisation_with([tab(1, 0, .Shell, .Idle)]) }) })?
+    stage.send(.DocumentChosen(there(NOTES)))?
+    stage.forge_says(notes_there())?
+    let _ = stage.told_on_forge()?
+    stage.loses_forge()?
+    stage.send(.TextUsed(.Typed("x")))?
+    assert stage.text() == "xtheirs"
+    for number in 1..200 { stage.core_says(.Reply { request: contract.RequestId { number }, outcome: .Done(.Nothing) })? }
+    stage.effects.clear()
+    stage
+}
+
+test "closing the window asks at once about text a machine that is away has not received" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_text_left_there()?
+        stage.send(.WindowClosed)?
+        assert !stage.effects.contains(.CloseWindow)
+        assert stage.state.panel == .LeavingTextBehind(.Closing)
+        assert stage.state.question_about_text(.Closing).consequence == "Forge is away and notes.txt there has unsaved changes. Closing now may lose them."
+        stage.send(.QuestionAnswered(.Dismissed))?
+        stage.clock += 5_000
+        stage.send(.TimePassed)?
+        assert !stage.effects.contains(.CloseWindow) && stage.state.panel == .Closed
+        stage.send(.WindowClosed)?
+        stage.send(.QuestionAnswered(.Confirmed))?
+        assert stage.effects.contains(.CloseWindow)
+    }
+}
+
+test "becoming the new version asks at once about text a paused machine has not received" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_text_left_there()?
+        stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: .Machines(.AttendanceChanged { machine: contract.MachineId { number: 4 }, attendance: .Paused }) })?
+        stage.state.installed = .Ready
+        stage.state.update_now()
+        stage.send(.TimePassed)?
+        assert !stage.effects.contains(.BecomeNew)
+        assert stage.state.panel == .LeavingTextBehind(.Updating)
+        assert stage.state.question_about_text(.Updating).consequence == "Forge is paused and notes.txt there has unsaved changes. Updating now may lose them."
+        stage.send(.QuestionAnswered(.Confirmed))?
+        assert stage.effects.contains(.BecomeNew)
+    }
+}
+
+test "a machine with text it has not received is taken off the list only after a yes" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_text_left_there()?
+        stage.told.clear()
+        stage.state.grant_on_machines_page(.Remove(standings.key_of(FORGE)))
+        stage.exchange()?
+        assert !commands_in(stage.told).any { command => command is .Machines(.Remove(_)) }
+        assert stage.state.panel == .LeavingTextBehind(.Removing(standings.key_of(FORGE)))
+        stage.send(.QuestionAnswered(.Confirmed))?
+        stage.exchange()?
+        assert commands_in(stage.told).any { command => command is .Machines(.Remove(_)) }
+    }
+}
+
+test "a space made late does not take the keyboard to another machine" {
+    provide { client.Lines.Memory } {
+        for has_typed in [false, true] {
+            let stage = Stage.at_a_terminal_there()?
+            stage.state.ask_of(FORGE, .RefreshUsage, .NewSpace { asked_at: stage.state.now })
+            let request = last_request_in(stage.told_on_forge()?)
+            stage.send(.NewsOpened(here(id(1))))?
+            stage.replays(1, "ready")?
+            stage.clock += 10
+            if has_typed { stage.state.typed_at = .Some(after_ms(stage.clock)) }
+            stage.forge_says(.Reply { request, outcome: .Done(.SpaceCreated(WORK)) })?
+            assert (stage.state.at_hand == .ThisMachine) == has_typed
+        }
+    }
+}
+
+test "a file that opens late does not take the keyboard from the terminal" {
+    provide { client.Lines.Memory } {
+        for has_typed in [false, true] {
+            let stage = Stage.at_a_terminal_there()?
+            stage.state.open_path(path("/srv/notes.txt"))
+            let request = last_request_in(stage.told_on_forge()?)
+            stage.clock += 10
+            if has_typed { stage.state.typed_at = .Some(after_ms(stage.clock)) }
+            stage.forge_says(.Reply { request, outcome: .Done(.DocumentOpened(NOTES)) })?
+            assert stage.state.document == .Some(NOTES) && (stage.state.panel == .Closed) == has_typed
+        }
+    }
+}
+
+test "the saved machine is returned to once and not after the person went elsewhere" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+        stage.state.return_to(SavedPlace { machine: FORGE, space: .Some(WORK), tab: .Some(id(1)) })
+        stage.lists([forge_kept(.Kept)])?
+        assert stage.state.at_hand == FORGE
+        stage.send(.NewsOpened(here(id(1))))?
+        stage.core_says(.Event { revision: contract.Revision { number: 2 }, event: .Machines(.Renamed { machine: FORGE, name: "Anvil" }) })?
+        assert stage.state.at_hand == .ThisMachine
+    }
+}
+
+test "a key typed before the list of machines arrives keeps the person where they are" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+        stage.state.return_to(SavedPlace { machine: FORGE, space: .Some(WORK), tab: .Some(id(1)) })
+        stage.send(letter("l"))?
+        stage.lists([forge_kept(.Kept)])?
+        assert stage.state.at_hand == .ThisMachine
+    }
+}
+
+test "a place on a machine that never answered is saved again as it was" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_tabs([tab(1, 0, .Shell, .Idle)])?
+        let place = SavedPlace { machine: FORGE, space: .Some(WORK), tab: .Some(id(3)), lines_back: 12 }
+        stage.state.return_to(place)
+        stage.lists([forge_kept(.Kept)])?
+        stage.send(letter("l"))?
+        assert stage.state.saved_place(place.size) == place
+    }
+}

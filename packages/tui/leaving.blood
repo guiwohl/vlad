@@ -2,22 +2,42 @@ namespace tui
 
 priv const PATIENCE_WHEN_LEAVING: u64 = 2_000_000_000
 
-fn State.leave(mut state: State) {
+@derive(Copy, Eq, Show)
+enum Loss { Unasked, Accepted }
+
+@derive(Copy, Eq, Show)
+struct Patience { until: std.time.Instant, loss: Loss }
+
+fn State.leave(mut state: State) { if !state.asks_about_text(.Closing, .LeaveTextBehind) { state.wait_to_leave(.Unasked) } }
+
+fn State.asks_about_text(mut state: State, parting: presenting.machines.Parting, consequence: Consequence) -> bool {
+    let unsaved = standings.unsaved_at_parting(state.fleet, parting)
+    if unsaved.is_empty() { return false }
+    state.ask_person(Dialog.of(presenting.machines.parting_question(unsaved, parting), consequence))
+    true
+}
+
+fn State.wait_to_leave(mut state: State, loss: Loss) {
     if state.is_settled() { return state.effects.push(.Leave) }
-    state.leaving = .Some(std.time.Instant { ns: state.now.instant.ns + PATIENCE_WHEN_LEAVING })
+    state.leaving = .Some(Patience { until: std.time.Instant { ns: state.now.instant.ns + PATIENCE_WHEN_LEAVING }, loss })
     state.tell("Waiting for ${state.core_not_settled()} to receive what was typed")
 }
 
 fn State.leaves_at(state: State) -> Option<std.time.Instant> {
-    if state.leaving is .Some(_) && state.is_settled() { .Some(state.now.instant) } else { state.leaving }
+    let .Some(patience) = state.leaving else { return .None }
+    .Some(if state.is_settled() { state.now.instant } else { patience.until })
 }
 
 fn State.go_on_leaving(mut state: State) {
-    let .Some(limit) = state.leaving else { return }
+    let .Some(patience) = state.leaving else { return }
+    if patience.loss == .Unasked && state.asks_about_text(.Closing, .LeaveTextBehind) {
+        state.leaving = .None
+        return
+    }
     if state.is_settled() {
         state.leaving = .None
         state.effects.push(.Leave)
-    } else if state.now.instant >= limit {
+    } else if state.now.instant >= patience.until {
         state.leaving = .None
         state.raise(state.at_hand, leaving_dialog(state.core_not_settled()))
     }

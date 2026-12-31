@@ -6,6 +6,7 @@ priv const GREETING_PATIENCE: std.time.Duration = std.time.Duration { ns: 10_000
 priv const FIRST_RETRY_NS: u64 = 100_000_000
 priv const LONGEST_RETRY_NS: u64 = 5_000_000_000
 priv const LONGEST_RETRY_DOUBLINGS: u64 = 6
+priv const HELD_LONG_ENOUGH_NS: u64 = 5_000_000_000
 
 priv fn greet(mut connection: Connection, now: std.time.Instant) {
     change_status(mut connection, .Greeting(later(now, GREETING_PATIENCE.ns.to_u64())))
@@ -13,6 +14,8 @@ priv fn greet(mut connection: Connection, now: std.time.Instant) {
 }
 
 priv fn wait_to_retry(mut connection: Connection, now: std.time.Instant, move explanation: str) {
+    if connection.held_since is .Some(since) && now >= later(since, HELD_LONG_ENOUGH_NS) { connection.failures = 0 }
+    connection.held_since = .None
     let retry_at = later(now, retry_delay_ns(connection.failures))
     connection.failures += 1
     connection.frames = contract.FrameReader.new()
@@ -31,7 +34,9 @@ priv fn hear(mut connection: Connection, bytes: [u8]) fails { Breach, Outdated }
 }
 
 priv fn change_status(mut connection: Connection, move status: Status) {
+    let was_connected = connection.status == .Connected
     connection.status = status
+    if was_connected && connection.is_away() { for dropped in connection.requests.drop_commands() { forsake_command(mut connection, dropped) } }
     connection.changes.push(.StatusChanged)
 }
 
@@ -124,7 +129,6 @@ priv fn hear_greeting(
     }
     if is_worth_renewing(connection, version) { fail Outdated {} }
     if connection.us != .Some(client) { take_new_identity(mut connection, client) }
-    connection.failures = 0
     connection.replacements = 0
     change_status(mut connection, .Connected)
     for subject in connection.mirror.subjects() { subscribe(mut connection, subject) }
@@ -153,7 +157,7 @@ priv fn forsake_command(mut connection: Connection, forsaken: Unanswered) {
             connection.changes.push(.CommandEnded { request: forsaken.request, fate: .Unknown })
             return
         }
-        .Reopening(_) => return
+        .Reopening(_) | .Sounding => return
         .Document(document) => document
     }
     let ended = connection.mirror.change_document(document) { mut held =>
@@ -174,6 +178,7 @@ priv fn hear_reply(mut connection: Connection, request: contract.RequestId, outc
             connection.changes.push(.CommandEnded { request, fate: .Answered(outcome.clone()) })
             return
         }
+        .Sounding => return
         .Reopening(document) => return hear_reopening(mut connection, document, outcome)?
         .Document(document) => document
     }

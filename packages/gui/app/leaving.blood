@@ -2,16 +2,53 @@ namespace gui.app
 
 priv const PATIENCE_TO_CLOSE: u64 = 2_000_000_000
 
-fn State.leave(mut state: State) {
-    state.leaves_by = .Some(std.time.Instant { ns: state.now.ns + PATIENCE_TO_CLOSE })
+@derive(Copy, Eq, Show)
+enum Loss { Unasked, Accepted }
+
+@derive(Copy, Eq, Show)
+struct Patience { until: std.time.Instant, loss: Loss }
+
+fn State.leave(mut state: State) { state.part(.Closing) }
+
+fn State.part(mut state: State, parting: presenting.machines.Parting) {
+    if standings.unsaved_at_parting(state.fleet, parting).is_empty() { state.go_through_with(parting, .Unasked) } else { state.panel = .LeavingTextBehind(parting) }
+}
+
+fn State.go_through_with(mut state: State, parting: presenting.machines.Parting, loss: Loss) {
+    match parting {
+        .Closing => state.leaves_by = .Some(Patience { until: after(state.now, PATIENCE_TO_CLOSE), loss })
+        .Updating => state.updates_by = .Some(Patience { until: after(state.now, PATIENCE_TO_BECOME_NEW), loss })
+        .Removing(machine) => if standings.machine_with(machine) is .Another(other) { state.ask_here(.Machines(.Remove(other)), .Request(.ShowSettings)) }
+    }
+}
+
+fn State.leaves_text_behind(state: State, parting: presenting.machines.Parting, loss: Loss) -> bool {
+    loss == .Unasked && !standings.unsaved_at_parting(state.fleet, parting).is_empty()
+}
+
+fn State.go_on_once_text_is_safe(mut state: State) {
+    let .LeavingTextBehind(parting) = state.panel else { return }
+    if state.leaves_text_behind(parting, .Unasked) { return }
+    state.panel = .Closed
+    state.go_through_with(parting, .Unasked)
+}
+
+fn State.answer_leaving_text(mut state: State, parting: presenting.machines.Parting, verdict: gui.parts.Verdict) {
+    state.panel = .Closed
+    if verdict == .Confirmed { state.go_through_with(parting, .Accepted) }
 }
 
 fn State.is_sending_the_last(state: State) -> bool { state.leaves_by is .Some(_) && !state.is_settled() }
 
 fn State.finish_leaving(mut state: State) {
-    let .Some(deadline) = state.leaves_by else { return }
+    let .Some(patience) = state.leaves_by else { return }
+    if state.leaves_text_behind(.Closing, patience.loss) {
+        state.leaves_by = .None
+        state.panel = .LeavingTextBehind(.Closing)
+        return
+    }
     if state.is_settled() { return state.effects.push(.CloseWindow) }
-    if state.now < deadline { return }
+    if state.now < patience.until { return }
     state.leaves_by = .None
     state.panel = .Leaving
 }
@@ -31,6 +68,9 @@ fn State.answer_leaving(mut state: State, verdict: gui.parts.Verdict) {
     if verdict == .Confirmed { state.effects.push(.CloseWindow) }
 }
 
-fn State.closes_at(state: State) -> Option<std.time.Instant> {
-    if state.leaves_by is .Some(_) && state.is_settled() { .Some(state.now) } else { state.leaves_by }
+fn State.closes_at(state: State) -> Option<std.time.Instant> { state.ends_at(state.leaves_by) }
+
+fn State.ends_at(state: State, patience: Option<Patience>) -> Option<std.time.Instant> {
+    let .Some(waiting) = patience else { return .None }
+    .Some(if state.is_settled() { state.now } else { waiting.until })
 }
