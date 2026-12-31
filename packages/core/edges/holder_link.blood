@@ -26,6 +26,7 @@ priv linear struct HolderLink {
     surroundings: Surroundings
     opening: Vec<contract.TerminalId>
     starting_again: Vec<contract.TerminalId>
+    begun_again: Vec<core.terminals.Request>
     waiting: Vec<core.terminals.Request>
     happened: Vec<core.Happening>
     complaints: Vec<str>
@@ -48,6 +49,7 @@ priv fn link_to_holder(locations: Locations, command: HolderCommand, surrounding
         surroundings: surroundings.clone(),
         opening: [],
         starting_again: [],
+        begun_again: [],
         waiting: [],
         happened: [],
         complaints: [],
@@ -58,6 +60,7 @@ priv fn link_to_holder(locations: Locations, command: HolderCommand, surrounding
 }
 
 priv fn ask_holder(mut link: HolderLink, asked: core.terminals.Request) needs { HolderReach } {
+    if asked.action == .Discard { link.begun_again.retain { begun => begun.terminal != asked.terminal } }
     if link.bond != .Connected {
         put_off(mut link, asked)
         return
@@ -101,6 +104,7 @@ priv fn start_again_in_holder(mut link: HolderLink, ended: contract.TerminalId, 
     match tell(mut link, .Close(holder.TerminalId { number: ended.number })) {
         .Told => {
             link.starting_again.push(ended)
+            link.begun_again.push(core.terminals.Request { terminal: ended, action: .StartAgain(launch.clone()) })
             ask_holder(mut link, core.terminals.Request { terminal: ended, action: .Open(launch.clone()) })
         }
         .Declined => decline_opening(mut link, ended)
@@ -156,6 +160,7 @@ priv fn lose_connection(mut link: HolderLink) needs { std.sys.Net } {
     link.watched = .None
     link.starting_again.clear()
     link.bond = .Severed(link.reached_at_ns + REACHED_AGAIN_AFTER_NS)
+    link.waiting.append_move(std.mem.take(mut link.begun_again))
 }
 
 priv fn pursue_holder(mut link: HolderLink, wishes: std.sync.Channel<()>, reaches: std.sync.Channel<Reach>) needs { HolderReach } {
@@ -177,12 +182,17 @@ priv fn rejoin(mut link: HolderLink, move connection: holder.Connection, found: 
     link.bond = .Connected
     link.happened.push(.TerminalsFound(found.clone()))
     for terminal in std.mem.take(mut link.opening) {
+        if process_of(terminal, found).is_none() && waits_to_start_again(link, terminal) { continue }
         link.happened.push(happened_to(terminal, match process_of(terminal, found) {
             .Some(process) => .Opened(process)
             .None => .OpeningFailed("the holder ended.")
         }))
     }
     link.waiting.retain { asked => !is_settled_by(found, asked) }
+}
+
+priv fn waits_to_start_again(link: HolderLink, terminal: contract.TerminalId) -> bool {
+    link.waiting.any({ asked => asked.terminal == terminal && starts_a_program(asked) })
 }
 
 priv fn is_settled_by(found: [core.terminals.Survivor], asked: core.terminals.Request) -> bool {
@@ -201,7 +211,9 @@ priv fn starts_a_program(asked: core.terminals.Request) -> bool { asked.action i
 priv fn part_from_holder(mut link: HolderLink, reason: str) {
     link.bond = .Apart(link.reached_at_ns + REACHED_AGAIN_AFTER_NS)
     link.complaints.push(reason.clone())
-    for terminal in std.mem.take(mut link.opening) { link.happened.push(happened_to(terminal, .OpeningFailed(reason.clone()))) }
+    for terminal in std.mem.take(mut link.opening) {
+        if !waits_to_start_again(link, terminal) { link.happened.push(happened_to(terminal, .OpeningFailed(reason.clone()))) }
+    }
     for asked in std.mem.take(mut link.waiting) {
         if starts_a_program(asked) { link.happened.push(happened_to(asked.terminal, .OpeningFailed(reason.clone()))) }
         if asked.action == .Discard { link.happened.push(happened_to(asked.terminal, .Gone)) }

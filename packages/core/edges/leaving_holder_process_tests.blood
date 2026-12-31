@@ -1,0 +1,92 @@
+namespace core.edges
+
+@tag("processes")
+@timeout(ms: 120_000)
+test "a program started again opens in the next holder when the one that kept its end leaves in between" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-core")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = begin_trial(folder.path())?
+        defer end_holder(trial)
+        let terminal = shell_that_ended_with_its_core(trial)?
+        std.sys.Fs.remove(holder_socket(trial)) catch { std.sys.IoError { .. } => {} }
+        let door = std.sys.Unix.listen_with_mode(holder_socket(trial), 8, PRIVATE_SOCKET)?
+        defer std.sys.Net.close_quiet(move door)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let leaving = fork { hold_one_that_ended(door, holder_socket(trial), holder.TerminalId { number: terminal.number }) }
+                let started: Option<()> = try started_again(trial, terminal)
+                let _ = std.tasks.Task.join_ok(move leaving)
+                assert started is .Some(_)
+            }
+        }
+    }
+}
+
+priv fn shell_that_ended_with_its_core(trial: Trial) -> contract.TerminalId needs { TrialHost } fails { TrialError, std.sys.IoError, std.os.Errno } {
+    let child = serve_in(trial)?
+    defer std.sys.IoChild.abort(move child)
+    let call = call_core(trial)?
+    defer hang_up(move call)
+    let terminal = open_shell(mut call)?
+    await_file(organisation_file(trial))?
+    end_core_and_holder(trial, mut child)?
+    terminal
+}
+
+priv fn started_again(trial: Trial, terminal: contract.TerminalId) needs { TrialHost } fails { TrialError, std.sys.IoError } {
+    let child = serve_in(trial)?
+    defer std.sys.IoChild.abort(move child)
+    let call = call_core(trial)?
+    defer hang_up(move call)
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while ask_core(mut call, .Terminal { terminal, command: .Restart })? is .Refused(_) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.nanos(A_MOMENT_NS)) }
+    let seen = look_at(mut call, terminal)?
+    watch_until(mut call, mut seen, ">")?
+    type_text(mut call, terminal, "echo opened $$((40 + 2))\n")?
+    watch_until(mut call, mut seen, "opened 42")?
+}
+
+priv fn hold_one_that_ended(door: std.os.Fd, path: str, ended: holder.TerminalId) needs { std.sys.Fs, std.sys.Net } {
+    let is_holding = true
+    while is_holding {
+        let opened = try std.sys.Net.accept(door)
+        let .Ok(line) = move opened else { break }
+        is_holding = !has_closed_its_only_terminal(line, path, ended)
+        std.sys.Net.close_quiet(move line)
+    }
+}
+
+priv fn has_closed_its_only_terminal(line: std.os.Fd, path: str, ended: holder.TerminalId) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let heard = holder.FrameQueue.new()
+    let greeting = std.bytes.Bytes.new()
+    holder.push_greeting(mut greeting, holder.PROTOCOL_VERSION)
+    if (try std.sys.Net.send(line, greeting.view_of())).is_err() { return false }
+    let is_greeted = false
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        let count: Option<u64> = try std.sys.Net.recv_upto(line, mut bytes, 65_536)
+        if (count ?? 0) == 0 { return false }
+        heard.receive(bytes.view_of())
+        if !is_greeted { is_greeted = heard.take_exactly(greeting.len()).is_some() }
+        while (heard.next_frame() ?? .None) is .Some(frame) {
+            let request: Option<holder.Request> = try holder.decode_request(frame)
+            if request is .Some(asked) && has_answered_the_last(line, path, ended, asked) { return true }
+        }
+    }
+}
+
+priv fn has_answered_the_last(line: std.os.Fd, path: str, ended: holder.TerminalId, asked: holder.Request) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let answer = std.bytes.Bytes.new()
+    match asked {
+        .List => holder.push_event(mut answer, .Terminals([holder.TerminalSummary { terminal: ended, state: .Ended(.Exited(0)), oldest: 0, written: 0 }]))
+        .Attach { terminal, .. } => holder.push_event(mut answer, .Ended { terminal, status: .Exited(0) })
+        .Close(terminal) => {
+            std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }
+            holder.push_event(mut answer, .Closed(terminal))
+        }
+        _ => return false
+    }
+    let _ = try std.sys.Net.send(line, answer.view_of())
+    asked is .Close(_)
+}
