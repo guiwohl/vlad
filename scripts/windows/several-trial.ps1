@@ -10,6 +10,7 @@ $Ports = [ordered]@{ oak = 22823; elm = 22824 }
 $far = @{}
 
 function Assert-Typed([string] $machine, [string] $moment) {
+    Click-At 200 15
     Send-Keys "^%$($Machines[$machine])"
     Start-Sleep -Seconds 1
     Send-Keys ('"$env:VLAD_INSTANCE $PWD" > ' + "$moment.txt~")
