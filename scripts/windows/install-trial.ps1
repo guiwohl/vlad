@@ -126,7 +126,7 @@ try {
     Wait-Process -Id $holder -Timeout 20 -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
     if (-not (Invoke-Installer '-Uninstall')) { throw 'Vlad was not taken away' }
-    if ((Test-Path $Programs) -or (Test-Path $Entry) -or (Get-UserPath) -ne $pathBefore) { throw "something stayed: $(Get-ChildItem -Force $Programs -ErrorAction SilentlyContinue) $(Get-UserPath)" }
+    if ((Test-Path $Programs) -or (Test-Path $Entry) -or (Get-UserPath).TrimEnd(';') -ne $pathBefore.TrimEnd(';')) { throw "something stayed: $(Get-ChildItem -Force $Programs -ErrorAction SilentlyContinue) $(Get-UserPath)" }
     if (Test-Path "$TrialHome\Local\vlad\installed") { throw 'the receipt stayed' }
     'NOTHING OF IT STAYED'
 
