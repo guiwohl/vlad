@@ -127,7 +127,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 
 | Key | Name | Default | Accepted | What it does |
 |---|---|---|---|---|
-| `keys.prefix` | Prefix key | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in the terminal app | Leads to everything the terminal app can do: press it, then the key the panel shows. Twice sends it once to the program. A single character is an ordinary one where you write, and Ctrl+B leads there. |
+| `keys.prefix` | Prefix key | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in the terminal app | Leads to everything: press it, then the key the panel shows. Twice sends it to the program. A single character stays one where you write, and Ctrl+B leads there. |
 | `keys.sessions` | Session letters | `Ctrl+Space` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in the terminal app | Shows the letter of every session of the terminal app: press it, then the letter. |
 | `terminal_app.key_panel_after` | Key panel after | `300ms` | a time from 0ms to 5s, written like 500ms, 2s, 5m or 1h | How long the prefix waits for the next key before the panel shows what you can press. |
 | `terminal_app.icons` | Icons | `auto` | one of auto, nerd, plain | Nerd Font icons or plain characters. Auto uses the icons where the terminal brings them or a Nerd Font is installed. |

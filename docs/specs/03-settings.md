@@ -29,5 +29,9 @@ vlad config edit                vlad config path
 | Markdown | reading width, text size, live preview, source, split |
 | Files | hidden files, ignored files, sort order |
 | Keys | every shortcut |
+| Terminal app | prefix, key of the letters, wait of the key panel, icons, colours, motion, sidebar, phone view, mouse |
 
-Icons are not a setting. They are replaced in code, in one package.
+Icons of the window are not a setting. They are replaced in code, in one package. The terminal app has a choice between
+Nerd Font icons and plain characters, because it cannot bring a font.
+
+A setting that was taken away is passed over in the file without a complaint.

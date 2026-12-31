@@ -21,9 +21,10 @@ The prefix is `Ctrl+B`, the one of tmux, and it waits without a time limit. Belo
 - Pasted text and composed text are never read as the prefix. A held prefix counts once.
 - While it waits, a key that repeats because it is held goes nowhere: Ctrl may be let go before B.
 - Losing the focus of the window, or a click, ends the waiting.
-- The prefix is a setting, `keys.jump`: a shortcut (`Ctrl+B`, `Alt+Space`), one character (`=`, `#`), or `none`. Of a
-  character, what counts is the character, not the place of the key. A shortcut of the whole window or the prefix of
-  `vlad tui` is reported as a conflict; one of the editor or of Markdown is not.
+- In `vlad tui` the prefix is `keys.sessions`, `Ctrl+Space`, because `Ctrl+B` leads to everything there; `Ctrl+B` `g` shows
+  the letters too.
+- In the window the prefix is a setting, `keys.jump`: a shortcut (`Ctrl+B`, `Alt+Space`), one character (`=`, `#`), or `none`. Of a
+  character, what counts is the character, not the place of the key. A shortcut of the whole window is reported as a conflict; one of the editor or of Markdown is not.
 
 ## Letters
 
