@@ -16,6 +16,7 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
     $names = 'vlad-window.exe', 'vlad.exe'
     $papers = 'LICENSE', 'NOTICE'
     $onPath = "path $programs"
+    $surroundings = @($entry) + @($papers | ForEach-Object { "$programs\$_" })
 
     function Get-Sum([string] $path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() }
 
@@ -47,10 +48,7 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
 
     function Get-Neighbours { if (Test-Path -LiteralPath $programs) { Get-ChildItem -Force -File -LiteralPath $programs | Where-Object { $_.Name -match '^\.vlad(-window)?\.(new|former|still-used-\d+)\.exe$' } } }
 
-    function Clear-Neighbours {
-        Remove-Item -Force -LiteralPath $change -ErrorAction SilentlyContinue
-        Get-Neighbours | Remove-Item -Force -ErrorAction SilentlyContinue
-    }
+    function Clear-Neighbours { Get-Neighbours | Remove-Item -Force -ErrorAction SilentlyContinue }
 
     function Get-Download([string] $address, [string] $path) {
         try { Invoke-WebRequest -UseBasicParsing -UserAgent vlad -Uri $address -OutFile $path }
@@ -92,8 +90,10 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
 
     function Restore-Program([string] $name, [string] $former) {
         $place = "$programs\$name"
-        if (Test-Path -LiteralPath $place) { Move-Item -LiteralPath $place (Get-FreePlace $name) }
+        $aside = Get-FreePlace $name
+        if (Test-Path -LiteralPath $place) { Move-Item -LiteralPath $place $aside }
         if ($former) { Move-Item -LiteralPath $former $place }
+        Remove-Item -Force -LiteralPath $aside -ErrorAction SilentlyContinue
     }
 
     function Set-Programs([string] $arrived, [scriptblock] $finish) {
@@ -112,9 +112,10 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         } finally {
             if (-not $isDone) {
                 foreach ($name in $moved.Keys) {
-                    try { Restore-Program $name $moved[$name] } catch { Write-Warning "$name could not be put back: $($_.Exception.Message) Run the installer again." }
+                    try { Restore-Program $name $moved[$name] }
+                    catch { Write-Warning "$name could not be put back: $($_.Exception.Message) $(if ($moved[$name]) { "The one before is kept as $($moved[$name])" }). Run the installer again." }
                 }
-                Clear-Neighbours
+                foreach ($name in $names) { Remove-Item -Force -LiteralPath (Get-Hidden $name 'new') -ErrorAction SilentlyContinue }
             }
         }
     }
@@ -130,11 +131,13 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         [Environment]::SetEnvironmentVariable('VLAD_TELLS_OF_A_NEW_PATH', $null, 'User')
     }
 
-    function Test-AddsToUserPath { @((Get-UserPath) -split ';') -notcontains $programs -or @(Get-Lines $files) -ccontains $onPath }
+    function Test-OnUserPath { @((Get-UserPath) -split ';') -contains $programs }
+
+    function Test-AddsToUserPath { -not (Test-OnUserPath) -or @(Get-Lines $files) -ccontains $onPath }
 
     function Add-ToUserPath {
         $path = Get-UserPath
-        if (@($path -split ';') -notcontains $programs) { Set-UserPath $(if ($path) { "$($path.TrimEnd(';'));$programs" } else { $programs }) }
+        if (-not (Test-OnUserPath)) { Set-UserPath $(if ($path) { "$($path.TrimEnd(';'));$programs" } else { $programs }) }
     }
 
     function Remove-FromUserPath { Set-UserPath (@((Get-UserPath) -split ';' | Where-Object { $_ -ne $programs }) -join ';') }
@@ -148,12 +151,33 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         $shortcut.Save()
     }
 
+    function Get-KeptIn([string] $folder, [string] $path) { "$folder\$(Split-Path -Leaf $path)" }
+
+    function Save-Surroundings([string] $into) {
+        New-Item -ItemType Directory $into | Out-Null
+        foreach ($path in @($surroundings) + $files) { if (Test-Path -LiteralPath $path -PathType Leaf) { Copy-Item -LiteralPath $path (Get-KeptIn $into $path) } }
+    }
+
+    function Restore-Surrounding([string] $path, [string] $former) {
+        $isThere = Test-Path -LiteralPath $path -PathType Leaf
+        if (-not (Test-Path -LiteralPath $former)) { if ($isThere) { Remove-Item -Force -LiteralPath $path } }
+        elseif (-not $isThere -or (Get-Sum $path) -cne (Get-Sum $former)) { Copy-Item -Force -LiteralPath $former $path }
+    }
+
+    function Restore-Surroundings([string] $from) {
+        foreach ($path in @($surroundings) + $files) {
+            try { Restore-Surrounding $path (Get-KeptIn $from $path) } catch { Write-Warning "$path could not be put back: $($_.Exception.Message)" }
+        }
+    }
+
+    function Remove-EmptyFolder { if ((Test-Path -LiteralPath $programs) -and -not (Get-ChildItem -Force -LiteralPath $programs)) { Remove-Item -LiteralPath $programs } }
+
     function Remove-Surroundings {
         foreach ($line in Get-Lines $files) {
             if ($line -ceq $onPath) { Remove-FromUserPath }
-            elseif (@($entry) + @($papers | ForEach-Object { "$programs\$_" }) -contains $line) { Remove-Item -Force -LiteralPath $line -ErrorAction SilentlyContinue }
+            elseif ($surroundings -contains $line) { Remove-Item -Force -LiteralPath $line -ErrorAction SilentlyContinue }
         }
-        if ((Test-Path -LiteralPath $programs) -and -not (Get-ChildItem -Force -LiteralPath $programs)) { Remove-Item -LiteralPath $programs }
+        Remove-EmptyFolder
     }
 
     function Remove-Vlad {
@@ -194,14 +218,17 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         $null = Get-Version "$arrived\vlad-window.exe"
 
         New-PrivateFolder $state
+        $hadFolder = Test-Path -LiteralPath $programs
         New-Item -ItemType Directory -Force $programs | Out-Null
-        $isFirst = -not (Test-Path -LiteralPath $receipt)
+        Save-Surroundings "$downloads\before"
+        $wasOnPath = Test-OnUserPath
         $isAddedToPath = Test-AddsToUserPath
         $coming = @($names | ForEach-Object { Get-ToldAs (Get-Sum "$arrived\$_") "$programs\$_" })
         $present = @($names | Where-Object { Test-Ours "$programs\$_" } | ForEach-Object { Get-Told "$programs\$_" })
         Set-Lines $underWay ($coming + $present)
-        Set-Lines $files (@($entry) + @($papers | ForEach-Object { "$programs\$_" }) + @($onPath | Where-Object { $isAddedToPath }))
-        Clear-Neighbours
+        Set-Lines $files (@($surroundings) + @($onPath | Where-Object { $isAddedToPath }))
+        Remove-Item -Force -LiteralPath $change -ErrorAction SilentlyContinue
+        $isDone = $false
         try {
             Set-Programs $arrived {
                 foreach ($paper in $papers) { Copy-Item -Force -LiteralPath "$downloads\unpacked\$paper" "$programs\$paper" }
@@ -209,10 +236,12 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
                 if ($isAddedToPath) { Add-ToUserPath }
                 Set-Lines $receipt (@('installed by vlad 1', "version $version") + $coming)
             }
+            $isDone = $true
         } finally {
-            if ($isFirst -and -not (Test-Path -LiteralPath $receipt)) {
-                Remove-Surroundings
-                Remove-Item -Force -LiteralPath $files -ErrorAction SilentlyContinue
+            if (-not $isDone) {
+                Restore-Surroundings "$downloads\before"
+                if (-not $wasOnPath -and (Test-OnUserPath)) { Remove-FromUserPath }
+                if (-not $hadFolder) { Remove-EmptyFolder }
             }
         }
         Remove-Item -Force -LiteralPath $underWay
