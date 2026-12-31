@@ -1,0 +1,64 @@
+namespace tui
+
+fn State.lacking(state: State, meaning: tui.keymap.Meaning) -> Option<str> {
+    match meaning {
+        .Lead(group) => state.lacking_for_group(group)
+        .Do(action) => state.lacking_for_action(action)
+        .OnTab(act) => state.lacking_for_node(state.tab_in_question(), act, "No tab is chosen.")
+        .OnSpace(act) => if act == .NewSpace || act == .NewTerminal { .None } else { state.lacking_for_node(state.space_in_question(), act, "No space is chosen.") }
+        .OnFolder(act) => if act == .NewFolder { .None } else { state.lacking_for_node(state.folder_in_question(), act, "This space is in no folder.") }
+        .OnFile(act) => state.lacking_for_file(act)
+        .OnMachine(act) => unless({ => state.machine_act_offered(act) is .Some(_) }, "This machine does not offer that now.")
+    }
+}
+
+priv fn unless(is_there: || -> bool, reason: str) -> Option<str> { if is_there() { .None } else { .Some(reason.clone()) } }
+
+priv fn State.lacking_for_group(state: State, group: tui.keymap.Group) -> Option<str> {
+    match group {
+        .Edit => unless({ => state.shows_document() && state.watched_document is .Some(_) }, "No file is in front.")
+        .Format => unless({ => state.shows_document() && state.shows_markdown() }, "Only a Markdown file has formats.")
+        .Resize => unless({ => state.layout().list is .Some(_) }, "The sidebar is hidden.")
+        .Folder | .Root | .Agent | .Tab | .Space | .File | .Machines | .View | .Dialog => .None
+    }
+}
+
+priv fn State.lacking_for_node(state: State, node: Option<client.OnMachine<presenting.spaces.Node>>, act: tui.agents.Act, reason: str) -> Option<str> {
+    let .Some(wanted) = node else { return .Some(reason.clone()) }
+    let .Shift(step) = act else { return .None }
+    let .Some(organisation) = state.organisation_of(wanted.machine) else { return .Some(reason.clone()) }
+    unless({ => presenting.spaces.stepped(organisation, wanted.id, step).is_some() }, "It cannot move further that way.")
+}
+
+priv fn State.lacking_for_file(state: State, act: tui.keymap.FileAct) -> Option<str> {
+    if state.place != .Editor { return .Some("Go to the files first, with ${state.shortcuts.prefix} e.") }
+    let needs_a_file = act == .Open || act == .Rename || act == .Trash
+    unless({ => !needs_a_file || state.tree.current is .Some(_) }, "No file is chosen in the sidebar.")
+}
+
+priv fn State.lacking_for_action(state: State, action: tui.preferences.Action) -> Option<str> {
+    match action {
+        .GoToTab(position) => unless({ => state.tabs().len() >= position }, "This space has no tab $position.")
+        .NextTab | .PreviousTab => unless({ => state.tabs().len() > 1 }, "This space has no other tab.")
+        .RenameTab | .CloseTerminal => unless({ => state.current_tab() is .Some(_) }, "No tab is chosen.")
+        .LastFile => unless({ => state.place == .Agents && state.document is .Some(_) }, "No file is open.")
+        .CopySelection => unless({ => state.pane is .Some(pane) && !pane.selected_text().is_empty() }, "Nothing is selected.")
+        .SearchHistory | .PageUp | .PageDown | .ReadHistory => unless({ => state.pane is .Some(_) && state.place == .Agents }, "No terminal is in front.")
+        .PasteCopied => unless({ => !state.clipboard.is_empty() }, "Nothing was copied in Vlad yet.")
+        .Save | .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll | .Find | .FindNext | .FindPrevious | .GoToLine | .Replace | .ToggleComment | .DuplicateLine | .MoveLineUp | .MoveLineDown | .CloseFile | .ChangeView => state.lacking_for_group(.Edit)
+        .Format { .. } | .ToggleTask => state.lacking_for_group(.Format)
+        .QuickOpen => unless({ => state.current_space() is .Some(_) }, "No space is chosen.")
+        .LastSession => unless({ => state.visits.before() is .Some(_) }, "No other session was shown yet.")
+        .NextNeed => unless({ => state.needs.next(state.tab_at_hand()) is .Some(_) }, "No other agent needs you.")
+        .GoToSession | .FindSession => unless({ => !state.sessions_in_order().is_empty() }, "There is no session yet.")
+        .NextSession | .PreviousSession => unless({ => state.sessions_in_order().len() > 1 }, "There is no other session.")
+        .FocusMain => unless({ => state.focus == .List }, "The keyboard is there already.")
+        .Narrower => unless({ => state.layout().list is .Some(_) && state.list_width() > NARROWEST_LIST }, "The sidebar cannot be narrower.")
+        .Wider => unless({ => state.layout().list is .Some(_) && state.list_width() < WIDEST_LIST }, "The sidebar cannot be wider.")
+        .RestartProgram => unless({ => state.ending() is .Some(_) }, "The program is still running.")
+        .StepMachine(_) => unless({ => state.company() == .SeveralMachines }, "Only this machine is on the list.")
+        .FocusMachine(position) => unless({ => state.fleet.machines().len() >= position && state.company() == .SeveralMachines }, "There is no machine $position.")
+        .FoldEverything => unless({ => state.organisation() is .Some(organisation) && !organisation.spaces.is_empty() }, "There is no space yet.")
+        .SwitchView | .NewTerminal | .ToggleSidebar | .GoToList | .ShowSettings | .ShowUsage | .Leave | .UsualWidth | .SwitchSide | .StepIcons | .StepColours | .TurnMotion | .TurnMouse | .Redraw | .ShowKeys | .Accept | .Dismiss | .ChooseNext | .ChooseFormer | .AddMachine => .None
+    }
+}

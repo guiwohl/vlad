@@ -1,0 +1,82 @@
+namespace tui
+
+@derive(Copy, Eq, Show)
+enum Keyboard {
+    Direct
+    Leading { group: tui.keymap.Group, shown_at: std.time.Instant, top: u64 }
+    Repeating { group: tui.keymap.Group, until: std.time.Instant }
+}
+
+priv const REPEATED_WITHIN: u64 = 600_000_000
+
+priv const LINES_PER_TURN: u64 = 5
+
+fn State.leads(mut state: State, press: tui.keys.Press) -> bool {
+    match state.keyboard {
+        .Leading { group, shown_at, top } => {
+            state.press_after_prefix(press, group, shown_at, top)
+            return true
+        }
+        .Repeating { group, until } => {
+            state.keyboard = .Direct
+            if state.now.instant < until && tui.keymap.entry_for(group, press.name()) is .Some(entry) && entry.habit == .Repeats {
+                state.follow_entry(entry)
+                return true
+            }
+        }
+        .Direct => ()
+    }
+    if press.chord() != state.shortcuts.prefix { return false }
+    state.waiting.end()
+    state.lead_into(state.first_group(), state.now.instant.ns + state.values.milliseconds("terminal_app.key_panel_after") * 1_000_000)
+    true
+}
+
+fn State.is_dialog_open(state: State) -> bool { state.panel != .Closed && state.panel != .LastFile }
+
+fn State.key_panel_group(state: State) -> Option<tui.keymap.Group> {
+    if state.keyboard is .Leading { group, shown_at, .. } && state.now.instant >= shown_at { .Some(group) } else { .None }
+}
+
+fn State.key_panel_due(state: State) -> Option<std.time.Instant> {
+    if state.keyboard is .Leading { shown_at, .. } && state.now.instant < shown_at { .Some(shown_at) } else { .None }
+}
+
+priv fn State.first_group(state: State) -> tui.keymap.Group { if state.is_dialog_open() { .Dialog } else { .Root } }
+
+priv fn State.lead_into(mut state: State, group: tui.keymap.Group, shown_at_ns: u64) { state.keyboard = .Leading { group, shown_at: std.time.Instant { ns: shown_at_ns }, top: 0 } }
+
+priv fn State.press_after_prefix(mut state: State, press: tui.keys.Press, group: tui.keymap.Group, shown_at: std.time.Instant, top: u64) {
+    let chord = press.chord()
+    if press.stroke == .Repeated && chord == state.shortcuts.prefix { return }
+    if tui.keymap.entry_for(group, press.name()) is .Some(entry) { return state.follow_entry(entry) }
+    match chord {
+        "Escape" => state.keyboard = .Direct
+        "Backspace" => state.lead_into(group.parent() ?? state.first_group(), shown_at.ns)
+        "Ctrl+D" | "PageDown" => state.keyboard = .Leading { group, shown_at: state.now.instant, top: top + LINES_PER_TURN }
+        "Ctrl+U" | "PageUp" => state.keyboard = .Leading { group, shown_at: state.now.instant, top: top.saturating_sub(LINES_PER_TURN) }
+        _ => state.end_with_another_key(press, group)
+    }
+}
+
+priv fn State.end_with_another_key(mut state: State, press: tui.keys.Press, group: tui.keymap.Group) {
+    state.keyboard = .Direct
+    let chord = press.chord()
+    if chord == state.shortcuts.prefix { return state.take_direct(press) }
+    if !state.is_dialog_open() && state.shortcuts.direct(chord, state.shortcut_scope(), state.company()) is .Some(action) { return state.act(action) }
+    let prefix = state.shortcuts.prefix.clone()
+    state.tell("${group.trail(prefix)} › ${press.name()} does nothing. $prefix ? shows every key.")
+}
+
+priv fn State.follow_entry(mut state: State, entry: tui.keymap.Entry) {
+    let was_shown = state.key_panel_group().is_some()
+    let shown_at = if state.keyboard is .Leading { shown_at, .. } { shown_at.ns } else { state.now.instant.ns }
+    state.keyboard = .Direct
+    if entry.meaning is .Lead(group) { return state.lead_into(group, if was_shown { state.now.instant.ns } else { shown_at }) }
+    state.carry_out_key(entry.meaning)
+    match entry.habit {
+        .Once => ()
+        .Repeats => state.keyboard = .Repeating { group: entry.group, until: std.time.Instant { ns: state.now.instant.ns + REPEATED_WITHIN } }
+        .Stays => state.lead_into(entry.group, state.now.instant.ns)
+    }
+}

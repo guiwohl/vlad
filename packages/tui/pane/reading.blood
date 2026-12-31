@@ -1,0 +1,143 @@
+namespace tui.pane
+
+@derive(Copy, Eq, Show)
+struct Reading { point: vt.AbsPoint, anchor: Option<vt.AbsPoint>, whole: Extent }
+
+@derive(Copy, Eq, Show)
+enum Extent { Characters, Lines }
+
+@derive(Copy, Eq, Show)
+enum ReadingAct { Left, Right, Up, Down, WordOn, WordBack, LineStart, LineEnd, HalfUp, HalfDown, PageUp, PageDown, Top, Bottom, Mark, MarkLines, Take, Search, Leave }
+
+const READING_KEYS: [(str, ReadingAct, str); 30] = [
+    ("h", .Left, "Left"), ("j", .Down, "Down"), ("k", .Up, "Up"), ("l", .Right, "Right"), ("w", .WordOn, "Next word"), ("b", .WordBack, "Word before"),
+    ("0", .LineStart, "Start of the line"), ("$", .LineEnd, "End of the line"), ("g", .Top, "Oldest line"), ("G", .Bottom, "Newest line"),
+    ("Ctrl+U", .HalfUp, "Half a page up"), ("Ctrl+D", .HalfDown, "Half a page down"), ("PageUp", .PageUp, "A page up"), ("PageDown", .PageDown, "A page down"),
+    ("v", .Mark, "Select"), ("V", .MarkLines, "Select lines"), ("y", .Take, "Copy and leave"), ("/", .Search, "Search"), ("q", .Leave, "Leave"),
+    ("Space", .Mark, ""), ("Enter", .Take, ""), ("Escape", .Leave, ""), ("Left", .Left, ""), ("Down", .Down, ""), ("Up", .Up, ""), ("Right", .Right, ""),
+    ("Home", .LineStart, ""), ("End", .LineEnd, ""), ("Ctrl+F", .PageDown, ""), ("Ctrl+C", .Leave, ""),
+]
+
+fn reading_act(pressed: str) -> Option<ReadingAct> {
+    for (key, act, _) in READING_KEYS { if key == pressed { return .Some(act) } }
+    .None
+}
+
+fn Pane.start_reading(mut pane: Pane) {
+    if pane.reading is .Some(_) { return }
+    let cursor = pane.screen.cursor()
+    pane.reading = .Some(Reading { point: vt.AbsPoint { abs_row: pane.screen.scrollback_len() + cursor.row, col: cursor.col }, anchor: .None, whole: .Characters })
+}
+
+fn Pane.end_reading(mut pane: Pane) {
+    pane.reading = .None
+    pane.screen.clear_selection()
+    pane.screen.scroll(.Bottom)
+}
+
+fn Pane.read(mut pane: Pane, act: ReadingAct) -> str {
+    let .Some(reading) = pane.reading else { return "" }
+    match act {
+        .Take => {
+            let text = pane.selected_text()
+            pane.end_reading()
+            return text
+        }
+        .Leave => if reading.anchor is .Some(_) { pane.mark(Reading { anchor: .None, ..reading }) } else { pane.end_reading() }
+        .Search => pane.start_search()
+        .Mark => pane.mark(Reading { anchor: if reading.anchor is .Some(_) { .None } else { .Some(reading.point) }, whole: .Characters, ..reading })
+        .MarkLines => pane.mark(Reading { anchor: .Some(reading.anchor ?? reading.point), whole: .Lines, ..reading })
+        _ => pane.mark(Reading { point: pane.moved(reading.point, act), ..reading })
+    }
+    ""
+}
+
+priv fn Pane.moved(pane: Pane, from: vt.AbsPoint, act: ReadingAct) -> vt.AbsPoint {
+    let size = pane.screen.size()
+    let last = pane.screen.scrollback_len() + size.rows - 1
+    let line = std.text.trim_end(pane.line_at(from.abs_row))
+    match act {
+        .Left => vt.AbsPoint { col: from.col.saturating_sub(1), ..from }
+        .Right => vt.AbsPoint { col: std.num.min(from.col + 1, size.cols - 1), ..from }
+        .Up => vt.AbsPoint { abs_row: from.abs_row.saturating_sub(1), ..from }
+        .Down => vt.AbsPoint { abs_row: std.num.min(from.abs_row + 1, last), ..from }
+        .HalfUp => vt.AbsPoint { abs_row: from.abs_row.saturating_sub(size.rows / 2), ..from }
+        .HalfDown => vt.AbsPoint { abs_row: std.num.min(from.abs_row + size.rows / 2, last), ..from }
+        .PageUp => vt.AbsPoint { abs_row: from.abs_row.saturating_sub(size.rows), ..from }
+        .PageDown => vt.AbsPoint { abs_row: std.num.min(from.abs_row + size.rows, last), ..from }
+        .Top => vt.AbsPoint { abs_row: 0, col: 0 }
+        .Bottom => vt.AbsPoint { abs_row: last, col: 0 }
+        .LineStart => vt.AbsPoint { col: 0, ..from }
+        .LineEnd => vt.AbsPoint { col: tui.drawing.width_of(line).saturating_sub(1), ..from }
+        .WordOn => vt.AbsPoint { col: std.num.min(next_word(line, from.col), size.cols - 1), ..from }
+        .WordBack => vt.AbsPoint { col: word_before(line, from.col), ..from }
+        .Mark | .MarkLines | .Take | .Search | .Leave => from
+    }
+}
+
+priv fn letters_of(line: str) -> Vec<str> {
+    let letters: Vec<str> = []
+    let at: u64 = 0
+    while at < line.len() {
+        let next = std.text.next_grapheme(line, at)
+        for _ in 0..std.num.max(tui.drawing.width_of(line[at..next]), 1) { letters.push(line[at..next].clone()) }
+        at = next
+    }
+    letters
+}
+
+priv fn next_word(line: str, column: u64) -> u64 {
+    let letters = letters_of(line)
+    let at = column
+    while at < letters.len() && letters[at] != " " { at += 1 }
+    while at < letters.len() && letters[at] == " " { at += 1 }
+    if at < letters.len() { at } else { letters.len().saturating_sub(1) }
+}
+
+priv fn word_before(line: str, column: u64) -> u64 {
+    let letters = letters_of(line)
+    let at = std.num.min(column, letters.len())
+    while at > 0 && letters[at - 1] == " " { at -= 1 }
+    while at > 0 && letters[at - 1] != " " { at -= 1 }
+    at
+}
+
+priv fn Pane.line_at(pane: Pane, row: u64) -> str {
+    let before = pane.screen.scrollback_len()
+    if row < before { pane.screen.scrollback_row_text(row) } else { pane.screen.row_text(row - before) }
+}
+
+priv fn Pane.mark(mut pane: Pane, reading: Reading) {
+    pane.reading = .Some(reading)
+    pane.screen.clear_selection()
+    if reading.anchor is .Some(anchor) { pane.screen.set_selection(selection_between(anchor, reading, pane.screen.size().cols)) }
+    pane.show_row(reading.point.abs_row)
+}
+
+priv fn selection_between(anchor: vt.AbsPoint, reading: Reading, columns: u64) -> vt.Selection {
+    if reading.whole == .Characters { return vt.Selection { anchor, focus: reading.point, kind: .Char } }
+    let first = std.num.min(anchor.abs_row, reading.point.abs_row)
+    let last = std.num.max(anchor.abs_row, reading.point.abs_row)
+    vt.Selection { anchor: vt.AbsPoint { abs_row: first, col: 0 }, focus: vt.AbsPoint { abs_row: last, col: columns - 1 }, kind: .Char }
+}
+
+priv fn Pane.show_row(mut pane: Pane, row: u64) {
+    let first = pane.first_row()
+    let height = pane.screen.size().rows
+    if row < first { pane.screen.scroll(.Delta((first - row).to_i64())) }
+    if row >= first + height { pane.screen.scroll(.Delta(-(row + 1 - first - height).to_i64())) }
+}
+
+fn Pane.read_from_match(mut pane: Pane) {
+    let .Some(reading) = pane.reading else { return }
+    if pane.current_match() is .Some(found) { pane.mark(Reading { point: vt.AbsPoint { abs_row: found.abs_row, col: found.start_col }, ..reading }) }
+}
+
+fn Pane.lines_back(pane: Pane) -> u64 { pane.screen.viewport_offset() }
+
+fn Pane.place_reading_cursor(pane: Pane, mut canvas: tui.drawing.Canvas, area: tui.drawing.Area) {
+    let .Some(reading) = pane.reading else { return }
+    let first = pane.first_row()
+    if reading.point.abs_row < first || reading.point.abs_row - first >= area.height || reading.point.col >= area.width { return }
+    terminal.set_cursor(mut canvas.grid, area.column + reading.point.col, area.row + reading.point.abs_row - first, true)
+}

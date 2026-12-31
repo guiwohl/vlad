@@ -1,0 +1,202 @@
+namespace tui
+
+fn Stage.presses(mut stage: Stage, keys: [str]) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    for key in keys { stage.send(.Pressed(if key.len() == 1 { tui.keys.pressed(key) } else { tui.keys.press_named(key) }))? }
+}
+
+fn Stage.waits_for(mut stage: Stage, milliseconds: u64) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.clock += milliseconds
+    stage.send(.TimePassed)?
+}
+
+fn Stage.chooses(mut stage: Stage, settings: [(str, contract.settings.Value)]) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let chosen: Vec<contract.settings.Setting> = [contract.settings.Setting { key: contract.settings.Key { name: key.clone() }, value: value.clone(), source: .Chosen } for (key, value) in settings]
+    stage.holds(.Settings(contract.settings.Snapshot { settings: chosen, problems: [] }))?
+}
+
+test "the panel of every group shows every key of the chart with its meaning" {
+    provide { client.Lines.Memory } {
+        for group in tui.keymap.GROUPS {
+            let stage = Stage.with(tui.agents.sample_organisation(), 200, 60)?
+            stage.state.keyboard = .Leading { group, shown_at: stage.state.now.instant, top: 0 }
+            let shown = stage.screen()
+            for entry in tui.keymap.entries_of(group) {
+                assert panel_key(entry) is .Some(_) || entry.key > "1"
+                if panel_key(entry) is .Some(key) { assert shown.contains("$key ➜ ") && shown.contains(entry.meaning.title()) }
+            }
+        }
+    }
+}
+
+test "the panel waits, a quick chord never shows it, and Escape closes it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.presses(["Ctrl+B"])?
+        assert !stage.screen().contains("➜")
+        stage.waits_for(299)?
+        assert !stage.screen().contains("➜")
+        stage.waits_for(1)?
+        assert stage.screen().contains("c ➜ New terminal")
+        stage.presses(["Escape"])?
+        assert !stage.screen().contains("➜") && stage.state.keyboard == .Direct
+        stage.presses(["Ctrl+B", "u"])?
+        stage.waits_for(1_000)?
+        assert !stage.screen().contains("➜") && stage.state.place == .Usage
+    }
+}
+
+test "a group replaces the panel, tells the way there, and Backspace goes up" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.presses(["Ctrl+B"])?
+        stage.waits_for(300)?
+        stage.presses(["E", "f"])?
+        assert stage.screen().contains("Ctrl+B › E › f") || stage.state.notice is .Some(_)
+        stage.presses(["Escape", "Ctrl+B"])?
+        stage.waits_for(300)?
+        stage.presses(["t"])?
+        assert stage.screen().contains("Ctrl+B › t") && stage.screen().contains("Move tab down")
+        stage.presses(["Backspace"])?
+        assert stage.screen().contains("+Machines")
+        stage.presses(["Ctrl+D"])?
+        assert stage.state.keyboard is .Leading { top: 5, .. }
+        stage.presses(["Ctrl+U"])?
+        assert stage.state.keyboard is .Leading { top: 0, .. }
+    }
+}
+
+test "the wait of the panel is a setting" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.chooses([("terminal_app.key_panel_after", .Text("0ms"))])?
+        stage.presses(["Ctrl+B"])?
+        assert stage.screen().contains("➜")
+    }
+}
+
+test "the prefix that is held down is pressed once, and a held chord types nothing" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "$ ")?
+        stage.presses(["Ctrl+B"])?
+        let held = tui.keys.press_named("Ctrl+B")
+        stage.send(.Repeated(tui.keys.Press { stroke: .Repeated, ..held }))?
+        assert stage.state.keyboard is .Leading { .. }
+        stage.presses(["w"])?
+        stage.presses(["Escape", "Ctrl+B", "y"])?
+        stage.send(.Repeated(tui.keys.Press { stroke: .Repeated, ..tui.keys.pressed("y") }))?
+        assert !stage.typed(20, "y") && !stage.typed(20, "\u{2}")
+    }
+}
+
+test "a key that repeats works again without the prefix, for a moment" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 160, 50)?
+        stage.replays(20, "$ ")?
+        stage.presses(["Ctrl+B", "L", "L", "H", "L"])?
+        assert stage.state.list_width() == 36 && !stage.typed(20, "L")
+        stage.waits_for(700)?
+        stage.presses(["L"])?
+        assert stage.state.list_width() == 36 && stage.typed(20, "L")
+        assert stage.asked(.Settings(.Set { key: contract.settings.Key { name: "terminal_app.sidebar_width" }, value: .Whole(36) }))
+    }
+}
+
+test "the prefix and a key open a terminal at once, without a question" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.presses(["Ctrl+B", "c"])?
+        assert stage.asked_to(.CreateTab { place: tui.agents.tab_place(10, 2), program: .Shell }) && stage.state.panel == .Closed
+        stage.presses(["Ctrl+B", "C"])?
+        assert stage.asked_to(.CreateTab { place: tui.agents.tab_place(10, 2), program: .Agent(.Claude) }) && stage.state.panel == .Closed
+    }
+}
+
+test "whatever the menu of a folder, a space or a tab offers is reached from the prefix" {
+    let organisation = tui.agents.sample_organisation()
+    for row in presenting.spaces.rows_with_folded(organisation) {
+        for entry in tui.agents.Menu.of(organisation, row.node()).entries {
+            let act: tui.agents.Act = if entry.act is .Fold(_) { .TurnFold } else { entry.act }
+            let meaning: tui.keymap.Meaning = match row.node() {
+                .Tab(_) => .OnTab(act)
+                .Space(_) => .OnSpace(act)
+                .Folder(_) => .OnFolder(act)
+            }
+            let is_reached = tui.keymap.chart().any { known => known.meaning == meaning }
+            let is_opened_by_folding = meaning == .OnFolder(.Open)
+            let is_about_the_place = act == .NewSpace || act == .NewFolder || act == .NewTerminal || act == .NewClaudeTab || act == .NewCodexTab
+            assert is_reached || is_opened_by_folding || (is_about_the_place && tui.keymap.chart().any({ known => known.meaning == .OnSpace(act) || known.meaning == .OnFolder(act) }))
+        }
+    }
+}
+
+test "whatever the menu of a machine offers is reached from the prefix" {
+    let offered: [MachineAct; 15] = [
+        .Answer(.Trust), .Answer(.Install), .Answer(.TryAgain), .Answer(.Cancel), .Answer(.Copy), .Answer(.TryNow), .Answer(.Connect), .Answer(.Update),
+        .ShowAlone, .ShowAll, .TurnFold, .Rename, .Pause, .Update, .Remove,
+    ]
+    for act in offered { assert tui.keymap.chart().any({ known => known.meaning == .OnMachine(act.led_by()) }) }
+}
+
+priv fn counterpart(action: tui.preferences.Action) -> tui.keymap.Meaning {
+    match action {
+        .NewTerminal => .OnSpace(.NewTerminal)
+        .RenameTab => .OnTab(.Rename)
+        .CloseTerminal => .OnTab(.Delete)
+        .FocusMachine(position) => if position == 0 { .OnMachine(.ShowAll) } else { .Do(action) }
+        _ => .Do(action)
+    }
+}
+
+test "whatever has a key of its own in the settings is reached from the prefix too" {
+    let shortcuts = tui.preferences.Shortcuts.read(tui.preferences.Values.over_defaults(settings.this_platform(), []))
+    for scope in [tui.preferences.Scope.Terminal, .Text, .Markdown] {
+        for shortcut in shortcuts.offered_in(scope, .SeveralMachines) { assert tui.keymap.chart().any({ known => known.meaning == counterpart(shortcut.action) }) }
+    }
+}
+
+test "help finds a key by what it does" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 120, 40)?
+        stage.presses(["Ctrl+B", "?"])?
+        assert stage.screen().contains("Every key") && stage.screen().contains("Ctrl+B c")
+        stage.presses(["l", "e", "t", "t", "e", "r"])?
+        assert stage.screen().contains("Ctrl+B › t l") && !stage.screen().contains("Ctrl+B c ")
+        stage.presses(["Escape"])?
+        assert stage.state.panel == .Closed
+    }
+}
+
+test "in a dialog the prefix leads to what the dialog can do" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.presses(["Ctrl+B", ","])?
+        stage.presses(["Ctrl+B"])?
+        stage.waits_for(300)?
+        assert stage.screen().contains("This panel")
+        stage.presses(["Enter"])?
+        assert stage.asked_to(.RenameTab { tab: tab_id(20), name: "tab 20" })
+    }
+}
+
+test "what cannot be done now says why" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.presses(["Ctrl+B", "9"])?
+        assert stage.state.notice.clone().map({ move notice => notice.text }) == .Some("This space has no tab 9.")
+        stage.presses(["Ctrl+B", "f", "s"])?
+        assert stage.state.notice.map({ move notice => notice.text }) == .Some("No file is in front.")
+    }
+}
+
+test "the history of a terminal is read and copied by keys alone" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        stage.replays(20, "one two")?
+        stage.presses(["Ctrl+B", "[", "0", "v", "w"])?
+        stage.presses(["h", "h", "y"])?
+        assert stage.effects.contains(.WriteClipboard("one"))
+        stage.presses(["Ctrl+B", "]"])?
+        assert stage.asked(.Terminal { terminal: terminal_id(20), command: .Paste("one") })
+    }
+}

@@ -1,0 +1,112 @@
+namespace tui
+
+priv fn drawn_on(stage: Stage, mut screen: terminal.Screen, revision: u64) -> u64 {
+    let canvas = tui.drawing.Canvas { grid: std.mem.replace(mut screen.grid, terminal.new_grid(1, 1)), look: stage.state.look }
+    stage.state.draw(mut canvas)
+    screen.grid = canvas.grid
+    screen.present(revision)
+}
+
+priv fn resting() -> contract.organisation.Snapshot {
+    let organisation = tui.agents.sample_organisation()
+    organisation.tabs = [contract.organisation.Tab { status: .Idle, ..tab.clone() } for tab in organisation.tabs]
+    organisation
+}
+
+test "a screen where nothing works asks for no time and writes nothing" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(resting(), 160, 50)?
+        stage.replays(20, "$ ")?
+        assert stage.state.wakes_at() is .None
+        let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-256color", "truecolor", .None, .None), .Dark, 160, 50)
+        assert drawn_on(stage, mut screen, 1) > 0
+        stage.clock += 60_000
+        assert drawn_on(stage, mut screen, 2) == 0
+    }
+}
+
+test "a working agent turns in the sidebar and writes a few bytes, and stands still without motion" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 160, 50)?
+        stage.replays(20, "$ ")?
+        assert stage.state.wakes_at() is .Some(_)
+        let screen = terminal.Screen.from_caps(terminal.caps_for("xterm-256color", "truecolor", .None, .None), .Dark, 160, 50)
+        let _ = drawn_on(stage, mut screen, 1)
+        stage.waits_for(160)?
+        let turned = drawn_on(stage, mut screen, 2)
+        assert turned > 0 && turned < 120
+        stage.chooses([("terminal_app.motion", .Switch(false))])?
+        assert stage.state.wakes_at() is .None
+        stage.chooses([("appearance.motion", .Text("reduced"))])?
+        assert stage.state.wakes_at() is .None
+    }
+}
+
+test "the terminal starts at the first row and takes the whole screen when the sidebar is hidden" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 160, 50)?
+        assert stage.state.layout().main == tui.drawing.Area { column: 33, row: 0, width: 127, height: 50 }
+        stage.presses(["Ctrl+B", "b"])?
+        assert stage.state.layout().main == tui.drawing.Area { column: 0, row: 0, width: 160, height: 50 }
+        assert stage.asked(.Settings(.Set { key: contract.settings.Key { name: "terminal_app.sidebar" }, value: .Text("hidden") }))
+    }
+}
+
+test "on a narrow screen the sidebar lies over the terminal and leaves once something is chosen" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.sample()?
+        let alone = stage.state.pane_size()
+        assert stage.state.layout().list is .None
+        stage.presses(["Ctrl+B", "w"])?
+        assert stage.state.layout().list is .Some(_) && stage.state.pane_size() == alone
+        stage.presses(["Down", "Enter"])?
+        assert stage.state.layout().list is .None && stage.state.current_tab().map({ move tab => tab.tab }) == .Some(tab_id(21))
+    }
+}
+
+test "the edge is dragged and its last place is remembered" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 160, 50)?
+        stage.send(pointed(.Pressed, 32, 5))?
+        stage.send(pointed(.Dragged, 44, 5))?
+        assert stage.state.list_width() == 44
+        stage.send(pointed(.Dragged, 3, 5))?
+        assert stage.state.list_width() == NARROWEST_LIST
+        stage.send(pointed(.Dragged, 40, 5))?
+        stage.send(pointed(.Released, 40, 5))?
+        stage.waits_for(700)?
+        assert stage.asked(.Settings(.Set { key: contract.settings.Key { name: "terminal_app.sidebar_width" }, value: .Whole(40) }))
+    }
+}
+
+test "a folded space tells the strongest state inside, and everything folds and unfolds at once" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 160, 50)?
+        stage.presses(["Ctrl+B", "-"])?
+        assert stage.asked_to(.SetFold { item: .Space(contract.SpaceId { number: 10 }), fold: .Collapsed })
+        stage.happens(.Organisation(.FoldChanged { item: .Space(contract.SpaceId { number: 10 }), fold: .Collapsed }))?
+        let shown = stage.screen()
+        assert !shown.contains("tab 20") && shown.lines().any({ line => line.contains("vlad") && line.contains("?") })
+        stage.told.clear()
+        stage.presses(["Ctrl+B", "_"])?
+        assert stage.asked_to(.SetFold { item: .Space(contract.SpaceId { number: 11 }), fold: .Collapsed })
+        assert !stage.asked_to(.SetFold { item: .Space(contract.SpaceId { number: 10 }), fold: .Collapsed })
+    }
+}
+
+test "the sidebar stands on the side the setting names" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 160, 50)?
+        stage.chooses([("terminal_app.sidebar_side", .Text("right"))])?
+        assert stage.state.layout().main.column == 0 && stage.state.layout().list == .Some(tui.drawing.Area { column: 128, row: 0, width: 32, height: 50 })
+    }
+}
+
+test "with the sidebar hidden an agent that needs the person still shows" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(tui.agents.sample_organisation(), 160, 50)?
+        assert !stage.screen().contains("1 needs you")
+        stage.presses(["Ctrl+B", "b"])?
+        assert stage.screen().contains("1 needs you")
+    }
+}
