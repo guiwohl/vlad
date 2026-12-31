@@ -37,6 +37,25 @@ try {
     "what was typed in the window arrived in the terminal: $(Wait-Text "$TrialHome\typed.txt")"
     Save-Picture 'typed'
 
+    Send-Keys '"a{ç}{ã}o" | Set-Content -Encoding utf8 accents.txt~'
+    $accents = Get-Content -Raw -Encoding utf8 (Wait-Written "$TrialHome\accents.txt")
+    if ($accents.Trim() -ne "a$([char]0xE7)$([char]0xE3)o") { throw "accents arrived as $accents" }
+    Send-Keys 'ping -t 127.0.0.1~'
+    Start-Sleep -Seconds 2
+    Send-Keys '^c'
+    Send-Keys '"once" >> times.txt~'
+    $null = Wait-Text "$TrialHome\times.txt"
+    Send-Keys '{UP}~'
+    Start-Sleep -Seconds 1
+    $times = @(Get-Content "$TrialHome\times.txt").Count
+    if ($times -ne 2) { throw "the arrow up and Enter ran the line $times times" }
+    Set-Clipboard '"pasted" > pasted.txt'
+    Send-Keys '^+v'
+    Send-Keys '~'
+    "accents, Ctrl+C, arrow up and paste work: $(Wait-Text "$TrialHome\pasted.txt")"
+    "the terminal wrote: $((Get-Content -Raw "$Doors\terminals\2") -replace "$([char]27)", '<ESC>')"
+    Save-Picture 'keys'
+
     Start-Sleep -Seconds 5
     $parts = [ordered]@{ window = $window; core = Get-Keeper core.sock; holder = Get-Keeper holder-1.sock }
     $before = @{}
@@ -49,6 +68,11 @@ try {
 
     Set-ItemProperty $Look AppsUseLightTheme 1
     Save-Picture 'light'
+    Send-Keys '^,'
+    Save-Picture 'settings'
+    Send-Keys '{ESC}'
+    Send-Keys '^q'
+    Save-Picture 'editor'
     if (-not (Get-Process -Id $window -ErrorAction SilentlyContinue)) { throw 'the window ended' }
     'WINDOW PROVEN'
 } catch {

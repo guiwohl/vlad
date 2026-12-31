@@ -33,6 +33,11 @@ function Wait-Text([string] $path) {
     throw "$path was not written"
 }
 
+function Wait-Written([string] $path) {
+    $null = Wait-Text $path
+    $path
+}
+
 function Get-Keeper([string] $door) {
     foreach ($attempt in 1..100) {
         $words = Get-Content -Raw "$Doors\$door" -ErrorAction SilentlyContinue
