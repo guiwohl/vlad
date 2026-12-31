@@ -4,7 +4,7 @@ param([Parameter(Mandatory)][string] $Program)
 
 $Failing = [ordered]@{ '0.4.0' = 'ends at once'; '0.5.0' = 'hangs before it listens'; '0.6.0' = 'listens and never answers' }
 
-function Get-Cores { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$Programs*core*run*" }) }
+function Get-Cores { @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*vlad*.exe' -and $_.CommandLine -match '"?core"? "?run"?' }) }
 
 try {
     Open-Shelf

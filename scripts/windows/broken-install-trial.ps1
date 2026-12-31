@@ -20,7 +20,9 @@ function Assert-Gone([string] $moment) {
 
 function Stop-InstallerHalfway([int] $programsMoved) {
     $line = "& ([scriptblock]::Create((Invoke-RestMethod http://127.0.0.1:$Port/install.ps1)))"
-    $installer = Start-Process -PassThru -WindowStyle Hidden powershell -ArgumentList '-NoProfile', '-Command', $line
+    $modules = $env:PSModulePath
+    Remove-Item Env:PSModulePath
+    try { $installer = Start-Process -PassThru -WindowStyle Hidden powershell -ArgumentList '-NoProfile', '-Command', $line } finally { $env:PSModulePath = $modules }
     while (-not $installer.HasExited) {
         $moved = @(Get-ChildItem -Force $Programs -Filter '.vlad*.still-used-*' -ErrorAction SilentlyContinue).Count
         if ($moved -ge $programsMoved) { break }
