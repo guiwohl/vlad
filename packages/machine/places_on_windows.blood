@@ -1,0 +1,77 @@
+namespace machine
+
+pub layer SurroundingsOnWindows: std.sys.Env needs { std.sys.Env, Kernel } {
+    let started_in: Option<str> = place_started_in()
+    fn var(name: str) -> std.Option<str> { if name == "PWD" { started_in.clone() } else { variable_on_windows(name) } }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        if std.sys.Env.var_bytes(name) is .Some(raw) && !is_named_otherwise(name) { return .Some(move raw) }
+        .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(variable_on_windows(name)?)))
+    }
+    ..
+}
+
+pub layer FilesOnWindows: std.sys.Fs needs { std.sys.Fs, Kernel } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } { rooted_place(std.sys.Fs.resolve(path)?, drive_of(current_folder() ?? "")) }
+    ..
+}
+
+pub fn place_named(path: str) -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { rooted_place(path, home_drive()) } else { path.clone() }
+}
+
+pub fn program_file(name: str) -> str { if std.os.target() is .Windows { "$name.exe" } else { name.clone() } }
+
+priv fn rooted_place(path: str, drive: str) -> str {
+    let plain = path.strip_prefix("\\\\?\\") ?? path
+    let slashed = plain.replace("\\", "/")
+    if slashed.len() < 2 || std.text.upper(slashed[0..2]) != drive { return slashed }
+    let rest = slashed[2..].clone()
+    if rest.is_empty() { "/" } else { rest }
+}
+
+priv fn is_named_otherwise(name: str) -> bool { source_on_windows(name).is_some() || name == "PWD" || name == "SHELL" }
+
+priv fn source_on_windows(name: str) -> Option<str> {
+    match name {
+        "HOME" => .Some("USERPROFILE")
+        "XDG_RUNTIME_DIR" | "XDG_STATE_HOME" => .Some("LOCALAPPDATA")
+        "XDG_CONFIG_HOME" => .Some("APPDATA")
+        _ => .None
+    }
+}
+
+priv fn variable_on_windows(name: str) -> Option<str> needs { std.sys.Env } {
+    if name == "SHELL" { return .Some(shell_on_windows()) }
+    let .Some(source) = source_on_windows(name) else { return std.sys.Env.var(name) }
+    .Some(rooted_place(std.sys.Env.var_non_empty(source)?, home_drive()))
+}
+
+priv fn shell_on_windows() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+}
+
+priv fn home_drive() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:"
+    drive_of(home)
+}
+
+priv fn drive_of(place: str) -> str { if place.len() < 2 { "C:" } else { std.text.upper(place[0..2]) } }
+
+priv fn current_folder() -> Option<str> needs { Kernel } {
+    let into: Vec<u8> = Vec.filled(LONGEST_FOLDER, 0u8)
+    let length: Option<i64> = try Kernel.current_folder(mut into)
+    if length.is_none() { .None } else { .Some(told_in(into, length)) }
+}
+
+priv fn enter_home_drive() needs { std.sys.Env, Kernel } {
+    provide { std.mem.Arena } {
+        let root: Option<std.ffi.CStr> = try std.ffi.CStr.from_str("${home_drive()}/")
+        if root is .Some(place) { let _ = Kernel.enter_folder(place) catch { std.os.Errno { .. } => 0 } }
+    }
+}
+
+priv fn place_started_in() -> Option<str> needs { std.sys.Env, Kernel } {
+    let place = current_folder()
+    enter_home_drive()
+    .Some(rooted_place(place?, home_drive()))
+}

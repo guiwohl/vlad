@@ -1,0 +1,86 @@
+namespace machine
+
+priv fn heard_through(near: std.os.Fd, far: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.send(near, b"hello")?
+    let into: [u8; 8] = [0; 8]
+    let count = std.os.recv(far, mut into)?
+    std.text.from_utf8_lossy(into[..count])
+}
+
+priv fn is_refused(path: str) -> bool needs { std.sys.Unix, std.os.Libc } {
+    let reached = try std.sys.Unix.connect(path)
+    match move reached {
+        .Ok(socket) => {
+            std.os.close_quiet(move socket)
+            false
+        }
+        .Err(error) => error.kind == .Other(std.os.ECONNREFUSED)
+    }
+}
+
+priv fn visited(path: str, listener: std.os.Fd) -> str
+    needs { std.sys.Unix, std.sys.Process, std.os.Libc, Kernel } fails { std.sys.IoError, std.os.Errno } {
+    let near = std.sys.Unix.connect(path)?
+    defer std.os.close_quiet(move near)
+    let far = std.sys.Unix.accept(listener)?
+    defer std.os.close_quiet(move far)
+    let own = std.sys.Process.pid().to_u64()
+    if process_beyond(far) != .Some(own) || process_beyond(near) != .Some(own) || !is_own_person_beyond(far) { return "a stranger" }
+    heard_through(near, far)?
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a door lets in only its own person, tells who came and is gone when nobody keeps it" {
+    provide { Real } { provide { DoorsOnWindows } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-door")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        assert !is_attended(path)
+        let listener = std.sys.Unix.listen_with_mode(path, 4, 0o600)?
+        assert is_attended(path)
+        let heard: Option<str> = try visited(path, listener)
+        std.os.close_quiet(move listener)
+        assert heard == .Some("hello")
+        assert !is_attended(path)
+        assert is_refused(path)
+    } }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a watched folder of Windows tells what came, was written and went" {
+    provide { Real } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-notices")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let notices = FolderNotices.open()?
+        let number = notices.follow(folder.path(), 0)
+        assert number.is_some() && !notices.wait(50)?
+        std.sys.write_text(folder.join("a word.txt")?, "one")?
+        assert notices.wait(5_000)?
+        let into: [u8; 4096] = [0; 4096]
+        let count = notices.read(mut into)
+        assert count >= 32 && std.text.from_utf8_lossy(into[16..32]).starts_with("a word.txt")
+        notices.close()
+    }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a program that is replaced while it runs is still known by its own file" {
+    provide { Real } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-edition")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let program = folder.join("waits.exe")?
+        let _ = std.sys.Fs.copy_file("C:\\Windows\\System32\\PING.EXE", program)?
+        let child = std.sys.spawn_io(std.sys.Command { args: ["-n", "60", "127.0.0.1"], ..std.sys.command(program) },
+            std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let process = std.sys.IoChild.pid(child)
+        let before = try edition_run_by(process)
+        let moved = try std.sys.Fs.rename(program, "$program.older")
+        let after = try edition_run_by(process)
+        std.sys.IoChild.abort(move child)
+        moved?
+        assert before? == after?
+    }
+}

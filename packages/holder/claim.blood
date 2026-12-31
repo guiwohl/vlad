@@ -42,6 +42,7 @@ priv fn try_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { st
 }
 
 priv fn leave_starter() needs { ProcessSys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return }
     try {
         let _ = ProcessSys.setsid()?
         let _ = ProcessSys.chdir(c"/")?
@@ -58,12 +59,15 @@ priv fn make_private_folder(residence: Residence) needs { std.sys.Fs } fails { s
             std.sys.IoError { kind, path } => if !(kind is .Exists) { fail std.sys.IoError { kind, path } },
         }
         let found = std.sys.Fs.lstat(each)?
-        if !(found.kind is .Dir) || found.mode & 0o077 != 0 { fail std.sys.io(.Denied, each) }
+        if !(found.kind is .Dir) || is_open_to_others(found) { fail std.sys.io(.Denied, each) }
     }
 }
 
+priv fn is_open_to_others(found: std.sys.Stat) -> bool { !(std.os.target() is .Windows) && found.mode & 0o077 != 0 }
+
 priv fn make_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    if std.os.target() is .Windows { return std.sys.Fs.close_quiet(move file) }
     let restricted = try std.sys.set_file_mode(file, PRIVATE_FILE)
     std.sys.Fs.close_quiet(move file)
     restricted?
@@ -75,10 +79,8 @@ priv fn remove_stale_socket(path: str) needs { std.sys.Fs } fails { std.sys.IoEr
     }
 }
 
-priv fn listen_privately(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
-    let listener = std.os.unix_listen_with_mode(path, LISTEN_BACKLOG, PRIVATE_FILE) catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, path),
-    }
+priv fn listen_privately(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, machine.Kernel } fails { std.sys.IoError } {
+    let listener = machine.open_private_door(path, LISTEN_BACKLOG, PRIVATE_FILE)?
     std.os.set_nonblocking(listener) catch {
         std.os.Errno { code } => {
             std.os.close_quiet(move listener)
@@ -88,7 +90,8 @@ priv fn listen_privately(path: str) -> std.os.Fd needs { std.os.Libc } fails { s
     listener
 }
 
-priv fn speak_only_to_log(path: str) needs { ProcessSys, std.sys.Fs } fails { std.sys.IoError } {
+priv fn speak_only_to_log(path: str) needs { ProcessSys, TerminalSys, std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return speak_to_log_on_windows(path)? }
     let silence = std.sys.Fs.open("/dev/null", .Read)?
     let silenced = try redirect(silence, [0])
     std.sys.Fs.close_quiet(move silence)

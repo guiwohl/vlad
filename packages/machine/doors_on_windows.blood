@@ -1,0 +1,97 @@
+namespace machine
+
+priv const LOOPBACK: u32 = 0x7F00_0001
+
+priv const ANY_PORT: u16 = 0
+
+@derive(Copy, Eq, Show) priv struct Door { port: u16, keeper: u32 }
+
+pub layer DoorsOnWindows: std.sys.Unix needs { std.sys.Fs, std.os.Libc, Kernel } {
+    fn listen(path: str, backlog: i32) -> std.os.Fd fails { std.sys.IoError } { opened_door(path, backlog)? }
+    fn listen_with_mode(path: str, backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { opened_door(path, backlog)? }
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } { entered_door(path)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        admitted(listener) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { joined_pair() catch { std.os.Errno { code } => fail std.sys.io_of(code, "") } }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        try { nonblocking_pair()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+}
+
+priv fn door_told_by(text: str) -> Option<Door> {
+    let words = text.trim().split(" ")
+    if words.len() != 2 { return .None }
+    let port: Option<u64> = try std.num.parse_u64(words[0])
+    let keeper: Option<u64> = try std.num.parse_u64(words[1])
+    if port? == 0 || port? > 65_535 || keeper? == 0 || keeper? > 0x7FFF_FFFF { return .None }
+    .Some(Door { port: port?.to_u16(), keeper: keeper?.to_u32() })
+}
+
+priv fn words_of_door(door: Door) -> str { "${door.port} ${door.keeper}\n" }
+
+priv fn opened_door(path: str, backlog: i32) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail std.sys.io_of(std.os.EADDRINUSE, path) }
+    let listener = std.os.tcp_listen(LOOPBACK, ANY_PORT, backlog) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    errdefer std.os.close_quiet(move listener)
+    let port = std.os.port_of(listener) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    let unfinished = "$path.${std.os.current_pid()}"
+    std.sys.write_text(unfinished, words_of_door(Door { port, keeper: std.os.current_pid() }))?
+    std.sys.Fs.rename(unfinished, path)?
+    listener
+}
+
+priv fn entered_door(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, Kernel } fails { std.sys.IoError } {
+    let .Some(door) = attended_door(path)? else { fail std.sys.io_of(std.os.ECONNREFUSED, path) }
+    if !is_same_person(door.keeper) { fail std.sys.io(.Denied, path) }
+    std.os.tcp_connect(LOOPBACK, door.port, .None) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+priv fn admitted(listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc, Kernel } fails { std.os.Errno } {
+    let visitor = std.os.accept(listener)?
+    send_at_once(visitor)
+    visitor
+}
+
+priv fn attended_door(path: str) -> Option<Door> needs { std.sys.Fs, Kernel } fails { std.sys.IoError } {
+    let .Some(door) = door_told_by(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) else { return .None }
+    let answer: Option<i32> = try Kernel.is_listening(door.keeper.to_i32(), door.port.to_u32())
+    if answer == .Some(1) { .Some(door) } else { .None }
+}
+
+priv fn is_same_person(process: u32) -> bool needs { Kernel } {
+    let answer: Option<i32> = try Kernel.is_same_person(process.to_i32())
+    answer == .Some(1)
+}
+
+priv fn joined_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc, Kernel } fails { std.os.Errno } {
+    let listener = std.os.tcp_listen(LOOPBACK, ANY_PORT, 1)?
+    defer std.os.close_quiet(move listener)
+    let near = std.os.tcp_connect(LOOPBACK, std.os.port_of(listener)?, .None)?
+    errdefer std.os.close_quiet(move near)
+    let far = std.os.accept(listener)?
+    errdefer std.os.close_quiet(move far)
+    if process_behind_on_windows(far) != .Some(std.os.current_pid().to_u64()) { fail std.os.Errno { code: std.os.EACCES } }
+    send_at_once(far)
+    (near, far)
+}
+
+priv fn nonblocking_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc, Kernel } fails { std.os.Errno } {
+    let (near, far) = joined_pair()?
+    errdefer std.os.close_quiet(move near)
+    errdefer std.os.close_quiet(move far)
+    std.os.set_nonblocking(near)?
+    std.os.set_nonblocking(far)?
+    (near, far)
+}
+
+priv fn process_behind_on_windows(socket: std.os.Fd) -> Option<u64> needs { Kernel } {
+    let told = std.os.with_win32_socket(socket.borrow(), { raw => Kernel.process_behind(raw) ?? 0 })
+    let process = told ?? 0
+    if process > 0 { .Some(process.to_u64()) } else { .None }
+}
+
+priv fn send_at_once(socket: std.os.Fd) needs { Kernel } {
+    let _ = std.os.with_win32_socket(socket.borrow(), { raw => Kernel.send_at_once(raw) ?? 0 })
+}

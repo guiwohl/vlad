@@ -3,8 +3,17 @@ namespace machine
 @derive(Copy)
 pub struct FolderNotices { priv line: i32, priv waiting: u64 }
 
+pub fn FolderNotices.open_ringing() -> FolderNotices needs { std.sys.Fs, std.os.Libc, Kernel } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        return ringing_notices_on_windows() catch { std.os.Errno { code } => fail std.sys.io_of(code, "folder notices") }
+    }
+    FolderNotices.open()?
+}
+
 pub fn FolderNotices.open() -> FolderNotices needs { std.sys.Fs, Kernel } fails { std.sys.IoError } {
-    if std.os.target() is .MacOs {
+    if std.os.target() is .Windows {
+        silent_notices_on_windows() catch { std.os.Errno { code } => fail std.sys.io_of(code, "folder notices") }
+    } else if std.os.target() is .MacOs {
         let waiting: u64 = 0
         let line = Kernel.open_notices(mut waiting) catch { std.os.Errno { code } => fail std.sys.io_of(code, "folder notices") }
         FolderNotices { line, waiting }
@@ -17,12 +26,12 @@ pub fn FolderNotices.open() -> FolderNotices needs { std.sys.Fs, Kernel } fails 
 pub fn FolderNotices.descriptor(notices: FolderNotices) -> i32 { notices.line }
 
 pub fn FolderNotices.follow(notices: FolderNotices, folder: str, wanted: u32) -> Option<u32> needs { std.sys.Fs, Kernel } {
-    if std.os.target() is .MacOs { return notices.followed_on_mac(folder) }
+    if std.os.target() is .MacOs || std.os.target() is .Windows { return notices.followed_by_name(folder) }
     let number = std.sys.pal_watch_linux_add_watch(notices.line, folder, wanted)
     if number < 0 { .None } else { .Some(number.to_u32()) }
 }
 
-priv fn FolderNotices.followed_on_mac(notices: FolderNotices, folder: str) -> Option<u32> needs { Kernel } {
+priv fn FolderNotices.followed_by_name(notices: FolderNotices, folder: str) -> Option<u32> needs { Kernel } {
     provide { std.mem.Arena } {
         let place: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(folder)
         let number: Option<i32> = try Kernel.notice_folder(notices.waiting, place?)
@@ -31,7 +40,7 @@ priv fn FolderNotices.followed_on_mac(notices: FolderNotices, folder: str) -> Op
 }
 
 pub fn FolderNotices.leave(notices: FolderNotices, number: u32) needs { std.sys.Fs, Kernel } {
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
         let _ = Kernel.forget_folder(notices.waiting, number.to_i32()) catch { std.os.Errno { .. } => 0 }
     } else {
         std.sys.pal_watch_linux_rm_watch(notices.line, number.to_i32())
@@ -39,7 +48,7 @@ pub fn FolderNotices.leave(notices: FolderNotices, number: u32) needs { std.sys.
 }
 
 pub fn FolderNotices.wait(notices: FolderNotices, patience_milliseconds: i32) -> bool needs { std.sys.Fs, Kernel } fails { std.sys.IoError } {
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
         let ready = Kernel.await_notice(notices.waiting, patience_milliseconds) catch { std.os.Errno { code } => fail std.sys.io_of(code, "folder notices") }
         ready > 0
     } else {
@@ -48,7 +57,7 @@ pub fn FolderNotices.wait(notices: FolderNotices, patience_milliseconds: i32) ->
 }
 
 pub fn FolderNotices.read(notices: FolderNotices, mut into: [u8]) -> u64 needs { std.sys.Fs, Kernel } {
-    let count = if std.os.target() is .MacOs {
+    let count = if std.os.target() is .MacOs || std.os.target() is .Windows {
         Kernel.read_notices(notices.waiting, mut into) catch { std.os.Errno { .. } => 0 }
     } else {
         std.sys.pal_watch_linux_read(notices.line, mut into)
@@ -57,8 +66,9 @@ pub fn FolderNotices.read(notices: FolderNotices, mut into: [u8]) -> u64 needs {
 }
 
 pub fn FolderNotices.close(notices: FolderNotices) needs { std.sys.Fs, Kernel } {
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
         let _ = Kernel.close_notices(notices.waiting) catch { std.os.Errno { .. } => 0 }
+        if std.os.target() is .Windows && notices.line != NO_LINE { std.sys.Fs.close_quiet(std.os.from_raw(notices.line)) }
     } else {
         std.sys.pal_watch_linux_close(notices.line, notices.waiting.to_i32())
     }

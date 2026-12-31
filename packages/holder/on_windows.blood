@@ -1,0 +1,46 @@
+namespace holder
+
+priv const CANNOT_BE_HANDED_OVER: str = "Windows cannot hand a running terminal to another program, so the older one goes on until its last terminal closes"
+
+priv fn started_on_windows(command: Command, words: [u8], folder: [u8], environment: [u8]) -> PseudoTerminal
+    needs { TerminalSys, std.os.Libc, machine.Kernel } fails { std.sys.IoError } {
+    let (master, line) = machine.line_for_native_code() catch { std.os.Errno { code } => fail std.sys.io_of(code, command.program) }
+    errdefer std.os.close_quiet(move master)
+    let process: i32 = -1
+    let failure = TerminalSys.spawn_on_windows(words, folder, environment, cells_of(command.size), line, mut process)
+    if failure != 0 { fail std.sys.io_of(failure, command.program) }
+    PseudoTerminal { master: move master, process, ended: .None, is_read_out: false }
+}
+
+priv fn heard_on_windows(master: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let piece: [u8; 65536] = [0; 65536]
+    let count = std.os.recv(master, mut piece) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ECONNRESET { return 0 }
+            fail std.sys.io_of(code, "")
+        },
+    }
+    into.push_bytes(piece[..count])
+    count
+}
+
+priv fn serve_as_holder(residence: Residence, limits: Limits, own_arguments: [str]) -> Launch needs { HolderHost } fails { LaunchFailure } {
+    let claimed = settle_in(residence) catch { error => fail LaunchFailure { reason: "$error" } }
+    let .Some(claim) = move claimed else { return .AlreadyRunning }
+    tell_standing(residence, .None)
+    if serve_claim(move claim, limits, own_arguments) != 0 { fail LaunchFailure { reason: "the holder could not keep its terminals" } }
+    .Started(std.os.current_pid())
+}
+
+priv fn speak_to_log_on_windows(path: str) needs { TerminalSys } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let place = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
+        let failure = TerminalSys.speak_to(place)
+        if failure != 0 { fail std.sys.io_of(failure, path) }
+    }
+}
+
+priv fn stay_until_empty(mut keeper: Keeper, successor: machine.Edition) needs { HolderHost } {
+    keeper.stay = .WhileHolding
+    tell_standing(keeper.claim.residence, .Some((successor, CANNOT_BE_HANDED_OVER.clone())))
+}

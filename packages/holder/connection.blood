@@ -21,7 +21,7 @@ pub linear struct Connection {
 }
 
 pub fn Connection.open(residence: Residence, patience_ns: u64) -> Connection
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    needs { std.sys.Fs, std.os.Libc, machine.Kernel, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
     let deadline = std.sys.Clock.now() + patience_ns
     let connection = Connection {
         socket: reach(residence.socket_path(), deadline)?,
@@ -52,7 +52,7 @@ pub fn Connection.flush(mut connection: Connection) needs { std.sys.Net } fails 
 }
 
 pub fn Connection.receive(mut connection: Connection, patience_ns: u64) -> Option<Event>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    needs { std.os.Libc, machine.Kernel, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
     let deadline = std.sys.Clock.now() + patience_ns
     loop {
         let waiting = connection.incoming.next_frame() catch { Malformed {} => fail .MalformedEvent }
@@ -69,9 +69,9 @@ pub fn Connection.close(move connection: Connection) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move socket)
 }
 
-priv fn reach(path: str, deadline: u64) -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { ConnectionError } {
+priv fn reach(path: str, deadline: u64) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, machine.Kernel, std.sys.Clock } fails { ConnectionError } {
     loop {
-        let reached = try std.os.unix_connect_nonblocking(path)
+        let reached = try machine.knock(path)
         match move reached {
             .Ok(socket) => return move socket,
             .Err(_) => if std.sys.Clock.now() >= deadline { fail .Unreachable },
@@ -81,7 +81,7 @@ priv fn reach(path: str, deadline: u64) -> std.os.Fd needs { std.os.Libc, std.sy
 }
 
 priv fn greet(mut connection: Connection, deadline: u64)
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    needs { std.os.Libc, machine.Kernel, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
     connection.outgoing.push_greeting()
     connection.flush()?
     loop {
@@ -95,7 +95,7 @@ priv fn greet(mut connection: Connection, deadline: u64)
 }
 
 priv fn exchange(mut connection: Connection, deadline: u64) -> bool
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
+    needs { std.os.Libc, machine.Kernel, std.sys.Net, std.sys.Clock } fails { ConnectionError } {
     if !wait_for_socket(connection, deadline)? { return false }
     connection.flush()?
     if receive_from(connection.socket, mut connection.incoming, RECEIVE_BYTES) == .Gone { fail .Disconnected }
@@ -103,19 +103,18 @@ priv fn exchange(mut connection: Connection, deadline: u64) -> bool
 }
 
 priv fn wait_for_socket(connection: Connection, deadline: u64) -> bool
-    needs { std.os.Libc, std.sys.Clock } fails { ConnectionError } {
-    let wanted = if connection.has_unsent() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+    needs { std.os.Libc, machine.Kernel, std.sys.Clock } fails { ConnectionError } {
+    let awaited: machine.Awaited = if connection.has_unsent() { .WordsOrRoom } else { .Words }
     loop {
         let left_ns = deadline.saturating_sub(std.sys.Clock.now())
         let left = std.num.min((left_ns + MILLISECOND_NS - 1) / MILLISECOND_NS, 1_000_000).to_i32()
-        let watched = std.os.poll_batch_fd(connection.socket.borrow(), wanted)
-        let ready = std.os.Libc.poll(mut watched, std.ffi.CNfds.from_u64(1), left) catch {
+        let is_ready = machine.is_ready_within(connection.socket, awaited, left) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 fail .Disconnected
             },
         }
-        if ready > 0 { return true }
+        if is_ready { return true }
         if left_ns == 0 { return false }
     }
 }

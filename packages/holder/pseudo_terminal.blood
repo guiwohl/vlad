@@ -3,14 +3,31 @@ namespace holder
 priv const END_PATIENCE_MS: i32 = 2_000
 
 pub shareable extern service TerminalSys {
+    @target(os: "linux", os: "macos")
     fn spawn(
         words: [u8], folder: [u8], environment: [u8], unset: [u8], clear_environment: i32, cells: u32, pixels: u32,
         mut descriptor: i32, mut process: i32,
     ) -> i32 = "blood_pty_spawn"
+    @target(os: "linux", os: "macos")
     fn resize(descriptor: i32, cells: u32, pixels: u32) -> i32 = "blood_pty_resize"
+    @target(os: "linux", os: "macos")
     fn signal(process: i32, signal: i32, mut has_ended: i32, mut kind: i32, mut value: u32) -> i32 = "blood_pty_signal"
+    @target(os: "linux", os: "macos")
     fn look_for_end(process: i32, mut kind: i32, mut value: u32) -> i32 = "blood_pty_try_wait"
+    @target(os: "linux", os: "macos")
     fn end(process: i32, force: i32, patience_ms: i32, mut kind: i32, mut value: u32) -> i32 = "blood_pty_reap"
+    @target(os: "windows")
+    fn spawn_on_windows(words: [u8], folder: [u8], environment: [u8], cells: u32, line: u64, mut process: i32) -> i32 = "vlad_holder_spawn"
+    @target(os: "windows")
+    fn resize_on_windows(process: i32, cells: u32) -> i32 = "vlad_holder_resize"
+    @target(os: "windows")
+    fn signal_on_windows(process: i32, signal: i32) -> i32 = "vlad_holder_signal"
+    @target(os: "windows")
+    fn look_for_end_on_windows(process: i32, mut kind: i32, mut value: u32) -> i32 = "vlad_holder_look_for_end"
+    @target(os: "windows")
+    fn end_on_windows(process: i32, patience_ms: i32) -> i32 = "vlad_holder_end"
+    @target(os: "windows")
+    fn speak_to(log: std.ffi.CStr) -> i32 = "vlad_holder_speak_to"
 }
 
 pub linear struct PseudoTerminal {
@@ -20,7 +37,7 @@ pub linear struct PseudoTerminal {
     priv is_read_out: bool
 }
 
-pub fn PseudoTerminal.start(command: Command) -> PseudoTerminal needs { TerminalSys } fails { std.sys.IoError } {
+pub fn PseudoTerminal.start(command: Command) -> PseudoTerminal needs { TerminalSys, std.os.Libc, machine.Kernel } fails { std.sys.IoError } {
     refuse_unspeakable(command)?
     let words = std.bytes.Bytes.new()
     push_word(mut words, command.program)
@@ -29,6 +46,7 @@ pub fn PseudoTerminal.start(command: Command) -> PseudoTerminal needs { Terminal
     if !command.directory.is_empty() { push_word(mut folder, command.directory) }
     let environment = std.bytes.Bytes.new()
     for variable in command.environment { push_word(mut environment, "${variable.name}=${variable.value}") }
+    if std.os.target() is .Windows { return started_on_windows(command, words.view_of(), folder.view_of(), environment.view_of())? }
     let descriptor: i32 = -1
     let process: i32 = -1
     let failure = TerminalSys.spawn(
@@ -44,6 +62,11 @@ pub fn PseudoTerminal.descriptor(terminal: PseudoTerminal) -> i32 { terminal.mas
 pub fn PseudoTerminal.read_some(mut terminal: PseudoTerminal, mut into: std.bytes.Bytes) -> u64
     needs { std.os.Libc } fails { std.sys.IoError } {
     if terminal.is_read_out { return 0 }
+    if std.os.target() is .Windows {
+        let heard = heard_on_windows(terminal.master, mut into)?
+        terminal.is_read_out = heard == 0
+        return heard
+    }
     let count = into.read_from_fd(terminal.master, std.sys.READ_SPARE) catch {
         std.os.Errno { code } => {
             if code != std.os.EIO { fail std.sys.io_of(code, "") }
@@ -56,6 +79,9 @@ pub fn PseudoTerminal.read_some(mut terminal: PseudoTerminal, mut into: std.byte
 
 pub fn PseudoTerminal.write_some(terminal: PseudoTerminal, bytes: [u8]) -> u64
     needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        return std.os.send(terminal.master, bytes) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
     loop {
         let written = std.os.Libc.write(terminal.descriptor(), bytes) catch {
             std.os.Errno { code } => {
@@ -68,12 +94,21 @@ pub fn PseudoTerminal.write_some(terminal: PseudoTerminal, bytes: [u8]) -> u64
 }
 
 pub fn PseudoTerminal.resize(terminal: PseudoTerminal, size: Size) needs { TerminalSys } fails { std.sys.IoError } {
-    let failure = TerminalSys.resize(terminal.descriptor(), cells_of(size), pixels_of(size))
+    let failure = if std.os.target() is .Windows {
+        TerminalSys.resize_on_windows(terminal.process, cells_of(size))
+    } else {
+        TerminalSys.resize(terminal.descriptor(), cells_of(size), pixels_of(size))
+    }
     if failure != 0 { fail std.sys.io_of(failure, "") }
 }
 
 pub fn PseudoTerminal.signal(mut terminal: PseudoTerminal, signal: Signal) needs { TerminalSys } fails { std.sys.IoError } {
     if terminal.ended.is_some() { fail std.sys.io_of(std.os.ESRCH, "") }
+    if std.os.target() is .Windows {
+        let refused = TerminalSys.signal_on_windows(terminal.process, signal_code(signal).to_i32())
+        if refused != 0 { fail std.sys.io_of(refused, "") }
+        return
+    }
     let has_ended: i32 = 0
     let kind: i32 = 0
     let value: u32 = 0
@@ -86,7 +121,12 @@ pub fn PseudoTerminal.look_for_end(mut terminal: PseudoTerminal) -> Option<EndSt
     if terminal.ended.is_none() {
         let kind: i32 = 0
         let value: u32 = 0
-        if TerminalSys.look_for_end(terminal.process, mut kind, mut value) != 0 { terminal.ended = .Some(end_status(kind, value)) }
+        let has_ended = if std.os.target() is .Windows {
+            TerminalSys.look_for_end_on_windows(terminal.process, mut kind, mut value)
+        } else {
+            TerminalSys.look_for_end(terminal.process, mut kind, mut value)
+        }
+        if has_ended != 0 { terminal.ended = .Some(end_status(kind, value)) }
     }
     terminal.ended
 }
@@ -95,6 +135,10 @@ pub fn PseudoTerminal.close(move terminal: PseudoTerminal) needs { TerminalSys, 
     let PseudoTerminal { master, process, ended, .. } = move terminal
     std.os.close_quiet(move master)
     if ended.is_some() { return }
+    if std.os.target() is .Windows {
+        let _ = TerminalSys.end_on_windows(process, END_PATIENCE_MS)
+        return
+    }
     let kind: i32 = 0
     let value: u32 = 0
     let _ = TerminalSys.end(process, 0, END_PATIENCE_MS, mut kind, mut value)
