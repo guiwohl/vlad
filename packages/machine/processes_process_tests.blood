@@ -11,6 +11,7 @@ priv fn wait_for(path: str) needs { std.sys.Fs, std.sys.Clock } {
 
 priv fn holds_file(files: Vec<str>, name: str) -> bool { files.any({ path => path.ends_with(name) }) }
 
+@target(os: "linux", os: "macos")
 @tag("processes")
 test "a running program tells its words, environment, folder, beginning, children and open files" {
     provide { Real } { provide { Processes.Running } {
@@ -46,7 +47,7 @@ test "a running program tells its words, environment, folder, beginning, childre
 @tag("processes")
 test "a watch tells the end of a program, also of one that had already ended" {
     provide { Real } {
-        let child = std.sys.spawn_io(std.sys.Command { args: ["-c", "read line"], ..std.sys.command("/bin/sh") }, std.sys.SpawnOptions.piped())?
+        let child = std.sys.spawn_io(program_that_waits_for_a_line(), std.sys.SpawnOptions.piped())?
         let process = std.sys.IoChild.pid(child).to_i32()
         let told: Option<bool> = try watched_end(process, mut child)
         let ended = std.sys.IoChild.close(move child)?
@@ -54,23 +55,30 @@ test "a watch tells the end of a program, also of one that had already ended" {
     }
 }
 
+priv fn program_that_waits_for_a_line() -> std.sys.Command {
+    if std.os.target() is .Windows {
+        std.sys.Command { args: ["/d", "/c", "set /p line="], ..std.sys.command("C:\\Windows\\System32\\cmd.exe") }
+    } else {
+        std.sys.Command { args: ["-c", "read line"], ..std.sys.command("/bin/sh") }
+    }
+}
+
 priv fn watched_end(process: i32, mut child: std.sys.IoChild) -> bool needs { Kernel, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
     let running = exit_watch_of(process)?
     defer std.os.close_quiet(move running)
     let before = tells_an_end(running, 0)
-    let _ = std.sys.IoChild.write_some(mut child, b"\n")?
+    let _ = std.sys.IoChild.write_some(mut child, b"\r\n")?
     let after = tells_an_end(running, 10_000)
     let late = exit_watch_of(process)?
     defer std.os.close_quiet(move late)
     !before && after && tells_an_end(late, 10_000)
 }
 
-priv fn tells_an_end(watch: std.os.Fd, patience_ms: i32) -> bool needs { std.os.Libc } {
-    let watched = std.os.poll_batch_fd(watch.borrow(), std.os.POLLIN)
-    let ready = std.os.Libc.poll(mut watched, std.ffi.CNfds.from_u64(1), patience_ms) ?? 0
-    ready > 0
+priv fn tells_an_end(watch: std.os.Fd, patience_ms: i32) -> bool needs { std.os.Libc, Kernel } {
+    is_ready_within(watch, .Words, patience_ms) ?? false
 }
 
+@target(os: "linux", os: "macos")
 @tag("processes")
 test "an unnamed file keeps what is written and is seen by nobody" {
     provide { Real } {

@@ -11,6 +11,8 @@ $env:VLAD_INSTANCE = 'trial'
 $run = "$home_folder\Local\vlad\trial"
 
 function Show-Evidence {
+    $core = Start-Process $Program -ArgumentList core, run -PassThru -NoNewWindow -RedirectStandardError "$home_folder\run.log" -RedirectStandardOutput "$home_folder\said.log"
+    if ($core.WaitForExit(5000)) { "a core in the foreground ended with $($core.ExitCode)" } else { Stop-Process -Id $core.Id -Force }
     Get-ChildItem -Recurse -File $home_folder | ForEach-Object {
         "--- $($_.FullName) ($($_.Length) bytes)"
         if ($_.Length -lt 20000 -and $_.Extension -in '.log', '.sock', '.txt', '.standing', '.json') { Get-Content $_.FullName -ErrorAction SilentlyContinue }
