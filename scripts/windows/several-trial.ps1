@@ -5,7 +5,7 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 
 $Machines = [ordered]@{ trial = '1'; oak = '2'; elm = '3' }
-$Ports = @{ oak = 22823; elm = 22824 }
+$Ports = [ordered]@{ oak = 22823; elm = 22824 }
 $far = @{}
 
 function Assert-Typed([string] $machine, [string] $moment) {

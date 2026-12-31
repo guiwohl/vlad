@@ -25,13 +25,16 @@ it. Three threads carry the bytes to a line that the holder waits on like any ot
 A pseudo console belongs to the process that made it and cannot be handed over. So **a holder never becomes a new program while
 it holds terminals**. It says so in its standing file, goes on as it was, and leaves after its last terminal ends; the next one
 is of the new version. The core and the window do become new: they start the new program and end themselves, so their process
-number changes.
+number changes. The new one first waits for the former to be gone, or it would find its door still taken and leave.
 
 ## A core on another machine
 
 `ssh.exe` speaks through pipes, and a pipe cannot wake a window. Two threads carry its bytes to a line that can, one line for
 each machine. The first time a machine is met, `ssh` asks `vlad.exe` itself whether it knows the key
 (`SSH_ASKPASS`): the answer is yes only for the fingerprint the person approved. No shell takes part.
+
+`vlad tui` waits for its console and for every line at once: each line rings the same event, because the wait of Blood takes none
+here. A notice carries the machine beside its tab, as on a Mac.
 
 Windows as the machine that is reached is not supported: `vlad bridge` says so.
 
@@ -93,6 +96,7 @@ of the programs come from their `package.blood`; the version there follows `PROD
 | `scripts/windows/session-trial.ps1` | One PowerShell stays the same process, with its variables, while the core is killed and started again, and while `vlad.exe` is replaced |
 | `scripts/windows/window-trial.ps1` | The window opens, takes accents, Ctrl+C, arrows and paste, follows light and dark, chooses a folder, and becomes new; its pictures are kept with the run |
 | `scripts/windows/remote-trial.ps1` | A core behind a real `sshd`: another fingerprint is refused, the approved one is kept, and typing is measured from the key to the picture: `ssh` added 2 ms to a median of 156 ms, nearly all of it drawing without a graphics card |
+| `scripts/windows/several-trial.ps1` | This machine and two behind `sshd` in one window: each hears only what is typed for it, one goes away and returns by itself while the others work, and `vlad tui` shows all three |
 | `scripts/windows/idle-trial.ps1` | Every change of the picture and the processor time over 30 seconds; without cursor and meters there is none |
 | `scripts/windows/agent-trial.ps1` | Stand-ins `claude.cmd` and `codex.cmd` start by name, and the lines of their hooks work in Git Bash, both PowerShells and `cmd` |
 | `scripts/windows/install-trial.ps1` | Installing, two updates with a live terminal, a stranger's signature, a version that does not answer, and taking it out, from a shelf with a throwaway key |

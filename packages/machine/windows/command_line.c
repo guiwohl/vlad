@@ -59,13 +59,37 @@ wchar_t *vlad_machine_line_of(const uint8_t *words, uint64_t bytes) {
     return line;
 }
 
+static const wchar_t FORMER[] = L"VLAD_COMES_AFTER";
+
+enum { FORMER_AWAITED_FOR_MS = 10000, LONGEST_NUMBER = 16 };
+
+static void tell_the_next_one(void) {
+    wchar_t number[LONGEST_NUMBER];
+    _ultow_s(GetCurrentProcessId(), number, LONGEST_NUMBER, 10);
+    SetEnvironmentVariableW(FORMER, number);
+}
+
+int32_t vlad_machine_let_former_end(void) {
+    wchar_t number[LONGEST_NUMBER];
+    DWORD length = GetEnvironmentVariableW(FORMER, number, LONGEST_NUMBER);
+    SetEnvironmentVariableW(FORMER, NULL);
+    HANDLE former = length > 0 && length < LONGEST_NUMBER ? OpenProcess(SYNCHRONIZE, FALSE, wcstoul(number, NULL, 10)) : NULL;
+    if (!former) return 0;
+    WaitForSingleObject(former, FORMER_AWAITED_FOR_MS);
+    CloseHandle(former);
+    return 0;
+}
+
 int32_t vlad_machine_go_on_as(const uint8_t *words, uint64_t bytes) {
     wchar_t *line = vlad_machine_line_of(words, bytes);
     STARTUPINFOW how = {.cb = sizeof how};
     PROCESS_INFORMATION started = {0};
+    tell_the_next_one();
     bool is_started = line && CreateProcessW(NULL, line, NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &how, &started);
     free(line);
     if (is_started) ExitProcess(0);
-    errno = GetLastError() == ERROR_FILE_NOT_FOUND ? ENOENT : EACCES;
+    DWORD reason = GetLastError();
+    SetEnvironmentVariableW(FORMER, NULL);
+    errno = reason == ERROR_FILE_NOT_FOUND ? ENOENT : EACCES;
     return -1;
 }
