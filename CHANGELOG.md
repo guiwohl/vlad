@@ -2,6 +2,15 @@
 
 What is new in each version, in the words a person sees when it is ready. One line for each thing, newest version first.
 
+## Unreleased
+
+- `vlad tui` is new from the ground up: one prefix, Ctrl+B, leads to everything, with the keys tmux made known.
+- After the prefix a panel shows every key that works there, and `?` finds any of them by name.
+- The sidebar folds, hides and changes its width by keys or mouse, and icons tell what each session is doing.
+- Everything in `vlad tui` can be clicked.
+- On a phone over SSH, `vlad tui` shows one thing at a time and opens on the list of sessions.
+- The prefix of `vlad tui` may be a single character, and its look and keys have a section of their own in Settings.
+
 ## 0.2.0 - 2026-12-31
 
 - Several machines in one window, over SSH: add one by its name, and Vlad installs itself there if it is missing.

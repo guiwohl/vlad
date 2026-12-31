@@ -14,7 +14,7 @@ pub bundle Terminal = { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, 
 
 pub bundle Machines = { client.Lines, client.Errands, std.sys.Fs }
 
-pub fn run(home_directory: str, core_place: client.CorePlace, start_core: || -> client.CoreStart from { start_core })
+pub fn run(home_directory: str, kept_place: str, core_place: client.CorePlace, start_core: || -> client.CoreStart from { start_core })
     needs { Terminal, machine.Kernel, std.sys.Env, std.sys.Clock, Machines } fails { Unusable }
 {
     let host = terminal.Host.open()
@@ -24,16 +24,21 @@ pub fn run(home_directory: str, core_place: client.CorePlace, start_core: || -> 
     }
     let alarm = terminal.WakeChannel.open()
     let size = host.size()
+    let caps = terminal.caps_from_env()
     let session = Session {
-        screen: terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row),
+        screen: terminal.Screen.from_caps(caps, .Dark, size.ws_col, size.ws_row),
         state: State.starting(settings.this_platform(), home_directory, core_place, size.ws_col.to_u64(), size.ws_row.to_u64(), now()),
         haste: .Now,
         drawn_at: .None,
         drawings: 0,
         spoken: "",
         cursor: .Default,
+        mouse: .Heard,
         ending: .None,
+        kept_place: kept_place.clone(),
     }
+    session.state.resume_at((try std.sys.Fs.read_text(kept_place)).ok() ?? "")
+    session.tell(.SurroundingsLearned(surroundings_of(caps, fonts_around(caps, home_directory, settings.this_platform()))))
     let _ = host.write(std.bytes.of_str(PICTURES_QUERY))
     while session.ending is .None { session.take_turn(mut host, alarm, start_core) }
     session.state.gallery.empty()
@@ -47,6 +52,9 @@ pub fn run(home_directory: str, core_place: client.CorePlace, start_core: || -> 
 priv enum Haste { None, WhenPaced, Now }
 
 @derive(Copy, Eq, Show)
+priv enum MouseHearing { Heard, Unheard }
+
+@derive(Copy, Eq, Show)
 priv enum Ending { Left, Lost }
 
 priv struct Session {
@@ -57,8 +65,14 @@ priv struct Session {
     drawings: u64
     spoken: str
     cursor: terminal.CursorShape
+    mouse: MouseHearing
     ending: Option<Ending>
+    kept_place: str
 }
+
+priv const HEAR_THE_MOUSE: str = "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1006h"
+
+priv const LEAVE_THE_MOUSE: str = "\u{1b}[?1003l\u{1b}[?1002l\u{1b}[?1000l\u{1b}[?1006l"
 
 priv const FRAME_TIME: u64 = 12_000_000
 
@@ -84,6 +98,7 @@ priv fn Session.take_turn(mut session: Session, mut host: terminal.Host, alarm: 
     if found & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 { session.fit(host) }
     if found & terminal.WAIT_RESUMED != 0 {
         session.screen = session.fresh_screen()
+        session.mouse = .Heard
         session.state.gallery.empty()
     }
     if found & terminal.WAIT_INPUT != 0 { session.read_input(mut host) } else { session.take_arrivals([]) }
@@ -127,13 +142,20 @@ priv fn Session.read_input(mut session: Session, mut host: terminal.Host) needs 
 }
 
 priv fn Session.take_arrivals(mut session: Session, received: [u8]) needs { Terminal, std.sys.Clock, std.sys.Fs } {
+    let arrived: Vec<Message> = []
     loop {
         let event = session.screen.read_event_at(received, now().instant.ns)
-        if event is .None { return }
-        if event is .Unknown(span) && session.hears_of_pictures(span) { session.tell(.PicturesAnswered) }
-        if event is .Resize { cols, rows, .. } { session.tell(.Resized { columns: cols.to_u64(), rows: rows.to_u64() }) }
-        if message_of(event, session.screen.rx.view_of()) is .Some(message) { session.tell(message) }
+        if event is .None { break }
+        if event is .Unknown(span) && session.hears_of_pictures(span) { arrived.push(.PicturesAnswered) }
+        if event is .Resize { cols, rows, .. } { arrived.push(.Resized { columns: cols.to_u64(), rows: rows.to_u64() }) }
+        if event is .Background { rgb: .Some(colour), .. } { arrived.push(.SurroundingsLearned(session.state.surroundings.over(colour))) }
+        if message_of(event, session.screen.rx.view_of()) is .Some(message) { arrived.push(message) }
     }
+    for message in told_as_streams(arrived) { for told in session.told_apart(message) { session.tell(told) } }
+}
+
+priv fn Session.told_apart(session: Session, message: Message) -> Vec<Message> {
+    if !session.screen.caps.kitty_keyboard && message is .Pressed(press) && session.state.holds_an_escape(press) { [.Pressed(tui.keys.named("Escape")), .Pressed(press.without_alt())] } else { [message.clone()] }
 }
 
 priv fn Session.hears_of_pictures(session: Session, span: std.bytes.Span) -> bool {
@@ -155,7 +177,9 @@ priv fn Session.hear_core(mut session: Session, start_core: || -> client.CoreSta
 }
 
 priv fn Session.tell(mut session: Session, message: Message) needs { std.sys.Clock, std.sys.Fs } {
+    let before = session.state.hover.clone()
     let effects = session.state.update(message, now())
+    if message is .Pointed(pointer) && pointer.act == .Moved && before == session.state.hover { return }
     session.haste = if message is .CoreChanged(.Heard { change: .Happened(_), .. }) && session.haste != .Now { .WhenPaced } else { .Now }
     for effect in effects { session.perform(effect) }
 }
@@ -168,6 +192,10 @@ priv fn Session.perform(mut session: Session, effect: Effect) needs { std.sys.Cl
         }
         .RingBell => session.spoken.push("\u{7}")
         .ReadKnownAddresses => session.tell(.KnownAddressesRead(client.ssh_aliases(session.state.home_directory)))
+        .Redraw => session.screen = terminal.Screen.from_caps(session.screen.caps, .Dark, session.screen.cols, session.screen.rows)
+        .KeepPlace(tab) => {
+            std.sys.write_text(session.kept_place, tab) catch { problem => session.state.tell("This session is not remembered: ${problem.kind.message()}") }
+        }
         .Leave => session.ending = .Some(.Left)
     }
 }
@@ -182,11 +210,25 @@ priv fn Session.draw_frame(mut session: Session, mut host: terminal.Host) needs 
     session.drawings += 1
     let pictures = session.state.hang_pictures()
     if !pictures.is_empty() && !host.write(pictures.view_of()) { session.ending = .Some(.Lost) }
-    session.state.draw(mut session.screen.grid)
+    session.draw_on_screen()
+    session.follow_mouse_setting(mut host)
     if session.cursor != session.state.cursor_shape() {
         session.cursor = session.state.cursor_shape()
         if !host.set_cursor_shape(session.cursor) { session.ending = .Some(.Lost) }
     }
     let bytes = session.screen.present(session.drawings)
     if !host.show(mut session.screen, bytes) { session.ending = .Some(.Lost) }
+}
+
+priv fn Session.draw_on_screen(mut session: Session) {
+    let canvas = tui.drawing.Canvas.over(std.mem.replace(mut session.screen.grid, terminal.new_grid(1, 1)), session.state.look)
+    session.state.draw(mut canvas)
+    session.screen.grid = canvas.grid
+}
+
+priv fn Session.follow_mouse_setting(mut session: Session, mut host: terminal.Host) needs { Terminal } {
+    let wanted: MouseHearing = if session.state.values.toggle("terminal_app.mouse") { .Heard } else { .Unheard }
+    if wanted == session.mouse { return }
+    session.mouse = wanted
+    if !host.write(std.bytes.of_str(if wanted == .Heard { HEAR_THE_MOUSE } else { LEAVE_THE_MOUSE })) { session.ending = .Some(.Lost) }
 }

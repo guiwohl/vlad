@@ -1,0 +1,142 @@
+namespace tui
+
+priv fn Stage.led_by(mut stage: Stage, keys: str) needs { Core } fails { contract.FrameTooLarge, std.Malformed } { stage.chooses([("keys.prefix", .Text(keys.clone()))])? }
+
+priv fn at_a_terminal(columns: u64) -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.at_work(columns, 30)?
+    stage.led_by("=")?
+    if stage.state.is_phone() { stage.presses(["1"])? }
+    stage.replays(20, "$ ")?
+    stage
+}
+
+priv fn Stage.is_led(stage: Stage) -> bool { stage.state.keyboard is .Leading { .. } }
+
+test "a bare prefix leads from a terminal and twice it is typed once" {
+    provide { client.Lines.Memory } {
+        let stage = at_a_terminal(100)?
+        stage.presses(["="])?
+        assert stage.is_led() && !stage.typed(20, "=")
+        stage.waits_for(400)?
+        assert stage.screen().contains("=  Everything")
+        stage.presses(["="])?
+        assert stage.typed(20, "=") && !stage.is_led()
+        stage.presses(["=", "c"])?
+        assert stage.told.any({ message => message is .Command { command: .Organisation(.CreateTab { .. }), .. } })
+        stage.presses(["Ctrl+B"])?
+        assert !stage.is_led()
+    }
+}
+
+test "a bare prefix is the character, wherever its key lies" {
+    provide { client.Lines.Memory } {
+        for bytes in ["=", "\u{1b}[48:61;2u", "\u{1b}[48;2;61u"] {
+            let stage = at_a_terminal(100)?
+            stage.send(.Pressed(tui.keys.pressed(bytes)))?
+            assert stage.is_led()
+        }
+        let stage = at_a_terminal(100)?
+        stage.send(.Pressed(tui.keys.pressed("\u{1b}[61:43;2u")))?
+        assert !stage.is_led()
+    }
+}
+
+test "a bare prefix that is held counts once" {
+    provide { client.Lines.Memory } {
+        let stage = at_a_terminal(100)?
+        stage.presses(["="])?
+        for _ in 0..3 { stage.send(.Repeated(tui.keys.Press { stroke: .Repeated, ..tui.keys.pressed("=") }))? }
+        assert stage.is_led() && !stage.typed(20, "=")
+    }
+}
+
+test "a bare prefix leads in the list, a page that is read, usage and settings at rest" {
+    provide { client.Lines.Memory } {
+        for keys in [["=", "w"], ["=", "u"], ["=", "s"]] {
+            let stage = at_a_terminal(100)?
+            stage.presses(keys)?
+            stage.presses(["="])?
+            assert stage.is_led()
+        }
+        let page = Stage.reading(100, 30)?
+        page.led_by("=")?
+        page.state.focus = .Main
+        page.presses(["="])?
+        assert page.is_led()
+    }
+}
+
+test "where text is written a bare prefix is a character and Ctrl+B leads" {
+    provide { client.Lines.Memory } {
+        for keys in [["=", ","], ["=", "N"], ["=", "?"], ["=", "/"]] {
+            let stage = at_a_terminal(100)?
+            stage.presses(keys)?
+            assert stage.state.leading_key() == "Ctrl+B"
+            let before = stage.screen()
+            stage.presses(["="])?
+            assert !stage.is_led() && stage.screen() != before
+            stage.presses(["Ctrl+B"])?
+            stage.waits_for(400)?
+            assert stage.is_led() && stage.screen().contains("Ctrl+B  ")
+        }
+    }
+}
+
+test "in a file being edited a bare prefix is written, with Vim and without" {
+    provide { client.Lines.Memory } {
+        for vim in [false, true] {
+            let stage = Stage.reading(100, 30)?
+            stage.chooses([("keys.prefix", .Text("=")), ("editor.vim", .Switch(vim))])?
+            stage.state.focus = .Main
+            stage.state.act(.ChangeView)
+            stage.presses(["="])?
+            assert !stage.is_led()
+            stage.presses(["Ctrl+B"])?
+            assert stage.is_led()
+        }
+    }
+}
+
+test "every key names the prefix of the place it was opened from" {
+    provide { client.Lines.Memory } {
+        let stage = at_a_terminal(100)?
+        stage.presses(["=", "?"])?
+        assert stage.screen().contains("= c") && !stage.screen().contains("Ctrl+B c")
+    }
+}
+
+test "characters that stream in are text and never lead" {
+    provide { client.Lines.Memory } {
+        let stage = at_a_terminal(100)?
+        let streamed: Vec<Message> = [.Pressed(tui.keys.pressed(letter)) for letter in ["=", "S", "x", "="]]
+        for message in told_as_streams(streamed) { stage.send(message)? }
+        assert !stage.is_led() && stage.typed(20, "S") && stage.typed(20, "=")
+        let few: Vec<Message> = [.Pressed(tui.keys.pressed("=")), .Pressed(tui.keys.pressed("c"))]
+        assert told_as_streams(few) == few
+        stage.send(.Pasted("a=b"))?
+        assert !stage.is_led()
+    }
+}
+
+test "Escape and a bare prefix joined by an old terminal are parted, but not under a program" {
+    provide { client.Lines.Memory } {
+        let stage = at_a_terminal(100)?
+        assert !stage.state.holds_an_escape(tui.keys.pressed("\u{1b}="))
+        stage.presses(["=", "w"])?
+        assert stage.state.holds_an_escape(tui.keys.pressed("\u{1b}="))
+        assert tui.keys.pressed("\u{1b}=").without_alt().text == "="
+    }
+}
+
+test "a bare prefix brings the list back on a phone and the line below says so" {
+    provide { client.Lines.Memory } {
+        let stage = at_a_terminal(45)?
+        assert stage.screen().contains("= list")
+        stage.presses(["="])?
+        assert stage.state.is_list_alone()
+        stage.presses(["="])?
+        assert !stage.state.is_list_alone() && stage.typed(20, "=")
+        stage.presses(["=", "2"])?
+        assert stage.state.tab_at_hand() == .Some(stage.state.sessions_in_order()[1])
+    }
+}

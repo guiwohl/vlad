@@ -1,0 +1,194 @@
+namespace tui
+
+fn spot_of(screen: str, words: str) -> Option<(u64, u64)> {
+    let lines = screen.split("\n")
+    for row in 0..lines.len() { if (try lines[row].find(words)).ok() is .Some(at) { return .Some((tui.drawing.width_of(lines[row][..at]), row)) } }
+    .None
+}
+
+fn Stage.clicks(mut stage: Stage, words: str) needs { Core } fails { contract.FrameTooLarge, std.Malformed } { stage.clicks_with(words, 0)? }
+
+fn Stage.clicks_with(mut stage: Stage, words: str, button: u8) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let .Some((column, row)) = spot_of(stage.screen(), words) else {
+        assert stage.screen() == words
+        return
+    }
+    for act in [PointerAct.Pressed, .Released] { stage.send(.Pointed(Pointer { act, button, column, row, modifiers: 0 }))? }
+}
+
+priv fn Stage.shows_keys(mut stage: Stage) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.press(["Ctrl+B"])?
+    stage.waits_for(400)?
+}
+
+test "a click on an entry of the key panel does it and a click on a group enters it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        stage.shows_keys()?
+        stage.clicks("+Look")?
+        assert stage.state.keyboard is .Leading { group: .View, .. }
+        stage.clicks("Esc close")?
+        assert stage.state.keyboard == .Direct
+        stage.shows_keys()?
+        stage.clicks("Settings")?
+        assert stage.state.place == .Settings
+    }
+}
+
+test "a click beside a panel closes it and does nothing else" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        stage.press(["Ctrl+B", ","])?
+        stage.send(pointed(.Pressed, 1, 1))?
+        assert stage.state.panel == .Closed && stage.state.focus == .Main
+        stage.shows_keys()?
+        stage.send(pointed(.Pressed, 60, 0))?
+        assert stage.state.keyboard == .Direct
+    }
+}
+
+test "a click chooses the answer of a question" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        stage.press(["Ctrl+B", "x"])?
+        let .Asking(dialog) = stage.state.panel else { assert false }
+        let label = dialog.answers[1].label.clone()
+        stage.clicks(label)?
+        assert stage.state.panel == .Closed && stage.state.current_tab() is .Some(_)
+    }
+}
+
+test "the other button opens what can be done with a row and a click does it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        stage.clicks_with("review", 2)?
+        assert stage.state.panel is .Menu(_)
+        stage.clicks("Rename")?
+        assert stage.state.panel is .Drafting(_)
+        stage.clicks("Esc Cancel")?
+        assert stage.state.panel == .Closed
+        stage.clicks("review")?
+        assert stage.state.current_tab().map({ move tab => tab.name }) == .Some("review")
+    }
+}
+
+test "the arrow of a space folds it and its name goes there" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        let .Some(organisation) = stage.state.organisation() else { assert false }
+        let space = organisation.spaces[1].clone()
+        let .Some((column, row)) = spot_of(stage.screen(), space.name) else { assert false }
+        stage.send(pointed(.Pressed, column - 2, row))?
+        assert stage.asked_to(.SetFold { item: .Space(space.space), fold: if space.fold == .Expanded { .Collapsed } else { .Expanded } })
+        stage.send(pointed(.Pressed, column, row))?
+        assert stage.state.current_space() == .Some(space.space)
+    }
+}
+
+test "the wheel rolls the sidebar and leaves the choice alone" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 12)?
+        stage.press(["Ctrl+B", "w"])?
+        let cursor = stage.state.cursor
+        let before = stage.screen()
+        stage.send(pointed(.WheelDown, 3, 2))?
+        assert stage.state.cursor == cursor && stage.screen() != before
+        stage.send(pointed(.WheelUp, 3, 2))?
+        assert stage.screen() == before
+    }
+}
+
+test "the wheel over the key panel rolls the panel" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(80, 12)?
+        stage.shows_keys()?
+        let before = stage.screen()
+        stage.send(pointed(.WheelDown, 10, 9))?
+        assert stage.screen() != before
+        for _ in 0..9 { stage.send(pointed(.WheelDown, 10, 9))? }
+        let last = stage.screen()
+        stage.send(pointed(.WheelUp, 10, 9))?
+        assert stage.screen() != last
+    }
+}
+
+test "a click on the value of a setting changes it and one on its name chooses it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        stage.press(["Ctrl+B", "s"])?
+        stage.clicks("Motion")?
+        assert stage.state.page.setting().key() == "terminal_app.motion"
+        assert !stage.told.any({ message => message is .Command { command: .Settings(_), .. } })
+        let .Some((_, row)) = spot_of(stage.screen(), "Motion") else { assert false }
+        let .Some(column) = Option<u64>.Some(stage.state.layout().main.column + 30) else { assert false }
+        stage.send(pointed(.Pressed, column, row))?
+        assert stage.told.any({ message => message is .Command { command: .Settings(_), .. } })
+    }
+}
+
+test "a click on a period of the usage page shows it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_usage(120, 40)?
+        stage.press(["Ctrl+B", "u"])?
+        stage.clicks(presenting.usage.Period.Week.title())?
+        assert stage.state.usage_page.period == .Week
+    }
+}
+
+test "what lies under the pointer is raised and nothing is when it leaves" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        let .Some((column, row)) = spot_of(stage.screen(), "review") else { assert false }
+        stage.send(pointed(.Moved, column, row))?
+        assert stage.state.hover is .Some(touch) && touch.area.contains(column, row)
+        stage.send(pointed(.Moved, 90, 20))?
+        assert stage.state.hover == .None
+    }
+}
+
+priv const BUTTONS: [str; 9] = ["Esc ", "Enter ", "Backspace ", "Ctrl+D ", "Tab ", "Up ", "Down ", "Left ", "Right "]
+
+priv fn stages_with_buttons() -> Vec<Stage> needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stages: Vec<Stage> = []
+    for (columns, rows) in [(80u64, 24u64), (120, 40)] {
+        for keys in [["Ctrl+B", ","], ["Ctrl+B", "x"], ["Ctrl+B", "?"], ["Ctrl+B", "s"], ["Ctrl+B", "u"], ["Ctrl+B", "/"], ["Ctrl+B", "w"], ["Ctrl+B", "N"]] {
+            let stage = Stage.at_work(columns, rows)?
+            stage.press(keys)?
+            stages.push(stage)
+        }
+        for keys in [["E", "Ctrl+F"], ["E", "Ctrl+H"], ["E", "Ctrl+G"]] {
+            let stage = Stage.reading(columns, rows)?
+            stage.press(keys)?
+            stages.push(stage)
+        }
+    }
+    stages
+}
+
+test "every button drawn has a place to click" {
+    provide { client.Lines.Memory } {
+        for stage in stages_with_buttons()? {
+            let lines = stage.screen().split("\n")
+            for row in 0..lines.len() {
+                for button in BUTTONS {
+                    let .Some(at) = (try lines[row].find(button)).ok() else { continue }
+                    if at > 0 && lines[row].byte(at - 1) > 32 && lines[row].byte(at - 1) < 128 { continue }
+                    if at + button.len() < lines[row].len() && lines[row].byte(at + button.len()) == 32 && button != "Esc " { continue }
+                    let touch = stage.state.touch_under(tui.drawing.width_of(lines[row][..at]), row)
+                    let unplaced = if touch is .Some(held) && held.aim is .Press(_) | .Choice(_) { "" } else { lines[row] }
+                    assert unplaced == ""
+                }
+            }
+        }
+    }
+}
+
+test "every row of a list has a place to click" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        for name in ["api server", "review", "checkout page"] {
+            let .Some((column, row)) = spot_of(stage.screen(), name) else { assert false }
+            assert stage.state.touch_under(column, row).map({ move held => held.aim is .Row(_) }) == .Some(true)
+        }
+    }
+}

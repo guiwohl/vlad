@@ -1,0 +1,108 @@
+namespace tui
+
+@derive(Copy, Eq, Show)
+struct WidthDraft { columns: u64, kept_at: Option<std.time.Instant> }
+
+@derive(Copy, Eq, Show)
+enum Grip { Free, OnTheEdge, InMain }
+
+@derive(Copy, Eq, Show)
+enum Side { Left, Right }
+
+const NARROWEST_LIST: u64 = 20
+
+const WIDEST_LIST: u64 = 80
+
+const NARROWEST_BESIDE_MAIN: u64 = 28
+
+priv const USUAL_WIDTH: u64 = 32
+
+priv const COLUMNS_PER_STEP: u64 = 2
+
+priv const KEPT_AFTER: u64 = 600_000_000
+
+fn State.list_width(state: State) -> u64 { if state.list_fits() { std.num.min(state.chosen_width(), state.room_beside_main()) } else { state.chosen_width() } }
+
+fn State.widest_list(state: State) -> u64 { if state.is_docked() { std.num.min(state.room_beside_main(), WIDEST_LIST) } else { WIDEST_LIST } }
+
+fn State.chosen_width(state: State) -> u64 {
+    let chosen = if state.width_draft is .Some(draft) { draft.columns } else { state.values.count("terminal_app.sidebar_width") }
+    std.num.min(chosen, state.columns)
+}
+
+fn State.side(state: State) -> Side {
+    let own = state.values.name("terminal_app.sidebar_side")
+    let named = if own == "window" { state.values.name("sidebar.side") } else { own }
+    if named == "right" { .Right } else { .Left }
+}
+
+fn State.toggle_sidebar(mut state: State) {
+    if !state.list_fits() {
+        state.focus = if state.focus == .List { .Main } else { .List }
+        return
+    }
+    state.sidebar = if state.sidebar == .Visible { .Hidden } else { .Visible }
+    state.focus = .Main
+    state.choose_setting("terminal_app.sidebar", .Text(if state.sidebar == .Visible { "shown" } else { "hidden" }))
+}
+
+fn State.narrow_list(mut state: State) { state.draft_width(state.list_width().saturating_sub(COLUMNS_PER_STEP)) }
+
+fn State.widen_list(mut state: State) { state.draft_width(std.num.min(state.list_width() + COLUMNS_PER_STEP, state.widest_list())) }
+
+fn State.usual_list_width(mut state: State) { state.draft_width(USUAL_WIDTH) }
+
+priv fn State.draft_width(mut state: State, columns: u64) {
+    state.width_draft = .Some(WidthDraft { columns: std.num.clamp<u64>(columns, NARROWEST_LIST, WIDEST_LIST), kept_at: .Some(std.time.Instant { ns: state.now.instant.ns + KEPT_AFTER }) })
+}
+
+fn State.keep_width(mut state: State) {
+    let .Some(due) = state.width_kept_at() else { return }
+    if state.now.instant < due { return }
+    let columns = state.chosen_width()
+    state.width_draft = .Some(WidthDraft { columns, kept_at: .None })
+    state.choose_setting("terminal_app.sidebar_width", .Whole(columns.to_i64()))
+}
+
+fn State.width_kept_at(state: State) -> Option<std.time.Instant> { if state.grip == .Free && state.width_draft is .Some(draft) { draft.kept_at } else { .None } }
+
+fn State.follow_sidebar_settings(mut state: State) {
+    if state.width_draft is .Some(draft) && draft.columns == state.values.count("terminal_app.sidebar_width") { state.width_draft = .None }
+    state.sidebar = if state.values.name("terminal_app.sidebar") == "hidden" { .Hidden } else { .Visible }
+}
+
+fn State.pull_edge(mut state: State, pointer: Pointer) {
+    match pointer.act {
+        .Dragged => state.draft_width(std.num.min(if state.side() == .Left { pointer.column } else { state.columns.saturating_sub(pointer.column + 1) }, state.widest_list()))
+        .Released => state.grip = .Free
+        .Pressed | .WheelUp | .WheelDown | .Moved => ()
+    }
+}
+
+fn State.is_machine_folded(state: State, machine: contract.machines.Machine) -> bool { state.values.items("terminal_app.folded_machines").contains(state.name_of_machine(machine)) }
+
+fn State.turn_machine_fold(mut state: State, machine: contract.machines.Machine) {
+    let name = state.name_of_machine(machine)
+    let folded = [held.clone() for held in state.values.items("terminal_app.folded_machines") if held != name]
+    if !state.is_machine_folded(machine) { folded.push(name) }
+    state.choose_setting("terminal_app.folded_machines", .List(folded))
+}
+
+fn State.fold_everything(mut state: State) {
+    let folds: Vec<(contract.machines.Machine, contract.organisation.Item, contract.organisation.Fold)> = []
+    for listed in state.machines_in_sight() {
+        let machine = standings.machine_with(listed.key)
+        let .Some(organisation) = state.organisation_of(machine) else { continue }
+        for folder in organisation.folders { folds.push((machine, .Folder(folder.folder), folder.fold)) }
+        for space in organisation.spaces { folds.push((machine, .Space(space.space), space.fold)) }
+    }
+    let wanted: contract.organisation.Fold = if folds.any({ held => held.2 == .Expanded }) { .Collapsed } else { .Expanded }
+    for (machine, item, fold) in folds { if fold != wanted { state.ask_of(machine, .Organisation(.SetFold { item, fold: wanted }), .Other) } }
+}
+
+fn State.turn_space_fold(mut state: State, space: client.OnMachine<contract.SpaceId>) {
+    let .Some(organisation) = state.organisation_of(space.machine) else { return }
+    let .Some(held) = presenting.spaces.space_of(organisation, space.id) else { return }
+    let wanted: contract.organisation.Fold = if held.fold == .Expanded { .Collapsed } else { .Expanded }
+    state.ask_of(space.machine, .Organisation(.SetFold { item: .Space(space.id), fold: wanted }), .Other)
+}

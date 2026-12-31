@@ -1,47 +1,52 @@
 namespace tui
 
-fn State.draw(state: State, mut grid: terminal.Grid) {
-    terminal.clear(mut grid)
-    terminal.hide_cursor(mut grid)
+fn State.draw(state: State, mut canvas: tui.drawing.Canvas) {
+    terminal.clear(mut canvas.grid)
+    terminal.hide_cursor(mut canvas.grid)
+    canvas.fitting = if state.is_phone() { .Whole } else { .Centred }
     let layout = state.layout()
-    state.draw_header(mut grid, layout.header)
-    state.draw_main(mut grid, layout.main)
-    if layout.list is .Some(area) { state.draw_list(mut grid, area) }
-    state.draw_foot(mut grid, layout.main)
-    state.draw_jump_hints(mut grid)
-    state.draw_panel(mut grid, layout.main)
+    if state.has_title() { state.draw_title(mut canvas, layout.header) }
+    state.draw_main(mut canvas, layout.main)
+    state.draw_place_line(mut canvas, layout.body)
+    if layout.list is .Some(area) { state.draw_list(mut canvas, area) }
+    state.draw_pills(mut canvas, layout.body)
+    if !state.is_phone() { state.draw_jump_hints(mut canvas) }
+    state.draw_panel(mut canvas, layout.body)
+    state.draw_key_panel(mut canvas)
+    if state.hover is .Some(touch) && canvas.touches.contains(touch) { tui.drawing.raise(mut canvas, touch.area) }
 }
 
-priv fn State.draw_main(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
-    if state.shows_document() { return state.draw_document(mut grid, area) }
+priv fn State.draw_main(state: State, mut canvas: tui.drawing.Canvas, area: tui.drawing.Area) {
+    if state.shows_document() { return state.draw_document(mut canvas, area) }
     if state.place == .Settings {
         let problems = if state.here().mirror().settings() is .Some(snapshot) { snapshot.problems.clone() } else { [] }
-        return state.page.draw(mut grid, area.after(1), state.values, problems)
+        return state.page.draw(mut canvas, area.after(1), state.values, problems)
     }
-    if state.place == .Usage { return state.draw_usage(mut grid) }
+    if state.place == .Usage { return state.draw_usage(mut canvas) }
     if state.pane is .Some(pane) {
-        pane.draw(mut grid, area, state.gallery)
-        if state.keeps_cursor() && state.ending() is .None { pane.place_cursor(mut grid, area) }
-        if pane.search is .Some(search) { draw_search(mut grid, area.below(area.height.saturating_sub(1)), search) }
-        if state.ending() is .Some(ending) { draw_ending(mut grid, area.below(area.height.saturating_sub(1)), ending) }
+        pane.draw(mut canvas, area, state.gallery)
+        if state.keeps_cursor() && state.ending() is .None { if state.is_reading() { pane.place_reading_cursor(mut canvas, area) } else { pane.place_cursor(mut canvas, area) } }
+        if pane.search is .Some(search) { draw_search(mut canvas, area.below(area.height.saturating_sub(1)), search) }
+        if state.ending() is .Some(ending) { draw_ending(mut canvas, area.below(area.height.saturating_sub(1)), ending) }
         return
     }
-    draw_situation(mut grid, area, state.situation())
+    draw_situation(mut canvas, state.clear_of_the_list(area), state.situation())
 }
 
-fn State.keeps_cursor(state: State) -> bool { state.focus == .Main && (state.panel == .Closed || state.panel == .LastFile) && state.jump_hints() is .None }
+fn State.keeps_cursor(state: State) -> bool { state.focus == .Main && (state.panel == .Closed || state.panel == .LastFile) && state.jump_hints() is .None && state.key_panel_group() is .None }
 
-priv fn draw_search(mut grid: terminal.Grid, line: tui.drawing.Area, search: tui.pane.Search) {
-    tui.drawing.wipe(mut grid, line)
-    let rest = tui.drawing.write(mut grid, line, "Search history ", .Strong)
-    let room = tui.drawing.write_at_end(mut grid, rest, "${search.standing()}   Up older   Down newer   Esc close", .Quiet)
-    search.needle.draw(mut grid, room)
+priv fn draw_search(mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, search: tui.pane.Search) {
+    tui.drawing.wipe(mut canvas, line)
+    let rest = tui.drawing.write(mut canvas, line, "Search history ", .Strong)
+    let told = tui.drawing.hints_at_end(mut canvas, rest, [("Up", "older"), ("Down", "newer"), ("Escape", "close")])
+    let room = tui.drawing.write_at_end(mut canvas, told, "${search.standing()}  ", .Quiet)
+    search.needle.draw(mut canvas, room)
 }
 
-priv fn draw_ending(mut grid: terminal.Grid, line: tui.drawing.Area, ending: contract.terminal.Ending) {
-    tui.drawing.wipe(mut grid, line)
-    let rest = tui.drawing.write(mut grid, line, "${ending_words(ending)}   ", .Strong)
-    let _ = tui.drawing.write(mut grid, rest, "Enter Start again   W Close tab", .Quiet)
+priv fn draw_ending(mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, ending: contract.terminal.Ending) {
+    tui.drawing.wipe(mut canvas, line)
+    let rest = tui.drawing.write(mut canvas, line, "${ending_words(ending)}   ", .Strong)
+    tui.drawing.hints(mut canvas, rest, [("Enter", "Start again"), ("W", "Close tab")])
 }
 
 fn ending_words(ending: contract.terminal.Ending) -> str {
@@ -51,15 +56,6 @@ fn ending_words(ending: contract.terminal.Ending) -> str {
     }
 }
 
-priv fn State.words_while_apart(state: State) -> str {
+fn State.words_while_apart(state: State) -> str {
     if state.machine_apart() is .Some(machine) && machine.place is .Elsewhere { standing, .. } { "${machine.name()} · ${standing.glance()}. This is what it last showed." } else { "Reconnecting. Your programs keep running." }
-}
-
-priv fn State.draw_foot(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
-    let last = area.below(area.height.saturating_sub(1))
-    if state.keyboard == .AfterPrefix { return state.draw_hints(mut grid, area) }
-    let is_broken = state.organisation() is .Some(_) && state.connection().status() is .Waiting { .. } | .Greeting(_)
-    let words = if state.notice is .Some(notice) { notice.text.clone() } else if is_broken { state.words_while_apart() } else { return }
-    tui.drawing.wipe(mut grid, last)
-    let _ = tui.drawing.write(mut grid, last, words, .Strong)
 }

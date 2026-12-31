@@ -1,0 +1,72 @@
+namespace tui
+
+const LINES_PER_NOTCH: i64 = 3
+
+fn State.point_at_document(mut state: State, pointer: Pointer) {
+    let area = state.document_area()
+    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
+    let requests: Vec<tui.editing.Request> = []
+    match pointer.act {
+        .WheelUp => reader.roll(-LINES_PER_NOTCH, area.height)
+        .WheelDown => reader.roll(LINES_PER_NOTCH, area.height)
+        .Pressed | .Dragged => if reader.reading == .Page {
+            reader.mark(pointer.act, pointer.row.saturating_sub(area.row), pointer.column.saturating_sub(area.column + PAGE_MARGIN))
+        } else if area.contains(pointer.column, pointer.row) && state.document_text() is .Some(working) {
+            let column = (pointer.column - area.column).saturating_sub(reader.surface.gutter(state.line_numbers()))
+            let head = reader.surface.byte_under(working.text(), pointer.row - area.row, column, state.values.count("editor.tab_width"))
+            let anchor = if pointer.act == .Pressed { head } else { selection_of(working).anchor_byte }
+            requests = [.Select(contract.document.Selection { anchor_byte: anchor, head_byte: head })]
+        }
+        .Released | .Moved => ()
+    }
+    state.reader = .Some(reader)
+    state.carry_out_edits(requests)
+}
+
+fn State.point_at_pane(mut state: State, area: tui.drawing.Area, pointer: Pointer) {
+    let .Some(pane) = std.mem.replace(mut state.pane, .None) else { return }
+    let bytes: Vec<u8> = []
+    if pane.follows_mouse() && pane.pressed is .None && pointer.modifiers & terminal.MOD_SHIFT == 0 {
+        bytes = pane.mouse_bytes(pane_pointer(area, pointer))
+    } else {
+        bytes = point_in_pane(mut pane, area, pointer)
+    }
+    let chosen = if pointer.act == .Released && state.values.toggle("terminal.copy_on_select") { pane.selected_text() } else { "" }
+    state.pane = .Some(pane)
+    state.put_on_clipboard(chosen)
+    state.send_typing(bytes)
+}
+
+priv fn point_in_pane(mut pane: tui.pane.Pane, area: tui.drawing.Area, pointer: Pointer) -> Vec<u8> {
+    let column = pointer.column.saturating_sub(area.column)
+    match pointer.act {
+        .WheelUp => return pane.wheel(.Older, LINES_PER_NOTCH.to_u64())
+        .WheelDown => return pane.wheel(.Newer, LINES_PER_NOTCH.to_u64())
+        .Pressed => if pointer.button == 0 { pane.press_at(pointer.row - area.row, column) }
+        .Released => pane.release()
+        .Dragged => {
+            if pointer.row <= area.row { pane.scroll_line(.Older) }
+            if pointer.row + 1 >= area.row + area.height { pane.scroll_line(.Newer) }
+            pane.drag_to(pointer.row.saturating_sub(area.row), column)
+        }
+        .Moved => ()
+    }
+    []
+}
+
+priv fn pane_pointer(area: tui.drawing.Area, pointer: Pointer) -> vt.MouseEvent {
+    let pressed: vt.MouseButton = match pointer.button {
+        0 => .Left
+        1 => .Middle
+        2 => .Right
+        _ => .None
+    }
+    let (button, action): (vt.MouseButton, vt.MouseAction) = match pointer.act {
+        .Pressed => (pressed, .Press)
+        .Released => (pressed, .Release)
+        .Dragged | .Moved => (pressed, .Move)
+        .WheelUp => (.WheelUp, .Press)
+        .WheelDown => (.WheelDown, .Press)
+    }
+    vt.MouseEvent { button, action, mods: vt.KeyMods.from_ui_bits(pointer.modifiers), col: pointer.column - area.column, row: pointer.row - area.row }
+}

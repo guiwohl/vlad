@@ -1,0 +1,78 @@
+namespace tui
+
+fn State.carry_out_key(mut state: State, meaning: tui.keymap.Meaning) {
+    if state.lacking(meaning) is .Some(reason) { return state.tell(reason) }
+    if state.is_phone() && meaning.is_about_what_is_in_front() { state.focus = .Main }
+    match meaning {
+        .Lead(_) => ()
+        .Do(action) => state.act(action)
+        .OnTab(act) | .OnSpace(act) | .OnFolder(act) => state.perform_in_question(act, state.node_in_question(meaning))
+        .OnFile(act) => state.perform_on_file(act)
+        .OnMachine(act) => if state.machine_act_offered(act) is .Some(offered) { state.act_on_machine(state.machine_in_question(), offered) }
+    }
+}
+
+priv fn State.perform_in_question(mut state: State, act: tui.agents.Act, node: Option<client.OnMachine<presenting.spaces.Node>>) {
+    let .Some(wanted) = node else {
+        if act == .NewTerminal { return state.open_tab(.Shell) }
+        if act == .NewClaudeTab { return state.open_tab(.Agent(.Claude)) }
+        if act == .NewCodexTab { return state.open_tab(.Agent(.Codex)) }
+        return state.perform_anywhere(act)
+    }
+    state.take_up(wanted.machine)
+    if act == .TurnFold && state.is_walking_spaces() { state.cursor = .Some(.Node(wanted)) }
+    state.perform(act, wanted.id)
+}
+
+priv fn State.perform_on_file(mut state: State, act: tui.keymap.FileAct) {
+    state.focus = .List
+    let key = match act {
+        .Open => "Enter"
+        .NewFile => "N"
+        .NewFolder => "F"
+        .Rename => "F2"
+        .Trash => "Delete"
+    }
+    state.press_files(tui.keys.named(key))
+}
+
+fn tui.keymap.Meaning.is_about_what_is_in_front(meaning: tui.keymap.Meaning) -> bool {
+    let .Do(action) = meaning else { return false }
+    match action {
+        .SearchHistory | .PageUp | .PageDown | .ReadHistory | .CopySelection | .PasteCopied | .RestartProgram | .Save | .Undo | .Redo | .Cut | .Copy | .Paste | .SelectAll | .Find | .FindNext | .FindPrevious
+        | .GoToLine | .Replace | .ToggleComment | .DuplicateLine | .MoveLineUp | .MoveLineDown | .Format { .. } | .ToggleTask | .ChangeView => true
+        _ => false
+    }
+}
+
+fn State.sessions_in_order(state: State) -> Vec<client.OnMachine<contract.TabId>> {
+    let sessions: Vec<client.OnMachine<contract.TabId>> = []
+    for row in state.list_rows(.Unfolded) { if row is .Item { machine, row: item, .. } && item.subject is .Tab(tab) { sessions.push(client.OnMachine { machine, id: tab.tab }) } }
+    sessions
+}
+
+fn State.step_session(mut state: State, direction: presenting.machines.Direction) {
+    let sessions = state.sessions_in_order()
+    if sessions.is_empty() { return }
+    let count = sessions.len()
+    let current = state.tab_at_hand()
+    let next = match sessions.find_index({ session => current == .Some(session) }) {
+        .None => 0
+        .Some(at) => (at + (if direction == .Next { 1u64 } else { count - 1 })) % count
+    }
+    state.select_tab(sessions[next])
+}
+
+fn State.choose_setting(mut state: State, name: str, value: contract.settings.Value) {
+    state.ask_here(.Settings(.Set { key: contract.settings.Key { name: name.clone() }, value: value.clone() }), .Request)
+}
+
+fn State.step_setting(mut state: State, name: str) {
+    let .Some(setting) = settings.find(name) else { return }
+    if tui.choices.stepped(setting, state.values, 1) is .Some(command) { state.ask_here(.Settings(command.clone()), .Request) }
+}
+
+fn State.paste_copied(mut state: State) {
+    let text = state.clipboard.clone()
+    state.take_paste(text)
+}

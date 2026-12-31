@@ -1,0 +1,106 @@
+namespace tui
+
+const LEFT_TO_THE_TERMINAL: u64 = 55
+
+test "half a screen has the sidebar beside its terminal" {
+    provide { client.Lines.Memory } {
+        for columns in [88u64, 90, 100, 102] {
+            let stage = Stage.at_work(columns, 30)?
+            assert stage.state.is_docked() && stage.state.list_width() == 32
+            assert stage.screen().contains("api server") && stage.screen().contains("cargo test")
+        }
+    }
+}
+
+test "the sidebar becomes narrower before it gives way, and the terminal keeps its room" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 30)?
+        for (columns, width) in [(87u64, 31u64), (84, 28)] {
+            stage.turns_to(columns, 30)?
+            assert stage.state.is_docked() && stage.state.list_width() == width
+            assert stage.state.layout().body.width == LEFT_TO_THE_TERMINAL
+        }
+        stage.turns_to(83, 30)?
+        assert !stage.state.is_docked() && stage.state.layout().body.width == 83
+        stage.turns_to(120, 30)?
+        assert stage.state.list_width() == 32
+    }
+}
+
+test "a sidebar chosen narrow stands beside a narrower terminal app" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(80, 24)?
+        assert !stage.state.is_docked()
+        stage.chooses([("terminal_app.sidebar_width", .Whole(24))])?
+        assert stage.state.is_docked() && stage.state.list_width() == 24
+    }
+}
+
+test "without room for the sidebar one line tells where one is, who waits and the way to the list" {
+    provide { client.Lines.Memory } {
+        for columns in [64u64, 80, 83] {
+            let stage = Stage.at_work(columns, 24)?
+            let last = stage.screen().split("\n")[23]
+            assert last.contains("api server · vlad") && last.contains("Ctrl+B w list") && last.contains("? 1")
+            assert !stage.screen().contains("1 needs you")
+            let size = stage.state.pane_size()
+            stage.presses(["Ctrl+B", "w"])?
+            assert stage.state.layout().list is .Some(_) && stage.state.pane_size() == size
+            assert stage.screen().ends_with("Esc back") && !stage.screen().contains("w list")
+            stage.clicks("Esc back")?
+            assert stage.state.focus == .Main && stage.state.layout().list is .None
+        }
+        assert !Stage.at_work(100, 24)?.screen().contains("w list")
+    }
+}
+
+test "before there is a space the line tells the way to the keys" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with(contract.organisation.Snapshot { folders: [], spaces: [], tabs: [], documents: [] }, 80, 24)?
+        assert stage.screen().contains("Ctrl+B every key") && !stage.screen().contains("w list")
+    }
+}
+
+test "the line opens the list for who clicks it, and calls the next who waits" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(80, 24)?
+        stage.clicks("w list")?
+        assert stage.state.focus == .List && stage.screen().contains("checkout page")
+        stage.presses(["Escape"])?
+        stage.clicks("? 1")?
+        assert stage.state.current_tab().map({ move tab => tab.tab }) == .Some(tab_id(21))
+    }
+}
+
+test "a sidebar hidden on purpose stays hidden without the line, and so does a line turned off" {
+    provide { client.Lines.Memory } {
+        for (setting, value) in [("terminal_app.sidebar", contract.settings.Value.Text("hidden")), ("terminal_app.place_line", .Switch(false))] {
+            let stage = Stage.at_work(80, 24)?
+            stage.chooses([(setting.clone(), value.clone())])?
+            assert !stage.screen().contains("w list") && stage.screen().contains("1 needs you")
+        }
+    }
+}
+
+test "the panel of keys covers the line and is whole" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(80, 24)?
+        stage.presses(["Ctrl+B"])?
+        stage.waits_for(400)?
+        assert stage.screen().split("\n")[23].starts_with("╰")
+    }
+}
+
+test "a sidebar short of room is not made wider, and its chosen width is not forgotten" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(86, 30)?
+        assert stage.state.list_width() == 30 && stage.state.lacking(.Do(.Wider)) is .Some(_)
+        stage.send(pointed(.Pressed, 30, 5))?
+        stage.send(pointed(.Dragged, 60, 5))?
+        assert stage.state.is_docked() && stage.state.list_width() == 30
+        stage.send(pointed(.Released, 60, 5))?
+        stage.presses(["Ctrl+B", "r", "0"])?
+        stage.turns_to(120, 30)?
+        assert stage.state.list_width() == 32
+    }
+}

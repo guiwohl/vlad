@@ -123,6 +123,25 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `files.excluded` | Excluded names | `.git, .DS_Store` | a list of texts | Names that never appear in the tree. |
 | `files.large_file_limit` | Large file limit | `10` | a whole number from 1 to 512 | The size in megabytes above which a file is not opened as text. |
 
+## Terminal app
+
+| Key | Name | Default | Accepted | What it does |
+|---|---|---|---|---|
+| `keys.prefix` | Prefix key | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in the terminal app | Leads to everything: press it, then the key the panel shows. Twice sends it to the program. A single character stays one where you write, and Ctrl+B leads there. |
+| `keys.sessions` | Session letters | `Ctrl+Space` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in the terminal app | Shows the letter of every session of the terminal app: press it, then the letter. |
+| `terminal_app.key_panel_after` | Key panel after | `300ms` | a time from 0ms to 5s, written like 500ms, 2s, 5m or 1h | How long the prefix waits for the next key before the panel shows what you can press. |
+| `terminal_app.icons` | Icons | `auto` | one of auto, nerd, plain | Nerd Font icons or plain characters. Auto uses the icons where the terminal brings them or a Nerd Font is installed. |
+| `terminal_app.colours` | Colours | `theme` | one of theme, terminal | The theme of Vlad, or the colours your terminal already has. |
+| `terminal_app.motion` | Motion | `true` | true or false | Turns the mark of a working agent. Reduced motion in Appearance also stops it. |
+| `terminal_app.sidebar` | Sidebar | `shown` | one of shown, hidden | Whether the sidebar of the terminal app is there. Hidden, the terminal has the whole screen. |
+| `terminal_app.sidebar_width` | Width | `32` | a whole number from 20 to 80 | The width of the sidebar of the terminal app, in columns. |
+| `terminal_app.sidebar_side` | Side | `window` | one of window, left, right | Which side of the terminal app the sidebar is on. |
+| `terminal_app.sidebar_sections` | Sections | `spaces, usage, meters` | a list of distinct names among spaces, usage, meters | Which parts the sidebar of the terminal app shows, from top to bottom. |
+| `terminal_app.folded_machines` | Folded machines | empty | a list of texts | The machines whose spaces the sidebar of the terminal app keeps folded. Folding one there writes it here. |
+| `terminal_app.phone_view` | Phone view | `auto` | one of auto, on, off | Shows one thing at a time, over the full width: the list or the terminal. Auto does it below 64 columns. |
+| `terminal_app.place_line` | Line below the terminal | `true` | true or false | Tells where you are, how many agents need you and the way to the list, on a phone and wherever the sidebar has no room. |
+| `terminal_app.mouse` | Mouse | `true` | true or false | Whether the terminal app hears the mouse. Off, your terminal selects text as usual. |
+
 ## Updates
 
 | Key | Name | Default | Accepted | What it does |
@@ -155,7 +174,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.go_to_tab_7` | Go to tab 7 | Linux and Windows: `Alt+7`<br>macOS only: `Cmd+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 7. |
 | `keys.go_to_tab_8` | Go to tab 8 | Linux and Windows: `Alt+8`<br>macOS only: `Cmd+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 8. |
 | `keys.go_to_tab_9` | Go to tab 9 | Linux and Windows: `Alt+9`<br>macOS only: `Cmd+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 9. |
-| `keys.jump` | Jump key | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in a terminal | In a terminal, shows the letter of every session: press it, then the letter. Twice sends it once to the program. |
+| `keys.jump` | Jump key | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in a terminal of the window | In a terminal, shows the letter of every session: press it, then the letter. Twice sends it once to the program. |
 | `keys.next_machine` | Next machine | `Ctrl+Alt+Down` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, focuses the next one. |
 | `keys.previous_machine` | Previous machine | `Ctrl+Alt+Up` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, focuses the previous one. |
 | `keys.all_machines` | All machines | `Ctrl+Alt+0` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows all of them. |
@@ -203,4 +222,3 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.toggle_task` | Tick task | `Ctrl+Enter` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Ticks or unticks the task at the cursor. |
 | `keys.change_view` | Change view | `Ctrl+Shift+M` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Cycles between live preview, source and split. |
 | `keys.outline` | Outline | `Ctrl+Shift+O` | a shortcut such as Ctrl+Shift+T, or none. Applies: in markdown | Shows or hides the outline. |
-| `keys.prefix` | Prefix key | `Ctrl+Space` | a shortcut such as Ctrl+Shift+T, or none. Applies: in the terminal app | Reaches the shortcuts a terminal cannot deliver: press it, then the shortcut. |

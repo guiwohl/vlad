@@ -2,33 +2,41 @@ namespace tui
 
 priv const SCREENS: str = "packages/tui/screens"
 
-priv fn place_of(name: str, stage: Stage) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let screen = "$name-${stage.state.columns}x${stage.state.rows}.txt"
-    let everywhere = "$SCREENS/$screen"
-    let own = match stage.state.values.platform {
-        .Linux => return everywhere
-        .MacOs => "$SCREENS/macos/$screen"
-        .Windows => "$SCREENS/windows/$screen"
+priv fn own_place(name: str, stage: Stage) -> Option<str> {
+    match stage.state.values.platform {
+        .Linux => .None
+        .MacOs => .Some("$SCREENS/macos/$name")
+        .Windows => .Some("$SCREENS/windows/$name")
     }
-    if std.sys.Fs.exists(own)? || std.sys.Env.var_non_empty("VLAD_RECORD_SCREENS") is .Some(_) { own } else { everywhere }
 }
 
-priv fn looks_as_recorded(stage: Stage, name: str) needs { Records } fails { std.sys.IoError, std.Malformed } {
-    let shown = stage.screen()
-    let place = place_of(name, stage)?
-    if std.sys.Env.var_non_empty("VLAD_RECORD_SCREENS") is .Some(_) || !std.sys.Fs.exists(place)? {
-        std.sys.write_text(place, "$shown\n")?
-        std.sys.Stdio.eprintln("$place was recorded now; read it before committing it.")
+priv fn read_if_there(place: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { if std.sys.Fs.exists(place)? { std.sys.Fs.read_text(place)? } else { "" } }
+
+priv fn record(name: str, stage: Stage, shown: str) needs { Records } fails { std.sys.IoError, std.Malformed } {
+    let everywhere = "$SCREENS/$name"
+    let own = own_place(name, stage)
+    if own is .Some(place) && read_if_there(everywhere)? == shown {
+        if std.sys.Fs.exists(place)? { std.sys.Fs.remove(place)? }
         return
     }
-    let recorded = std.sys.Fs.read_text(place)?
-    if recorded != "$shown\n" { std.sys.Stdio.eprintln("$name now looks like this:\n$shown") }
-    assert recorded == "$shown\n"
+    let place = own ?? everywhere
+    std.sys.write_text(place, shown)?
+    std.sys.Stdio.eprintln("$place was recorded now; read it before committing it.")
 }
 
-priv bundle Records = { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+fn looks_as_recorded(stage: Stage, name: str) needs { Records } fails { std.sys.IoError, std.Malformed } {
+    let shown = "${stage.screen()}\n"
+    let screen = "$name-${stage.state.columns}x${stage.state.rows}.txt"
+    if std.sys.Env.var_non_empty("VLAD_RECORD_SCREENS") is .Some(_) { return record(screen, stage, shown)? }
+    let own = if own_place(screen, stage) is .Some(place) { read_if_there(place)? } else { "" }
+    let recorded = if own.is_empty() { read_if_there("$SCREENS/$screen")? } else { own }
+    if recorded != shown { std.sys.Stdio.eprintln("$name on ${stage.state.values.platform.title()} now looks like this:\n$shown") }
+    assert recorded == shown
+}
 
-priv bundle RecordsHost = { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv }
+bundle Records = { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+
+bundle RecordsHost = { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv }
 
 priv const SIZES: [(u64, u64); 2] = [(80, 24), (160, 50)]
 
@@ -70,12 +78,13 @@ priv fn document_holding(text: str, standing: contract.document.Standing) -> con
 
 fn Stage.reading(columns: u64, rows: u64) -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
     let stage = Stage.at_work(columns, rows)?
-    stage.press(["Ctrl+Space", "Q"])?
+    stage.press(["Ctrl+B", "e"])?
     stage.send(.TimePassed)?
     stage.holds(.Tree { space: contract.SpaceId { number: 10 }, snapshot: tui.files.site() })?
     let change = contract.git.Change { path: contract.Path { text: "/site/pages/home.md" }, area: .Unstaged, kind: .Modified }
     stage.holds(.Git { space: contract.SpaceId { number: 10 }, snapshot: .Repository { head: .Branch("main"), changes: [change] } })?
     stage.state.document = .Some(NOTES)
+    stage.state.focus = .Main
     stage.send(.TimePassed)?
     stage.holds(.Document { document: NOTES, snapshot: document_holding(GUIDE, .Saved) })?
     stage
@@ -83,7 +92,8 @@ fn Stage.reading(columns: u64, rows: u64) -> Stage needs { Core } fails { contra
 
 test "agents: the list, the tabs and the selected terminal" {
     provide { RecordsHost, client.Lines.Memory } {
-        for (columns, rows) in SIZES { looks_as_recorded(Stage.at_work(columns, rows)?, "agents")? }
+        for (platform, columns, rows) in every_look() { looks_as_recorded(Stage.at_work_on(platform, columns, rows)?, "agents")? }
+        for platform in settings.Platform.all() { looks_as_recorded(Stage.at_work_on(platform, 100, 30)?, "agents")? }
     }
 }
 
@@ -91,6 +101,13 @@ priv fn Stage.shown_on(mut stage: Stage, platform: settings.Platform) {
     stage.state.values = tui.preferences.Values.over_defaults(platform, [])
     stage.state.shortcuts = tui.preferences.Shortcuts.read(stage.state.values)
     stage.state.figures = tui.figures.choices_in(stage.state.values)
+    stage.state.page = tui.choices.Page.new(platform)
+}
+
+priv fn Stage.at_work_on(platform: settings.Platform, columns: u64, rows: u64) -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.at_work(columns, rows)?
+    stage.shown_on(platform)
+    stage
 }
 
 priv fn every_look() -> Vec<(settings.Platform, u64, u64)> {
@@ -105,9 +122,9 @@ test "machines: the list of two machines, one shown alone and the menu of one" {
             let stage = Stage.with_two_machines(columns, rows)?
             stage.shown_on(platform)
             stage.goes_to_forge()?
-            stage.press(["Ctrl+Space", "S"])?
+            stage.press(["Ctrl+B", "w"])?
             looks_as_recorded(stage, "machines")?
-            stage.press(["Escape", "Ctrl+Space", "Alt+2", "Ctrl+Space", "S"])?
+            stage.press(["Escape", "Ctrl+B", "m", "2", "Ctrl+B", "w"])?
             looks_as_recorded(stage, "machine-alone")?
             stage.press(["Up", "Up", "Up", "Up", "Up", "Up", "Up", "Up", "Up", "Down", "Enter"])?
             looks_as_recorded(stage, "machine-menu")?
@@ -120,7 +137,9 @@ test "agents: the shortcuts after the prefix" {
         for (platform, columns, rows) in every_look() {
             let stage = Stage.at_work(columns, rows)?
             stage.shown_on(platform)
-            stage.press(["Ctrl+Space"])?
+            stage.press(["Ctrl+B"])?
+            stage.clock += 400
+            stage.send(.TimePassed)?
             looks_as_recorded(stage, "shortcuts")?
         }
     }
@@ -128,9 +147,9 @@ test "agents: the shortcuts after the prefix" {
 
 test "agents: the menu of a space in the list" {
     provide { RecordsHost, client.Lines.Memory } {
-        for (columns, rows) in SIZES {
-            let stage = Stage.at_work(columns, rows)?
-            stage.press(["Ctrl+Space", "S", "Up", " "])?
+        for (platform, columns, rows) in every_look() {
+            let stage = Stage.at_work_on(platform, columns, rows)?
+            stage.press(["Ctrl+B", "w", "Up", " "])?
             looks_as_recorded(stage, "menu")?
         }
     }
@@ -138,10 +157,10 @@ test "agents: the menu of a space in the list" {
 
 test "agents: what may follow the jump key, beside the letters" {
     provide { RecordsHost, client.Lines.Memory } {
-        for (columns, rows) in SIZES {
-            let stage = Stage.at_work(columns, rows)?
+        for (platform, columns, rows) in every_look() {
+            let stage = Stage.at_work_on(platform, columns, rows)?
             stage.holds(coded([(20u64, "a"), (21u64, "r"), (22u64, "c"), (23u64, "i")]))?
-            stage.press(["Ctrl+B"])?
+            stage.press(["Ctrl+Space"])?
             assert !stage.screen().contains("then press")
             stage.clock += 1_000
             stage.send(.TimePassed)?
@@ -152,25 +171,29 @@ test "agents: what may follow the jump key, beside the letters" {
 
 test "agents: the list alone with the keys" {
     provide { RecordsHost, client.Lines.Memory } {
-        let stage = Stage.at_work(80, 24)?
-        stage.press(["Ctrl+Space", "S"])?
-        looks_as_recorded(stage, "list")?
+        for platform in settings.Platform.all() {
+            let stage = Stage.at_work_on(platform, 80, 24)?
+            stage.press(["Ctrl+B", "w"])?
+            looks_as_recorded(stage, "list")?
+        }
     }
 }
 
 test "agents: the question before a tab at work closes" {
     provide { RecordsHost, client.Lines.Memory } {
         let stage = Stage.at_work(80, 24)?
-        stage.press(["Ctrl+Space", "W"])?
+        stage.press(["Ctrl+B", "x"])?
         looks_as_recorded(stage, "closing")?
     }
 }
 
 test "agents: a new space" {
     provide { RecordsHost, client.Lines.Memory } {
-        let stage = Stage.at_work(80, 24)?
-        stage.press(["Ctrl+Space", "S", "N"])?
-        looks_as_recorded(stage, "new-space")?
+        for platform in settings.Platform.all() {
+            let stage = Stage.at_work_on(platform, 80, 24)?
+            stage.press(["Ctrl+B", "w", "N"])?
+            looks_as_recorded(stage, "new-space")?
+        }
     }
 }
 
@@ -217,7 +240,7 @@ test "editor: vim keys tell their mode" {
     provide { RecordsHost, client.Lines.Memory } {
         let stage = Stage.reading(80, 24)?
         stage.holds(vim_switched(true))?
-        stage.press(["Ctrl+Space", "V"])?
+        stage.press(["Ctrl+B", "f", "v"])?
         looks_as_recorded(stage, "vim")?
     }
 }
@@ -240,7 +263,7 @@ test "editor: a file that changed on disk" {
     }
 }
 
-priv fn Stage.with_usage(columns: u64, rows: u64) -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+fn Stage.with_usage(columns: u64, rows: u64) -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
     let stage = Stage.at_work(columns, rows)?
     let today = (stage.state.now.wall.unix_milliseconds / 86_400_000).to_u32()
     let history: Vec<contract.usage.DailyUsage> = []
@@ -257,9 +280,10 @@ priv fn Stage.with_usage(columns: u64, rows: u64) -> Stage needs { Core } fails 
 
 test "usage: the limits and the tokens day by day" {
     provide { RecordsHost, client.Lines.Memory } {
-        for (columns, rows) in SIZES {
+        for (platform, columns, rows) in every_look() {
             let stage = Stage.with_usage(columns, rows)?
-            stage.press(["Ctrl+Space", "U", "Left", "Left"])?
+            stage.shown_on(platform)
+            stage.press(["Ctrl+B", "u", "Left", "Left"])?
             looks_as_recorded(stage, "usage")?
         }
     }
@@ -268,16 +292,16 @@ test "usage: the limits and the tokens day by day" {
 test "usage: the end of the page" {
     provide { RecordsHost, client.Lines.Memory } {
         let stage = Stage.with_usage(80, 24)?
-        stage.press(["Ctrl+Space", "U", "P", "End"])?
+        stage.press(["Ctrl+B", "u", "P", "End"])?
         looks_as_recorded(stage, "usage-end")?
     }
 }
 
 test "settings: every setting with its value" {
     provide { RecordsHost, client.Lines.Memory } {
-        for (columns, rows) in SIZES {
-            let stage = Stage.at_work(columns, rows)?
-            stage.press(["Ctrl+Space", ","])?
+        for (platform, columns, rows) in every_look() {
+            let stage = Stage.at_work_on(platform, columns, rows)?
+            stage.press(["Ctrl+B", "s"])?
             looks_as_recorded(stage, "settings")?
         }
     }

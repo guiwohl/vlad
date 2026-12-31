@@ -1,7 +1,10 @@
 namespace tui.keys
 
+@derive(Copy, Eq, Show)
+enum Flow { Struck, InAStream }
+
 @derive(Eq, Show)
-struct Press { code: u32, modifiers: u8, key: str, text: str, stroke: presenting.jumping.Stroke = .Fresh }
+struct Press { code: u32, modifiers: u8, key: str, text: str, stroke: presenting.jumping.Stroke = .Fresh, flow: Flow = .Struck }
 
 priv const HELD_COMMAND: u8 = terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER
 
@@ -9,11 +12,11 @@ fn press_of(event: terminal.Event) -> Option<Press> {
     let .Key { code, mods, kind, key: unshifted, .. } = event else { return .None }
     let own = if unshifted == 0 { code } else { unshifted }
     let stroke: presenting.jumping.Stroke = if kind == terminal.KEY_REPEAT { .Repeated } else { .Fresh }
-    .Some(Press { code: own, modifiers: mods, key: key_name(own), text: typed_text(code, mods), stroke })
+    .Some(Press { code: own, modifiers: mods, key: key_name(own), text: typed_text(code, mods), stroke, flow: if unshifted == 0 { .InAStream } else { .Struck } })
 }
 
 fn Press.for_jumping(press: Press) -> Option<presenting.jumping.Press> {
-    if is_modifier_alone(press.code) { return .None }
+    if press.is_modifier_alone() { return .None }
     let key: presenting.jumping.Key = if !press.text.is_empty() {
         .Character(press.text.clone())
     } else {
@@ -30,7 +33,35 @@ priv const LEFT_SHIFT_ALONE: u32 = 57_441
 
 priv const LAST_MODIFIER_ALONE: u32 = 57_454
 
-priv fn is_modifier_alone(code: u32) -> bool { code >= LEFT_SHIFT_ALONE && code <= LAST_MODIFIER_ALONE }
+fn Press.is_modifier_alone(press: Press) -> bool { press.code >= LEFT_SHIFT_ALONE && press.code <= LAST_MODIFIER_ALONE }
+
+fn Press.name(press: Press) -> str { if press.text.is_empty() || press.text == " " { press.chord() } else { press.text.clone() } }
+
+fn struck(chord: str) -> Press {
+    let key = chord.clone()
+    let modifiers: u8 = 0
+    for (word, modifier) in [("Ctrl+", terminal.MOD_CTRL), ("Alt+", terminal.MOD_ALT), ("Shift+", terminal.MOD_SHIFT)] {
+        if key.len() > word.len() && key.starts_with(word) {
+            key = key[word.len()..].clone()
+            modifiers = modifiers | modifier
+        }
+    }
+    if code_of(key) != 0 { return Press { code: code_of(key), modifiers, key, text: "" } }
+    let typed = if key == "Space" { " " } else { key }
+    let code = std.text.ascii_lower_str(typed).byte(0).to_u32()
+    Press { code, modifiers, key: key_name(code), text: if modifiers & HELD_COMMAND == 0 { typed } else { "" } }
+}
+
+fn Press.without_alt(press: Press) -> Press {
+    let modifiers = press.modifiers & ~terminal.MOD_ALT
+    Press { modifiers, text: typed_text(press.code, modifiers), ..press.clone() }
+}
+
+fn Press.belongs_to_text(press: Press) -> bool { !press.text.is_empty() || press.chord() == "Enter" || press.chord() == "Tab" }
+
+fn Press.in_a_stream(press: Press) -> Press { Press { flow: .InAStream, ..press.clone() } }
+
+fn named(key: str) -> Press { Press { code: code_of(key), modifiers: 0, key: key.clone(), text: "" } }
 
 fn Press.chord(press: Press) -> str {
     let held = ""
@@ -40,11 +71,6 @@ fn Press.chord(press: Press) -> str {
     if press.holds(terminal.MOD_SUPER) { held.push("Super+") }
     let is_slash_of_an_old_terminal = press.key == "_" && press.holds(terminal.MOD_CTRL) && !press.holds(terminal.MOD_SHIFT)
     if is_slash_of_an_old_terminal { "$held/" } else { "$held${press.key}" }
-}
-
-fn Press.cased_chord(press: Press) -> str {
-    let is_capital = press.text.len() == 1 && press.text.byte(0) >= 'A' && press.text.byte(0) <= 'Z'
-    if is_capital && !press.holds(terminal.MOD_SHIFT) { "Shift+${press.chord()}" } else { press.chord() }
 }
 
 fn Press.holds(press: Press, modifier: u8) -> bool { press.modifiers & modifier != 0 }

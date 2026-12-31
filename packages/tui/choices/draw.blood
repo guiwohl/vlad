@@ -1,63 +1,124 @@
 namespace tui.choices
 
 @derive(Copy, Eq, Show)
-priv enum Row { Heading { section: settings.Section }, Setting { index: u64 } }
+priv enum Row { Gap, Heading { section: settings.Section }, Setting { index: u64 } }
 
 priv const TITLE_WIDTH: u64 = 28
 
-priv const FOOT: u64 = 4
+priv const NARROW: u64 = 64
+
+priv const VALUE_INDENT: u64 = 4
+
+priv const MOST_EXPLAINED: u64 = 5
+
+priv const ROWS_FOR_THE_KEY: u64 = 18
 
 priv fn Page.rows(page: Page) -> Vec<Row> {
     let rows: Vec<Row> = []
-    for section in settings.Section.all() {
-        rows.push(.Heading(section))
-        for index in 0..page.catalogue.len() { if page.catalogue[index].section == section { rows.push(.Setting(index)) } }
+    for index in 0..page.catalogue.len() {
+        let section = page.catalogue[index].section
+        if index == 0 || page.catalogue[index - 1].section != section {
+            if index > 0 { rows.push(.Gap) }
+            rows.push(.Heading(section))
+        }
+        rows.push(.Setting(index))
     }
     rows
 }
 
-fn Page.draw(page: Page, mut grid: terminal.Grid, area: tui.drawing.Area, values: tui.preferences.Values, problems: [contract.settings.FileProblem]) {
-    let rows = page.rows()
-    let list = area.above(FOOT)
-    let chosen = rows.find_index({ row => row == Row.Setting(page.chosen) }) ?? 0
-    let first = tui.drawing.first_shown(chosen, rows.len(), list.height)
-    for step in 0..std.num.min(list.height, rows.len() - first) {
-        match rows[first + step] {
+priv fn Page.rows_of_explanation(page: Page, width: u64) -> u64 {
+    let most: u64 = 1
+    for setting in page.catalogue { most = std.num.max(most, tui.drawing.wrapped(setting.explanation, width).len()) }
+    most
+}
+
+fn Page.draw(page: Page, mut canvas: tui.drawing.Canvas, area: tui.drawing.Area, values: tui.preferences.Values, problems: [contract.settings.FileProblem]) {
+    let explained = std.num.min(page.rows_of_explanation(area.width), MOST_EXPLAINED)
+    let keyed: u64 = if area.height >= ROWS_FOR_THE_KEY && area.width >= NARROW { 1 } else { 0 }
+    let foot = 1 + explained + keyed + tui.drawing.rows_of_hints(FOOT_KEYS, area.width)
+    let lines = lines_of(page.rows(), area.width)
+    let list = area.above(foot)
+    let chosen = lines.find_index({ line => line.row == Row.Setting(page.chosen) }) ?? 0
+    let first = tui.drawing.first_shown(chosen, lines.len(), list.height)
+    for step in 0..std.num.min(list.height, lines.len() - first) {
+        let line = list.line(step)
+        match lines[first + step].row {
+            .Gap => ()
             .Heading(section) => {
-                let _ = tui.drawing.write(mut grid, list.line(step), section.title(), .Accent)
+                let _ = tui.drawing.write(mut canvas, line, section.title(), .Accent)
             }
-            .Setting(index) => page.draw_setting(mut grid, list.line(step), index, values)
+            .Setting(index) => page.draw_setting(mut canvas, line, index, lines[first + step].part, values)
         }
     }
-    page.draw_foot(mut grid, area.below(area.height.saturating_sub(FOOT)), problems)
+    page.draw_foot(mut canvas, area.below(list.height), explained, keyed, problems)
 }
 
-priv fn Page.draw_setting(page: Page, mut grid: terminal.Grid, line: tui.drawing.Area, index: u64, values: tui.preferences.Values) {
+priv const FOOT_KEYS: [(str, str); 3] = [("Enter", "change"), ("Backspace", "usual value"), ("Escape", "back")]
+
+@derive(Copy, Eq, Show)
+priv enum Part { Both, Name, Value }
+
+@derive(Copy, Eq, Show)
+priv struct PageLine { row: Row, part: Part }
+
+priv fn lines_of(rows: [Row], width: u64) -> Vec<PageLine> {
+    let lines: Vec<PageLine> = []
+    for row in rows {
+        if width >= NARROW || row is .Heading(_) | .Gap {
+            lines.push(PageLine { row, part: .Both })
+            continue
+        }
+        lines.push(PageLine { row, part: .Name })
+        lines.push(PageLine { row, part: .Value })
+    }
+    lines
+}
+
+priv fn Page.draw_setting(page: Page, mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, index: u64, part: Part, values: tui.preferences.Values) {
     let setting = page.catalogue[index].clone()
     let is_chosen = index == page.chosen
-    let _ = tui.drawing.write(mut grid, line, if is_chosen { ">" } else { "" }, .Accent)
-    let _ = tui.drawing.write(mut grid, line.after(2).before(line.width.saturating_sub(TITLE_WIDTH)), setting.title, if is_chosen { .Strong } else { .Plain })
-    let place = line.after(TITLE_WIDTH)
-    if is_chosen && page.editing is .Some(editing) {
-        editing.entry.draw(mut grid, place)
+    tui.drawing.offer(mut canvas, line, .Setting(index))
+    let _ = tui.drawing.write(mut canvas, line, if is_chosen { "▎" } else { "" }, .Accent)
+    if part != .Value { let _ = tui.drawing.write(mut canvas, line.after(2).before(if part == .Both { line.width.saturating_sub(TITLE_WIDTH) } else { 0 }), setting.title, if is_chosen { .Strong } else { .Plain }) }
+    if part == .Name {
+        if is_chosen { tui.drawing.paint(mut canvas, line, .Chosen) }
         return
     }
-    let _ = tui.drawing.write(mut grid, place, shown_value(setting, values.of(setting.key())), .Plain)
-    if is_chosen { tui.drawing.highlight(mut grid, line) }
+    let place = line.after(if part == .Both { TITLE_WIDTH } else { VALUE_INDENT })
+    if is_chosen && page.editing is .Some(editing) {
+        editing.entry.draw(mut canvas, place)
+        return
+    }
+    tui.drawing.offer(mut canvas, place, .Change(index))
+    let shown = shown_value(setting, values.of(setting.key()))
+    if is_chosen && has_steps(setting.kind) { draw_steps(mut canvas, place, shown) } else { let _ = tui.drawing.write(mut canvas, place, shown, .Plain) }
+    if is_chosen { tui.drawing.paint(mut canvas, line, .Chosen) }
 }
 
-priv fn Page.draw_foot(page: Page, mut grid: terminal.Grid, area: tui.drawing.Area, problems: [contract.settings.FileProblem]) {
+priv fn has_steps(kind: settings.Kind) -> bool { kind is .Whole { .. } | .Decimal { .. } | .Choice { .. } }
+
+priv fn draw_steps(mut canvas: tui.drawing.Canvas, place: tui.drawing.Area, shown: str) {
+    let value = tui.drawing.write(mut canvas, place, "‹ ", .Accent)
+    tui.drawing.offer(mut canvas, place.before(value.width), .Press("Left"))
+    let after = tui.drawing.write(mut canvas, value, shown, .Strong)
+    let rest = tui.drawing.write(mut canvas, after, " ›", .Accent)
+    tui.drawing.offer(mut canvas, after.before(rest.width), .Press("Right"))
+}
+
+priv fn Page.draw_foot(page: Page, mut canvas: tui.drawing.Canvas, area: tui.drawing.Area, explained: u64, keyed: u64, problems: [contract.settings.FileProblem]) {
     let setting = page.setting()
-    tui.drawing.separate(mut grid, area.line(0))
-    let _ = tui.drawing.write(mut grid, area.line(1), setting.explanation, .Plain)
-    let _ = tui.drawing.write(mut grid, area.line(2), "${setting.key()}: ${setting.kind.accepted()}", .Quiet)
+    tui.drawing.separate(mut canvas, area.line(0))
+    let explanation = tui.drawing.wrapped(setting.explanation, area.width)
+    for index in 0..std.num.min(explained, explanation.len()) { let _ = tui.drawing.write(mut canvas, area.line(1 + index), explanation[index], .Plain) }
+    if keyed > 0 { let _ = tui.drawing.write(mut canvas, area.line(1 + explained), "${setting.key()}: ${setting.kind.accepted()}", .Quiet) }
+    let last = area.below(1 + explained + keyed)
     if page.editing is .Some(editing) && editing.problem is .Some(problem) {
-        let _ = tui.drawing.write(mut grid, area.line(3), problem, .Danger)
+        let _ = tui.drawing.write(mut canvas, last.line(0), problem, .Danger)
         return
     }
     if !problems.is_empty() {
-        let _ = tui.drawing.write(mut grid, area.line(3), "Settings file, line ${problems[0].line}: ${problems[0].explanation}", .Danger)
+        let _ = tui.drawing.write(mut canvas, last.line(0), "Settings file, line ${problems[0].line}: ${problems[0].explanation}", .Danger)
         return
     }
-    let _ = tui.drawing.write(mut grid, area.line(3), "Enter change   Backspace usual value   Esc back", .Quiet)
+    tui.drawing.hints(mut canvas, last, FOOT_KEYS)
 }

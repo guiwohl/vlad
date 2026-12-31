@@ -1,52 +1,91 @@
 namespace tui
 
-fn State.figure_lines(state: State, width: u64) -> Vec<tui.page.Line> {
-    let lines: Vec<tui.page.Line> = if state.company() == .SeveralMachines && state.in_focus == .Everything { [noted(" ${state.name_of_machine(state.at_hand)}")] } else { [] }
-    let captioned = lines.len()
-    for section in state.values.items("sidebar.sections") {
-        if section == "meters" { lines.append_move(state.meter_lines(width)) }
-        if section == "usage" { lines.append_move(state.usage_lines(width)) }
+priv const FEWEST_ROWS_FOR_ALL: u64 = 36
+
+priv const GAUGE_WIDTH: u64 = 6
+
+priv const NAMED_WIDTH: u64 = 10
+
+fn State.figures_around(state: State, width: u64, height: u64) -> (Vec<tui.page.Line>, Vec<tui.page.Line>) {
+    let above: Vec<tui.page.Line> = []
+    let below: Vec<tui.page.Line> = []
+    let sections = state.values.items("terminal_app.sidebar_sections")
+    let is_past_spaces = !sections.contains("spaces")
+    for section in sections {
+        if section == "spaces" {
+            is_past_spaces = true
+            continue
+        }
+        let lines = if section == "meters" { state.meter_lines(width.saturating_sub(1)) } else { state.usage_lines(width, height) }
+        if is_past_spaces { below.append_move(lines) } else { above.append_move(lines) }
     }
-    if lines.len() == captioned { return [] }
-    lines
+    let is_elsewhere = state.company() == .SeveralMachines && state.in_focus == .Everything
+    if is_elsewhere && !below.is_empty() {
+        let named: Vec<tui.page.Line> = [noted(" ${state.name_of_machine(state.at_hand)}")]
+        named.append_move(below)
+        below = named
+    }
+    (above, below)
 }
 
 priv fn State.meter_lines(state: State, width: u64) -> Vec<tui.page.Line> {
     let readings: Option<contract.meters.Snapshot> = if state.connection().mirror().meters() is .Some(measured) { .Some(measured.to_owned()) } else { .None }
-    let figures = presenting.figures.meter_lines(readings, state.figures)
-    let half = (width.saturating_sub(3)) / 2
+    let shown = [held.clone() for held in presenting.figures.meter_lines(readings, state.figures) if held.figure != .Missing]
+    let gap = gap_that_fits([meter_width(held, state.look.glyphs) for held in shown], width)
     let lines: Vec<tui.page.Line> = []
-    for index in 0..figures.len() {
-        let (text, ink): (str, tui.drawing.Ink) = match figures[index].figure {
+    let line = tui.page.Line { spans: [] }
+    for held in shown {
+        let (text, ink): (str, tui.drawing.Ink) = match held.figure {
             .Missing => ("—", .Quiet)
             .Measured { text, level, .. } => (tui.figures.marked(text, level), tui.figures.level_ink(level))
         }
-        let line = if index % 2 == 0 { tui.page.Line { spans: [] } } else { lines.pop() ?? tui.page.Line { spans: [] } }
-        line.add(" ", tui.drawing.Ink.Plain.style())
-        add_figure(mut line, figures[index].meter.name(), text, ink, half)
-        lines.push(line)
+        let name = meter_mark(held.meter, state.look.glyphs)
+        if line.width() > 0 && line.width() + gap.len() + 1 + tui.drawing.width_of(name) + tui.drawing.width_of(text) > width {
+            lines.push(line)
+            line = tui.page.Line { spans: [] }
+        }
+        line.add(if line.width() == 0 { " " } else { gap }, tui.drawing.Ink.Plain.pen())
+        line.add("$name ", tui.drawing.Ink.Quiet.pen())
+        line.add(text, ink.pen())
     }
+    if line.width() > 0 { lines.push(line) }
     lines
 }
 
-priv fn add_figure(mut line: tui.page.Line, name: str, text: str, ink: tui.drawing.Ink, width: u64) {
-    let used = tui.drawing.width_of(name) + tui.drawing.width_of(text)
-    line.add(name, tui.drawing.Ink.Quiet.style())
-    line.add(std.text.repeat(" ", std.num.max(width.saturating_sub(used), 1)), tui.drawing.Ink.Plain.style())
-    line.add(text, ink.style())
+priv fn meter_width(held: presenting.figures.MeterLine, glyphs: tui.drawing.Glyphs) -> u64 {
+    let text = if held.figure is .Measured { text, level, .. } { tui.figures.marked(text, level) } else { "—" }
+    tui.drawing.width_of(meter_mark(held.meter, glyphs)) + 1 + tui.drawing.width_of(text)
+}
+
+priv fn gap_that_fits(widths: [u64], width: u64) -> str {
+    let taken: u64 = 1
+    for held in widths { taken += held + 2 }
+    if taken <= width + 2 { "  " } else { " " }
+}
+
+priv fn meter_mark(meter: presenting.figures.Meter, glyphs: tui.drawing.Glyphs) -> str {
+    let (glyph, short): (tui.drawing.Glyph, str) = match meter {
+        .Processor => (.Processor, "CPU")
+        .Graphics => (.Graphics, "GPU")
+        .Memory => (.Memory, "Mem")
+        .Temperature => (.Heat, "Heat")
+        .Disk => (.Disk, "Disk")
+    }
+    if glyphs == .NerdFont { glyph.text(glyphs) } else { short }
 }
 
 fn State.usage(state: State) -> Option<contract.usage.Snapshot> { if state.connection().mirror().usage() is .Some(measured) { .Some(measured.to_owned()) } else { .None } }
 
-priv fn State.usage_lines(state: State, width: u64) -> Vec<tui.page.Line> {
+priv fn State.usage_lines(state: State, width: u64, height: u64) -> Vec<tui.page.Line> {
     let lines: Vec<tui.page.Line> = []
     for limits in presenting.figures.provider_limits(state.usage(), state.figures, state.now.wall) {
         let provider = presenting.figures.provider_name(limits.provider)
         match limits.reading {
             .Waiting => ()
-            .Unavailable { explanation } => lines.push(noted(" $provider: $explanation"))
+            .Unavailable { .. } => ()
             .Known { lines: windows, age, freshness } => {
-                for window in windows { add_limit(mut lines, provider, window, width.saturating_sub(2)) }
+                let foremost = presenting.figures.foremost_limit([limits.clone()]).map { move held => held.line.name.clone() }
+                for window in windows { if height >= FEWEST_ROWS_FOR_ALL || foremost == .Some(window.name.clone()) { lines.push(limit_line(provider, window, width)) } }
                 if freshness == .Old { lines.push(noted(" $provider, $age")) }
             }
         }
@@ -54,13 +93,33 @@ priv fn State.usage_lines(state: State, width: u64) -> Vec<tui.page.Line> {
     lines
 }
 
-priv fn add_limit(mut lines: Vec<tui.page.Line>, provider: str, limit: presenting.figures.LimitLine, width: u64) {
+priv fn limit_line(provider: str, limit: presenting.figures.LimitLine, width: u64) -> tui.page.Line {
+    let ink = tui.figures.level_ink(limit.level)
     let line = tui.page.Line { spans: [] }
-    line.add(" ", tui.drawing.Ink.Plain.style())
-    let text = if limit.time_left.is_empty() { tui.figures.marked(limit.used, limit.level) } else { "${tui.figures.marked(limit.used, limit.level)} ${limit.time_left}" }
-    add_figure(mut line, "$provider ${limit.name}", text, tui.figures.level_ink(limit.level), width)
-    lines.push(line)
-    if limit.pace.warning() is .Some(warning) { lines.push(noted("   $warning")) }
+    let used = tui.figures.marked(limit.used, limit.level)
+    let after = if limit.time_left.is_empty() { used.clone() } else { "$used ${limit.time_left}" }
+    let name = "$provider ${short_window(limit.name)}"
+    let room = width.saturating_sub(tui.drawing.width_of(after) + 2)
+    line.add(" $name", tui.drawing.Ink.Quiet.pen())
+    let named = std.num.max(tui.drawing.width_of(name), NAMED_WIDTH) + 1
+    line.add(std.text.repeat(" ", named - tui.drawing.width_of(name)), tui.drawing.Ink.Plain.pen())
+    if room > named + GAUGE_WIDTH {
+        let gauge = room - named - 1
+        let full = std.num.min((limit.share * gauge.to_f32()).round().to_u64(), gauge)
+        line.add(std.text.repeat("━", full), if limit.level == .Ordinary { tui.drawing.Ink.Accent.pen() } else { ink.pen() })
+        line.add(std.text.repeat("─", gauge - full), tui.drawing.Ink.Line.pen())
+    }
+    line.add(" $used", ink.pen())
+    if !limit.time_left.is_empty() { line.add(" ${limit.time_left}", tui.drawing.Ink.Quiet.pen()) }
+    line
 }
 
-priv fn noted(words: str) -> tui.page.Line { tui.page.Line { spans: [tui.page.span(words, tui.drawing.Ink.Quiet.style())] } }
+priv fn short_window(name: str) -> str {
+    match name {
+        "Session" => "5h"
+        "Week" => "week"
+        _ => std.text.ascii_lower_str(name)
+    }
+}
+
+priv fn noted(words: str) -> tui.page.Line { tui.page.Line { spans: [tui.page.span(words, tui.drawing.Ink.Quiet.pen())] } }
