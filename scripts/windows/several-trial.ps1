@@ -8,14 +8,15 @@ $Machines = [ordered]@{ trial = '1'; oak = '2'; elm = '3' }
 $Views = [ordered]@{ 'all of them shown' = '0'; 'this one alone' = '1'; 'oak alone' = '2' }
 $Ports = [ordered]@{ oak = 22823; elm = 22824 }
 $far = @{}
+$Pairs = 'seen aabbccddeeffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz 1122334455'
 
 function Assert-Typed([string] $machine, [string] $moment) {
     Click-At 200 15
     Send-Keys "^%$($Machines[$machine])"
     Start-Sleep -Seconds 1
-    Send-Keys ('"$env:VLAD_INSTANCE $PWD" > ' + "$moment.txt~")
+    Send-Keys ('"$env:VLAD_INSTANCE $PWD ' + $Pairs + '" > ' + "$moment.txt~")
     $told = Wait-Text "$TrialHome\$machine\$moment.txt"
-    if ($told -ne "$machine $TrialHome\$machine") { throw "what was typed for $machine arrived at $told" }
+    if ($told -ne "$machine $TrialHome\$machine $Pairs") { throw "what was typed for $machine arrived at $told" }
     "$moment, $machine heard what was typed for it" | Out-Host
 }
 
@@ -107,24 +108,29 @@ try {
     Assert-Typed oak 'again'
     'IT CAME BACK BY ITSELF'
 
-    Invoke-Vlad config, set, keys.prefix, 'Ctrl+B'
+    Invoke-Vlad config, set, keys.prefix, 'Ctrl+O'
     $env:VLAD_INSTANCE = 'elm'
     Invoke-Vlad tab, open, place-of-elm
     Invoke-Vlad tab, send, '3', ('Remove-Item Env:VLAD_*; $env:VLAD_INSTANCE = ''trial''; & ''' + $Program + ''' tui; "left with $LASTEXITCODE" > left.txt')
     $record = "$TrialHome\Local\vlad\elm\terminals\3"
     Start-Sleep -Seconds 10
     if (Test-Path "$TrialHome\elm\left.txt") { throw "vlad tui ended: $(Get-Content -Raw $record)" }
-    Invoke-Vlad tab, send, '3', '"typed in the terminal interface" > interface.txt'
-    Wait-Text "$TrialHome\trial\interface.txt"
+    Invoke-Vlad tab, send, '3', ('"' + $Pairs + '" > interface.txt')
+    $told = Wait-Text "$TrialHome\trial\interface.txt"
+    if ($told -ne $Pairs) { throw "the terminal interface made of a line sent to it: $told" }
     Click-At 200 15
     Send-Keys '^%3'
     Start-Sleep -Seconds 1
     Click-At 115 275
     Save-Picture 'interface'
-    Send-Keys '"seen in the window" > through.txt~'
-    Wait-Text "$TrialHome\trial\through.txt"
+    foreach ($time in 1..3) {
+        Send-Keys ('"' + $Pairs + '" > ' + "through-$time.txt~")
+        $told = Wait-Text "$TrialHome\trial\through-$time.txt"
+        "typed in the window into the terminal interface: $told"
+        if ($told -ne $Pairs) { throw 'letters were lost or doubled' }
+    }
     foreach ($step in 1..2) {
-        Send-Keys '^b'
+        Send-Keys '^o'
         Send-Keys '+{DOWN}'
         Start-Sleep -Seconds 2
         Send-Keys '"$env:VLAD_INSTANCE" > interface.txt~'
