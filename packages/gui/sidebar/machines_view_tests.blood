@@ -1,0 +1,136 @@
+namespace gui.sidebar
+
+priv struct MachinesStage { state: MachinesState, contents: MachinesContents, requests: Vec<MachinesRequest>, now: u64 = 1_000_000_000 }
+
+priv fn machines_stage() -> MachinesStage fails { ChoiceError } { MachinesStage { state: MachinesState.new(), contents: three_machines()?, requests: [] } }
+
+priv fn draw_machines(stage: MachinesStage, mut v: ui.View<MachinesEvent>) {
+    let look = gui.parts.Look { theme: gui.theme.Theme.dark(), motion: .Reduced }
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        machines_sidebar(mut v, "sidebar", stage.state, stage.contents, look)
+        machines_over(mut v, "over", stage.state, stage.contents, look)
+    }
+}
+
+priv fn hear_machines(mut stage: MachinesStage, move event: MachinesEvent, move commands: ui.Cmds<MachinesEvent>) -> ui.Cmds<MachinesEvent> {
+    let asked = stage.state.receive(event, stage.contents)
+    if !asked.is_empty() { stage.requests = asked.clone() }
+    for request in asked {
+        if request is .SetFocus { focus } { stage.contents.focus = focus }
+        if request.keyboard_place(stage.state, sidebar_id(), over_id()) is .Some(place) { commands.focus(place) }
+    }
+    commands
+}
+
+priv fn machines_scene(mut stage: MachinesStage) -> ui.Scene<MachinesEvent> {
+    let scene = ui.Scene.open<MachinesEvent>(8192, 1000.0, 1200.0)
+    scene.prefer(gui.tokens.MotionChoice.Reduced.preference())
+    scene.rebase_clock(stage.now)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_machines)
+    scene
+}
+
+priv const LONG_AFTER: u64 = 1_000_000_000
+
+priv fn redraw(mut scene: ui.Scene<MachinesEvent>, mut stage: MachinesStage) {
+    stage.now += LONG_AFTER
+    scene.input_with(mut stage, .Tick { now_ns: stage.now }, draw_machines, hear_machines)
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_machines)
+}
+
+priv fn click_place(mut scene: ui.Scene<MachinesEvent>, mut stage: MachinesStage, place: ui.Id) fails { std.NotFound } {
+    let .Some(rect) = scene.rect_of(place) else { fail std.NotFound {} }
+    let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    scene.input_with(mut stage, .Down { x, y }, draw_machines, hear_machines)
+    scene.input_with(mut stage, .Up { x, y }, draw_machines, hear_machines)
+    for _ in 0..2 { redraw(mut scene, mut stage) }
+}
+
+priv fn heading_of(number: u64) -> ui.Id fails { std.NotFound } {
+    MachinesRequest.FocusHeading(machine_key(number)).keyboard_place(MachinesState.new(), sidebar_id(), over_id()) ?? fail std.NotFound {}
+}
+
+test "every place of the machines the keyboard is sent to exists on screen" {
+    let stage = machines_stage()?
+    let scene = machines_scene(mut stage)
+    let places: Vec<MachinesRequest> = [.FocusSwitcher, .FocusHeading(machine_key(1)), .FocusHeading(machine_key(3)), .Of { machine: machine_key(2), request: .Focus(.Tree) }]
+    for request in places {
+        let .Some(place) = request.keyboard_place(stage.state, sidebar_id(), over_id()) else { assert false }
+        assert scene.rect_of(place).is_some()
+    }
+}
+
+test "a click on a heading fills the sidebar with that machine, and the way back brings all of them" {
+    let stage = machines_stage()?
+    let scene = machines_scene(mut stage)
+    click_place(mut scene, mut stage, heading_of(2)?)?
+    assert stage.contents.focus == .On(machine_key(2))
+    assert scene.rect_of(heading_of(1)?).is_none()
+    let switcher = MachinesRequest.FocusSwitcher.keyboard_place(stage.state, sidebar_id(), over_id()) ?? fail std.NotFound {}
+    click_place(mut scene, mut stage, switcher.child("focused 2").child("back"))?
+    assert stage.contents.focus == .Everything
+    assert !stage.state.has_something_open()
+    assert scene.rect_of(heading_of(1)?).is_some()
+}
+
+test "the heading that travels leaves from where the heading really stands" {
+    let stage = machines_stage()?
+    for section in mut stage.contents.sections { section.contents.meters = .Some(sample_meters()) }
+    let scene = machines_scene(mut stage)
+    let .Some(followed) = stage.contents.followed() else { assert false }
+    let .Some(first) = scene.rect_of(heading_of(1)?) else { assert false }
+    let .Some(switcher) = scene.rect_of(MachinesRequest.FocusSwitcher.keyboard_place(stage.state, sidebar_id(), over_id()) ?? fail std.NotFound {}) else { assert false }
+    assert first.y == height_above_spaces(stage.contents.told(followed))
+    assert switcher.y == switcher_top(gui.tokens.Measure.standard())
+}
+
+test "with reduced motion a machine takes its place at once, without sliding" {
+    let stage = machines_stage()?
+    let scene = machines_scene(mut stage)
+    let tree = MachinesRequest.Of { machine: machine_key(2), request: .Focus(.Tree) }.keyboard_place(stage.state, sidebar_id(), over_id()) ?? fail std.NotFound {}
+    let .Some(before) = scene.rect_of(tree) else { assert false }
+    stage.contents.focus = .On(machine_key(2))
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_machines)
+    let .Some(at_once) = scene.rect_of(tree) else { assert false }
+    redraw(mut scene, mut stage)
+    let .Some(settled) = scene.rect_of(tree) else { assert false }
+    assert at_once.y < before.y && at_once.y == settled.y
+}
+
+test "with one machine there is neither switcher nor heading" {
+    let stage = machines_stage()?
+    stage.contents.sections.truncate(1)
+    let scene = machines_scene(mut stage)
+    assert scene.rect_of(heading_of(1)?).is_none()
+    assert scene.rect_of(sidebar_id().child("parts").child("switcher place")).is_none()
+    assert scene.rect_of(sidebar_id().child("alone")).is_some()
+}
+
+test "Enter on a heading reached with the arrows focuses its machine" {
+    let stage = machines_stage()?
+    let scene = machines_scene(mut stage)
+    scene.input_with(mut stage, .Focus { id: heading_of(1)? }, draw_machines, hear_machines)
+    scene.input_with(mut stage, .Key { key: .Down, mods: ui.Mods {} }, draw_machines, hear_machines)
+    assert stage.requests[stage.requests.len() - 1] == .Of { machine: machine_key(1), request: .Focus(.Tree) }
+    scene.input_with(mut stage, .Key { key: .End, mods: ui.Mods {} }, draw_machines, hear_machines)
+    scene.input_with(mut stage, .Key { key: .Down, mods: ui.Mods {} }, draw_machines, hear_machines)
+    scene.input_with(mut stage, .Key { key: .Enter, mods: ui.Mods {} }, draw_machines, hear_machines)
+    assert stage.contents.focus == .On(machine_key(2))
+}
+
+test "the switcher opens under itself and picks with the keyboard alone" {
+    let stage = machines_stage()?
+    let scene = machines_scene(mut stage)
+    let switcher = MachinesRequest.FocusSwitcher.keyboard_place(stage.state, sidebar_id(), over_id()) ?? fail std.NotFound {}
+    scene.input_with(mut stage, .Focus { id: switcher }, draw_machines, hear_machines)
+    for key in [ui.KeyIn.Enter, .Down, .Down, .Enter] {
+        scene.input_with(mut stage, .Key { key, mods: ui.Mods {} }, draw_machines, hear_machines)
+        redraw(mut scene, mut stage)
+    }
+    assert stage.contents.focus == .On(machine_key(1))
+}

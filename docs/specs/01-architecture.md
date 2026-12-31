@@ -60,6 +60,7 @@ A test reads the libraries `vlad` is linked to and fails when one of them draws.
 | Text, undo, saved version, conflicts | Core |
 | Cursor and selection | Core, one per client, so an edit elsewhere moves them correctly |
 | Files, git, settings, meters, usage | Core |
+| The list of machines | Core of this machine |
 | Selected tab, folder in use, scroll, focus, open popup, animation | Client |
 | Fonts and colours on screen | Client, from settings the core sends |
 
@@ -111,6 +112,11 @@ Icons are named by meaning (`agent.working`, `file.markdown`); only `icons` know
 changing the icon set is a change to one package.
 
 ## Remote
+
+The core of this machine keeps a list of others, reached through `ssh`: [Machines](13-machines.md). A client holds one
+`Connection` per machine in a `Fleet`, which steps each one alone and labels every change with its machine. Running
+`ssh` stands behind two services of `client`: `Lines`, one byte stream per machine, and `Errands`, one command per
+machine that ends by itself. What to look for there, what to offer and what `ssh` meant are functions over text.
 
 With `VLAD_HOST` set to a host name or `user@host`, the window, `vlad tui` and the commands speak to
 the core of that machine. The client runs `ssh -T -o BatchMode=yes -- HOST vlad bridge` and the

@@ -1,0 +1,84 @@
+namespace client
+
+pub service Lines {
+    fn open(machine: contract.machines.Machine, place: CorePlace) fails { Unreachable };
+    fn descriptor(machine: contract.machines.Machine) -> Option<i32>;
+    fn receive(machine: contract.machines.Machine, mut into: std.bytes.Bytes) -> Arrival fails { Broken };
+    fn send(machine: contract.machines.Machine, bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken };
+    fn retire_core(machine: contract.machines.Machine) fails { Broken };
+    fn close(machine: contract.machines.Machine);
+}
+
+priv struct HeldLine { machine: contract.machines.Machine, passage: Passage }
+
+pub layer Lines.Live: Lines needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, machine.Kernel } {
+    let lines: Shared<Mutex<Vec<HeldLine>>> = Shared.new_mutex<Vec<HeldLine>>(Vec.new_linear<HeldLine>())
+    defer release_lines(move lines)
+    fn open(machine: contract.machines.Machine, place: CorePlace) fails { Unreachable } {
+        let opened = opened_line(place)?
+        lines.with_mutex { mut held => {
+            end_toward(taken(mut held, machine))
+            put_back_line(mut held, machine, move opened)
+        } }
+    }
+    fn descriptor(machine: contract.machines.Machine) -> Option<i32> {
+        lines.with_mutex { mut held => match passage_of(held, machine) { .Some(at) => descriptor_of(held.view_linear()[at].passage), .None => .None } }
+    }
+    fn receive(machine: contract.machines.Machine, mut into: std.bytes.Bytes) -> Arrival fails { Broken } {
+        lines.with_mutex { mut held => {
+            let passage = taken(mut held, machine)
+            let arrival = try receive_toward(mut passage, mut into)
+            put_back_line(mut held, machine, move passage)
+            arrival?
+        } }
+    }
+    fn send(machine: contract.machines.Machine, bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } {
+        lines.with_mutex { mut held => {
+            let passage = taken(mut held, machine)
+            let sent = try send_toward(mut passage, bytes, from)
+            put_back_line(mut held, machine, move passage)
+            sent?
+        } }
+    }
+    fn retire_core(machine: contract.machines.Machine) fails { Broken } {
+        lines.with_mutex { mut held => match passage_of(held, machine) { .Some(at) => retire_toward(held.view_linear()[at].passage)?, .None => fail not_open() } }
+    }
+    fn close(machine: contract.machines.Machine) { lines.with_mutex { mut held => end_toward(taken(mut held, machine)) } }
+}
+
+priv fn passage_of(lines: Vec<HeldLine>, machine: contract.machines.Machine) -> Option<u64> { lines.find_index { line => line.machine == machine } }
+
+priv fn taken(mut lines: Vec<HeldLine>, machine: contract.machines.Machine) -> Passage {
+    let .Some(at) = passage_of(lines, machine) else { return .Shut }
+    match lines.try_remove(at) {
+        .Some(line) => {
+            let HeldLine { machine: _, passage } = move line
+            passage
+        }
+        .None => .Shut
+    }
+}
+
+priv fn put_back_line(mut lines: Vec<HeldLine>, machine: contract.machines.Machine, move passage: Passage) {
+    lines.push_linear(HeldLine { machine, passage: move passage })
+}
+
+priv fn release_lines(move lines: Shared<Mutex<Vec<HeldLine>>>) needs { std.sys.Net, std.sys.Process } {
+    Shared.release_mutex_with(move lines) { move held => end_every_line(move held) }
+}
+
+priv fn end_every_line(move lines: Vec<HeldLine>) needs { std.sys.Net, std.sys.Process } {
+    lines.drain_with { move line => {
+        let HeldLine { machine: _, passage } = move line
+        end_toward(move passage)
+    } }
+}
+
+layer ByteStream.OfMachine(machine: contract.machines.Machine, place: CorePlace): ByteStream needs { Lines } {
+    fn open() fails { Unreachable } { Lines.open(machine, place)? }
+    fn descriptor() -> Option<i32> { Lines.descriptor(machine) }
+    fn receive(mut into: std.bytes.Bytes) -> Arrival fails { Broken } { Lines.receive(machine, mut into)? }
+    fn send(bytes: std.bytes.Bytes, from: u64) -> u64 fails { Broken } { Lines.send(machine, bytes, from)? }
+    fn retire_core() fails { Broken } { Lines.retire_core(machine)? }
+    fn close() { Lines.close(machine) }
+}

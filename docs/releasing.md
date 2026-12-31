@@ -41,6 +41,7 @@ A published release that turns out bad is answered by a newer version. Deleting 
 | Tests | The fast suite fails |
 | Linux | A program needs a library that no desktop is sure to have |
 | macOS | `Vlad.app` is not sealed, does not tell the version, or needs a library that macOS does not have |
+| Servers | `vlad` for servers needs a library, does not start on an old processor, or does not install, open a terminal that answers, draw `vlad tui` and uninstall on Debian 12, Ubuntu 22.04 and Alpine, on x86-64 and ARM64 |
 | List | `CHANGELOG.md` has no section for the version |
 | Containers | Installing, drawing a frame, opening a terminal or uninstalling fails on Ubuntu 24.04, Fedora or Arch |
 | Mac installer | Installing, drawing a frame, opening a terminal or uninstalling fails on macOS 15, a foreign `Vlad.app` is touched, or something carries `com.apple.quarantine` |
@@ -56,7 +57,12 @@ The secret is given to the signing step alone. GitHub attests where the files we
 |---|---|
 | `vlad-linux-x86_64.tar.gz` | `bin/vlad`, `bin/vlad-window` and `share/` |
 | `vlad-macos-arm64.tar.gz` | `Vlad.app`, signed ad hoc, never notarised |
+| `vlad-linux-x86_64-server.tar.gz`, `vlad-linux-arm64-server.tar.gz` | `bin/vlad` alone, linked with musl, for servers |
 | `latest.json`, `latest.json.sig` | What Vlad reads: version, date, what is new, and the size and SHA-256 of each file |
 | `SHA256SUMS` | What the installer reads |
+
+The window needs AVX2 and glibc 2.39, because it uses the libraries of the desktop. `vlad` alone needs neither: built for a
+plain processor (`BLOOD_CPU=generic`) with musl inside, one file runs on every Linux of its processor. The names of the
+other archives never change, because every installed copy looks for its own name in `latest.json`.
 
 wgpu-native is linked into `vlad-window`, because no distribution ships it. Everything else comes from the system.

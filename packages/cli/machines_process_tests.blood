@@ -1,0 +1,137 @@
+namespace cli
+
+priv const PRETEND_NETWORK: str = r#"#!/bin/sh
+folder=${0%/bin/ssh}
+echo "$*" >>"$folder/asked"
+verbose=no
+for word in "$@"; do case $word in -v) verbose=yes ;; esac; done
+while [ "$1" != -- ]; do shift; done
+there=$folder/$2
+shift 2
+if [ -e "$there/closed" ]; then
+    echo "ssh: connect to host ${there##*/} port 22: Connection refused" >&2
+    exit 255
+fi
+if [ -e "$there/unknown" ]; then
+    [ "$verbose" = yes ] && echo "debug1: Server host key: ssh-ed25519 SHA256:trial" >&2
+    if [ -n "$SSH_ASKPASS" ] && [ "$("$SSH_ASKPASS" "Are you sure you want to continue connecting (yes/no/[fingerprint])? ")" = SHA256:trial ]; then
+        rm "$there/unknown"
+        echo "Permission denied (none)." >&2
+        exit 255
+    fi
+    echo "Host key verification failed." >&2
+    exit 255
+fi
+mkdir -p "$there/run"
+chmod 700 "$there/run"
+cd "$there" || exit 1
+echo $$ >"$there/crossing"
+exec env -i PATH=/usr/bin:/bin HOME="$there" SHELL=/bin/sh VLAD_INSTANCE=clitrial XDG_RUNTIME_DIR="$there/run" VLAD_TRIAL_SHELF="$VLAD_TRIAL_SHELF" VLAD_TRIAL_KEY="$VLAD_TRIAL_KEY" sh -c "$*"
+"#
+
+priv struct Near { trial: Trial, port: u16 }
+
+priv fn at_the_near(near: Near, words: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let folder = near.trial.folder.clone()
+    let environment: Vec<str> = [
+        "PATH=$folder/bin:/usr/bin:/bin",
+        "HOME=$folder",
+        "PWD=$folder",
+        "SHELL=/bin/sh",
+        "VLAD_INSTANCE=clitrial",
+        "XDG_RUNTIME_DIR=$folder",
+        "XDG_STATE_HOME=$folder/state",
+        "XDG_CONFIG_HOME=$folder/config",
+        "VLAD_TRIAL_SHELF=http://127.0.0.1:${near.port}",
+        "VLAD_TRIAL_KEY=${std.enc.base64_str(std.crypto.ed25519_public(TRIAL_SEED), .Standard)}",
+    ]
+    let output = std.sys.Process.run_status(std.sys.Command { args: words.clone(), env: .Some(environment), cwd: folder, ..std.sys.command(near.trial.program) })?
+    let code: u8 = if output.status is .Code(number) { number } else { 255 }
+    Ran { code, said: output.stdout.clone(), complained: output.stderr.clone() }
+}
+
+priv fn stop_machine(place: Installation, name: str) needs { std.sys.Process, std.sys.Stdio } {
+    let there = "${place.trial.folder}/$name"
+    let script = "[ ! -x \"$$1/.local/bin/vlad\" ] || env -i PATH=/usr/bin:/bin HOME=\"$$1\" VLAD_INSTANCE=clitrial XDG_RUNTIME_DIR=\"$$1/run\" \"$$1/.local/bin/vlad\" core stop --stop-working-agents"
+    let ran = try std.sys.Process.run_status(std.sys.Command { args: ["-c", script, "sh", there], ..std.sys.command("sh") })
+    if ran is .Err(problem) { std.sys.Stdio.eprintln("the trial core of $name was not stopped: $problem") }
+}
+
+@target(os: "linux")
+@tag("processes")
+@timeout(ms: 900_000)
+test "two machines are added, one is given Vlad after a yes, both answer, and one that goes away disturbs no other" {
+    provide { ShelfHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = installed_in(folder.path(), .Whole)?
+        for name in ["one.invalid", "two.invalid"] { std.sys.Fs.make_dir_all("${place.trial.folder}/$name")? }
+        write_program("${place.trial.folder}/bin/ssh", PRETEND_NETWORK)?
+        std.sys.write_text("${place.trial.folder}/one.invalid/unknown", "")?
+        put_version(place.base, "${place.shelf}/0.2.0", .Whole, "0.2.0")?
+        prepare("sh", ["-c", "mkdir -p \"$$1/share/applications\" \"$$1/share/icons/hicolor/scalable/apps\"; printf 'Exec=vlad\n' >\"$$1/share/applications/vlad.desktop\"; : >\"$$1/share/icons/hicolor/scalable/apps/vlad.svg\"", "sh", "${place.shelf}/0.2.0"], "")?
+        publish(place, "0.2.0")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_shelf(listener, place.shelf) }
+            let gone_through: Option<()> = try speak_to_two_machines(place, port)
+            close_shelf(port)
+            std.tasks.Task.join_ok(move server)
+            assert gone_through is .Some(_)
+        }
+    }
+}
+
+priv fn speak_to_two_machines(place: Installation, port: u16) needs { RemoteHost } fails { std.Malformed, std.sys.IoError } {
+    let near = Near { trial: Trial { folder: place.trial.folder.clone(), program: place.trial.program.clone() }, port }
+    defer stop(place.trial)
+    defer stop_machine(place, "one.invalid")
+    defer stop_machine(place, "two.invalid")
+    let folder = place.trial.folder.clone()
+
+    let shown = at_the_near(near, ["machine", "add", "one.invalid", "--name", "one"])?
+    assert shown.code == 0 && shown.said.contains("SHA256:trial") && shown.said.contains("vlad machine connect one --trust SHA256:trial")
+    let wrong = at_the_near(near, ["machine", "connect", "one", "--trust", "SHA256:other"])?
+    assert wrong.code == 1 && std.sys.Fs.exists("$folder/one.invalid/unknown")?
+    let trusted = at_the_near(near, ["machine", "connect", "one", "--trust", "SHA256:trial"])?
+    assert trusted.code == 1 && trusted.complained.contains("Vlad is not installed on one") && !std.sys.Fs.exists("$folder/one.invalid/unknown")?
+    assert at_the_near(near, ["machine", "add", "two.invalid", "--name", "second"])?.code == 0
+
+    let unasked = at_the_near(near, ["machine", "install", "one"])?
+    assert unasked.code == 1 && unasked.complained.contains("--yes") && !std.sys.Fs.exists("$folder/one.invalid/.local")?
+    for name in ["one", "second"] {
+        let installed = at_the_near(near, ["machine", "install", name.clone(), "--yes"])?
+        assert installed.complained.contains("Placing") && installed.code == 0 && installed.said.contains("Vlad 0.2.0 is on $name")
+    }
+    assert std.sys.Fs.read_text("$folder/one.invalid/.local/state/vlad/installed")?.starts_with("installed by vlad 1\nversion 0.2.0\n")
+    assert std.sys.Fs.read_text("$folder/one.invalid/.local/share/applications/vlad.desktop")? == "Exec=\"$folder/one.invalid/.local/bin/vlad\" %f\n"
+
+    assert at_the_near(near, ["--on", "one", "space", "add", "web", "/"])?.code == 0
+    assert at_the_near(near, ["space", "add", "api", "/", "--on=second"])?.code == 0
+    assert at_the_near(near, ["--on", "one", "space", "list"])?.said.contains("web")
+    let other = at_the_near(near, ["--on", "second", "space", "list"])?.said
+    assert other.contains("api") && !other.contains("web")
+    assert !at_the_near(near, ["space", "list"])?.said.contains("web")
+    assert at_the_near(near, ["--on", "second", "tab", "open", "api"])?.code == 0
+    assert at_the_near(near, ["--on", "second", "tab", "send", "2", "pwd >$$HOME/sent"])?.code == 0
+    let deadline = std.sys.Clock.now() + SETTLED_WITHIN_NS
+    while !std.sys.Fs.exists("$folder/two.invalid/sent")? && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.nanos(10_000_000)) }
+    assert std.sys.Fs.exists("$folder/two.invalid/sent")? && !std.sys.Fs.exists("$folder/one.invalid/sent")?
+
+    std.sys.write_text("$folder/one.invalid/closed", "")?
+    let away = at_the_near(near, ["--on", "one", "space", "list"])?
+    assert away.code == 3 && away.complained.contains("one is away: ssh: connect to host one.invalid port 22: Connection refused")
+    assert at_the_near(near, ["--on", "second", "space", "list"])?.said.contains("api")
+    let listed = at_the_near(near, ["machine", "list"])?
+    assert listed.code == 0 && listed.said.contains("Connection refused") && listed.said.contains("Connected")
+
+    assert at_the_near(near, ["core", "stop"])?.code == 0
+    assert std.sys.Fs.read_text("$folder/state/vlad/clitrial/machines.json")?.contains("second")
+    assert at_the_near(near, ["machine", "pause", "second"])?.code == 0
+    assert at_the_near(near, ["--on", "second", "space", "list"])?.complained.contains("second is paused")
+    assert at_the_near(near, ["machine", "remove", "one"])?.code == 0
+    let gone = at_the_near(near, ["--on", "one", "space", "list"])?
+    assert gone.code == 1 && gone.complained.contains("There is no machine one")
+}

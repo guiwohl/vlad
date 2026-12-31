@@ -22,13 +22,34 @@ fn State.rows_area(state: State, area: tui.drawing.Area) -> tui.drawing.Area {
 }
 
 priv fn State.draw_agents(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
-    if state.letters() is .Some(letters) { return state.draw_letters(mut grid, area, letters) }
+    if state.waiting.is_on() { return state.draw_letters(mut grid, area) }
     state.draw_figures(mut grid, area)
-    let rows = state.agent_rows()
+    let rows = state.list_rows(.AsLeft)
     let body = state.rows_area(area)
     let first = state.first_agent_row(rows, body)
-    let guides = presenting.spaces.guides_of([row.depth for row in rows])
-    for step in 0..std.num.min(body.height, rows.len() - first) { state.draw_row(mut grid, body.line(step), rows[first + step], guides[first + step], []) }
+    for step in 0..std.num.min(body.height, rows.len() - first) { state.draw_list_row(mut grid, body.line(step), rows[first + step], []) }
+}
+
+fn State.draw_list_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, row: ListRow, letters: [presenting.jumping.Letter]) {
+    match row {
+        .Everything(waiting) => {
+            let rest = tui.drawing.write_at_end(mut grid, line, attention_marks(presenting.spaces.Attention { waiting }), .Waiting)
+            let _ = tui.drawing.write(mut grid, rest, "‹ ${presenting.machines.EVERY_MACHINE}", .Quiet)
+        }
+        .Machine(machine) => state.draw_heading(mut grid, line, machine)
+        .Item { machine, row: item, guides } => state.draw_row(mut grid, line, client.OnMachine { machine, id: item.clone() }, guides, letters)
+    }
+    if state.focus == .List && state.cursor == .Some(row.spot()) { tui.drawing.highlight(mut grid, line) }
+}
+
+priv fn State.draw_heading(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, machine: presenting.machines.Machine) {
+    let (words, ink): (str, tui.drawing.Ink) = match machine.place {
+        .Here => ("", .Quiet)
+        .Elsewhere { standing, .. } => (standing.glance(), if standing.tone() == .Asking { .Waiting } else { .Quiet })
+    }
+    let rest = tui.drawing.write_at_end(mut grid, line, words, ink)
+    let named = tui.drawing.write(mut grid, rest, machine.name(), if machine.answers() { .Accent } else { .Quiet })
+    let _ = tui.drawing.write(mut grid, named, attention_marks(machine.calls()), .Waiting)
 }
 
 fn State.draw_figures(state: State, mut grid: terminal.Grid, area: tui.drawing.Area) {
@@ -37,29 +58,26 @@ fn State.draw_figures(state: State, mut grid: terminal.Grid, area: tui.drawing.A
     if !figures.is_empty() { tui.drawing.separate(mut grid, area.line(figures.len())) }
 }
 
-priv fn State.agent_rows(state: State) -> Vec<presenting.spaces.Row> {
-    if state.organisation() is .Some(organisation) { presenting.spaces.rows_of(organisation) } else { [] }
-}
-
-priv fn State.shown_node(state: State) -> Option<presenting.spaces.Node> {
+priv fn State.shown_spot(state: State) -> Option<Spot> {
     if state.focus == .List { return state.cursor }
-    state.current_tab().map { move tab => presenting.spaces.Node.Tab(tab.tab) }
+    if state.current_tab() is .Some(tab) { .Some(.Node(state.on_hand(presenting.spaces.Node.Tab(tab.tab)))) } else { .None }
 }
 
-priv fn State.first_agent_row(state: State, rows: Vec<presenting.spaces.Row>, body: tui.drawing.Area) -> u64 {
-    let chosen = state.shown_node().and_then({ move node => presenting.spaces.position_of(rows, node) }) ?? 0
+priv fn State.first_agent_row(state: State, rows: Vec<ListRow>, body: tui.drawing.Area) -> u64 {
+    let chosen = position_of(rows, state.shown_spot()) ?? 0
     tui.drawing.first_shown(chosen, rows.len(), body.height)
 }
 
-fn State.node_at(state: State, area: tui.drawing.Area, row: u64) -> Option<presenting.spaces.Node> {
+fn State.spot_in_list(state: State, area: tui.drawing.Area, row: u64) -> Option<Spot> {
     let body = state.rows_area(area)
     if !body.contains(area.column, row) { return .None }
-    let rows = state.agent_rows()
+    let rows = state.list_rows(.AsLeft)
     let at = state.first_agent_row(rows, body) + row - body.row
-    if at < rows.len() { .Some(rows[at].node()) } else { .None }
+    if at < rows.len() { .Some(rows[at].spot()) } else { .None }
 }
 
-fn State.draw_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, row: presenting.spaces.Row, guides: [presenting.spaces.Guide], letters: [presenting.jumping.Letter]) {
+priv fn State.draw_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, named: client.OnMachine<presenting.spaces.Row>, guides: [presenting.spaces.Guide], letters: [presenting.jumping.Letter]) {
+    let row = named.id
     for level in 0..guides.len { let _ = tui.drawing.write(mut grid, line.after(1 + level * 2), guide_mark(guides[level]), .Quiet) }
     let place = line.after(1 + row.depth * 2)
     match row.subject {
@@ -73,14 +91,14 @@ fn State.draw_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area,
             let name = tui.drawing.write(mut grid, rest, "${fold_mark(space.fold)} ", .Quiet)
             let _ = tui.drawing.write(mut grid, name, space.name, .Strong)
         }
-        .Tab(tab) => state.draw_tab_row(mut grid, line, place, tab, letter_of(tab.tab, letters))
+        .Tab(tab) => state.draw_tab_row(mut grid, line, place, client.OnMachine { machine: named.machine, id: tab.clone() }, letter_of(tab.tab, letters))
     }
-    if state.focus == .List && state.cursor == .Some(row.node()) { tui.drawing.highlight(mut grid, line) }
 }
 
-priv fn State.draw_tab_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, place: tui.drawing.Area, tab: contract.organisation.Tab, letter: Option<presenting.jumping.Letter>) {
+priv fn State.draw_tab_row(state: State, mut grid: terminal.Grid, line: tui.drawing.Area, place: tui.drawing.Area, named: client.OnMachine<contract.organisation.Tab>, letter: Option<presenting.jumping.Letter>) {
+    let tab = named.id
     let ink = status_ink(tab.status)
-    let is_current = state.current_tab().map({ move current => current.tab }) == .Some(tab.tab)
+    let is_current = state.tab_at_hand() == .Some(client.OnMachine { machine: named.machine, id: tab.tab })
     if is_current { let _ = tui.drawing.write(mut grid, line, ">", .Accent) }
     let word = if tab.status == .Idle { "" } else { presenting.spaces.status_word(tab.status) }
     let rest = tui.drawing.write_at_end(mut grid, place, word, ink)

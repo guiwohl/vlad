@@ -17,7 +17,7 @@ struct Shell {
     surface: Surface
     keys: ui.terminal.InputTracker
     quit_key: QuitKey
-    line: Option<Line>
+    lines: Vec<Line>
     pointer: ui.canvas.Pt
     scrolling: Scrolling
     hovered: Ground
@@ -65,7 +65,7 @@ fn now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: st
 
 fn after(moment: std.time.Instant, nanoseconds: u64) -> std.time.Instant { std.time.Instant { ns: moment.ns + nanoseconds } }
 
-priv fn open_shell(home_directory: str, size: ui.Size, surface: Surface) -> Shell needs { ui.WindowHost, std.sys.Clock, Desktop } fails { WindowError } {
+priv fn open_shell(home_directory: str, core_place: client.CorePlace, size: ui.Size, surface: Surface) -> Shell needs { ui.WindowHost, std.sys.Clock, Desktop } fails { WindowError } {
     let mode = match surface {
         .OnDesktop => ui.SurfaceMode.Standard { start_hidden: true, tabbed: settings.this_platform() == .MacOs }
         .Offscreen => ui.SurfaceMode.Headless { scale: .Retina2x }
@@ -76,7 +76,7 @@ priv fn open_shell(home_directory: str, size: ui.Size, surface: Surface) -> Shel
     let preferences = Preferences.standard()
     let faces = gui.fonts.Faces.none()
     let _ = load_fonts(mut window, mut faces, preferences.fonts) catch { gui.fonts.NoFace { .. } => fail WindowError.NoFont }
-    let start = Start { home_directory: home_directory.clone(), cell: preferences.terminal.cell(window), code_cell: code_cell(window, preferences) }
+    let start = Start { home_directory: home_directory.clone(), core_place: core_place.clone(), cell: preferences.terminal.cell(window), code_cell: code_cell(window, preferences) }
     Shell {
         window,
         faces,
@@ -85,7 +85,7 @@ priv fn open_shell(home_directory: str, size: ui.Size, surface: Surface) -> Shel
         surface,
         keys: ui.terminal.InputTracker.new(),
         quit_key: QuitKey.at_rest(),
-        line: .None,
+        lines: [],
         pointer: ui.canvas.Pt { x: -1.0, y: -1.0 },
         scrolling: Scrolling.still(),
         hovered: .Chrome,
@@ -125,7 +125,7 @@ fn code_cell(window: ui.Window, preferences: Preferences) -> gui.text.Cell needs
 fn Shell.is_running(shell: Shell) -> bool { shell.window.is_open() && !shell.closing }
 
 priv fn close_shell(mut shell: Shell) needs { ui.WindowHost } {
-    hang_up(mut shell.line)
+    hang_up_each(mut shell.lines)
     hang_up(mut shell.theme_line)
     shell.release_retired()
     if shell.state.editor.picture is .Some(shown) && shown.picture is .Some(picture) { shell.window.release_image(picture.image) }
@@ -136,7 +136,7 @@ priv fn close_shell(mut shell: Shell) needs { ui.WindowHost } {
 }
 
 priv fn take_turn(mut shell: Shell, start_core: || -> client.CoreStart from { start_core })
-    needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop }
+    needs { ui.WindowHost, std.sys.Clock, client.Lines, client.Errands, Desktop }
 {
     let events = std.buf.filled<ui.engine.HostEvent>(EVENTS_AT_ONCE, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let room = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, EVENTS_AT_ONCE)
@@ -160,7 +160,7 @@ fn Shell.tell(mut shell: Shell, message: Message) needs { ui.WindowHost, std.sys
     shell.note_change(message, moment)
     let is_left_to_echo = shell.state.leaves_drawing_to_echo(message)
     let effects = shell.state.update(message, moment)
-    if !is_left_to_echo { shell.haste = if message is .CoreChanged(.Happened { .. }) && shell.haste != .Now { .WhenPaced } else { .Now } }
+    if !is_left_to_echo { shell.haste = if message is .CoreChanged(.Heard { change: .Happened { .. }, .. }) && shell.haste != .Now { .WhenPaced } else { .Now } }
     shell.perform(effects)
 }
 
@@ -169,7 +169,7 @@ priv fn Shell.patience(shell: Shell, now: std.time.Instant) -> u64 {
     let wake = gui.terminal.earliest(shell.state.wakes_at(), shell.frame_due(now))
     wake = gui.terminal.earliest(wake, gui.terminal.earliest(gui.terminal.earliest(shell.scrolls_at(now), shell.settles_at(now)), .Some(shell.theme_due(now))))
     wake = gui.terminal.earliest(wake, gui.terminal.earliest(shell.errands_due, shell.renews_at()))
-    if shell.state.connection.has_unsent_bytes() { wake = gui.terminal.earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
+    if shell.state.has_unsent_bytes() { wake = gui.terminal.earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
     let .Some(moment) = wake else { return std.u32.MAX.to_u64() }
     (moment.ns.saturating_sub(now.ns) + 999_999) / 1_000_000
 }
@@ -200,11 +200,11 @@ priv fn Shell.pane_changed(shell: Shell) -> bool {
 }
 
 priv fn Shell.hear_core(mut shell: Shell, start_core: || -> client.CoreStart from { start_core })
-    needs { ui.WindowHost, std.sys.Clock, client.ByteStream, Desktop }
+    needs { ui.WindowHost, std.sys.Clock, client.Lines, client.Errands, Desktop }
 {
     let failure: Option<str> = .None
     let went_without_shell = false
-    let changes = shell.state.connection.step(now()) { =>
+    let changes = shell.state.fleet.step(now()) { =>
         let start = start_core()
         if start is .Failed(explanation) { failure = .Some(explanation.clone()) }
         if start == .StartedWithoutShell { went_without_shell = true }
@@ -214,11 +214,11 @@ priv fn Shell.hear_core(mut shell: Shell, start_core: || -> client.CoreStart fro
     if went_without_shell { shell.tell(.ShellPathUnread) }
     let line_changed = false
     for change in changes {
-        if change is .StatusChanged { line_changed = true }
+        if change is .Heard { change: .StatusChanged, .. } { line_changed = true }
         shell.tell(.CoreChanged(change.clone()))
     }
-    if line_changed { hang_up(mut shell.line) }
-    listen_on(client.ByteStream.descriptor(), mut shell.line, shell.window)
+    if line_changed { hang_up_each(mut shell.lines) }
+    listen_on_each(shell.state.fleet.descriptors(), mut shell.lines, shell.window)
 }
 
 fn Shell.draw_frame(mut shell: Shell) needs { ui.WindowHost, std.sys.Clock, Desktop } {

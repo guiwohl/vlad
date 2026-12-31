@@ -156,6 +156,18 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.go_to_tab_8` | Go to tab 8 | Linux only: `Alt+8`<br>macOS only: `Cmd+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 8. |
 | `keys.go_to_tab_9` | Go to tab 9 | Linux only: `Alt+9`<br>macOS only: `Cmd+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Selects tab 9. |
 | `keys.jump` | Jump key | `Ctrl+B` | a shortcut such as Ctrl+Shift+T, a single character, or none. Applies: in a terminal | In a terminal, shows the letter of every session: press it, then the letter. Twice sends it once to the program. |
+| `keys.next_machine` | Next machine | `Ctrl+Alt+Down` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, focuses the next one. |
+| `keys.previous_machine` | Previous machine | `Ctrl+Alt+Up` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, focuses the previous one. |
+| `keys.all_machines` | All machines | `Ctrl+Alt+0` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows all of them. |
+| `keys.focus_machine_1` | Focus machine 1 | `Ctrl+Alt+1` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 1 of the sidebar. |
+| `keys.focus_machine_2` | Focus machine 2 | `Ctrl+Alt+2` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 2 of the sidebar. |
+| `keys.focus_machine_3` | Focus machine 3 | `Ctrl+Alt+3` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 3 of the sidebar. |
+| `keys.focus_machine_4` | Focus machine 4 | `Ctrl+Alt+4` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 4 of the sidebar. |
+| `keys.focus_machine_5` | Focus machine 5 | `Ctrl+Alt+5` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 5 of the sidebar. |
+| `keys.focus_machine_6` | Focus machine 6 | `Ctrl+Alt+6` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 6 of the sidebar. |
+| `keys.focus_machine_7` | Focus machine 7 | `Ctrl+Alt+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 7 of the sidebar. |
+| `keys.focus_machine_8` | Focus machine 8 | `Ctrl+Alt+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 8 of the sidebar. |
+| `keys.focus_machine_9` | Focus machine 9 | `Ctrl+Alt+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 9 of the sidebar. |
 | `keys.larger_text` | Larger terminal text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text larger. |
 | `keys.smaller_text` | Smaller terminal text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text smaller. |
 | `keys.terminal_copy` | Copy | `Ctrl+Shift+C` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Copies the selection of a terminal. |

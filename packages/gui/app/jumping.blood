@@ -41,21 +41,21 @@ priv fn is_printable(key: i32) -> bool { key > ui.engine.HOST_KEY_SPACE && key !
 
 fn State.weigh_for_jumping(mut state: State, press: presenting.jumping.Press) -> presenting.jumping.Step {
     if !state.looks_at_session() { return .Pass }
-    let codes = state.jump_codes()
+    let codes = [known.code.clone() for known in state.tabs_by_code()]
     state.waiting.press(press, state.preferences.jump_prefix, codes, state.now)
 }
 
 fn State.jump_hints(state: State) -> Option<Vec<presenting.jumping.Hint>> {
-    state.waiting.hints(state.preferences.jump_prefix, state.needs.next(state.current_tab_id()))
+    state.waiting.hints(state.preferences.jump_prefix, if state.needs.next(state.tab_on_screen()) is .Some(_) { .Offered } else { .Faded })
 }
 
 fn State.jump(mut state: State, step: presenting.jumping.Step) {
     match step {
         .Pass | .Hold | .TypePrefix => ()
-        .Jump(tab) => state.jump_to(.Some(tab), "That session is gone.")
+        .Jump(code) => state.jump_to(state.tab_with_code(code), "That session is gone.")
         .GoBack => state.jump_to(state.visits.before(), "No other session was shown yet.")
         .ShowWall => state.turn_crypt()
-        .GoToNeed => state.jump_to(state.needs.next(state.current_tab_id()), "No other agent needs you.")
+        .GoToNeed => state.jump_to(state.needs.next(state.tab_on_screen()), "No other agent needs you.")
         .Search => {
             state.seeking = gui.agents.Seeking.new()
             state.panel = .Seeking
@@ -70,28 +70,52 @@ priv fn State.reply_to_jump(mut state: State, text: str) {
     state.jump_reply = .Some(JumpReply { text: text.clone(), until: std.time.Instant { ns: state.now.ns + REPLY_TIME } })
 }
 
-priv fn State.jump_to(mut state: State, tab: Option<contract.TabId>, otherwise: str) {
-    let .Some(organisation) = state.organisation() else { return }
+priv fn State.jump_to(mut state: State, tab: Option<client.OnMachine<contract.TabId>>, otherwise: str) {
+    if state.organisation() is .None { return }
     let .Some(wanted) = tab else { return state.reply_to_jump(otherwise) }
-    if presenting.spaces.tab_of(organisation, wanted).is_none() { return state.reply_to_jump(otherwise) }
+    if state.held_tab(wanted).is_none() { return state.reply_to_jump(otherwise) }
     state.select_tab(wanted)
-    for request in state.sidebar.reveal_selection(state.sidebar_contents()) {
-        if request is .ScrollTree(offset) { state.effects.push(.ScrollOnceDrawn { area: state.scroll_area(.Spaces), offset }) }
+    for request in state.sidebar.reveal_selection(state.machines_contents()) {
+        if request is .Scroll(offset) { state.effects.push(.ScrollOnceDrawn { area: state.scroll_area(.Spaces), offset }) }
     }
 }
 
-fn State.jump_codes(state: State) -> Vec<contract.jumping.TabCode> {
-    if state.connection.mirror().jump_codes() is .Some(known) { known.codes.clone() } else { [] }
+priv struct KnownCode { tab: client.OnMachine<contract.TabId>, code: str }
+
+fn State.jump_codes_of(state: State, machine: contract.machines.Machine) -> Vec<contract.jumping.TabCode> {
+    let .Some(connection) = state.connection_of(machine) else { return [] }
+    let .Some(known) = connection.mirror().jump_codes() else { return [] }
+    let machines = state.fleet.machines()
+    let before = machines.find_index({ known => known.machine == machine }) ?? 0
+    presenting.jumping.codes_on_a_machine(known.codes, presenting.jumping.MachinePosition { number: before + 1, count: machines.len() })
 }
 
-fn State.letters(state: State) -> Option<Vec<presenting.jumping.Letter>> { state.waiting.letters(state.jump_codes()) }
+priv fn State.tabs_by_code(state: State) -> Vec<KnownCode> {
+    let known: Vec<KnownCode> = []
+    for held in state.fleet.machines() {
+        for coded in state.jump_codes_of(held.machine) { known.push(KnownCode { tab: client.OnMachine { machine: held.machine, id: coded.tab }, code: coded.code.clone() }) }
+    }
+    known
+}
+
+priv fn State.tab_with_code(state: State, code: str) -> Option<client.OnMachine<contract.TabId>> {
+    for known in state.tabs_by_code() { if known.code == code { return .Some(known.tab) } }
+    .None
+}
+
+fn State.letters_of(state: State, machine: contract.machines.Machine) -> Option<Vec<presenting.jumping.Letter>> { state.waiting.letters(state.jump_codes_of(machine)) }
 
 fn State.follow_sessions(mut state: State) {
-    let tabs: Vec<contract.organisation.Tab> = if state.organisation() is .Some(organisation) { organisation.tabs.clone() } else { return }
-    state.needs.follow(tabs)
+    if state.organisation() is .None { return }
+    let needs: Vec<presenting.jumping.Need<client.OnMachine<contract.TabId>>> = []
+    for known in state.fleet.machines() {
+        let .Some(organisation) = state.organisation_of(known.machine) else { continue }
+        for tab in organisation.tabs { needs.push(presenting.jumping.Need { tab: client.OnMachine { machine: known.machine, id: tab.tab }, status: tab.status }) }
+    }
+    state.needs.follow(needs)
     if !state.looks_at_session() { state.waiting.end() }
     if state.jump_hints() is .Some(hints) { state.jump_hints_seen = hints }
-    if state.view == .Agents { state.visits.show(state.current_tab_id()) }
+    if state.view == .Agents { state.visits.show(state.tab_on_screen()) }
 }
 
 fn State.looks_at_session(state: State) -> bool {
@@ -102,9 +126,27 @@ fn State.looks_at_session(state: State) -> bool {
 
 fn seeker_id() -> ui.Id { gui.parts.curtain_place(ui.key("window").child("curtain")).child("top").child("seeker place").child("seeker") }
 
-fn State.sessions_sought(state: State) -> Vec<presenting.jumping.Session> {
-    let .Some(organisation) = state.organisation() else { return [] }
-    presenting.jumping.sessions_named(organisation, state.seeking.words)
+fn State.sessions_sought(state: State) -> Vec<gui.agents.FoundSession> {
+    let codes = state.tabs_by_code()
+    let found: Vec<gui.agents.FoundSession> = []
+    for known in state.fleet.machines() {
+        let .Some(organisation) = state.organisation_of(known.machine) else { continue }
+        let machine_name = state.machine_to_name(known.machine) ?? ""
+        for session in presenting.jumping.sessions_named(organisation, machine_name, state.seeking.words) {
+            let tab = client.OnMachine { machine: known.machine, id: session.tab }
+            let .Some(held) = presenting.spaces.tab_of(organisation, session.tab) else { continue }
+            found.push(gui.agents.FoundSession {
+                tab, name: session.name.clone(), place: state.place_words(known.machine, session.space), space: session.space.clone(), status: session.status,
+                program: held.program.clone(), signal: gui.sidebar.Signal.of(organisation, held.place.space, state.beams_of(known.machine)), code: code_among(codes, tab),
+            })
+        }
+    }
+    found
+}
+
+priv fn code_among(codes: [KnownCode], tab: client.OnMachine<contract.TabId>) -> str {
+    for known in codes { if known.tab == tab { return known.code.clone() } }
+    ""
 }
 
 pub fn seeker_field() -> ui.Id { gui.agents.seeking_field(seeker_id()) }
@@ -120,34 +162,27 @@ fn State.use_seeking(mut state: State, message: gui.agents.SeekingMessage) {
     }
 }
 
-priv fn State.session_marks(state: State) -> gui.agents.SessionMarks {
-    let sessions = if state.organisation() is .Some(organisation) {
-        [gui.agents.SessionMark { tab: tab.tab, program: tab.program.clone(), signal: gui.sidebar.Signal.of(organisation, tab.place.space, state.beams.across) } for tab in organisation.tabs]
-    } else { [] }
-    gui.agents.SessionMarks { sessions, family: state.preferences.space_avatars }
-}
-
 fn show_seeker(state: State, mut v: ui.View<Message>, openness: f32) {
     gui.parts.curtain(mut v, "curtain", openness, state.parts_look(), Message.Dismissed) { mut v =>
         v.col("top", over_the_work(state, v.vp())) { mut v =>
             v.scope("seeker place", { move used: gui.agents.SeekingMessage => Message.SeekingUsed(used) }) { mut v =>
-                gui.agents.show_seeking(mut v, "seeker", state.seeking, state.sessions_sought(), state.jump_codes(), state.session_marks(), state.parts_look())
+                gui.agents.show_seeking(mut v, "seeker", state.seeking, state.sessions_sought(), state.preferences.space_avatars, state.parts_look())
             }
         }
     }
 }
 
-fn State.letters_are_beside(state: State) -> bool { state.sidebar_shown == .Visible && state.sidebar.shows_every_letter(state.sidebar_contents()) }
+fn State.letters_are_beside(state: State) -> bool { state.sidebar_shown == .Visible && state.sidebar.shows_every_letter(state.machines_contents()) }
 
 fn show_passing_letters(state: State, mut v: ui.View<Message>) {
-    if state.letters() is .None || state.letters_are_beside() { return }
-    let contents = state.sidebar_contents()
+    if !state.waiting.is_on() || state.letters_are_beside() { return }
+    let contents = state.machines_contents()
     let room = ui.Size { w: v.vp().w - 2.0 * gui.tokens.PANE_GAP, h: v.vp().h - gui.tokens.PANE_GAP - gui.tokens.title_strip() - state.room_for_jump_hints(mut v) }
     let is_left = state.preferences.sidebar.side == .Left
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
     v.row("passing", ui.Box { h: .Fill, justify: if is_left { .Start } else { .End }, align: .Start, pad: around_panes(), style: over }) { mut v =>
-        v.scope("spaces", { move event: gui.sidebar.Event => Message.SidebarUsed(event) }) { mut v =>
-            gui.sidebar.passing_letters(mut v, "letters", state.sidebar, contents, room, state.parts_look())
+        v.scope("spaces", { move event: gui.sidebar.MachinesEvent => Message.SidebarUsed(event) }) { mut v =>
+            gui.sidebar.passing_sheets(mut v, "letters", state.sidebar, contents, room, state.parts_look())
         }
     }
 }

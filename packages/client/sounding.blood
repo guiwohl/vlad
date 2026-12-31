@@ -1,0 +1,55 @@
+namespace client
+
+const SOUNDING_COMMAND: contract.Command = .Terminal { terminal: contract.TerminalId { number: 0 }, command: .Detach }
+
+priv const SOUNDINGS_IN_A_ROW: u64 = 3
+
+priv const CALM_AFTER_NS: u64 = 2_000_000_000
+
+priv const SOUNDED_EVERY_NS: u64 = 60_000_000_000
+
+@derive(Copy, Eq, Show) enum Sounding {
+    Silent
+    Due { at: std.time.Instant, left: u64, nearest: Option<std.time.Duration> }
+    Sent { at: std.time.Instant, left: u64, nearest: Option<std.time.Duration> }
+    Resting { until: std.time.Instant }
+}
+
+fn first_sounding_after(now: std.time.Instant) -> Sounding { .Due { at: later(now, CALM_AFTER_NS), left: SOUNDINGS_IN_A_ROW, nearest: .None } }
+
+fn Sounding.wakes_at(sounding: Sounding) -> Option<std.time.Instant> { if sounding is .Due { at, .. } { .Some(at) } else { .None } }
+
+fn Member.sound(mut member: Member, now: std.time.Instant) {
+    if member.connection.status() != .Connected { return }
+    let (left, nearest) = match member.sounding {
+        .Due { at, left, nearest } if now >= at => (left, nearest)
+        .Resting(until) if now >= until => (SOUNDINGS_IN_A_ROW, Option<std.time.Duration>.None)
+        _ => return
+    }
+    member.connection.sound() catch { contract.FrameTooLarge { .. } => return }
+    member.sounding = .Sent { at: now, left: left - 1, nearest }
+}
+
+fn Member.hear_sounding(mut member: Member, now: std.time.Instant) -> Vec<FleetChange> {
+    if member.connection.status() != .Connected {
+        member.sounding = .Silent
+        return []
+    }
+    let .Sent { at, left, nearest } = member.sounding else { return [] }
+    if member.connection.awaits_sounding() { return [] }
+    let taken = std.time.nanos(now.ns - at.ns)
+    let shortest = if nearest is .Some(known) && known.ns < taken.ns { known } else { taken }
+    if left > 0 {
+        member.sounding = .Due { at: now, left, nearest: .Some(shortest) }
+        return []
+    }
+    member.sounding = .Resting(later(now, SOUNDED_EVERY_NS))
+    member.stand(.Connected { core: member.connection.core_version(), round_trip: .Some(shortest) })
+}
+
+priv fn Connection.sound(mut connection: Connection) fails { contract.FrameTooLarge } {
+    let request = connection.requests.issue(.Sounding, SOUNDING_COMMAND)?
+    enqueue_request(mut connection, request)
+}
+
+priv fn Connection.awaits_sounding(connection: Connection) -> bool { connection.requests.unanswered().any({ unanswered => unanswered.sender == .Sounding }) }

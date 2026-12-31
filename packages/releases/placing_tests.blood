@@ -55,7 +55,7 @@ priv fn is_tidy(at: OwnCopy) -> bool needs { std.sys.Fs } { (std.sys.Fs.list(at.
 
 priv fn staged(at: OwnCopy, version: str) -> Release needs { std.sys.Fs } fails { std.sys.IoError, tar.Error, Trouble } {
     let archive = good_archive(version)?
-    put_aside(at.house.ready(), unpacked(archive, .Program)?)?
+    put_aside(at.house.ready(), unpacked(archive, .Program, .Full)?)?
     release_of(version, archive)
 }
 
@@ -65,6 +65,13 @@ test "a receipt says what the installer put there, and nothing else is a receipt
     for text in ["", "installed by vlad 1\n", receipt.text().replace("vlad 1", "vlad 2"), receipt.text().replace("/home", "home"), receipt.text().replace("vlad-window", "vlad-door")] {
         assert Receipt.read(text).is_none()
     }
+}
+
+test "a receipt of a server names vlad alone, and vlad-window alone is no receipt" {
+    let alone = Receipt { version: "0.1.0", programs: [Installed { path: "/home/ana/.local/bin/vlad", sha256: sum_of(b"x") }] }
+    assert Receipt.read(alone.text()) == .Some(alone.clone())
+    assert Receipt.read(alone.text().replace("bin/vlad", "bin/vlad-window")).is_none()
+    assert Receipt.read("${alone.text()}${alone.text().lines()[2]}\n").is_none()
 }
 
 test "only the copy the installer put there counts as its own" {
@@ -93,6 +100,27 @@ test "a new version takes the place of the former one, which is kept until the n
         assert at.house.remember_change()? is .Changed(_)
         at.house.forget_former()
         assert is_tidy(at) && at.house.remember_change()? == .NothingChanged
+    }
+}
+
+test "a server copy takes the program for servers, and never a window that comes along" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-server")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let bin = "${folder.path()}/bin"
+        std.sys.Fs.make_dir_all(bin)?
+        program_at("$bin/vlad", script("vlad 0.1.0"))?
+        let own = Receipt { version: "0.1.0", programs: [Installed { path: "$bin/vlad", sha256: sum_of(std.bytes.of_str(script("vlad 0.1.0"))) }] }
+        let house = Storehouse { state_folder: "${folder.path()}/state" }
+        for (version, archive) in [("0.2.0", archive_of([program_entry("vlad", "0.2.0")])?), ("0.3.0", good_archive("0.3.0")?)] {
+            put_aside(house.ready(), unpacked(archive, .Program, own.edition())?)?
+            house.put_in_place(own, release_of(version, archive))?
+            assert house.remember_change()? is .Changed(_)
+            house.refuse_new()?
+            assert text_at("$bin/vlad") == script("vlad 0.1.0") && (std.sys.Fs.list(bin) ?? []).len() == 1
+        }
+        assert own.target().starts_with("linux-") && own.target().ends_with("-server")
+        assert receipt_for(OwnCopy { house, bin }, "0.1.0").target() == own_target()
     }
 }
 
@@ -183,8 +211,8 @@ test "an archive with a link, a path outside, a cut end, too few programs or no 
         whole[..whole.len() / 2].to_vec(),
         std.bytes.of_str("not an archive"),
     ]
-    for archive in bad { assert (try unpacked(archive, .Program)) is .Err(_) }
-    let names = [file.path.clone() for file in unpacked(whole, .Program)?]
+    for archive in bad { assert (try unpacked(archive, .Program, .Full)) is .Err(_) }
+    let names = [file.path.clone() for file in unpacked(whole, .Program, .Full)?]
     assert names == ["vlad", "vlad-window"]
 }
 

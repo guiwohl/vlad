@@ -1,0 +1,62 @@
+namespace core.machines
+
+priv const SEED: [u8; 32] = [7; 32]
+
+priv const FAR: str = "macos-arm64"
+
+priv const ASKER: core.Asker = core.Asker { client: contract.ClientId { number: 1 }, request: contract.RequestId { number: 1 } }
+
+priv layer Shelf(bulletin: Vec<u8>, signature: Vec<u8>, archive: Vec<u8>): releases.Publisher {
+    fn keys() -> Vec<str> { [std.enc.base64_str(std.crypto.ed25519_public(SEED), .Standard)] }
+    fn own_version() -> str { "0.3.0" }
+    fn newest() -> Option<releases.Announcement> fails { releases.Unreachable } {
+        .Some(releases.Announcement { bulletin: bulletin.clone(), signature: signature.clone() })
+    }
+    fn piece(_version: str, _file: str, from: u64, most: u64) -> Vec<u8> fails { releases.Unreachable } {
+        archive[from..std.num.min(from + most, archive.len())].to_vec()
+    }
+}
+
+priv fn bulletin_of(promised: [u8]) -> Vec<u8> {
+    let package = releases.Package { target: FAR, file: "vlad.tar.gz", bytes: promised.len(), sha256: releases.sum_of(promised) }
+    std.bytes.of_str(std.json.encode(releases.Release { version: "0.2.0", date: "2026-01-02", news: [], packages: [package] }))
+}
+
+priv fn signed(bulletin: [u8]) -> Vec<u8> { std.bytes.of_str(std.enc.base64_str(std.crypto.ed25519_sign_bytes(SEED, bulletin), .Standard)) }
+
+priv fn obtaining(target: str) -> Errand { .Obtain { asker: ASKER, target: target.clone() } }
+
+test "a program for another system arrives in pieces and is read back whole" {
+    provide { std.sys.MemFs } {
+        let archive = [(at % 251).to_u8() for at in 0..core.updates.PIECE_BYTES + 10]
+        let bulletin = bulletin_of(archive)
+        provide { Shelf(bulletin, signed(bulletin), archive) } {
+            assert run(obtaining(FAR), "/state") == .Done(.ProgramArriving { received: core.updates.PIECE_BYTES, size: archive.len() })
+            let program = contract.machines.Program { version: "0.2.0", sha256: releases.sum_of(archive), bytes: archive.len() }
+            assert run(obtaining(FAR), "/state") == .Done(.ProgramObtained(program.clone()))
+            let read: Vec<u8> = []
+            while read.len() < archive.len() {
+                let .Done(.ProgramRead(piece)) = run(.Read { asker: ASKER, target: FAR, sha256: program.sha256.clone(), from: read.len() }, "/state") else { assert false }
+                read.append_copy(piece)
+            }
+            assert read == archive
+        }
+    }
+}
+
+test "a program that was not signed or arrived damaged is never handed over" {
+    provide { std.sys.MemFs } {
+        let bulletin = bulletin_of(b"promised")
+        provide { Shelf(bulletin, signed(b"another"), b"promised") } { assert run(obtaining(FAR), "/state") is .Refused(_) }
+        provide { Shelf(bulletin, signed(bulletin), b"tampered") } { assert run(obtaining(FAR), "/state") is .Refused(_) }
+    }
+}
+
+test "a system nobody publishes for is refused, and so is a target that is a path" {
+    provide { std.sys.MemFs } {
+        let bulletin = bulletin_of(b"promised")
+        provide { Shelf(bulletin, signed(bulletin), b"promised") } {
+            for target in ["linux-riscv64", "../updates", ""] { assert run(obtaining(target), "/state") is .Refused(_) }
+        }
+    }
+}

@@ -1,0 +1,42 @@
+namespace core.machines
+
+@derive(std.Json, Eq, Show) priv struct SavedMachine { number: u64, name: str, address: str, is_paused: bool }
+
+@derive(std.Json, Eq, Show) pub struct SavedMachines { priv last_number: u64, priv this_machine: str, priv others: Vec<SavedMachine> }
+
+pub enum Restored {
+    Found { state: State }
+    SetAside { reason: str, kept_at: str }
+}
+
+pub fn restore(path: str) -> Restored needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .Found(State.empty()) }
+    let saved = try { std.json.decode<SavedMachines>(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => return .SetAside { reason: "it cannot be read ($kind)", kept_at: core.set_aside(path)? }
+        std.Malformed { .. } | std.json.Bad { .. } => return .SetAside { reason: "it is not a saved list of machines", kept_at: core.set_aside(path)? }
+    }
+    .Found(State.of(saved))
+}
+
+priv fn State.of(saved: SavedMachines) -> State {
+    let state = State.empty()
+    if state.objection_to(saved.this_machine) is .None { state.this_machine = saved.this_machine.clone() }
+    state.last_number = saved.last_number
+    for machine in saved.others {
+        let id = contract.MachineId { number: machine.number }
+        if state.place_of(id).is_some() || state.objection_to(machine.name) is .Some(_) { continue }
+        let .Some(address) = address_in(machine.address) else { continue }
+        state.last_number = std.num.max(state.last_number, machine.number)
+        state.others.push(contract.machines.Listed {
+            machine: id, name: machine.name.clone(), address, attendance: if machine.is_paused { .Paused } else { .Kept },
+        })
+    }
+    state
+}
+
+priv fn saved_text(state: State) -> str {
+    let others = [SavedMachine {
+        number: listed.machine.number, name: listed.name.clone(), address: listed.address.text(), is_paused: listed.attendance == .Paused,
+    } for listed in state.others]
+    std.json.encode(SavedMachines { last_number: state.last_number, this_machine: state.this_machine.clone(), others })
+}

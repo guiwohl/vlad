@@ -1,0 +1,161 @@
+namespace client
+
+priv const FED_AT_ONCE: u64 = 262_144
+
+priv const ENOUGH_WAITING: u64 = 1_048_576
+
+priv const PLACED_WITHIN_NS: u64 = 300_000_000_000
+
+enum Carriage {
+    Obtaining { asked: Option<contract.RequestId>, received: u64, size: u64 }
+    Sending { program: contract.machines.Program, asked: Option<contract.RequestId>, read: u64, waiting: std.bytes.Bytes, written: u64, sent: u64 }
+    Placing { deadline: std.time.Instant }
+}
+
+@derive(Eq, Show) struct Reply { request: contract.RequestId, fate: Fate }
+
+fn Carriage.stage(carriage: Carriage) -> Stage {
+    match carriage {
+        .Obtaining { .. } => .Fetching
+        .Sending { .. } => .Sending
+        .Placing(_) => .Placing
+    }
+}
+
+fn Carriage.progress(carriage: Carriage) -> Progress {
+    match carriage {
+        .Obtaining { received, size, .. } => .Fetching { received, size }
+        .Sending { program, sent, .. } => .Sending { sent, size: program.bytes }
+        .Placing(_) => .Placing
+    }
+}
+
+pub fn Progress.stage(progress: Progress) -> Option<Stage> {
+    match progress {
+        .Fetching { .. } => .Some(.Fetching)
+        .Sending { .. } => .Some(.Sending)
+        .Placing => .Some(.Placing)
+        .Starting => .None
+    }
+}
+
+fn Carriage.awaits(carriage: Carriage, request: contract.RequestId) -> bool {
+    match carriage {
+        .Obtaining { asked, .. } | .Sending { asked, .. } => asked == .Some(request)
+        .Placing(_) => false
+    }
+}
+
+fn Member.install(mut member: Member, now: std.time.Instant, mut here: Connection, replies: [Reply]) -> Vec<FleetChange> needs { Errands } {
+    let .Installing { offer, former, carriage } = std.mem.replace(mut member.work, .Nothing) else { return [] }
+    let stage = carriage.stage()
+    let advanced = try member.carry(move carriage, offer, now, mut here, replies)
+    match advanced {
+        .Ok(.Going(next)) => {
+            let told = member.stand(.Installing(next.progress()))
+            member.work = .Installing { offer, former, carriage: move next }
+            told
+        }
+        .Ok(.Done(version)) => {
+            member.start_over()
+            member.standing = .Installing(.Starting)
+            [.Installed { machine: member.machine, version }, .StandingChanged(member.machine)]
+        }
+        .Err(broken) => {
+            Errands.abandon(member.machine)
+            let told: Vec<FleetChange> = [.InstallationFailed { machine: member.machine, stage, explanation: broken.explanation.clone() }]
+            member.before_failure = .Some(former)
+            told.append_move(member.stand(.InstallationFailed { offer, stage, explanation: broken.explanation.clone() }))
+            told
+        }
+    }
+}
+
+priv enum Advance { Going { carriage: Carriage }, Done { version: str } }
+
+priv fn Member.carry(
+    member: Member, move carriage: Carriage, offer: Offer, now: std.time.Instant, mut here: Connection, replies: [Reply],
+) -> Advance needs { Errands } fails { Broken } {
+    match move carriage {
+        .Obtaining { asked, received, size } => {
+            let .Some(request) = asked else { return .Going(.Obtaining { asked: .Some(ask_here(mut here, .ObtainProgram(offer.target.clone()))?), received, size }) }
+            match answer_to(request, replies)? {
+                .None => .Going(.Obtaining { asked, received, size })
+                .Some(.ProgramArriving { received: now_here, size: whole }) => .Going(.Obtaining { asked: .None, received: now_here, size: whole })
+                .Some(.ProgramObtained(program)) => {
+                    member.begin_sending(program)?
+                    .Going(.Sending { program, asked: .None, read: 0, waiting: std.bytes.Bytes.from_vec(std.bytes.of_str(placing_script())), written: 0, sent: 0 })
+                }
+                .Some(_) => fail Broken { explanation: UNEXPECTED }
+            }
+        }
+        .Sending { program, asked, read, waiting, written, sent } => {
+            if Errands.ended(member.machine) is .Some(ended) { fail Broken { explanation: complaint_of(ended) } }
+            let next_asked = asked
+            let next_read = read
+            if asked is .Some(request) && answer_to(request, replies)? is .Some(answer) {
+                let .ProgramRead(bytes) = answer else { fail Broken { explanation: UNEXPECTED } }
+                if bytes.is_empty() { fail Broken { explanation: "The program could not be read whole here." } }
+                waiting.push_bytes(bytes)
+                next_read += bytes.len()
+                next_asked = .None
+            }
+            if next_asked.is_none() && next_read < program.bytes && waiting.len() - written < ENOUGH_WAITING {
+                next_asked = .Some(ask_here(mut here, .ReadProgram { target: offer.target.clone(), sha256: program.sha256.clone(), from: next_read })?)
+            }
+            let next_written = written
+            while next_written < waiting.len() {
+                let taken = Errands.feed(member.machine, waiting, next_written)?
+                if taken == 0 { break }
+                next_written += taken
+            }
+            if next_written == waiting.len() {
+                waiting.clear()
+                next_written = 0
+            }
+            if waiting.is_empty() && next_read == program.bytes {
+                Errands.finish_feeding(member.machine)
+                return .Going(.Placing(later(now, PLACED_WITHIN_NS)))
+            }
+            .Going(.Sending { program, asked: next_asked, read: next_read, waiting, written: next_written, sent: next_read.saturating_sub(waiting.len() - next_written) })
+        }
+        .Placing(deadline) => {
+            if now >= deadline { fail Broken { explanation: "That machine did not finish in time." } }
+            let .Some(ended) = Errands.ended(member.machine) else { return .Going(.Placing(deadline)) }
+            if ended.code != 0 { fail Broken { explanation: complaint_of(ended) } }
+            let .Some(version) = version_placed(ended.said) else { fail Broken { explanation: complaint_of(ended) } }
+            .Done(version)
+        }
+    }
+}
+
+priv const UNEXPECTED: str = "The core here answered something else."
+
+priv fn Member.begin_sending(member: Member, program: contract.machines.Program) needs { Errands } fails { Broken } {
+    let .Some(address) = member.address.clone() else { fail not_open() }
+    Errands.begin(member.machine, command_at(address, receiving_and_placing(program.sha256))) catch {
+        problem => fail Broken { explanation: problem.explanation() }
+    }
+}
+
+priv fn ask_here(mut here: Connection, move command: contract.machines.Command) -> contract.RequestId fails { Broken } {
+    here.request(.Machines(command)) catch { contract.FrameTooLarge { .. } => fail Broken { explanation: UNEXPECTED } }
+}
+
+priv fn answer_to(request: contract.RequestId, replies: [Reply]) -> Option<contract.Answer> fails { Broken } {
+    for reply in replies {
+        if reply.request != request { continue }
+        match reply.fate {
+            .Answered(.Done(answer)) => return .Some(answer.clone())
+            .Answered(.Refused(refusal)) => fail Broken { explanation: refusal.explanation.clone() }
+            .CoreIsOlder => fail Broken { explanation: CORE_IS_OLDER.clone() }
+            .Unknown => fail Broken { explanation: "The core here restarted meanwhile." }
+        }
+    }
+    .None
+}
+
+priv fn complaint_of(ended: Ended) -> str {
+    let said = ended.complained.trim()
+    if said.is_empty() { "That machine ended the installation without a word." } else { said }
+}

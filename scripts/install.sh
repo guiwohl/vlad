@@ -46,14 +46,25 @@ find_target() {
         *) fail "$(uname -s) is not supported. Vlad runs on Linux and macOS." ;;
     esac
     case $(uname -sm) in
-        "Linux x86_64")
-            grep -qw avx2 /proc/cpuinfo || fail "this processor is too old for Vlad. It needs AVX2, which processors have since about 2013."
-            target=linux-x86_64
-            ;;
+        "Linux x86_64") if holds_server || ! can_open_the_window; then target=linux-x86_64-server; else target=linux-x86_64; fi ;;
+        "Linux aarch64") target=linux-arm64-server ;;
         "Darwin arm64") target=macos-arm64 ;;
         Darwin*) fail "this Mac is not supported. Vlad needs one with Apple silicon." ;;
-        *) fail "a $(uname -m) processor is not supported on Linux yet. Vlad needs x86_64." ;;
+        *) fail "a $(uname -m) processor is not supported on Linux yet. Vlad needs x86_64 or ARM64." ;;
     esac
+}
+
+can_open_the_window() {
+    grep -qw avx2 /proc/cpuinfo || return 1
+    library=$(getconf GNU_LIBC_VERSION 2>/dev/null) || return 1
+    library=${library#glibc }
+    major=${library%%.*}
+    minor=${library#*.}
+    [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "${minor%%.*}" -ge 39 ]; }
+}
+
+holds_server() {
+    grep -q "^program .* $programs/vlad\$" "$receipt" 2>/dev/null && ! grep -q "^program .*/vlad-window\$" "$receipt"
 }
 
 listed() {
@@ -106,8 +117,8 @@ forget_update_under_way() {
 }
 
 write_receipt() {
-    printf 'installed by vlad 1\nversion %s\nprogram %s %s\nprogram %s %s\n' "$version" \
-        "$(sum_of "$1/vlad-window")" "$1/vlad-window" "$(sum_of "$1/vlad")" "$1/vlad" >"$receipt.new"
+    printf 'installed by vlad 1\nversion %s\n' "$version" >"$receipt.new"
+    for program in "$@"; do printf 'program %s %s\n' "$(sum_of "$program")" "$program" >>"$receipt.new"; done
     mv -f "$receipt.new" "$receipt"
 }
 
@@ -126,8 +137,19 @@ install_linux() {
     sed "s|^Exec=.*|Exec=\"$programs/vlad\" %f|" "$unpacked/share/applications/vlad.desktop" >"$downloads/vlad.desktop"
     put 644 "$downloads/vlad.desktop" "$entry"
     put 644 "$unpacked/share/icons/hicolor/scalable/apps/vlad.svg" "$icon"
-    write_receipt "$programs"
+    write_receipt "$programs/vlad-window" "$programs/vlad"
     printf '%s\n' "$entry" "$icon" >"$files"
+}
+
+install_server() {
+    said=$(tell_version "$unpacked/bin/vlad")
+    version=${said##* }
+    mkdir -p "$state"
+    chmod 700 "$state"
+    forget_update_under_way
+    rm -f "$programs/vlad-window" "$entry" "$icon" "$files"
+    put 755 "$unpacked/bin/vlad" "$programs/vlad"
+    write_receipt "$programs/vlad"
 }
 
 install_macos() {
@@ -153,7 +175,7 @@ install_macos() {
         rm -f "$programs/$name"
         ln -s "$inside/$name" "$programs/$name"
     done
-    write_receipt "$inside"
+    write_receipt "$inside/vlad-window" "$inside/vlad"
     printf '%s\n' "$programs/vlad" "$programs/vlad-window" >"$files"
 }
 
@@ -174,6 +196,11 @@ install() {
     mkdir "$unpacked"
     tar -xzf "$downloads/$archive" -C "$unpacked"
     case $target in
+        *-server)
+            install_server
+            echo "Vlad $version is installed without its window, which does not run on this system. Open it with: $(called_by_name)vlad tui"
+            return 0
+            ;;
         linux-*) install_linux ;;
         macos-*) install_macos ;;
     esac
@@ -181,6 +208,10 @@ install() {
         *:"$programs":*) echo "Vlad $version is installed. Open it with: vlad" ;;
         *) echo "Vlad $version is installed. Open it from your applications, or with: $programs/vlad" ;;
     esac
+}
+
+called_by_name() {
+    case :$PATH: in *:"$programs":*) ;; *) printf '%s/' "$programs" ;; esac
 }
 
 remove_app() {

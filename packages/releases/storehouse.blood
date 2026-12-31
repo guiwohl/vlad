@@ -8,7 +8,9 @@ fn Storehouse.bulletin(house: Storehouse) -> str { "${house.folder()}/latest.jso
 
 fn Storehouse.signature(house: Storehouse) -> str { "${house.folder()}/latest.json.sig" }
 
-fn Storehouse.archive(house: Storehouse, package: Package) -> str { "${house.folder()}/${package.sha256}.part" }
+fn Storehouse.archive(house: Storehouse, package: Package) -> str { house.archive_with(package.sha256) }
+
+priv fn Storehouse.archive_with(house: Storehouse, sha256: str) -> str { "${house.folder()}/$sha256.part" }
 
 fn Storehouse.ready(house: Storehouse) -> str { "${house.folder()}/ready" }
 
@@ -61,15 +63,31 @@ fn Storehouse.drop_archives_but(house: Storehouse, kept: str) needs { std.sys.Fs
     }
 }
 
-pub fn Storehouse.prepare(house: Storehouse, release: Release, package: Package, installed: Receipt) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+pub fn Storehouse.whole_archive(house: Storehouse, package: Package) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
     let path = house.archive(package)
     let archive = std.sys.Fs.read(path) catch { error => fail trouble_with(path, error) }
     if archive.len() != package.bytes || sum_of(archive) != package.sha256 {
         drop_file(path)
         fail trouble("The new version arrived damaged, so it was thrown away.")
     }
+    archive
+}
+
+pub fn Storehouse.piece_kept(house: Storehouse, sha256: str, from: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    if sha256.len() != 64 || !std.enc.is_lower_hex(sha256) { fail trouble(NOT_THERE) }
+    let path = house.archive_with(sha256)
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.sys.Fs.stat_fd(file)?.len
+        std.sys.Fs.read_exact_at(file, from, std.num.min(most, size.saturating_sub(from)))?
+    } catch { error => fail trouble_with(path, error) }
+}
+
+pub fn Storehouse.prepare(house: Storehouse, release: Release, package: Package, installed: Receipt) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let archive = house.whole_archive(package)?
     let units = installed.units()
-    let files = unpacked(archive, units[0].shape)?
+    let files = unpacked(archive, units[0].shape, installed.edition())?
     put_aside(house.ready(), files) catch { error => fail trouble_with(house.ready(), error) }
     for unit in units {
         if !unit.is_sealed_at(unit.under(house.ready())) { fail trouble("macOS does not accept the new version as it arrived, so this one stays.") }

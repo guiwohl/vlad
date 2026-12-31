@@ -1,0 +1,84 @@
+namespace tui
+
+fn State.listing(state: State) -> presenting.machines.Listing { standings.listing(state.fleet, state.known_addresses, state.now.instant) }
+
+fn State.machine_shown(state: State, machine: contract.machines.Machine) -> Option<presenting.machines.Machine> { state.listing().machine(standings.key_of(machine)) }
+
+fn State.company(state: State) -> tui.preferences.Company { if state.fleet.machines().len() > 1 { .SeveralMachines } else { .OneMachine } }
+
+fn State.machines_in_sight(state: State) -> Vec<presenting.machines.Machine> {
+    [machine.clone() for machine in state.listing().machines if state.in_focus.shows(machine.key)]
+}
+
+fn State.name_of_machine(state: State, machine: contract.machines.Machine) -> str {
+    if state.machine_shown(machine) is .Some(shown) { shown.name() } else { "" }
+}
+
+fn State.said_of(state: State, machine: contract.machines.Machine) -> str {
+    if state.needs_naming(machine) { " on ${state.name_of_machine(machine)}" } else { "" }
+}
+
+fn State.place_words(state: State, machine: contract.machines.Machine, place: str) -> str {
+    if state.needs_naming(machine) { "$place · ${state.name_of_machine(machine)}" } else { place.clone() }
+}
+
+priv fn State.needs_naming(state: State, machine: contract.machines.Machine) -> bool { machine != .ThisMachine || state.at_hand != .ThisMachine }
+
+fn State.tell_of(mut state: State, machine: contract.machines.Machine, words: str) {
+    state.tell(if state.needs_naming(machine) { "${state.name_of_machine(machine)}: $words" } else { words.clone() })
+}
+
+fn State.look_at(mut state: State, focus: presenting.machines.Focus) {
+    if state.company() == .OneMachine { return state.tell("Only this machine is on the list.") }
+    state.in_focus = focus
+    let .On(key) = focus else { return }
+    let machine = standings.machine_with(key)
+    state.take_up(machine)
+    if state.focus == .List { state.cursor = .Some(.Machine(machine)) }
+}
+
+fn State.step_machine(mut state: State, direction: presenting.machines.Direction) { state.look_at(state.in_focus.neighbour(state.listing().machines, direction)) }
+
+fn State.focus_machine(mut state: State, position: u64) {
+    if presenting.machines.focus_numbered(state.listing().machines, position) is .Some(focus) { state.look_at(focus) }
+}
+
+fn State.home_at_hand(state: State) -> str {
+    if state.at_hand == .ThisMachine { state.home_directory.clone() } else { state.fleet.home(state.at_hand) ?? "" }
+}
+
+fn State.starting_folder(state: State) -> str {
+    let home = state.home_at_hand()
+    if !home.is_empty() { return home }
+    let .Some(organisation) = state.organisation() else { return "/" }
+    if organisation.spaces.is_empty() { "/" } else { organisation.spaces[0].directory.text.clone() }
+}
+
+fn State.machine_apart(state: State) -> Option<presenting.machines.Machine> {
+    if state.at_hand == .ThisMachine || state.connection().status() == .Connected { .None } else { state.machine_shown(state.at_hand) }
+}
+
+fn State.draft_machine(mut state: State) {
+    if state.core_place is .Elsewhere(_) { return state.tell("The list of machines is kept on the machine in front of you.") }
+    state.known_addresses = []
+    state.effects.push(.ReadKnownAddresses)
+    state.panel = .Drafting(tui.agents.Draft.new_machine())
+}
+
+fn State.learn_addresses(mut state: State, addresses: [str]) {
+    state.known_addresses = addresses.to_vec()
+    let .Drafting(draft) = state.panel else { return }
+    if draft.subject != .NewMachine { return }
+    let offered = draft.clone()
+    offered.offer(presenting.machines.addresses_to_offer(addresses, state.listing().machines, ""))
+    state.panel = .Drafting(offered)
+}
+
+priv const COUNTED_EVERY: u64 = 1_000_000_000
+
+fn State.counts_down_at(state: State) -> Option<std.time.Instant> {
+    let is_told = state.panel is .Machine(_) || (state.pane is .None && state.machine_apart() is .Some(_))
+    if !is_told { return .None }
+    let is_counting = state.listing().machines.any { machine => machine.place is .Elsewhere { standing: .Away { next_try_seconds: .Some(_), .. }, .. } }
+    if is_counting { .Some(std.time.Instant { ns: state.now.instant.ns + COUNTED_EVERY }) } else { .None }
+}

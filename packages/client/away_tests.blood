@@ -1,0 +1,129 @@
+namespace client
+
+fn commands_heard_by(machine: contract.machines.Machine) -> Vec<contract.Command> needs { MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let commands: Vec<contract.Command> = []
+    for message in heard_by(machine)? { if message is .Command { command, .. } { commands.push(command.clone()) } }
+    commands
+}
+
+priv fn identifies(machine: contract.machines.Machine, identity: u64) needs { MemoryMachines } fails { contract.FrameTooLarge } {
+    core_tells(machine, .Greeting { version: contract.CURRENT, client: contract.ClientId { number: identity } })?
+}
+
+fn with_one_reached() -> Fleet needs { Memory } fails { contract.FrameTooLarge } {
+    let fleet = begun(both())?
+    for machine in [ONE, TWO] { identifies(machine, 7)? }
+    let _ = stepped(mut fleet, at_ms(0))
+    fleet
+}
+
+priv const TYPED: contract.Command = .Terminal { terminal: contract.TerminalId { number: 2 }, command: .Input(b"y") }
+
+test "a command for a machine that is away is refused at once and nothing of it waits" {
+    provide { Lines.Memory } {
+        let fleet = with_one_reached()?
+        MemoryMachines.cut(ONE)
+        let _ = stepped(mut fleet, at_ms(1))
+        let asked: Option<OnMachine<contract.RequestId>> = try fleet.request(ONE, TYPED)
+        assert asked is .None
+        assert fleet.at(ONE).is_settled()
+        MemoryMachines.listen(ONE)
+        let _ = stepped(mut fleet, at_ms(3_600_000))
+        identifies(ONE, 7)?
+        let _ = stepped(mut fleet, at_ms(3_600_001))
+        assert !commands_heard_by(ONE)?.contains(TYPED)
+    }
+}
+
+test "a command on its way when the line dropped is told as unknown and never sent again" {
+    provide { Lines.Memory } {
+        for identity in [7u64, 77] {
+            let fleet = with_one_reached()?
+            let request = fleet.request(ONE, TYPED)?
+            let _ = stepped(mut fleet, at_ms(1))
+            let _ = commands_heard_by(ONE)?
+            MemoryMachines.cut(ONE)
+            let told = stepped(mut fleet, at_ms(2))
+            assert told.contains(.Heard { machine: ONE, change: .CommandEnded { request: request.id, fate: .Unknown } })
+            MemoryMachines.listen(ONE)
+            let _ = stepped(mut fleet, at_ms(3_600_000))
+            identifies(ONE, identity)?
+            let _ = stepped(mut fleet, at_ms(3_600_001))
+            assert !commands_heard_by(ONE)?.contains(TYPED)
+        }
+    }
+}
+
+test "a core here that restarts still receives what was asked meanwhile" {
+    provide { Lines.Memory } {
+        let fleet = with_one_reached()?
+        MemoryMachines.cut(HERE)
+        let _ = stepped(mut fleet, at_ms(1))
+        let _ = fleet.request(HERE, TYPED)?
+        MemoryMachines.listen(HERE)
+        let _ = stepped(mut fleet, at_ms(200))
+        identifies(HERE, 77)?
+        let _ = stepped(mut fleet, at_ms(201))
+        assert commands_heard_by(HERE)?.contains(TYPED)
+    }
+}
+
+priv fn delays_of_a_core_that_dies_after(held_ms: u64) -> Vec<u64> needs { Memory } fails { contract.FrameTooLarge } {
+    let fleet = with_one_reached()?
+    let clock = 10_000u64
+    let delays: Vec<u64> = []
+    for _ in 0..4 {
+        MemoryMachines.break_line(ONE, "The core closed the connection.")
+        let _ = stepped(mut fleet, at_ms(clock))
+        let .Some(.Away { retry_at, .. }) = fleet.standing(ONE) else { assert false }
+        delays.push((retry_at.ns - at_ms(clock).ns) / 1_000_000)
+        clock += delays[delays.len() - 1]
+        MemoryMachines.listen(ONE)
+        let _ = stepped(mut fleet, at_ms(clock))
+        identifies(ONE, 7)?
+        let _ = stepped(mut fleet, at_ms(clock))
+        let _ = stepped(mut fleet, at_ms(clock))
+        clock += held_ms
+    }
+    delays
+}
+
+test "a core that greets and dies is asked ever less often, and one that held is asked again at once" {
+    provide { Lines.Memory } {
+        assert delays_of_a_core_that_dies_after(50)? == [100, 200, 400, 800]
+        assert delays_of_a_core_that_dies_after(6_000)? == [100, 100, 100, 100]
+    }
+}
+
+priv fn answers_soundings(taking_ms: [u64], mut fleet: Fleet, from_ms: u64) -> u64 needs { Memory } fails { contract.FrameTooLarge, std.Malformed } {
+    let clock = from_ms
+    for taken in taking_ms {
+        let _ = stepped(mut fleet, at_ms(clock))
+        let request: Option<contract.RequestId> = .None
+        for message in heard_by(ONE)? { if message is .Command { request: asked, command } && command == SOUNDING_COMMAND { request = .Some(asked) } }
+        let .Some(asked) = request else { assert false }
+        clock += taken
+        core_tells(ONE, .Reply { request: asked, outcome: .Refused(contract.Refusal { kind: .Missing, explanation: "" }) })?
+        let _ = stepped(mut fleet, at_ms(clock))
+    }
+    clock
+}
+
+priv fn distance_of_one(fleet: Fleet) -> Option<u64> {
+    if fleet.standing(ONE) is .Some(.Connected { round_trip: .Some(taken), .. }) { .Some(taken.ns.to_u64() / 1_000_000) } else { .None }
+}
+
+test "the distance is measured again once the start is over, and the shortest of three stands" {
+    provide { Lines.Memory } {
+        let fleet = with_one_reached()?
+        core_tells(ONE, .Snapshot { revision: contract.Revision { number: 1 }, state: .Organisation(contract.organisation.Snapshot { folders: [], spaces: [], tabs: [], documents: [] }) })?
+        let _ = stepped(mut fleet, at_ms(16))
+        assert distance_of_one(fleet) == .Some(16)
+        assert fleet.wake_at(at_ms(16)) == .Some(at_ms(2_016))
+        let clock = answers_soundings([9, 2, 5], mut fleet, 2_016)?
+        assert distance_of_one(fleet) == .Some(2) && fleet.is_settled()
+        assert fleet.wake_at(at_ms(clock)) is .None
+        let _ = answers_soundings([7, 6, 8], mut fleet, clock + 60_000)?
+        assert distance_of_one(fleet) == .Some(6)
+    }
+}

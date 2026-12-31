@@ -1,0 +1,126 @@
+namespace cli
+
+pub fn run_machine(action: cli.MachineAction) -> Answer needs { Reach, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    provide { Destination.Fixed(.Here) } {
+        match action {
+            .List => machines_answer(everyone_looked_at()?)
+            .Add { address, name, trust } => added(address, name, trust)?
+            .Remove(machine) => {
+                let found = machine_named(list_of_machines()?, machine)?
+                tell_list(.Remove(found.machine))?
+                told("${found.name} is no longer in the list. Nothing changed there.")
+            }
+            .Rename { machine, name } => renamed(machine, name)?
+            .Pause(machine) => {
+                let found = machine_named(list_of_machines()?, machine)?
+                tell_list(.Pause(found.machine))?
+                told("${found.name} is paused. What runs there goes on.")
+            }
+            .Connect { machine, trust } => connected_to(machine, trust)?
+            .Install { machine, yes } => {
+                let found = machine_to_reach(machine)?
+                let consent: Consent = if yes { .Given } else { .Asked }
+                told(installed_on(found, consent)?)
+            }
+            .Update { machine, all, yes } => {
+                let consent: Consent = if yes { .Given } else { .Asked }
+                if all { return every_machine_updated(consent)? }
+                let .Some(name) = machine else { fail wrong_usage("Name a machine, or use --all for every one.") }
+                told(updated_on(machine_to_reach(name)?, consent)?)
+            }
+        }
+    }
+}
+
+fn list_of_machines() -> contract.machines.Snapshot needs { Reach } fails { Failure } {
+    provide { Destination.Fixed(.Here) } {
+        start_local_core()?
+        let .Machines(snapshot) = look_at(.Machines)? else { fail not_done("The core sent something else than machines.") }
+        snapshot.clone()
+    }
+}
+
+fn machine_named(known: contract.machines.Snapshot, wanted: str) -> contract.machines.Listed fails { Failure } {
+    if known.this_machine == wanted { fail not_done("$wanted is the machine you are on.") }
+    for listed in known.others { if listed.name == wanted { return listed.clone() } }
+    fail not_done("There is no machine $wanted. See: vlad machine list")
+}
+
+priv fn machine_to_reach(name: str) -> contract.machines.Listed needs { Reach } fails { Failure } {
+    let found = machine_named(list_of_machines()?, name)?
+    if found.attendance == .Paused { tell_list(.Connect(found.machine))? }
+    found
+}
+
+priv fn tell_list(command: contract.machines.Command) needs { Reach } fails { Failure } {
+    let _ = ask_core(.Machines(command.clone()), PATIENCE_OF_A_PERSON_NS)?
+}
+
+priv fn renamed(machine: str, name: str) -> Answer needs { Reach } fails { Failure } {
+    let known = list_of_machines()?
+    let which: contract.machines.Machine = if known.this_machine == machine { .ThisMachine } else { .Another(machine_named(known, machine)?.machine) }
+    tell_list(.Rename { machine: which, name: name.clone() })?
+    told("Renamed $machine to ${name.trim()}.")
+}
+
+priv fn added(address: str, name: Option<str>, trust: Option<str>) -> Answer needs { Reach, std.sys.Stdio } fails { Failure } {
+    start_local_core()?
+    let answer = ask_core(.Machines(.Add { address: address.clone(), name: name.clone() }), PATIENCE_OF_A_PERSON_NS)?
+    let .MachineAdded(machine) = answer else { fail not_done("The core did not say which machine it added.") }
+    for listed in list_of_machines()?.others {
+        if listed.machine != machine { continue }
+        let standing = standing_after_asking_for_trust(listed, trust)?
+        return Answer {
+            for_people: "Added ${listed.name}. ${words_for_standing(listed, standing)}",
+            for_programs: machine_document(.{ machine: .Another(machine), name: listed.name.clone(), address: .Some(listed.address.clone()), standing }),
+        }
+    }
+    fail not_done("The machine was taken out of the list meanwhile.")
+}
+
+priv fn connected_to(name: str, trust: Option<str>) -> Answer needs { Reach, std.sys.Stdio } fails { Failure } {
+    let listed = machine_to_reach(name)?
+    let standing = standing_after_asking_for_trust(listed, trust)?
+    let words = words_for_standing(listed, standing)
+    match standing {
+        .Connected { .. } => told(words)
+        .Away { .. } => fail unreachable(words)
+        _ => fail not_done(words)
+    }
+}
+
+priv fn every_machine_updated(consent: Consent) -> Answer needs { Reach, std.sys.Stdio } fails { Failure } {
+    let known = list_of_machines()?
+    let lines: Vec<str> = []
+    let has_failed = false
+    match (try brought_up_to_date()) {
+        .Ok(answer) => lines.push("${known.this_machine}: ${answer.for_people.trim()}")
+        .Err(failure) => {
+            has_failed = true
+            lines.push("${known.this_machine}: ${failure.explanation}")
+        }
+    }
+    for listed in known.others {
+        if listed.attendance == .Paused { continue }
+        match (try updated_on(listed, consent)) {
+            .Ok(words) => lines.push("${listed.name}: $words")
+            .Err(failure) => {
+                has_failed = true
+                lines.push("${listed.name}: ${failure.explanation}")
+            }
+        }
+    }
+    let words = std.text.join(lines, "\n")
+    if has_failed { fail not_done(words) }
+    told(words)
+}
+
+priv fn updated_on(listed: contract.machines.Listed, consent: Consent) -> str needs { Reach, std.sys.Stdio } fails { Failure } {
+    match standing_of(listed)? {
+        .Connected { .. } => provide { Destination.Fixed(.Listed { name: listed.name.clone(), address: listed.address.clone() }) } {
+            everything_brought_up_to_date()?.for_people.trim()
+        }
+        .OlderVlad { .. } => installed_on(listed, consent)?
+        standing => fail not_done(words_for_standing(listed, standing))
+    }
+}

@@ -9,12 +9,18 @@ It asks nothing and needs no root.
 | System | What it needs |
 |---|---|
 | Linux, x86_64 with AVX2 | glibc 2.39 or newer, such as Ubuntu 24.04, Fedora 40 or Arch, and a graphics driver with Vulkan |
+| Any other Linux on x86_64 or ARM64, such as Debian 12, Ubuntu 22.04 or Alpine | Nothing more. It gets Vlad for servers, without the window |
 | macOS 15 or newer, Apple silicon | Nothing more. This is a beta |
 | Windows | Coming soon |
 
-On Linux it puts `vlad` and `vlad-window` in `~/.local/bin` and Vlad among your applications. On macOS it puts `Vlad.app` in
-`~/Applications` and a link to `vlad` in `~/.local/bin`. It checks that what arrived is whole, and that it starts, before it
-changes anything.
+The installer looks at the processor and the C library and chooses by itself. Vlad for servers is `vlad` alone: the core,
+the terminals, every command and `vlad tui`. It needs no library and runs on processors without AVX2. Your window on another
+machine reaches it through [`ssh`](specs/13-machines.md). Once installed it stays Vlad for servers, in every update; to
+change to the one with the window, take it out and install again.
+
+With the window, it puts `vlad` and `vlad-window` in `~/.local/bin` and Vlad among your applications. On macOS it puts
+`Vlad.app` in `~/Applications` and a link to `vlad` in `~/.local/bin`. It checks that what arrived is whole, and that it
+starts, before it changes anything.
 
 On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet. If macOS refuses to open it, go to System Settings, Privacy & Security, and choose Open Anyway.
 

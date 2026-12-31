@@ -1,15 +1,16 @@
 namespace gui.app
 
 @derive(Eq, Show)
-pub enum Question { CloseTab { tab: contract.TabId }, CloseUnsaved { document: contract.DocumentId }, Leave, Trash { path: contract.Path }, InSidebar }
+pub enum Question { CloseTab { tab: client.OnMachine<contract.TabId> }, CloseUnsaved { document: client.OnMachine<contract.DocumentId> }, Leave, LeaveTextBehind { parting: presenting.machines.Parting }, Trash { path: contract.Path }, InSidebar }
 
 fn State.question(state: State) -> Option<Question> {
     match state.panel {
         .Closing(tab) => .Some(.CloseTab(tab))
         .Discarding(document) => .Some(.CloseUnsaved(document))
         .Leaving => .Some(.Leave)
+        .LeavingTextBehind(parting) => .Some(.LeaveTextBehind(parting))
         _ => {
-            if state.sidebar.is_confirming() { return .Some(.InSidebar) }
+            if state.sidebar.confirming() is .Some(_) { return .Some(.InSidebar) }
             if state.view == .Editor && state.editor.tree.trashing() is .Some(path) { return .Some(.Trash(path)) }
             .None
         }
@@ -21,7 +22,7 @@ priv fn asked_id() -> ui.Id { ui.key("window").child("question").child("confirma
 pub fn State.answers(state: State) -> Vec<ui.Id> {
     match state.question() {
         .None => []
-        .Some(.InSidebar) => two_answers(over_id().child("confirmation"))
+        .Some(.InSidebar) => if state.sidebar.confirming() is .Some(machine) { two_answers(over_of(machine).child("confirmation")) } else { [] }
         .Some(.CloseUnsaved(_)) => [gui.parts.answer_id(asked_id(), "keep"), gui.parts.answer_id(asked_id(), "discard"), gui.parts.answer_id(asked_id(), "act")]
         .Some(_) => two_answers(asked_id())
     }
@@ -33,10 +34,15 @@ fn show_question(state: State, mut v: ui.View<Message>, openness: f32) {
     match state.question() {
         .None | .Some(.InSidebar) => ()
         .Some(.CloseTab(tab)) => ask(state, mut v, close_tab_question(tab_name(state, tab)), openness)
-        .Some(.Leave) => ask(state, mut v, leave_question(), openness)
+        .Some(.Leave) => ask(state, mut v, leave_question(state.core_not_settled()), openness)
+        .Some(.LeaveTextBehind(parting)) => ask(state, mut v, state.question_about_text(parting), openness)
         .Some(.Trash(path)) => ask(state, mut v, trash_question(gui.code.name_of(path.text)), openness)
         .Some(.CloseUnsaved(document)) => ask_about_unsaved(state, mut v, document, openness)
     }
+}
+
+fn State.question_about_text(state: State, parting: presenting.machines.Parting) -> presenting.Question {
+    presenting.machines.parting_question(standings.unsaved_at_parting(state.fleet, parting), parting)
 }
 
 priv fn ask(state: State, mut v: ui.View<Message>, question: presenting.Question, openness: f32) {
@@ -49,12 +55,13 @@ fn State.answer_question(mut state: State, verdict: gui.parts.Verdict) {
     match state.question() {
         .Some(.CloseTab(tab)) => state.answer_closing(tab, verdict)
         .Some(.Leave) => state.answer_leaving(verdict)
+        .Some(.LeaveTextBehind(parting)) => state.answer_leaving_text(parting, verdict)
         .Some(.Trash(_)) => state.use_tree(.Chosen(if verdict == .Confirmed { .ConfirmTrash } else { .KeepFile }))
         _ => ()
     }
 }
 
-priv fn ask_about_unsaved(state: State, mut v: ui.View<Message>, document: contract.DocumentId, openness: f32) {
+priv fn ask_about_unsaved(state: State, mut v: ui.View<Message>, document: client.OnMachine<contract.DocumentId>, openness: f32) {
     let look = state.parts_look()
     let name = if state.document_path(document) is .Some(path) { gui.code.name_of(path.text) } else { "" }
     v.scope("question", { move answer: DiscardAnswer => Message.DiscardingAnswered(answer) }) { mut v =>
@@ -76,10 +83,14 @@ priv fn close_tab_question(name: str) -> presenting.Question {
     }
 }
 
-priv fn leave_question() -> presenting.Question {
+fn State.core_not_settled(state: State) -> str {
+    if state.machine_not_settled() is .Some(machine) { "The core${state.said_of(machine)}" } else { "The core" }
+}
+
+priv fn leave_question(core: str) -> presenting.Question {
     presenting.Question {
         title: "Close the window?",
-        consequence: "The core has not confirmed the last things you did here. If you close now, text you typed may be lost.",
+        consequence: "$core has not confirmed the last things you did here. If you close now, text you typed may be lost.",
         act: "Close anyway", keep: "Keep open",
     }
 }
@@ -88,9 +99,8 @@ priv fn trash_question(name: str) -> presenting.Question {
     presenting.Question { title: "Move “$name” to the trash?", consequence: "It leaves the project and stays in the trash.", act: "Move to trash", keep: "Keep it" }
 }
 
-priv fn tab_name(state: State, tab: contract.TabId) -> str {
-    let .Some(organisation) = state.organisation() else { return "" }
-    if presenting.spaces.tab_of(organisation, tab) is .Some(held) { held.name.clone() } else { "" }
+priv fn tab_name(state: State, tab: client.OnMachine<contract.TabId>) -> str {
+    if state.held_tab(tab) is .Some(held) { "${held.name}${state.said_of(tab.machine)}" } else { "" }
 }
 
 @derive(Copy, Eq, Show)

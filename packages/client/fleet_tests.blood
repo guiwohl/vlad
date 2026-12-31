@@ -1,0 +1,277 @@
+namespace client
+
+priv const DAWN: std.time.Instant = std.time.Instant { ns: 1_000_000_000_000 }
+
+const HERE: contract.machines.Machine = .ThisMachine
+
+const ONE: contract.machines.Machine = .Another(contract.MachineId { number: 1 })
+
+const TWO: contract.machines.Machine = .Another(contract.MachineId { number: 2 })
+
+bundle Memory = { Lines, Errands, MemoryMachines }
+
+fn at_ms(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: DAWN.ns + milliseconds * 1_000_000 } }
+
+priv fn on_the_list(number: u64, name: str, attendance: contract.machines.Attendance) -> contract.machines.Listed {
+    .{ machine: .{ number }, name: name.clone(), address: .{ host: name.clone(), port: .None }, attendance }
+}
+
+fn stepped(mut fleet: Fleet, now: std.time.Instant) -> Vec<FleetChange> needs { Memory } { fleet.step(now) { => CoreStart.Started } }
+
+fn core_tells(machine: contract.machines.Machine, message: contract.CoreMessage) needs { MemoryMachines } fails { contract.FrameTooLarge } {
+    MemoryMachines.deliver(machine, contract.frame(message.encode())?)
+}
+
+fn greets(machine: contract.machines.Machine, version: contract.Version) needs { MemoryMachines } fails { contract.FrameTooLarge } {
+    core_tells(machine, .Greeting { version, client: contract.ClientId { number: 7 } })?
+}
+
+fn heard_by(machine: contract.machines.Machine) -> Vec<contract.ClientMessage> needs { MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let frames = contract.FrameReader.new()
+    frames.receive(MemoryMachines.take_received(machine))
+    let messages: Vec<contract.ClientMessage> = []
+    while frames.next_payload()? is .Some(payload) { messages.push(contract.ClientMessage.decode(payload)?) }
+    messages
+}
+
+priv fn organised(name: str) -> contract.CoreMessage {
+    let space = contract.organisation.Space {
+        space: .{ number: 1 }, place: .{ parent: .None, index: 0 }, name: name.clone(), icon: .{ name: "space" },
+        colour: .Grey, directory: .{ text: "/work" }, fold: .Expanded,
+    }
+    .Snapshot { revision: contract.Revision { number: 1 }, state: .Organisation(.{ folders: [], spaces: [space], tabs: [], documents: [] }) }
+}
+
+priv fn listing(move others: Vec<contract.machines.Listed>) -> contract.CoreMessage {
+    .Snapshot { revision: contract.Revision { number: 1 }, state: .Machines(contract.machines.Snapshot { this_machine: "Desk", others }) }
+}
+
+fn begun(move others: Vec<contract.machines.Listed>) -> Fleet needs { Memory } fails { contract.FrameTooLarge } {
+    for machine in [HERE, ONE, TWO] { MemoryMachines.listen(machine) }
+    let fleet = Fleet.new(.ThisMachine("/nowhere"))
+    let _ = stepped(mut fleet, DAWN)
+    greets(HERE, contract.CURRENT)?
+    core_tells(HERE, listing(others))?
+    let _ = stepped(mut fleet, DAWN)
+    fleet
+}
+
+fn both() -> Vec<contract.machines.Listed> { [on_the_list(1, "one", .Kept), on_the_list(2, "two", .Kept)] }
+
+priv fn spaces_at(fleet: Fleet, machine: contract.machines.Machine) -> Vec<str> {
+    let .Some(connection) = fleet.connection(machine) else { return [] }
+    let .Some(seen) = connection.mirror().organisation() else { return [] }
+    [space.name.clone() for space in seen.spaces]
+}
+
+test "with one machine the fleet holds this machine alone" {
+    provide { Lines.Memory } {
+        let fleet = begun([])?
+        assert [known.name.clone() for known in fleet.machines()] == ["Desk"]
+        assert fleet.standing(HERE) is .Some(.Connected { .. })
+    }
+}
+
+test "every machine of the list is spoken to and its news carry its name" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        for (machine, name) in [(ONE, "web"), (TWO, "api")] {
+            greets(machine, contract.CURRENT)?
+            core_tells(machine, organised(name))?
+        }
+        let told = stepped(mut fleet, at_ms(40))
+        assert told.contains(.Heard { machine: ONE, change: .Loaded(.Organisation) }) && told.contains(.Heard { machine: TWO, change: .Loaded(.Organisation) })
+        assert spaces_at(fleet, ONE) == ["web"] && spaces_at(fleet, TWO) == ["api"]
+    }
+}
+
+test "a command reaches only the machine it was meant for" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        for machine in [ONE, TWO] { greets(machine, contract.CURRENT)? }
+        let _ = stepped(mut fleet, at_ms(1))
+        for machine in [HERE, ONE, TWO] { let _ = heard_by(machine)? }
+        let command: contract.Command = .Terminal { terminal: contract.TerminalId { number: 2 }, command: .Input(b"x") }
+        assert fleet.request(TWO, command)?.machine == TWO
+        let _ = stepped(mut fleet, at_ms(2))
+        assert heard_by(ONE)?.is_empty() && heard_by(HERE)?.is_empty()
+        assert [message is .Command { .. } for message in heard_by(TWO)?] == [true]
+        assert !fleet.is_settled()
+    }
+}
+
+test "a machine that goes away keeps its last spaces and disturbs no other" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        for (machine, name) in [(ONE, "web"), (TWO, "api")] {
+            greets(machine, contract.CURRENT)?
+            core_tells(machine, organised(name))?
+        }
+        let _ = stepped(mut fleet, at_ms(1))
+        MemoryMachines.break_line(ONE, "ssh ended: Connection reset by peer")
+        let _ = stepped(mut fleet, at_ms(2))
+        assert fleet.standing(ONE) == .Some(.Away { explanation: "Connection reset by peer", retry_at: at_ms(102) })
+        assert spaces_at(fleet, ONE) == ["web"]
+        assert fleet.standing(TWO) is .Some(.Connected { .. })
+        let _ = stepped(mut fleet, at_ms(200))
+        assert MemoryMachines.openings(ONE) == 2 && fleet.standing(ONE) is .Some(.Away { .. })
+        greets(ONE, contract.CURRENT)?
+        let _ = stepped(mut fleet, at_ms(201))
+        assert fleet.standing(ONE) is .Some(.Connected { .. })
+    }
+}
+
+test "the round trip is the time from the greeting to the first answer" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        greets(ONE, contract.Version { major: 2, minor: 6 })?
+        let _ = stepped(mut fleet, at_ms(10))
+        core_tells(ONE, organised("web"))?
+        let _ = stepped(mut fleet, at_ms(35))
+        assert fleet.standing(ONE) == .Some(.Connected { core: contract.Version { major: 2, minor: 6 }, round_trip: .Some(std.time.nanos(25_000_000)) })
+    }
+}
+
+test "an unknown key is shown, and trusted only when the same one is answered" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        MemoryMachines.break_line(ONE, "ssh ended: Host key verification failed.")
+        let _ = stepped(mut fleet, at_ms(1))
+        let _ = stepped(mut fleet, at_ms(2))
+        assert MemoryMachines.errands(ONE).len() == 1
+        MemoryMachines.end_errand(ONE, Ended { code: 255, said: "", complained: "debug1: Server host key: ssh-ed25519 SHA256:abc\nHost key verification failed." })
+        let _ = stepped(mut fleet, at_ms(3))
+        let key = HostKey { kind: "ssh-ed25519", fingerprint: "SHA256:abc" }
+        assert fleet.standing(ONE) == .Some(.UnknownKey(key.clone()))
+        let _ = stepped(mut fleet, at_ms(60_000))
+        assert MemoryMachines.errands(ONE).len() == 1 && MemoryMachines.openings(ONE) == 1
+        fleet.trust(ONE, HostKey { kind: "ssh-ed25519", fingerprint: "SHA256:other" })
+        let _ = stepped(mut fleet, at_ms(60_001))
+        assert MemoryMachines.errands(ONE).len() == 1
+        fleet.trust(ONE, key)
+        let _ = stepped(mut fleet, at_ms(60_002))
+        assert MemoryMachines.errands(ONE)[1].arguments.contains("SHA256:abc")
+        MemoryMachines.end_errand(ONE, Ended { code: 255, said: "", complained: "Permission denied" })
+        let _ = stepped(mut fleet, at_ms(60_003))
+        assert MemoryMachines.openings(ONE) == 2
+    }
+}
+
+test "a paused machine is left alone until it is wanted again" {
+    provide { Lines.Memory } {
+        let fleet = begun([on_the_list(1, "one", .Paused)])?
+        assert fleet.standing(ONE) == .Some(.Paused) && MemoryMachines.openings(ONE) == 0
+        core_tells(HERE, .Event { revision: contract.Revision { number: 2 }, event: .Machines(.AttendanceChanged { machine: contract.MachineId { number: 1 }, attendance: .Kept }) })?
+        let _ = stepped(mut fleet, at_ms(1))
+        assert MemoryMachines.openings(ONE) == 1
+        greets(ONE, contract.CURRENT)?
+        core_tells(ONE, organised("web"))?
+        let _ = stepped(mut fleet, at_ms(2))
+        core_tells(HERE, .Event { revision: contract.Revision { number: 3 }, event: .Machines(.AttendanceChanged { machine: contract.MachineId { number: 1 }, attendance: .Paused }) })?
+        let _ = stepped(mut fleet, at_ms(3))
+        let _ = stepped(mut fleet, at_ms(60_000))
+        assert fleet.standing(ONE) == .Some(.Paused) && MemoryMachines.openings(ONE) == 1 && spaces_at(fleet, ONE) == ["web"]
+        core_tells(HERE, .Event { revision: contract.Revision { number: 4 }, event: .Machines(.AttendanceChanged { machine: contract.MachineId { number: 1 }, attendance: .Kept }) })?
+        let _ = stepped(mut fleet, at_ms(60_001))
+        assert MemoryMachines.openings(ONE) == 2
+    }
+}
+
+priv const OFFER: Offer = Offer { target: "linux-x86_64", folder: "/home/ana/.local/bin" }
+
+priv const PROBED: str = "vlad probe 1\nsystem Linux\nprocessor x86_64\nfeature avx2\nlibrary glibc 2.41\nhome /home/ana\n"
+
+priv fn found_without_vlad() -> Fleet needs { Memory } fails { contract.FrameTooLarge } {
+    let fleet = begun(both())?
+    MemoryMachines.break_line(ONE, "ssh ended: vlad was not found here")
+    for at in 1..3 { let _ = stepped(mut fleet, at_ms(at)) }
+    MemoryMachines.end_errand(ONE, Ended { code: 0, said: PROBED, complained: "" })
+    let _ = stepped(mut fleet, at_ms(4))
+    fleet
+}
+
+priv fn answers_here(request: u64, answer: contract.Answer) needs { MemoryMachines } fails { contract.FrameTooLarge } {
+    core_tells(HERE, .Reply { request: contract.RequestId { number: request }, outcome: .Done(answer.clone()) })?
+}
+
+test "a machine without Vlad is offered it and nothing is sent before the answer" {
+    provide { Lines.Memory } {
+        let fleet = found_without_vlad()?
+        assert fleet.standing(ONE) == .Some(.WithoutVlad(OFFER))
+        let _ = heard_by(HERE)?
+        for at in 5..9 { let _ = stepped(mut fleet, at_ms(at)) }
+        assert heard_by(HERE)?.is_empty() && MemoryMachines.errands(ONE).len() == 1
+    }
+}
+
+test "an installation sends the script and the whole program, then speaks to the machine again" {
+    provide { Lines.Memory } {
+        let fleet = found_without_vlad()?
+        fleet.install(ONE, OFFER)
+        let _ = stepped(mut fleet, at_ms(5))
+        let program = contract.machines.Program { version: "0.2.0", sha256: "ab", bytes: 6 }
+        answers_here(1, .ProgramArriving { received: 3, size: 6 })?
+        let _ = stepped(mut fleet, at_ms(6))
+        assert fleet.standing(ONE) == .Some(.Installing(.Fetching { received: 3, size: 6 }))
+        let _ = stepped(mut fleet, at_ms(7))
+        answers_here(2, .ProgramObtained(program))?
+        for at in 8..10 { let _ = stepped(mut fleet, at_ms(at)) }
+        answers_here(3, .ProgramRead(b"abc"))?
+        let _ = stepped(mut fleet, at_ms(10))
+        answers_here(4, .ProgramRead(b"def"))?
+        let _ = stepped(mut fleet, at_ms(11))
+        assert MemoryMachines.is_fed_whole(ONE) && MemoryMachines.fed(ONE) == std.bytes.of_str("${placing_script()}abcdef")
+        assert fleet.standing(ONE) == .Some(.Installing(.Placing))
+        MemoryMachines.end_errand(ONE, Ended { code: 0, said: "placed 0.2.0\n", complained: "" })
+        let told = stepped(mut fleet, at_ms(12))
+        assert told.contains(.Installed { machine: ONE, version: "0.2.0" }) && fleet.standing(ONE) == .Some(.Installing(.Starting))
+        assert MemoryMachines.openings(ONE) == 2
+        greets(ONE, contract.CURRENT)?
+        let _ = stepped(mut fleet, at_ms(13))
+        assert fleet.standing(ONE) is .Some(.Connected { .. })
+    }
+}
+
+test "an installation that fails stays told until it is tried again or set aside" {
+    provide { Lines.Memory } {
+        let fleet = found_without_vlad()?
+        fleet.install(ONE, OFFER)
+        let _ = stepped(mut fleet, at_ms(5))
+        core_tells(HERE, .Reply { request: contract.RequestId { number: 1 }, outcome: .Refused(contract.Refusal { kind: .Failed, explanation: "no network" }) })?
+        let told = stepped(mut fleet, at_ms(6))
+        assert told.contains(.InstallationFailed { machine: ONE, stage: .Fetching, explanation: "no network" })
+        let failed = Standing.InstallationFailed { offer: OFFER, stage: .Fetching, explanation: "no network" }
+        for at in 7..2_000 { if at % 400 == 0 { let _ = stepped(mut fleet, at_ms(at)) } }
+        assert fleet.standing(ONE) == .Some(failed.clone())
+        fleet.install(ONE, OFFER)
+        assert fleet.standing(ONE) is .Some(.Installing(_))
+        let _ = stepped(mut fleet, at_ms(2_001))
+        core_tells(HERE, .Reply { request: contract.RequestId { number: 2 }, outcome: .Refused(contract.Refusal { kind: .Failed, explanation: "no network" }) })?
+        let _ = stepped(mut fleet, at_ms(2_002))
+        assert fleet.standing(ONE) == .Some(failed)
+        fleet.set_failure_aside(ONE)
+        assert fleet.standing(ONE) == .Some(.WithoutVlad(OFFER))
+    }
+}
+
+test "an older Vlad is told with the contract it speaks" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        greets(ONE, contract.Version { major: 1, minor: 9 })?
+        for at in 1..4 { let _ = stepped(mut fleet, at_ms(at)) }
+        MemoryMachines.end_errand(ONE, Ended { code: 0, said: PROBED, complained: "" })
+        let _ = stepped(mut fleet, at_ms(5))
+        assert fleet.standing(ONE) == .Some(.OlderVlad { offer: OFFER, core: contract.Version { major: 1, minor: 9 } })
+        assert fleet.home(ONE) == .Some("/home/ana") && fleet.home(TWO) is .None
+    }
+}
+
+test "a machine taken out of the list is let go" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        core_tells(HERE, .Event { revision: contract.Revision { number: 2 }, event: .Machines(.Removed(contract.MachineId { number: 1 })) })?
+        let _ = stepped(mut fleet, at_ms(1))
+        assert fleet.standing(ONE) is .None && fleet.standing(TWO) is .Some(_)
+        assert (try fleet.follow(ONE, .Meters)) is .Err(_)
+    }
+}

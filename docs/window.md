@@ -12,7 +12,7 @@ How `packages/gui/app` works. The agreed design is in [specs](specs/01-architect
 | Carry out the effects | `Shell.perform` |
 | Draw, only when something changed | `Shell.draw_frame` |
 
-`State.update` touches no window, file or process, so its rules are tested with `client.MemoryCore`.
+`State.update` touches no window, file or process, so its rules are tested with `client.MemoryMachines`.
 Views are functions of the state. The core's descriptor wakes the same wait as the keyboard.
 
 Output of a program may arrive faster than it can be drawn. After a frame caused only by output, the loop
@@ -77,6 +77,24 @@ every folder. The line that shows where it lands stands beside the section it wi
 
 `Arrangement` (`gui/sidebar`) alone knows where each row begins and ends, for both looks. `placings_of` decides, for
 cards, what each row is and how far it stands from the one above. The gap between two cards belongs half to each.
+
+## Several machines
+
+With one machine nothing here is seen but "Add machine…" in the menu and the Machines page of the settings. With more, each
+has a heading in the sidebar with its name, how it stands and the agents that wait there. Focus on one, by its heading, the
+switcher or `keys.focus_machine_1` to `_9`, and spaces, Crypt, folders of the editor, meters and usage are of that machine.
+The switcher tells how many agents wait outside.
+
+`State` holds a `client.Fleet` and one machine at hand. What names a tab, terminal, file or request and may outlive a change of
+machine is a `client.OnMachine`; what was shown is let go and forgotten by `take_up`. The figures, terminals and files of
+another machine are followed only while shown. Settings, updates of this program and the list belong to this machine.
+
+A machine that is away keeps its last known spaces, quiet. What is typed or asked of it is refused at once by a card; only
+edits of an open file are kept for its return. Closing waits only for machines that can be reached, and asks at once, naming
+machine and file, when one out of reach has unsaved changes. Becoming new and taking a machine off the list ask the same.
+An answer that comes after the person typed elsewhere moves nothing. A new space starts in the
+home of that machine, or in the folder of its first space while the home is unknown. The aliases offered come from `Host`
+lines of `~/.ssh/config`; an `Include` is not followed.
 
 ## Folders of the editor
 

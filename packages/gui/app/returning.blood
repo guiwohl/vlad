@@ -1,23 +1,32 @@
 namespace gui.app
 
+@derive(Copy, Eq, Show)
+enum Leg { ToMachine, ToTab, Over }
+
+@derive(Eq, Show)
+struct Returning { place: SavedPlace, leg: Leg }
+
+@derive(Eq, Show)
+struct Standpoint { machine: contract.machines.Machine, focus: presenting.machines.Focus, view: View, page: Option<WindowPage>, tab: Option<contract.TabId>, document: Option<contract.DocumentId> }
+
 fn State.saved_place(state: State, size: ui.Size) -> SavedPlace {
-    if state.organisation() is .None && state.returning is .Some(place) { return SavedPlace { size, ..place.clone() } }
+    if state.organisation() is .None && state.returning is .Some(returning) && (returning.leg != .Over || returning.place.machine == state.at_hand) { return SavedPlace { size, ..returning.place.clone() } }
     SavedPlace {
-        view: state.view, sidebar: state.sidebar_shown, size, space: state.current_space(), tab: state.current_tab_id(), folder: state.editor.folder,
+        view: state.view, sidebar: state.sidebar_shown, size, machine: state.at_hand, sight: if state.in_focus == .Everything { .EveryMachine } else { .OneMachine }, space: state.current_space(), tab: state.current_tab_id(), folder: state.editor.folder,
         lines_back: state.screen.lines_back(),
-        file: if state.document is .Some(document) { state.document_path(document) } else { .None },
+        file: if state.document is .Some(document) { state.document_path(state.on_hand(document)) } else { .None },
         first_line: if state.editor.page is .Some(page) { page.surface.first_visible_line() } else { 0 },
         caret: state.caret_byte(),
         file_view: if state.editor.page is .Some(page) && page.is_prose() { .Some(page.view()) } else { .None },
         page_byte: if state.editor.page is .Some(page) { page.first_byte_of_rendered() } else { 0 },
         last_file: if state.panel == .LastFile { .Visible } else { .Hidden },
-        sidebar_offset: state.sidebar.tree_place.offset.to_u64(),
+        sidebar_offset: state.sidebar.place.offset.to_u64(),
     }
 }
 
 priv fn State.caret_byte(state: State) -> u64 {
     let .Some(document) = state.document else { return 0 }
-    let .Some(text) = gui.app.editor.written(state.connection, document) else { return 0 }
+    let .Some(text) = gui.app.editor.written(state.connection(), document) else { return 0 }
     let selections = text.selections()
     if selections.is_empty() { 0 } else { selections[selections.len() - 1].head_byte }
 }
@@ -25,11 +34,44 @@ priv fn State.caret_byte(state: State) -> u64 {
 fn State.return_to(mut state: State, place: SavedPlace) {
     state.sidebar_shown = place.sidebar
     state.editor.folder = place.folder
-    state.returning = .Some(place.clone())
+    state.returning = .Some(Returning { place: place.clone(), leg: .ToMachine })
+}
+
+fn State.return_to_machine(mut state: State) {
+    let .Some(returning) = state.returning else { return }
+    if returning.leg != .ToMachine { return }
+    let place = returning.place.clone()
+    if state.connection_of(place.machine) is .None {
+        state.returning = .None
+        return
+    }
+    state.returning = .Some(Returning { place: place.clone(), leg: .ToTab })
+    state.take_up(place.machine)
+    if place.sight == .OneMachine { state.in_focus = .On(standings.key_of(place.machine)) }
+}
+
+fn State.stay_here(mut state: State) {
+    if state.returning is .Some(returning) { state.returning = .Some(Returning { leg: .Over, ..returning.clone() }) }
+}
+
+fn State.standpoint_while_returning(state: State) -> Option<Standpoint> {
+    if !(state.returning is .Some(returning) && returning.leg != .Over) { return .None }
+    .Some(Standpoint { machine: state.at_hand, focus: state.in_focus, view: state.view, page: state.page, tab: state.current_tab_id(), document: state.document })
+}
+
+fn Message.is_a_key(message: Message) -> bool {
+    match message {
+        .Pressed(_) | .LineBroken | .TextPasted(_) | .TextUsed(.Typed(_) | .Keyed(_)) => true
+        .Typed(input) => input is .Key(_) | .Commit { .. } | .Paste(_)
+        _ => false
+    }
 }
 
 fn State.return_to_tab(mut state: State) {
-    let .Some(place) = std.mem.take(mut state.returning) else { return }
+    let .Some(returning) = state.returning else { return }
+    if returning.leg == .Over || returning.place.machine != state.at_hand { return }
+    let place = returning.place.clone()
+    state.returning = .None
     if place.space is .Some(space) { state.desk.choose_space(space) }
     if place.tab is .Some(tab) {
         state.choose_tab(tab)
@@ -52,7 +94,8 @@ fn State.return_to_caret(mut state: State, document: contract.DocumentId) {
     let .Some(wanted) = state.editor.caret_wanted else { return }
     if wanted.document != document { return }
     state.editor.caret_wanted = .None
-    let placed: Option<()> = try state.connection.select(document, [contract.document.Selection { anchor_byte: wanted.byte, head_byte: wanted.byte }])
+    let there = contract.document.Selection { anchor_byte: wanted.byte, head_byte: wanted.byte }
+    let placed: Option<()> = state.change_connection { mut connection => try connection.select(document, [there]) }
     if placed is .None { let _ = state.editor.first_lines.remove(document) }
 }
 
