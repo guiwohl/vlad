@@ -1,0 +1,74 @@
+namespace gui.settings_page
+
+priv fn staged_machines(standing: presenting.machines.Standing) -> Stage {
+    let stage = staged(.Appearance, 1_000.0)
+    let _ = stage.state.follow_machines(listing_with(standing))
+    let _ = stage.state.receive(.MachinesPicked, stage.snapshot)
+    stage
+}
+
+priv fn drawn(mut stage: Stage) -> ui.Scene<Event> {
+    let scene = ui.Scene.open<Event>(8192, 1_000.0, PAGE_HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(stage, mut shell, ui.OutlineText {}, draw_stage)
+    scene
+}
+
+priv fn place_of(place: MachinePlace, stage: Stage) -> ui.Id { place.id(stage.state, ui.key("window").child("settings")) }
+
+test "the machines are a page only once they are known" {
+    let state = State.new()
+    let _ = state.receive(.MachinesPicked, snapshot_with([]))
+    assert state.section == .Of(.Appearance)
+    assert !state.stops().contains(.Machines)
+    let _ = state.follow_machines(listing_with(.Paused))
+    let _ = state.receive(.MachinesPicked, snapshot_with([]))
+    assert state.section == .Machines
+    let _ = state.receive(.SectionStepped(.Down), snapshot_with([]))
+    assert state.section == .Machines
+    let _ = state.receive(.SectionStepped(.Up), snapshot_with([]))
+    assert state.section == .Of(.Keys)
+}
+
+test "every place the keyboard is sent to exists on the page" {
+    let asking: Vec<presenting.machines.Standing> = [.UnknownKey("SHA256:abc"), .KeyRefused { said: "Permission denied", remedy: "ssh-copy-id forge" }, .WithoutVlad("~/.local/bin"), .OlderMajor("0.4.0"), .InstallFailed { step: .Send, said: "No space left" }, .Away { said: "Timed out", next_try_seconds: .None }, .Paused]
+    for standing in asking {
+        let stage = staged_machines(standing)
+        let scene = drawn(mut stage)
+        assert scene.rect_of(place_of(.FirstOffer(machine_number(2)), stage)).is_some()
+        assert scene.rect_of(place_of(.More(machine_number(2)), stage)).is_some()
+        assert scene.rect_of(place_of(.AddressField, stage)).is_some()
+    }
+    let stage = staged_machines(.Paused)
+    let _ = stage.state.receive(.Machines(.MoreOpened { machine: machine_number(2), at: ui.canvas.Pt.new(0.0, 0.0) }), stage.snapshot)
+    let _ = stage.state.receive(.Machines(.More(.Pick(0))), stage.snapshot)
+    let naming = drawn(mut stage)
+    assert naming.rect_of(place_of(.NameField(machine_number(2)), stage)).is_some()
+    let _ = stage.state.receive(.Machines(.MoreOpened { machine: machine_number(2), at: ui.canvas.Pt.new(0.0, 0.0) }), stage.snapshot)
+    let _ = stage.state.receive(.Machines(.More(.Pick(2))), stage.snapshot)
+    let removing = drawn(mut stage)
+    assert removing.rect_of(place_of(.Removal(machine_number(2)), stage)).is_some()
+}
+
+test "a known address is added with the keyboard alone and the sections stay where they are" {
+    let stage = staged_machines(.Paused)
+    let scene = drawn(mut stage)
+    scene.input_with(mut stage, .Focus { id: place_of(.AddressField, stage) }, draw_stage, hear)
+    for key in [ui.KeyIn.Down, .Down, .Enter] { press(mut scene, mut stage, key) }
+    assert stage.state.section == .Machines
+    assert stage.requests.contains(.Machines(.Add("mill")))
+}
+
+test "Enter answers the question of a machine" {
+    let stage = staged_machines(.UnknownKey("SHA256:abc"))
+    let scene = drawn(mut stage)
+    scene.input_with(mut stage, .Focus { id: place_of(.FirstOffer(machine_number(2)), stage) }, draw_stage, hear)
+    press(mut scene, mut stage, .Enter)
+    assert stage.requests.contains(.Machines(.Answer { machine: machine_number(2), offer: .Trust }))
+}
+
+test "the known addresses that fit always include the one reached" {
+    let addresses = ["attic", "beacon", "cellar", "dock"]
+    assert fitting(addresses, 100.0, 0, { _ => 40.0 }) == [0, 1]
+    assert fitting(addresses, 100.0, 3, { _ => 40.0 }) == [2, 3]
+}

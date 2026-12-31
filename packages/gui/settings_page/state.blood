@@ -10,20 +10,21 @@ priv struct Unsaved { key: str, explanation: str }
 
 pub struct State {
     pub place: gui.parts.ScrollPlace,
-    priv section: settings.Section,
+    priv section: Stop,
     priv query: str,
     priv typing: Option<Typing>,
     priv recording: Option<str>,
     priv choosing: Option<Choosing>,
     priv unsaved: Vec<Unsaved>,
     priv turns: u64,
-    priv left: settings.Section,
+    priv left: Stop,
     priv tab_shortcuts: gui.parts.Fold,
     priv fonts: Option<FontList>,
     priv font_field: Option<(str, FontPlace)>,
     priv families: Option<Vec<gui.fonts.Family>>,
     priv samples: FontSamples,
     priv tile_reached: Option<u64> = .None,
+    priv desk: Option<MachineDesk> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -32,6 +33,8 @@ pub enum Nudge { Down, Up }
 @derive(Eq, Show)
 pub enum Event {
     SectionPicked { section: settings.Section },
+    MachinesPicked,
+    Machines { event: MachineEvent },
     SectionStepped { nudge: Nudge },
     QueryTyped { query: str },
     TabShortcutsTurned,
@@ -69,17 +72,20 @@ pub enum Request {
     Scroll { offset: f32 },
     ListFonts,
     SampleFonts { faces: Vec<gui.fonts.Sample> },
+    Machines { request: MachineRequest },
 }
 
 pub fn State.new() -> State {
-    State { place: gui.parts.ScrollPlace.top(), section: .Appearance, query: "", typing: .None, recording: .None, choosing: .None, unsaved: [], turns: 0, left: .Appearance, tab_shortcuts: .Folded, fonts: .None, font_field: .None, families: .None, samples: FontSamples.none() }
+    State { place: gui.parts.ScrollPlace.top(), section: .Of(.Appearance), query: "", typing: .None, recording: .None, choosing: .None, unsaved: [], turns: 0, left: .Of(.Appearance), tab_shortcuts: .Folded, fonts: .None, font_field: .None, families: .None, samples: FontSamples.none() }
 }
 
 pub fn State.receive(mut state: State, move event: Event, snapshot: contract.settings.Snapshot) -> Vec<Request> {
     let lines = lines_of(snapshot)
     match event {
-        .SectionPicked { section } => state.go_to(section),
-        .SectionStepped { nudge } => state.go_to(neighbour(state.section, nudge)),
+        .SectionPicked { section } => state.go_to(.Of(section)),
+        .MachinesPicked => if state.desk is .Some(_) { state.go_to(.Machines) } else { [] },
+        .Machines { event: heard } => state.on_machines(heard),
+        .SectionStepped { nudge } => state.go_to(state.neighbour(nudge)),
         .QueryTyped { query } => { state.query = query.clone(); [.Scroll(0.0)] }
         .TabShortcutsTurned => { state.tab_shortcuts = if state.tab_shortcuts == .Folded { .Unfolded } else { .Folded }; [] }
         .FontsOpened { key, place } => state.open_fonts(lines, key, place),
@@ -130,6 +136,7 @@ fn State.meaning_of_escape(state: State) -> Option<Event> {
     if state.fonts.is_some() && state.typing.is_none() { return .Some(.FontsClosed) }
     if state.typing.is_some() { return .Some(.TypingAbandoned) }
     if !state.query.is_empty() { return .Some(.QueryTyped("")) }
+    if state.section == .Machines && state.desk is .Some(desk) && desk.meaning_of_escape() is .Some(meant) { return .Some(.Machines(meant)) }
     .None
 }
 
@@ -154,18 +161,16 @@ fn State.before_turning(state: State) -> State {
     before
 }
 
-fn State.heading(state: State) -> f32 { if section_place(state.section) >= section_place(state.left) { 1.0 } else { -1.0 } }
+fn State.heading(state: State) -> f32 { if stop_place(state.section) >= stop_place(state.left) { 1.0 } else { -1.0 } }
 
-fn section_place(section: settings.Section) -> u64 { settings.Section.all().find_index({ other => other == section }) ?? 0 }
-
-priv fn neighbour(section: settings.Section, nudge: Nudge) -> settings.Section {
-    let sections = settings.Section.all()
-    let at = section_place(section)
-    if nudge == .Up { return sections[at.saturating_sub(1)] }
-    sections[std.num.min(at + 1, sections.len() - 1)]
+priv fn State.neighbour(state: State, nudge: Nudge) -> Stop {
+    let stops = state.stops()
+    let at = stop_place(state.section)
+    if nudge == .Up { return stops[at.saturating_sub(1)] }
+    stops[std.num.min(at + 1, stops.len() - 1)]
 }
 
-priv fn State.go_to(mut state: State, section: settings.Section) -> Vec<Request> {
+priv fn State.go_to(mut state: State, section: Stop) -> Vec<Request> {
     if state.section == section && state.query.is_empty() { return [] }
     if state.section != section {
         state.left = state.section
