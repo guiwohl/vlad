@@ -72,6 +72,12 @@ int wmain(int count, wchar_t **words) {
         if (way == 4) { name = "hard link, MoveFileEx over"; a = CreateHardLinkW(former, used, NULL) ? 0 : GetLastError(); b = MoveFileExW(fresh, used, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError(); }
         if (way == 5) { name = "hard link, posix delete of the used name"; a = CreateHardLinkW(former, used, NULL) ? 0 : GetLastError(); b = rename_posix(fresh, used, 3 | 0x40); }
         printf("%s: %lu %lu, used %c fresh %c former %c, alive %d\n", name, a, b, last(used), last(fresh), last(former), WaitForSingleObject(started.hProcess, 0) == WAIT_TIMEOUT);
+        wchar_t seen[700] = L"?";
+        DWORD room = 700;
+        BOOL told = QueryFullProcessImageNameW(started.hProcess, 0, seen, &room);
+        printf("   it is seen as %ls (%lu), which ends with %c\n", told ? seen : L"nothing", told ? 0 : GetLastError(), told ? last(seen) : '-');
+        DeleteFileW(former);
+        printf("   the former name can be deleted: %d %lu\n", GetFileAttributesW(former) == INVALID_FILE_ATTRIBUTES, GetLastError());
         TerminateProcess(started.hProcess, 0);
     }
     return 0;
