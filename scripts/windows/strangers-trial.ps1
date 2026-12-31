@@ -30,11 +30,6 @@ $Knocking = {
 
 function Get-Port([string] $door) { [int] ((Get-Content -Raw "$Doors\$door").Trim().Split(' ')[0]) }
 
-function Get-Script([int] $port, [string] $told) {
-    $path = $env:SystemDrive + '/Windows/win.ini'
-    [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& { $Knocking } $port '$path' '$told'"))
-}
-
 function Assert-Minimized([bool] $wanted, [string] $moment) {
     Start-Sleep -Seconds 3
     $is = [Trial.Frame]::IsIconic($Frame)
@@ -45,6 +40,7 @@ function Assert-Minimized([bool] $wanted, [string] $moment) {
 try {
     New-Item -ItemType Directory $Told | Out-Null
     icacls $Told /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    [IO.File]::WriteAllText("$Told\knock.ps1", "$Knocking")
     $secret = ConvertTo-SecureString ([Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) + 'aA1!') -AsPlainText -Force
     New-LocalUser -Name $Stranger -Password $secret | Out-Null
     $who = [pscredential]::new("$env:COMPUTERNAME\$Stranger", $secret)
@@ -62,7 +58,7 @@ try {
     Assert-Minimized $true 'before anybody rings'
 
     foreach ($door in 'window.sock', 'core.sock', 'holder-1.sock') {
-        $asked = Start-Process -PassThru -Wait -Credential $who -WorkingDirectory "$env:SystemRoot\System32" powershell -ArgumentList '-NoProfile', '-EncodedCommand', (Get-Script (Get-Port $door) "$Told\$door.txt")
+        $asked = Start-Process -PassThru -Wait -Credential $who -WorkingDirectory "$env:SystemRoot\System32" powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$Told\knock.ps1", (Get-Port $door), '/Windows/win.ini', "$Told\$door.txt"
         $said = Get-Content -Raw "$Told\$door.txt"
         "at $door, $said"
         if ($asked.ExitCode -ne 0 -or $said -ne "$Stranger heard nothing") { throw "a stranger was heard at $door" }
