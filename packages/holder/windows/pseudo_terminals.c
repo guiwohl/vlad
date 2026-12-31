@@ -93,6 +93,7 @@ static DWORD WINAPI carry_the_screen(void *given) {
 
 static void write_keys(HANDLE keyboard, const char *keys, int count) {
     DWORD written = 0;
+    if (count > 0) FlushFileBuffers(keyboard);
     for (DWORD from = 0; from < (DWORD)count; from += written) {
         if (!WriteFile(keyboard, keys + from, (DWORD)count - from, &written, NULL)) break;
     }

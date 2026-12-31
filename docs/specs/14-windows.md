@@ -105,7 +105,7 @@ Start menu entry and the `Path` as they were before that run. A program that can
 `.vlad.still-used-1.exe`, and the installer says where. Taking Vlad out follows those lists and nothing else.
 
 A terminal hears what is typed in pieces of at most 4096 bytes. Windows takes a key or a mark of a paste that is cut in two for other
-keys, so the holder never ends a piece inside one.
+keys, so the holder never ends a piece inside one, and hands over the next only when the one before was read.
 
 The runtime of C is linked in, because a Windows without developer tools may not have `VCRUNTIME140.dll`. The icon and the version
 of the programs come from their `package.blood`; the version there follows `PRODUCT_VERSION`.

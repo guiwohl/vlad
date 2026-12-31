@@ -273,6 +273,14 @@ static void try_long_pastes(const char *own) {
         snprintf(about, sizeof about, "with its last mark after %zu bytes", before);
         expect(held == count && memcmp(sent, heard, count) == 0, "a paste keeps its marks", about);
     }
+    for (size_t before = 20000; before < 20006; before++) {
+        char about[64];
+        size_t count = repeated(sent, "\x1b[200~", "b", before, "\x1b[201~\x1b[200~");
+        count += repeated(sent + count, "", "c", 9000, "\x1b[201~\x04");
+        size_t held = heard_after(own, "letters", sent, count, heard, sizeof heard);
+        snprintf(about, sizeof about, "in two long ones, the first of %zu bytes", before);
+        expect(held == count && memcmp(sent, heard, count) == 0, "a paste keeps its marks", about);
+    }
     for (int shift = 0; shift < 3; shift++) {
         static const char *const FIRST[] = {"", "x", "xx"};
         char wanted[64];
