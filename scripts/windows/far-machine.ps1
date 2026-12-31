@@ -1,0 +1,49 @@
+param([Parameter(Mandatory)][string] $Folder, [Parameter(Mandatory)][string] $Door, [Parameter(Mandatory)][string] $Version)
+
+if (-not $env:GITHUB_ACTIONS) { throw 'this changes the configuration of ssh for the whole machine, so it runs only on a throwaway runner' }
+
+$Port = 22822
+$Ssh = "$env:SystemRoot\System32\OpenSSH"
+$Git = 'C:\Program Files\Git'
+if (-not (Test-Path "$Ssh\sshd.exe")) { throw "there is no sshd in $Ssh" }
+$tools = New-Item -ItemType Directory "$Folder\tools"
+$plain = { param([string] $path) $path.Replace('\', '/') }
+
+clang -O2 "$PSScriptRoot/far-bridge.c" -lws2_32 -o "$tools\far-bridge.exe"
+if ($LASTEXITCODE -ne 0) { throw 'the stand-in for the bridge was not built' }
+foreach ($key in 'host', 'person', 'other') { & "$Ssh\ssh-keygen.exe" -q -t ed25519 -N '""' -C trial -f "$Folder\$key" }
+Copy-Item "$Folder\person.pub" "$Folder\authorized"
+
+$scripts = @{
+    vlad = "#!/bin/sh`ncase `$1 in bridge) exec '$(& $plain $tools)/far-bridge.exe' '$(& $plain $Door)' ;; *) echo 'vlad $Version' ;; esac`n"
+    uname = "#!/bin/sh`ncase `$1 in -m) echo x86_64 ;; *) echo Linux ;; esac`n"
+    'enter.sh' = "PATH=`$(cygpath -u '$(& $plain $tools)'):/usr/bin`nHOME=/home/ana`nexport PATH HOME`nexec sh -c `"`$SSH_ORIGINAL_COMMAND`"`n"
+}
+foreach ($name in $scripts.Keys) { [IO.File]::WriteAllText("$tools\$name", $scripts[$name]) }
+
+[IO.File]::WriteAllText("$Folder\sshd_config", @"
+Port $Port
+ListenAddress 127.0.0.1
+HostKey $(& $plain "$Folder\host")
+AuthorizedKeysFile $(& $plain "$Folder\authorized")
+PidFile none
+StrictModes no
+PasswordAuthentication no
+LogLevel VERBOSE
+ForceCommand "$(& $plain "$Git\bin\sh.exe")" "$(& $plain "$tools\enter.sh")"
+"@)
+New-Item -ItemType Directory -Force "$env:ProgramData\ssh" | Out-Null
+[IO.File]::WriteAllText("$env:ProgramData\ssh\ssh_config", @"
+Host faraway
+    HostName 127.0.0.1
+    Port $Port
+    User $env:USERNAME
+    IdentityFile $(& $plain "$Folder\person")
+    IdentitiesOnly yes
+    UserKnownHostsFile $(& $plain "$Folder\known")
+"@)
+
+$sshd = Start-Process -PassThru -WindowStyle Hidden "$Ssh\sshd.exe" -ArgumentList '-D', '-E', "$Folder\sshd.log", '-f', "$Folder\sshd_config"
+Start-Sleep -Seconds 2
+if ($sshd.HasExited) { throw "sshd ended: $(Get-Content -Raw "$Folder\sshd.log")" }
+@{ Process = $sshd.Id; Fingerprint = (& "$Ssh\ssh-keygen.exe" -lf "$Folder\host.pub").Split(' ')[1]; Another = (& "$Ssh\ssh-keygen.exe" -lf "$Folder\other.pub").Split(' ')[1] }

@@ -2,42 +2,19 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 
 . "$PSScriptRoot/trial.ps1" -Program $Program
 
-$Pictures = (New-Item -ItemType Directory -Force $Pictures).FullName
+. "$PSScriptRoot/screen.ps1" -Pictures $Pictures
+
 $Look = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-
-function Save-Picture([string] $name) {
-    Start-Sleep -Milliseconds 1500
-    $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $picture = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
-    $canvas = [System.Drawing.Graphics]::FromImage($picture)
-    $canvas.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
-    $picture.Save("$Pictures\$name.png")
-    $canvas.Dispose()
-    $picture.Dispose()
-    "picture $name, $($screen.Width) by $($screen.Height)"
-}
-
-Add-Type -Name Pointer -Namespace Trial -MemberDefinition '
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-[DllImport("user32.dll")] public static extern void mouse_event(uint what, uint x, uint y, uint data, UIntPtr extra);
-'
-
-function Click-At([int] $x, [int] $y) {
-    [Trial.Pointer]::SetCursorPos($x, $y) | Out-Null
-    Start-Sleep -Milliseconds 300
-    [Trial.Pointer]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 80
-    [Trial.Pointer]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 300
-}
-
-function Send-Keys([string] $keys) {
-    [System.Windows.Forms.SendKeys]::SendWait($keys)
-    Start-Sleep -Milliseconds 300
-}
 
 try {
+    foreach ($made in $Program, (Join-Path (Split-Path $Program) 'vlad-window.exe')) {
+        $told = (Get-Item $made).VersionInfo
+        $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($made).ToBitmap()
+        $red = 0
+        foreach ($x in 0..($icon.Width - 1)) { foreach ($y in 0..($icon.Height - 1)) { $dot = $icon.GetPixel($x, $y); if ($dot.R -gt 180 -and $dot.G -lt 90) { $red++ } } }
+        "$($told.FileDescription), version $($told.ProductVersion) of $($told.ProductName), an icon with $red red dots"
+        if ($told.ProductName -ne 'Vlad' -or $red -lt 100) { throw "$made does not carry the name and icon of Vlad" }
+    }
     Invoke-Vlad core, start
     Invoke-Vlad space, add, web, $TrialHome
     Invoke-Vlad tab, open, web
