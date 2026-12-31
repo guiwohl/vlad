@@ -4,7 +4,7 @@ namespace tui
 struct Help { words: tui.typing.Entry, top: u64 }
 
 @derive(Eq, Show)
-enum HelpLine { Title { words: str }, Key { keys: str, title: str }, Blank }
+enum HelpLine { Title { words: str }, Key { keys: str, title: str, entry: Option<tui.keymap.Entry> }, Blank }
 
 priv const HELP_WIDTH: u64 = 74
 
@@ -43,43 +43,48 @@ fn State.help_lines(state: State, words: str) -> Vec<HelpLine> {
     let lines: Vec<HelpLine> = []
     for group in tui.keymap.GROUPS {
         if group == .Dialog { continue }
-        let keys: Vec<(str, str)> = []
-        for entry in tui.keymap.entries_of(group) { if help_key(entry) is .Some(key) { keys.push(("${group.trail(state.shortcuts.prefix)} $key", entry.meaning.title())) } }
+        let keys: Vec<HelpKey> = []
+        for entry in tui.keymap.entries_of(group) { if help_key(entry) is .Some(key) { keys.push(HelpKey { keys: "${group.trail(state.shortcuts.prefix)} $key", title: entry.meaning.title(), entry: .Some(entry.clone()) }) } }
         add_help(mut lines, group.title(), keys, words)
     }
-    add_help(mut lines, "In the sidebar", [(key.clone(), title.clone()) for (key, title) in SIDEBAR_KEYS], words)
-    add_help(mut lines, "While scrolling a terminal", [(key.clone(), title.clone()) for (key, _, title) in tui.pane.READING_KEYS if !title.is_empty()], words)
+    add_help(mut lines, "In the sidebar", [bare_key(key, title) for (key, title) in SIDEBAR_KEYS], words)
+    add_help(mut lines, "While scrolling a terminal", [bare_key(key, title) for (key, _, title) in tui.pane.READING_KEYS if !title.is_empty()], words)
     add_help(mut lines, "Without ${state.shortcuts.prefix}, where no program has the keyboard", state.direct_keys(), words)
     lines
 }
 
-priv fn State.direct_keys(state: State) -> Vec<(str, str)> {
-    let keys: Vec<(str, str)> = []
-    if state.jump_prefix() is .Some(sessions) { keys.push((sessions, "Letters of the sessions, everywhere")) }
-    for shortcut in state.shortcuts.offered_in(.Markdown, state.company()) { keys.push((shortcut.chord.clone(), shortcut.title.clone())) }
+@derive(Eq, Show)
+priv struct HelpKey { keys: str, title: str, entry: Option<tui.keymap.Entry> }
+
+priv fn bare_key(keys: str, title: str) -> HelpKey { HelpKey { keys: keys.clone(), title: title.clone(), entry: .None } }
+
+priv fn State.direct_keys(state: State) -> Vec<HelpKey> {
+    let keys: Vec<HelpKey> = []
+    if state.jump_prefix() is .Some(sessions) { keys.push(bare_key(sessions, "Letters of the sessions, everywhere")) }
+    for shortcut in state.shortcuts.offered_in(.Markdown, state.company()) { keys.push(bare_key(shortcut.chord, shortcut.title)) }
     keys
 }
 
 priv fn help_key(entry: tui.keymap.Entry) -> Option<str> {
     let key = panel_key(entry)?
-    let others = [other.clone() for other in tui.keymap.other_keys_of(entry) if other.len() > 1]
+    let others = tui.keymap.other_keys_of(entry)
     .Some(if others.is_empty() { key } else { "$key ${std.text.join(others, " ")}" })
 }
 
-priv fn add_help(mut lines: Vec<HelpLine>, title: str, keys: [(str, str)], words: str) {
+priv fn add_help(mut lines: Vec<HelpLine>, title: str, keys: [HelpKey], words: str) {
     let wanted = std.text.ascii_lower_str(words)
     let is_whole = std.text.ascii_lower_str(title).contains(wanted)
-    let found = [(key.clone(), told.clone()) for (key, told) in keys if is_whole || std.text.ascii_lower_str("$key $told").contains(wanted)]
+    let found = [key.clone() for key in keys if is_whole || std.text.ascii_lower_str("${key.keys} ${key.title}").contains(wanted)]
     if found.is_empty() { return }
     if !lines.is_empty() { lines.push(.Blank) }
     lines.push(.Title(title.clone()))
-    for (key, told) in found { lines.push(.Key { keys: key.clone(), title: told.clone() }) }
+    for key in found { lines.push(.Key { keys: key.keys.clone(), title: key.title.clone(), entry: key.entry.clone() }) }
 }
 
 fn State.draw_help(state: State, mut canvas: tui.drawing.Canvas, area: tui.drawing.Area, help: Help) {
     let inside = tui.drawing.frame(mut canvas, area.centred(HELP_WIDTH, area.height.saturating_sub(2)), "Every key")
     let field = tui.drawing.write(mut canvas, inside.line(0), tui.drawing.Glyph.Search.leading(canvas.look.glyphs), .Quiet)
-    let room = tui.drawing.write_at_end(mut canvas, field, "type to filter   Up Down   Esc close", .Quiet)
+    let room = tui.drawing.hints_at_end(mut canvas, field, [("Up Down", "scroll"), ("Escape", "close")])
     help.words.draw(mut canvas, room)
     let lines = state.help_lines(help.words.text)
     let list = inside.below(2)
@@ -91,7 +96,8 @@ fn State.draw_help(state: State, mut canvas: tui.drawing.Canvas, area: tui.drawi
             .Title(words) => {
                 let _ = tui.drawing.write(mut canvas, list.line(step), words, .Accent)
             }
-            .Key { keys, title } => {
+            .Key { keys, title, entry } => {
+                if entry is .Some(_) { tui.drawing.offer(mut canvas, list.line(step), .Choice(first + step)) }
                 let _ = tui.drawing.write(mut canvas, list.line(step).after(2), keys, .Strong)
                 let _ = tui.drawing.write(mut canvas, list.line(step).after(KEYS_WIDTH + 2), title, .Plain)
             }

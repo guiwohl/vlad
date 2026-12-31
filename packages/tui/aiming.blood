@@ -1,0 +1,111 @@
+namespace tui
+
+fn State.follow_aim(mut state: State, aim: tui.drawing.Aim) {
+    match aim {
+        .Nothing => ()
+        .Dismiss => if state.key_panel_group() is .Some(_) { state.keyboard = .Direct } else { state.press_panel(tui.keys.named("Escape")) }
+        .Lead => state.show_key_panel(.Root)
+        .Led(key) => if tui.keymap.entry_for(.Root, key) is .Some(entry) { state.follow_entry(entry) }
+        .Press(key) => state.take_press(tui.keys.struck(key))
+        .Row(index) => state.press_row(index)
+        .Fold(index) => state.fold_row(index)
+        .Choice(index) => if state.is_dialog_open() { state.choose_in_panel(index) } else if state.place == .Usage { state.usage_page.choose_period(index) } else { state.press_file_row(index) }
+        .Setting(index) => if state.page.chosen == index { state.page_takes(tui.keys.named("Enter")) } else { state.page.choose(index) }
+        .Change(index) => {
+            state.page.choose(index)
+            state.page_takes(tui.keys.named("Enter"))
+        }
+        .Day(index) => state.usage_page.pointed = .Some(index)
+    }
+}
+
+fn State.open_what_can_be_done(mut state: State, aim: tui.drawing.Aim) {
+    match aim {
+        .Row(index) | .Fold(index) => {
+            let rows = state.rows_drawn()
+            if index >= rows.len() { return }
+            state.cursor = .Some(rows[index].spot())
+            state.waiting.end()
+            state.press_list(tui.keys.struck("M"))
+        }
+        .Choice(index) => {
+            if state.is_dialog_open() || state.place != .Editor { return }
+            let entries = state.file_entries()
+            if index >= entries.len() || entries[index].spot() is .None { return }
+            state.tree.current = entries[index].spot()
+            state.focus = .List
+            state.show_key_panel(.File)
+        }
+        .Dismiss => state.follow_aim(aim)
+        .Nothing | .Lead | .Led(_) | .Press(_) | .Setting(_) | .Change(_) | .Day(_) => ()
+    }
+}
+
+fn State.open_what_main_can_do(mut state: State) {
+    if state.shows_document() { return state.show_key_panel(.Edit) }
+    if state.place != .Agents { return }
+    let .Some(tab) = state.current_tab() else { return }
+    if state.organisation() is .Some(organisation) { state.panel = .Menu(tui.agents.Menu.of(organisation, .Tab(tab.tab))) }
+}
+
+fn State.show_key_panel(mut state: State, group: tui.keymap.Group) { state.lead_into(if state.is_dialog_open() { .Dialog } else { group }, state.now.instant.ns) }
+
+priv fn State.rows_drawn(state: State) -> Vec<ListRow> { state.list_rows(if state.waiting.is_on() { .Unfolded } else { .AsLeft }) }
+
+priv fn State.press_row(mut state: State, index: u64) {
+    let rows = state.rows_drawn()
+    if index >= rows.len() { return }
+    state.cursor = .Some(rows[index].spot())
+    match rows[index] {
+        .Everything(_) => state.look_at(.Everything)
+        .Machine(machine) => state.turn_machine_fold(standings.machine_with(machine.key))
+        .Item { machine, row, .. } => {
+            state.take_up(machine)
+            if row.subject is .Space { space, .. } && space.fold == .Collapsed { state.fold(.Space(space.space), .Expanded) }
+            state.open_row(row)
+        }
+    }
+}
+
+priv fn State.fold_row(mut state: State, index: u64) {
+    let rows = state.rows_drawn()
+    if index < rows.len() && rows[index] is .Item { machine, row, .. } && row.subject is .Space { space, .. } { state.turn_space_fold(client.OnMachine { machine, id: space.space }) }
+}
+
+priv fn State.press_file_row(mut state: State, index: u64) {
+    let entries = state.file_entries()
+    if index >= entries.len() || entries[index].spot() is .None { return }
+    state.tree.current = entries[index].spot()
+    state.press_files(tui.keys.named("Enter"))
+}
+
+fn State.page_takes(mut state: State, press: tui.keys.Press) { if state.page.press(state.values, press) is .Some(command) { state.ask_here(.Settings(command.clone()), .Request) } }
+
+priv fn State.choose_in_panel(mut state: State, index: u64) {
+    match state.panel {
+        .Closed | .LastFile => return
+        .Menu(menu) => state.panel = .Menu(tui.agents.Menu { chosen: index, ..menu.clone() })
+        .Asking(dialog) => state.panel = .Asking(Dialog { chosen: index, ..dialog.clone() })
+        .Seeking(seeking) => state.panel = .Seeking(tui.agents.Seeking { chosen: index, ..seeking.clone() })
+        .Finding(palette) => state.panel = .Finding(tui.files.Palette { chosen: index, ..palette.clone() })
+        .Dressing(dressing) => state.panel = .Dressing(tui.agents.Dressing { pointed: tui.agents.pointed_at(index), ..dressing })
+        .Drafting(draft) => {
+            state.panel = .Drafting(tui.agents.Draft { current: index, ..draft.clone() })
+            return
+        }
+        .Machine(menu) => {
+            let .Some(shown) = state.machine_shown(menu.machine) else { return }
+            state.panel = .Machine(MachineMenu { chosen: state.acts_on(shown)[index], ..menu })
+        }
+        .Keys(help) => {
+            let lines = state.help_lines(help.words.text)
+            if lines[index] is .Key { entry: .Some(entry), .. } {
+                state.panel = .Closed
+                state.follow_entry(entry)
+                if state.keyboard is .Leading { group, .. } { state.show_key_panel(group) }
+            }
+            return
+        }
+    }
+    state.press_panel(tui.keys.named("Enter"))
+}

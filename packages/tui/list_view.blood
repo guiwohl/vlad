@@ -15,6 +15,7 @@ fn State.sections(state: State, area: tui.drawing.Area) -> Sections {
 
 fn State.draw_list(state: State, mut canvas: tui.drawing.Canvas, area: tui.drawing.Area) {
     tui.drawing.wipe(mut canvas, area)
+    tui.drawing.offer(mut canvas, area, .Nothing)
     if state.edge_column() is .Some(edge) && edge < state.columns { tui.drawing.separate_columns(mut canvas, tui.drawing.Area { column: edge, row: 0, width: 1, height: state.rows }) }
     let sections = state.sections(area)
     state.draw_list_foot(mut canvas, sections.foot)
@@ -24,7 +25,10 @@ fn State.draw_list(state: State, mut canvas: tui.drawing.Canvas, area: tui.drawi
     let rows = state.list_rows(.AsLeft)
     let first = state.first_agent_row(rows, sections.rows)
     let shown = state.spot_in_sight(rows)
-    for step in 0..std.num.min(sections.rows.height, rows.len() - first) { state.draw_list_row(mut canvas, sections.rows.line(step), rows[first + step], [], shown) }
+    for step in 0..std.num.min(sections.rows.height, rows.len() - first) {
+        offer_row(mut canvas, sections.rows.line(step), rows[first + step], first + step)
+        state.draw_list_row(mut canvas, sections.rows.line(step), rows[first + step], [], shown)
+    }
 }
 
 priv fn State.draw_list_foot(state: State, mut canvas: tui.drawing.Canvas, foot: tui.drawing.Area) {
@@ -32,9 +36,20 @@ priv fn State.draw_list_foot(state: State, mut canvas: tui.drawing.Canvas, foot:
         let lead = tui.drawing.write(mut canvas, foot.line(0).after(1), tui.drawing.Glyph.Package.leading(canvas.look.glyphs), .Finished)
         let _ = tui.drawing.write(mut canvas, lead, state.version_news, .Quiet)
     }
-    let (key, words) = if state.focus != .List { ("${state.shortcuts.prefix} ?", "every key") } else if state.place == .Editor { ("N", "file  F folder  Esc back") } else { ("Enter", "open  Space menu  Esc back") }
-    let rest = tui.drawing.write(mut canvas, foot.line(foot.height.saturating_sub(1)).after(1), key, if state.focus == .List { .Plain } else { .Quiet })
-    let _ = tui.drawing.write(mut canvas, rest.after(1), words, .Quiet)
+    let line = foot.line(foot.height.saturating_sub(1)).after(1)
+    if state.focus != .List {
+        tui.drawing.offer(mut canvas, line, .Lead)
+        let rest = tui.drawing.write(mut canvas, line, state.shortcuts.prefix, .Quiet)
+        let _ = tui.drawing.write(mut canvas, rest.after(1), "every key", .Quiet)
+        return
+    }
+    let keys: Vec<(str, str)> = if state.place == .Editor { [("N", "file"), ("F", "folder"), ("Escape", "back")] } else { [("Enter", "open"), ("Space", "menu"), ("Escape", "")] }
+    tui.drawing.hints(mut canvas, line, keys)
+}
+
+fn offer_row(mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, row: ListRow, index: u64) {
+    tui.drawing.offer(mut canvas, line, .Row(index))
+    if row is .Item { row: item, .. } && item.subject is .Space { .. } { tui.drawing.offer(mut canvas, line.before(line.width.saturating_sub(3 + item.depth * 2)), .Fold(index)) }
 }
 
 fn State.draw_list_row(state: State, mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, row: ListRow, letters: [presenting.jumping.Letter], shown: Option<Spot>) {
@@ -72,25 +87,29 @@ priv fn State.draw_heading(state: State, mut canvas: tui.drawing.Canvas, line: t
 }
 
 fn State.draw_figures(state: State, mut canvas: tui.drawing.Canvas, area: tui.drawing.Area, sections: Sections) {
+    tui.drawing.offer(mut canvas, tui.drawing.Area { height: sections.above.len(), ..area }, .Led("u"))
     for index in 0..sections.above.len() { sections.above[index].draw(mut canvas, area.line(index)) }
     if sections.below.is_empty() { return }
     let foot = sections.rows.below(sections.rows.height)
     let below = tui.drawing.Area { row: foot.row, height: sections.below.len() + 1, ..area }
     tui.drawing.separate(mut canvas, below.line(0).after(1).before(1))
+    tui.drawing.offer(mut canvas, below, .Led("u"))
     for index in 0..sections.below.len() { sections.below[index].draw(mut canvas, below.line(index + 1)) }
 }
 
 priv fn State.first_agent_row(state: State, rows: Vec<ListRow>, body: tui.drawing.Area) -> u64 {
     let shown = if state.focus == .List { state.cursor } else { state.spot_in_sight(rows) }
-    tui.drawing.first_shown(position_of(rows, shown) ?? 0, rows.len(), body.height)
+    state.first_in_list(position_of(rows, shown) ?? 0, rows.len(), body.height)
 }
 
-fn State.spot_in_list(state: State, area: tui.drawing.Area, row: u64) -> Option<Spot> {
+fn State.list_standing(state: State, area: tui.drawing.Area) -> (u64, u64, u64) {
     let body = state.sections(area).rows
-    if !body.contains(area.column, row) { return .None }
+    if state.place == .Editor {
+        let entries = state.file_entries()
+        return (entries.len(), state.chosen_file_row(entries), state.first_file_row(entries, body))
+    }
     let rows = state.list_rows(.AsLeft)
-    let at = state.first_agent_row(rows, body) + row - body.row
-    if at < rows.len() { .Some(rows[at].spot()) } else { .None }
+    (rows.len(), position_of(rows, if state.focus == .List { state.cursor } else { state.spot_in_sight(rows) }) ?? 0, state.first_agent_row(rows, body))
 }
 
 priv fn State.draw_row(state: State, mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, named: client.OnMachine<presenting.spaces.Row>, guides: [presenting.spaces.Guide], letters: [presenting.jumping.Letter]) {
@@ -142,5 +161,8 @@ priv fn guide_mark(guide: presenting.spaces.Guide) -> str {
 priv fn State.draw_files(state: State, mut canvas: tui.drawing.Canvas, body: tui.drawing.Area) {
     let entries = state.file_entries()
     let first = state.first_file_row(entries, body)
-    for step in 0..std.num.min(body.height, entries.len() - first) { state.draw_entry(mut canvas, body.line(step), entries[first + step]) }
+    for step in 0..std.num.min(body.height, entries.len() - first) {
+        if entries[first + step].spot() is .Some(_) { tui.drawing.offer(mut canvas, body.line(step), .Choice(first + step)) }
+        state.draw_entry(mut canvas, body.line(step), entries[first + step])
+    }
 }

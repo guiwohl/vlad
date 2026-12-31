@@ -1,112 +1,100 @@
 namespace tui
 
-priv const LINES_PER_NOTCH: i64 = 3
+priv const OTHER_BUTTON: u8 = 2
+
+@derive(Copy, Eq, Show)
+struct Roll { first: u64, followed: u64 }
 
 fn State.take_pointer(mut state: State, pointer: Pointer) {
-    if pointer.act == .Pressed { state.waiting.end() }
-    if state.panel != .Closed && state.panel != .LastFile { return }
     let layout = state.layout()
-    if state.pane is .Some(pane) && pane.pressed is .Some(_) { return state.point_at_pane(layout.main, pointer) }
     if state.grip == .OnTheEdge { return state.pull_edge(pointer) }
-    if pointer.act == .Pressed && state.edge_column() == .Some(pointer.column) {
-        state.grip = .OnTheEdge
+    match pointer.act {
+        .Moved => state.raise_under(pointer)
+        .Pressed => state.press_under(pointer)
+        .WheelUp => state.roll_under(pointer, .Former)
+        .WheelDown => state.roll_under(pointer, .Next)
+        .Dragged => if state.grip == .InMain { state.point_at_main(layout.main, pointer) }
+        .Released => {
+            if state.grip == .InMain { state.point_at_main(layout.main, pointer) }
+            state.grip = .Free
+        }
+    }
+}
+
+fn State.touch_under(state: State, column: u64, row: u64) -> Option<tui.drawing.Touch> {
+    let canvas = tui.drawing.Canvas.over(terminal.new_grid(state.columns, state.rows), state.look)
+    state.draw(mut canvas)
+    tui.drawing.touch_at(canvas.touches, column, row)
+}
+
+priv fn State.is_covered(state: State) -> bool { state.is_dialog_open() || state.key_panel_group() is .Some(_) }
+
+priv fn State.is_over_the_list(state: State, pointer: Pointer) -> bool { state.layout().list is .Some(area) && area.contains(pointer.column, pointer.row) }
+
+priv fn State.raise_under(mut state: State, pointer: Pointer) {
+    if state.hover is .Some(touch) && touch.area.contains(pointer.column, pointer.row) { return }
+    let is_in_a_program = state.pane is .Some(_) && !state.is_covered() && !state.is_over_the_list(pointer) && state.pills().is_empty()
+    state.hover = if is_in_a_program { .None } else { state.touch_under(pointer.column, pointer.row).filter({ touch => touch.aim.does_something() }) }
+}
+
+priv fn State.press_under(mut state: State, pointer: Pointer) {
+    let was_covered = state.is_covered()
+    if !was_covered {
+        state.keyboard = .Direct
+        if state.edge_column() == .Some(pointer.column) {
+            state.grip = .OnTheEdge
+            return
+        }
+    }
+    let is_over_the_list = state.is_over_the_list(pointer)
+    if state.touch_under(pointer.column, pointer.row) is .Some(touch) {
+        if !was_covered && !is_over_the_list { state.focus = .Main }
+        if pointer.button == OTHER_BUTTON { state.open_what_can_be_done(touch.aim) } else { state.follow_aim(touch.aim) }
+        return state.waiting.end()
+    }
+    state.waiting.end()
+    let was_over_main = state.layout().list is .Some(_) && !state.is_docked()
+    state.focus = .Main
+    if was_over_main { return }
+    if pointer.button == OTHER_BUTTON && !state.program_takes(pointer) { return state.open_what_main_can_do() }
+    state.grip = .InMain
+    state.point_at_main(state.layout().main, pointer)
+}
+
+priv fn State.program_takes(state: State, pointer: Pointer) -> bool { !state.shows_document() && state.pane is .Some(pane) && pane.follows_mouse() && pointer.modifiers & terminal.MOD_SHIFT == 0 }
+
+priv fn State.point_at_main(mut state: State, area: tui.drawing.Area, pointer: Pointer) {
+    if state.shows_document() { return state.point_at_document(pointer) }
+    if state.place == .Agents { state.point_at_pane(area, pointer) }
+}
+
+priv fn State.roll_under(mut state: State, pointer: Pointer, direction: presenting.machines.Direction) {
+    let lines = if direction == .Next { LINES_PER_NOTCH } else { -LINES_PER_NOTCH }
+    if state.key_panel_group() is .Some(_) { return state.roll_key_panel(lines) }
+    let key = tui.keys.named(if direction == .Next { "Down" } else { "Up" })
+    if state.is_dialog_open() {
+        if state.panel is .Asking(_) | .Drafting(_) { return }
+        for _ in 0..(if state.panel is .Keys(_) { LINES_PER_NOTCH } else { 1i64 }) { state.press_panel(key) }
         return
     }
-    if layout.list is .Some(area) && area.contains(pointer.column, pointer.row) { return state.point_at_list(area, pointer) }
+    let layout = state.layout()
+    if state.is_over_the_list(pointer) { return state.roll_list(lines) }
     if !layout.main.contains(pointer.column, pointer.row) { return }
-    if pointer.act == .Pressed { state.focus = .Main }
-    if state.shows_document() { return state.point_at_document(pointer) }
-    if state.place == .Agents { state.point_at_pane(layout.main, pointer) }
+    match state.place {
+        .Settings => state.page_takes(key)
+        .Usage => for _ in 0..LINES_PER_NOTCH { state.press_usage(key) }
+        .Agents | .Editor => state.point_at_main(layout.main, pointer)
+    }
 }
 
-priv fn State.point_at_list(mut state: State, area: tui.drawing.Area, pointer: Pointer) {
-    let step: i64 = match pointer.act {
-        .WheelUp => -1
-        .WheelDown => 1
-        .Pressed => return state.press_row(area, pointer.row)
-        .Released | .Dragged => return
-    }
-    state.press_list(tui.keys.Press { code: 0, modifiers: 0, key: if step < 0 { "Up" } else { "Down" }, text: "" })
+priv fn State.roll_list(mut state: State, lines: i64) {
+    let .Some(area) = state.layout().list else { return }
+    let (count, followed, first) = state.list_standing(area)
+    let height = state.sections(area).rows.height
+    state.roll = .Some(Roll { first: std.num.clamp<i64>(first.to_i64() + lines, 0, count.saturating_sub(height).to_i64()).to_u64(), followed })
 }
 
-priv fn State.press_row(mut state: State, area: tui.drawing.Area, row: u64) {
-    state.focus = .List
-    if state.place == .Editor {
-        let .Some(spot) = state.spot_at(area, row) else { return }
-        state.tree.current = .Some(spot)
-    } else {
-        let .Some(spot) = state.spot_in_list(area, row) else { return }
-        state.cursor = .Some(spot)
-        if spot is .Machine(machine) { return state.turn_machine_fold(machine) }
-        if spot is .Node(node) && node.id is .Space(space) { return state.turn_space_fold(client.OnMachine { machine: node.machine, id: space }) }
-    }
-    state.press_list(tui.keys.Press { code: terminal.KEY_ENTER, modifiers: 0, key: "Enter", text: "" })
-}
-
-priv fn State.point_at_document(mut state: State, pointer: Pointer) {
-    let area = state.document_area()
-    let .Some(reader) = std.mem.replace(mut state.reader, .None) else { return }
-    let requests: Vec<tui.editing.Request> = []
-    match pointer.act {
-        .WheelUp => reader.roll(-LINES_PER_NOTCH, area.height)
-        .WheelDown => reader.roll(LINES_PER_NOTCH, area.height)
-        .Pressed | .Dragged => if reader.reading == .Page {
-            reader.mark(pointer.act, pointer.row.saturating_sub(area.row), pointer.column.saturating_sub(area.column + PAGE_MARGIN))
-        } else if area.contains(pointer.column, pointer.row) && state.document_text() is .Some(working) {
-            let column = (pointer.column - area.column).saturating_sub(reader.surface.gutter(state.line_numbers()))
-            let head = reader.surface.byte_under(working.text(), pointer.row - area.row, column, state.values.count("editor.tab_width"))
-            let anchor = if pointer.act == .Pressed { head } else { selection_of(working).anchor_byte }
-            requests = [.Select(contract.document.Selection { anchor_byte: anchor, head_byte: head })]
-        }
-        .Released => ()
-    }
-    state.reader = .Some(reader)
-    state.carry_out_edits(requests)
-}
-
-priv fn State.point_at_pane(mut state: State, area: tui.drawing.Area, pointer: Pointer) {
-    let .Some(pane) = std.mem.replace(mut state.pane, .None) else { return }
-    let bytes: Vec<u8> = []
-    if pane.follows_mouse() && pane.pressed is .None && pointer.modifiers & terminal.MOD_SHIFT == 0 {
-        bytes = pane.mouse_bytes(pane_pointer(area, pointer))
-    } else {
-        bytes = point_in_pane(mut pane, area, pointer)
-    }
-    let chosen = if pointer.act == .Released && state.values.toggle("terminal.copy_on_select") { pane.selected_text() } else { "" }
-    state.pane = .Some(pane)
-    state.put_on_clipboard(chosen)
-    state.send_typing(bytes)
-}
-
-priv fn point_in_pane(mut pane: tui.pane.Pane, area: tui.drawing.Area, pointer: Pointer) -> Vec<u8> {
-    let column = pointer.column.saturating_sub(area.column)
-    match pointer.act {
-        .WheelUp => return pane.wheel(.Older, LINES_PER_NOTCH.to_u64())
-        .WheelDown => return pane.wheel(.Newer, LINES_PER_NOTCH.to_u64())
-        .Pressed => if pointer.button == 0 { pane.press_at(pointer.row - area.row, column) }
-        .Released => pane.release()
-        .Dragged => {
-            if pointer.row <= area.row { pane.scroll_line(.Older) }
-            if pointer.row + 1 >= area.row + area.height { pane.scroll_line(.Newer) }
-            pane.drag_to(pointer.row.saturating_sub(area.row), column)
-        }
-    }
-    []
-}
-
-priv fn pane_pointer(area: tui.drawing.Area, pointer: Pointer) -> vt.MouseEvent {
-    let pressed: vt.MouseButton = match pointer.button {
-        0 => .Left
-        1 => .Middle
-        2 => .Right
-        _ => .None
-    }
-    let (button, action): (vt.MouseButton, vt.MouseAction) = match pointer.act {
-        .Pressed => (pressed, .Press)
-        .Released => (pressed, .Release)
-        .Dragged => (pressed, .Move)
-        .WheelUp => (.WheelUp, .Press)
-        .WheelDown => (.WheelDown, .Press)
-    }
-    vt.MouseEvent { button, action, mods: vt.KeyMods.from_ui_bits(pointer.modifiers), col: pointer.column - area.column, row: pointer.row - area.row }
+fn State.first_in_list(state: State, chosen: u64, count: u64, height: u64) -> u64 {
+    if state.roll is .Some(roll) && roll.followed == chosen { return std.num.min(roll.first, count.saturating_sub(height)) }
+    tui.drawing.first_shown(chosen, count, height)
 }

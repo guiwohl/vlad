@@ -1,6 +1,6 @@
 namespace tui
 
-priv struct KeyCell { key: str, lead: str, title: str, standing: Standing, kind: CellKind }
+priv struct KeyCell { pressed: str, key: str, lead: str, title: str, shortcut: str, standing: Standing, kind: CellKind }
 
 @derive(Copy, Eq, Show)
 priv enum Standing { Offered, Lacking }
@@ -20,55 +20,64 @@ fn State.draw_key_panel(state: State, mut canvas: tui.drawing.Canvas) {
     let .Some(group) = state.key_panel_group() else { return }
     let .Leading { top, .. } = state.keyboard else { return }
     let whole = tui.drawing.Area { column: 0, row: 0, width: state.columns, height: state.rows }
-    let most = std.num.max(whole.height.saturating_sub(FRAME_ROWS + ROWS_LEFT_ABOVE), 1)
-    let cells = state.key_cells(group)
-    let columns = columns_that_fit(cells, whole.width.saturating_sub(4))
-    if columns[0].len() > most { columns = columns_that_fit([KeyCell { lead: "", ..cell.clone() } for cell in cells], whole.width.saturating_sub(4)) }
-    let rows = columns[0].len()
-    let shown = std.num.min(rows, most)
+    let columns = state.key_columns(group)
+    let rows = tallest(columns)
+    let shown = std.num.min(rows, state.most_key_rows())
+    tui.drawing.cover(mut canvas, whole)
     let first = std.num.min(top, rows - shown)
     let area = whole.at_the_foot(whole.width, shown + FRAME_ROWS)
     let title = tui.drawing.boxed(mut canvas, area)
     let _ = tui.drawing.write(mut canvas, title, " ${group.trail(state.shortcuts.prefix)}  ${group.title()} ", .Accent)
     let foot = area.line(area.height - 1).after(2).before(2)
-    let more = if shown < rows { "Ctrl+D more  Ctrl+U back  " } else { "" }
-    let _ = tui.drawing.write_at_end(mut canvas, foot, " ${more}${if group.parent() is .Some(_) { "Backspace up  " } else { "" }}Esc close ", .Quiet)
+    let offered: Vec<(str, str)> = if shown < rows { [("Ctrl+D", "more"), ("Ctrl+U", "back")] } else { [] }
+    if group.parent() is .Some(_) { offered.push(("Backspace", "up")) }
+    offered.push(("Escape", "close"))
+    let taken = tui.drawing.width_of_hints(offered) + 2
+    tui.drawing.wipe(mut canvas, foot.after(foot.width.saturating_sub(taken)))
+    let _ = tui.drawing.hints_at_end(mut canvas, foot.before(1), offered)
     let place = area.inside()
     for column in columns {
         let keys = width_of_panel_keys(column)
-        for row in 0..std.num.min(shown, column.len().saturating_sub(first)) { draw_key_cell(mut canvas, place.line(row), column[first + row], keys) }
+        for row in 0..std.num.min(shown, column.len().saturating_sub(first)) {
+            tui.drawing.offer(mut canvas, place.line(row).before(place.width.saturating_sub(width_of_cells(column))), .Press(column[first + row].pressed.clone()))
+            draw_key_cell(mut canvas, place.line(row), column[first + row], keys)
+        }
         place = place.after(width_of_cells(column) + BETWEEN_COLUMNS)
     }
 }
 
+priv fn State.most_key_rows(state: State) -> u64 { std.num.max(state.rows.saturating_sub(FRAME_ROWS + ROWS_LEFT_ABOVE), 1) }
+
+priv fn State.key_columns(state: State, group: tui.keymap.Group) -> Vec<Vec<KeyCell>> {
+    let cells = state.key_cells(group)
+    let width = state.columns.saturating_sub(4)
+    let columns = columns_that_fit(cells, width)
+    if tallest(columns) <= state.most_key_rows() { columns } else { columns_that_fit([KeyCell { lead: "", ..cell.clone() } for cell in cells], width) }
+}
+
+fn State.roll_key_panel(mut state: State, lines: i64) {
+    let .Leading { group, top, .. } = state.keyboard else { return }
+    let last = tallest(state.key_columns(group)).saturating_sub(state.most_key_rows())
+    state.keyboard = .Leading { group, shown_at: state.now.instant, top: std.num.clamp<i64>(top.to_i64() + lines, 0, last.to_i64()).to_u64() }
+}
+
 priv fn State.key_cells(state: State, group: tui.keymap.Group) -> Vec<KeyCell> {
-    let keys: Vec<KeyCell> = []
-    let groups: Vec<KeyCell> = []
+    let cells: Vec<KeyCell> = []
     for entry in tui.keymap.entries_of(group) {
+        if tui.keymap.is_told_in_a_group(entry) { continue }
         let .Some(key) = panel_key(entry) else { continue }
         let leads = entry.meaning is .Lead(_) || entry.meaning == .Do(.GoToSession)
         let standing: Standing = if state.lacking(entry.meaning) is .Some(_) { .Lacking } else { .Offered }
         let title = if leads { "+${entry.meaning.title()}" } else { entry.meaning.title() }
-        let cell = KeyCell { key, lead: if state.look.glyphs == .NerdFont { entry.meaning.glyph().leading(.NerdFont) } else { "" }, title, standing, kind: if leads { .Group } else { .Key } }
-        if leads { groups.push(cell) } else { keys.push(cell) }
+        let cell = KeyCell { pressed: entry.key.clone(), key, lead: if state.look.glyphs == .NerdFont { entry.meaning.glyph().leading(.NerdFont) } else { "" }, title, shortcut: tui.keymap.shortcut_of(entry).map({ move key => "  $key" }) ?? "", standing, kind: if leads { .Group } else { .Key } }
+        cells.push(cell)
     }
-    keys.append_move(groups)
-    keys
+    cells
 }
 
 fn panel_key(entry: tui.keymap.Entry) -> Option<str> {
     if entry.meaning is .Do(.GoToTab(position)) | .Do(.FocusMachine(position)) { return if position == 1 { .Some("1-9") } else { .None } }
-    let letters = [other.clone() for other in tui.keymap.other_keys_of(entry) if other.len() == 1]
-    .Some(if letters.is_empty() { short_name(entry.key) } else { "${entry.key} ${letters[0]}" })
-}
-
-priv fn short_name(key: str) -> str {
-    match key {
-        "PageUp" => "PgUp"
-        "PageDown" => "PgDn"
-        "Escape" => "Esc"
-        _ => key.clone()
-    }
+    .Some(tui.drawing.shown_key(entry.key))
 }
 
 priv fn columns_that_fit(cells: [KeyCell], width: u64) -> Vec<Vec<KeyCell>> {
@@ -83,11 +92,20 @@ priv fn columns_that_fit(cells: [KeyCell], width: u64) -> Vec<Vec<KeyCell>> {
 
 priv fn in_columns(cells: [KeyCell], rows: u64) -> Vec<Vec<KeyCell>> {
     let columns: Vec<Vec<KeyCell>> = []
-    for index in 0..cells.len() {
-        if index % rows == 0 { columns.push([]) }
-        columns[columns.len() - 1].push(cells[index].clone())
+    for kind in [CellKind.Key, .Group] {
+        let held = [cell.clone() for cell in cells if cell.kind == kind]
+        for index in 0..held.len() {
+            if index % rows == 0 { columns.push([]) }
+            columns[columns.len() - 1].push(held[index].clone())
+        }
     }
     columns
+}
+
+priv fn tallest(columns: [Vec<KeyCell>]) -> u64 {
+    let rows: u64 = 0
+    for column in columns { rows = std.num.max(rows, column.len()) }
+    rows
 }
 
 priv fn width_of_panel_keys(cells: [KeyCell]) -> u64 {
@@ -98,7 +116,7 @@ priv fn width_of_panel_keys(cells: [KeyCell]) -> u64 {
 
 priv fn width_of_cells(cells: [KeyCell]) -> u64 {
     let widest: u64 = 0
-    for cell in cells { widest = std.num.max(widest, tui.drawing.width_of(cell.lead) + tui.drawing.width_of(cell.title)) }
+    for cell in cells { widest = std.num.max(widest, tui.drawing.width_of(cell.lead) + tui.drawing.width_of(cell.title) + tui.drawing.width_of(cell.shortcut)) }
     widest + width_of_panel_keys(cells) + tui.drawing.width_of(ARROW)
 }
 
@@ -108,5 +126,6 @@ priv fn draw_key_cell(mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, ce
     let arrow = tui.drawing.write(mut canvas, key, cell.key, if is_offered { .Strong } else { .Quiet })
     let lead = tui.drawing.write(mut canvas, arrow, ARROW, .Line)
     let title = tui.drawing.write(mut canvas, lead, cell.lead, if cell.kind == .Group && is_offered { .Accent } else { .Quiet })
-    let _ = tui.drawing.write(mut canvas, title, cell.title, if !is_offered { .Quiet } else if cell.kind == .Group { .Accent } else { .Plain })
+    let rest = tui.drawing.write(mut canvas, title, cell.title, if !is_offered { .Quiet } else if cell.kind == .Group { .Accent } else { .Plain })
+    let _ = tui.drawing.write(mut canvas, rest, cell.shortcut, .Quiet)
 }

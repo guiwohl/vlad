@@ -137,6 +137,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal_app.sidebar_width` | Width | `32` | a whole number from 20 to 80 | The width of the sidebar of the terminal app, in columns. |
 | `terminal_app.sidebar_side` | Side | `window` | one of window, left, right | Which side of the terminal app the sidebar is on. |
 | `terminal_app.sidebar_sections` | Sections | `spaces, usage, meters` | a list of distinct names among spaces, usage, meters | Which parts the sidebar of the terminal app shows, from top to bottom. |
+| `terminal_app.folded_machines` | Folded machines | empty | a list of texts | The machines whose spaces the sidebar of the terminal app keeps folded. Folding one there writes it here. |
 | `terminal_app.mouse` | Mouse | `true` | true or false | Whether the terminal app hears the mouse. Off, your terminal selects text as usual. |
 
 ## Updates
