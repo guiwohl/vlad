@@ -1,0 +1,59 @@
+namespace client
+
+priv const ECHOING: str = "$$i=[Console]::OpenStandardInput();$$o=[Console]::OpenStandardOutput();$$b=New-Object byte[] 4096;while(($$n=$$i.Read($$b,0,4096)) -gt 0){$$o.Write($$b,0,$$n);$$o.Flush()}"
+
+priv const PATIENCE_MS: i32 = 20_000
+
+priv const ROUNDS: u64 = 200
+
+priv const MOST_AT_THE_MEDIAN_NS: u64 = 5_000_000
+
+priv const MOST_AT_WORST_NS: u64 = 30_000_000
+
+priv bundle Windows = { std.sys.Net.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, machine.Kernel }
+
+priv fn echoing() -> CorePlace { .Elsewhere(BridgeCommand { program: "powershell.exe", arguments: ["-NoProfile", "-Command", ECHOING.clone()] }) }
+
+priv fn prompt(script: str) -> CorePlace { .Elsewhere(BridgeCommand { program: "cmd.exe", arguments: ["/d", "/c", script.clone()] }) }
+
+priv fn heard_after_waking(mut into: std.bytes.Bytes) -> Arrival needs { ByteStream, std.os.Libc, machine.Kernel } fails { Broken } {
+    let .Some(descriptor) = ByteStream.descriptor() else { return .Nothing }
+    let line = std.os.from_raw(descriptor)
+    let woken: Option<bool> = try machine.is_ready_within(line, .Words, PATIENCE_MS)
+    let _ = std.os.into_raw(move line)
+    if woken == .Some(true) { ByteStream.receive(mut into)? } else { .Nothing }
+}
+
+@target(os: "windows")
+@tag("processes")
+@timeout(ms: 120_000)
+test "whoever waits on a line through a program is woken by each word at once" {
+    provide { Windows } { provide { machine.DoorsOnWindows } { provide { ByteStream.Toward(echoing()) } {
+        ByteStream.open()?
+        let taken: Vec<u64> = []
+        for round in 0..ROUNDS {
+            let began = std.sys.Clock.now()
+            assert ByteStream.send(std.bytes.Bytes.from_vec([round.to_u8()]), 0)? == 1
+            let heard = std.bytes.Bytes.new()
+            assert heard_after_waking(mut heard)? == .Bytes && heard.view_of().to_vec() == [round.to_u8()]
+            if round > 0 { taken.push(std.sys.Clock.now() - began) }
+        }
+        taken.sort()
+        let median = taken[taken.len() / 2]
+        let worst = taken[taken.len() - 1]
+        std.sys.Stdio.eprintln("a word through a program and back: median ${median / 1000} us, worst ${worst / 1000} us")
+        assert median < MOST_AT_THE_MEDIAN_NS && worst < MOST_AT_WORST_NS
+    } } }
+}
+
+@target(os: "windows")
+@tag("processes")
+@timeout(ms: 60_000)
+test "a program that ends wakes the one who waits and tells its last words" {
+    provide { Windows } { provide { machine.DoorsOnWindows } { provide { ByteStream.Toward(prompt("echo ssh: no route to faraway 1>&2 & exit 255")) } {
+        ByteStream.open()?
+        let ended = try heard_after_waking(mut std.bytes.Bytes.new())
+        let .Err(broken) = ended else { assert false }
+        assert broken.explanation == "cmd.exe ended: ssh: no route to faraway"
+    } } }
+}
