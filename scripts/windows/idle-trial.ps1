@@ -16,7 +16,7 @@ function Measure-Idle([string] $state) {
     Start-Sleep -Seconds 8
     $parts = @{ window = Get-Keeper window.sock; core = Get-Keeper core.sock; holder = Get-Keeper holder-1.sock }
     $before = Get-Cost $parts
-    $changes = [EchoMeter]::Changes(0, 0, 1024, 768, $Seconds)
+    $changes = [EchoMeter]::Changes(0, 0, 1024, 712, $Seconds)
     $after = Get-Cost $parts
     "$state, $Seconds seconds: window $($after.window - $before.window) ms, core $($after.core - $before.core) ms, holder $($after.holder - $before.holder) ms of processor" | Out-Host
     $places = $changes | Group-Object { $_ -replace '^after .* from ' } | Sort-Object Count -Descending | Select-Object -First 4

@@ -43,6 +43,7 @@ try {
     $env:VLAD_HOST = 'faraway'
     Invoke-Vlad
     Start-Sleep -Seconds 6
+    Click-At 200 15
     Save-Picture 'far'
     $away = Measure-Echo 'through ssh'
     Save-Picture 'far-typed'
