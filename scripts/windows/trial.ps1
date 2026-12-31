@@ -82,7 +82,7 @@ function Get-Keeper([string] $door) {
 }
 
 function Stop-Trial {
-    foreach ($door in 'window.sock', 'core.sock', 'holder-1.sock') {
-        if (Test-Path "$Doors\$door") { Stop-Process -Id (Get-Keeper $door) -Force -ErrorAction SilentlyContinue }
+    foreach ($kind in 'window*.sock', 'core.sock', 'holder-*.sock') {
+        foreach ($door in Get-ChildItem "$Doors\$kind" -ErrorAction SilentlyContinue) { Stop-Process -Id (Get-Keeper $door.Name) -Force -ErrorAction SilentlyContinue }
     }
 }

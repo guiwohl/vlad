@@ -13,6 +13,8 @@ clang -O2 "$PSScriptRoot/far-bridge.c" -lws2_32 -o "$tools\far-bridge.exe"
 if ($LASTEXITCODE -ne 0) { throw 'the stand-in for the bridge was not built' }
 foreach ($key in 'host', 'person', 'other') { & "$Ssh\ssh-keygen.exe" -q -t ed25519 -N '' -C trial -f "$Folder\$key" }
 Copy-Item "$Folder\person.pub" "$Folder\authorized"
+icacls "$Folder\host" /inheritance:r /grant '*S-1-5-18:F' '*S-1-5-32-544:F' /remove $env:USERNAME | Out-Host
+icacls "$Folder\host" /setowner '*S-1-5-32-544' | Out-Host
 
 $scripts = @{
     vlad = "#!/bin/sh`ncase `$1 in bridge) exec '$(& $plain $tools)/far-bridge.exe' '$(& $plain $Door)' ;; *) echo 'vlad $Version' ;; esac`n"
@@ -44,7 +46,9 @@ Host $Alias
 
 "@)
 
-$sshd = Start-Process -PassThru -WindowStyle Hidden "$Ssh\sshd.exe" -ArgumentList '-D', '-E', "$Folder\sshd.log", '-f', "$Folder\sshd_config"
+$service = "trial-$Alias"
+$null = New-Service $service -StartupType Manual -BinaryPathName "`"$Ssh\sshd.exe`" -D -E `"$Folder\sshd.log`" -f `"$Folder\sshd_config`""
+Start-Service $service
 Start-Sleep -Seconds 2
-if ($sshd.HasExited) { throw "sshd ended: $(Get-Content -Raw "$Folder\sshd.log")" }
-@{ Process = $sshd.Id; Fingerprint = (& "$Ssh\ssh-keygen.exe" -lf "$Folder\host.pub").Split(' ')[1]; Another = (& "$Ssh\ssh-keygen.exe" -lf "$Folder\other.pub").Split(' ')[1] }
+if ((Get-Service $service).Status -ne 'Running') { throw "sshd ended: $(Get-Content -Raw "$Folder\sshd.log")" }
+@{ Service = $service; Fingerprint = (& "$Ssh\ssh-keygen.exe" -lf "$Folder\host.pub").Split(' ')[1]; Another = (& "$Ssh\ssh-keygen.exe" -lf "$Folder\other.pub").Split(' ')[1] }

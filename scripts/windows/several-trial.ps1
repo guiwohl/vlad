@@ -2,6 +2,7 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 
 . "$PSScriptRoot/trial.ps1" -Program $Program
 . "$PSScriptRoot/screen.ps1" -Pictures $Pictures
+. "$PSScriptRoot/far-service.ps1"
 Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 
 $Machines = [ordered]@{ trial = '1'; oak = '2'; elm = '3' }
@@ -103,7 +104,7 @@ try {
     "with three machines and no meters, 10 idle seconds cost the window $cost ms of processor"
     if ($cost -gt 750) { throw 'an idle window with several machines works' }
 
-    taskkill /T /F /PID $far.oak.Process | Out-Host
+    Stop-Far $far.oak.Service
     Start-Sleep -Seconds 3
     Save-Picture 'several-away'
     Assert-Typed trial 'alone'
@@ -111,7 +112,7 @@ try {
     'A MACHINE THAT WENT AWAY LEFT THE OTHERS AT WORK'
 
     Remove-Item -Recurse "$TrialHome\far\oak\sshd.log" -ErrorAction SilentlyContinue
-    $far.oak.Process = (Start-Process -PassThru -WindowStyle Hidden "$env:SystemRoot\System32\OpenSSH\sshd.exe" -ArgumentList '-D', '-E', "$TrialHome\far\oak\sshd.log", '-f', "$TrialHome\far\oak\sshd_config").Id
+    Start-Service $far.oak.Service
     Wait-Return oak
     Save-Picture 'several-back'
     'IT CAME BACK BY ITSELF'
@@ -152,7 +153,7 @@ try {
     Show-Evidence
     throw
 } finally {
-    foreach ($one in $far.Values) { Stop-Process -Id $one.Process -Force -ErrorAction SilentlyContinue }
+    foreach ($one in $far.Values) { Remove-Far $one.Service }
     Remove-Item "$env:ProgramData\ssh\ssh_config" -ErrorAction SilentlyContinue
     foreach ($machine in $Machines.Keys) {
         $Doors = "$TrialHome\Local\vlad\$machine"

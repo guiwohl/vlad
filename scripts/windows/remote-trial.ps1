@@ -2,6 +2,7 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 
 . "$PSScriptRoot/trial.ps1" -Program $Program
 . "$PSScriptRoot/screen.ps1" -Pictures $Pictures
+. "$PSScriptRoot/far-service.ps1"
 Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 function Measure-Echo([string] $where) {
     Assert-InFront
@@ -60,7 +61,7 @@ try {
     Show-Evidence
     throw
 } finally {
-    if ($far) { Stop-Process -Id $far.Process -Force -ErrorAction SilentlyContinue }
+    if ($far) { Remove-Far $far.Service }
     Remove-Item "$env:ProgramData\ssh\ssh_config" -ErrorAction SilentlyContinue
     $env:VLAD_HOST = ''
     foreach ($Doors in "$TrialHome\Local\vlad\faraway", "$TrialHome\Local\vlad\trial") { Stop-Trial }
