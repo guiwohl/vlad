@@ -95,7 +95,9 @@ former core starts.
 The rest is [as elsewhere](11-updates-and-return.md#a-new-version), with `vlad-windows-x86_64.zip`.
 
 `scripts/install.ps1` writes the same receipt as `install.sh`, and beside it `installed-files`: the Start menu entry, the licence
-files and whether it was the one that added the folder to the `Path`. Taking Vlad out follows those two lists and nothing else.
+files and whether it was the one that added the folder to the `Path`. Before it moves anything it writes `installing`, the programs
+that come and those that were there, so an installer that is stopped anywhere is recognised by the next one, which finishes the work,
+and by `-Uninstall`. A step that fails puts both programs back. Taking Vlad out follows those lists and nothing else.
 
 The runtime of C is linked in, because a Windows without developer tools may not have `VCRUNTIME140.dll`. The icon and the version
 of the programs come from their `package.blood`; the version there follows `PRODUCT_VERSION`.
