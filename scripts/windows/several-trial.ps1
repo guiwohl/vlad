@@ -151,7 +151,7 @@ try {
     if ($told -ne $Pairs) { throw 'letters were lost or doubled' }
     foreach ($step in 1..2) {
         Send-Keys '^o'
-        Send-Keys '+{DOWN}'
+        Send-Keys 'mn'
         Start-Sleep -Seconds 2
         Send-Keys '"$env:VLAD_INSTANCE" > interface.txt~'
         Start-Sleep -Seconds 3

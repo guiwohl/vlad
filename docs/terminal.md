@@ -52,8 +52,13 @@ undo stay with theirs.
 
 A space and a folder fold with `-`, with the arrows in the list, or by a click on their arrow; a machine folds the same
 way. A folded one tells the strongest state inside it. The edge is dragged with the mouse. Width, side, sections and
-whether it is there are settings of `vlad tui` alone. Where the terminal would have fewer than 70 columns the sidebar lies over it and leaves
-after a choice. While it is hidden, a mark at the top right counts the agents that need you.
+whether it is there are settings of `vlad tui` alone. The sidebar stands beside the terminal as long as the
+terminal keeps 55 columns, and becomes narrower before it gives way; with its usual width that is from 84 columns.
+
+With less room it lies over the terminal when you call it (`w`) and leaves after a choice. One line at the foot then says
+where you are, how many agents need you and the way to the list; a click on it opens the list, and
+`terminal_app.place_line` turns it off. A sidebar you hid with `b` stays hidden without that line, and a mark at the top
+right counts the agents that need you.
 
 ## Icons
 
@@ -70,7 +75,7 @@ Below 64 columns (`terminal_app.phone_view`) one thing has the whole screen: the
   works there without the prefix.
 - In a terminal the prefix brings the list back at once. Escape returns.
 - The line below the terminal says where you are, how many agents need you and the key for the list.
-  `terminal_app.phone_line` hides it.
+  `terminal_app.place_line` hides it.
 - Nothing needs Alt. What sits on a sign also has a letter or an arrow.
 
 A terminal shown in two places has the size of the place that came to it or typed in it last. When a phone leaves it, the

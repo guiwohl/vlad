@@ -139,7 +139,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `terminal_app.sidebar_sections` | Sections | `spaces, usage, meters` | a list of distinct names among spaces, usage, meters | Which parts the sidebar of the terminal app shows, from top to bottom. |
 | `terminal_app.folded_machines` | Folded machines | empty | a list of texts | The machines whose spaces the sidebar of the terminal app keeps folded. Folding one there writes it here. |
 | `terminal_app.phone_view` | Phone view | `auto` | one of auto, on, off | Shows one thing at a time, over the full width: the list or the terminal. Auto does it below 64 columns. |
-| `terminal_app.phone_line` | Line below the terminal | `true` | true or false | The line of the phone view that tells where you are, how many agents need you and the key for the list. |
+| `terminal_app.place_line` | Line below the terminal | `true` | true or false | Tells where you are, how many agents need you and the way to the list, on a phone and wherever the sidebar has no room. |
 | `terminal_app.mouse` | Mouse | `true` | true or false | Whether the terminal app hears the mouse. Off, your terminal selects text as usual. |
 
 ## Updates

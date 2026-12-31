@@ -7,8 +7,9 @@
 - One list holds every key with its group and meaning. The panel after the prefix, the help and the behaviour come from it,
   so a key that works is always shown.
 - Everything can be done by keys alone and by the mouse alone.
-- There is no bar of tabs and no permanent status bar. Below 64 columns the list and the terminal take turns, and one line
-  below the terminal tells the way back; it is the one exception, and it can be hidden.
+- There is no bar of tabs and no permanent status bar. The sidebar stands beside the terminal while the terminal
+  keeps 55 columns, below that it lies over it, and below 64 columns the list and the terminal take turns. Where the
+  sidebar has no room, one line below the terminal tells the way to it; it is the one exception, and it can be hidden.
 - Markdown is rendered for reading and edited as source. Pictures appear where the terminal supports them.
 - It degrades on purpose: 256 colours, 16 colours, no colour, plain characters instead of icons, no mouse and 80 columns stay usable.
 
