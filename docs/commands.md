@@ -34,7 +34,7 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad agent report working\|waiting\|finished [claude\|codex]` | Called by hooks; a named agent gives its conversation on standard input |
 | `vlad agent usage [--chain COMMAND\|--chain-encoded LETTERS]` | Called by Claude's status line |
 | `vlad agent hooks show\|install\|remove [claude\|codex]` | Connects the agents to vlad |
-| `vlad update` | Looks for a new version, puts it in place and says what is new, if the [installer](install.md#updates) put this copy there. Then brings the core and the terminals to the program on disk, renews the [hooks](#hooks) of connected agents, and says so or which part stays behind and why; exits 1 when one does, or when it could not look |
+| `vlad update` | Looks for a new version, puts it in place and says what is new, if the [installer](install.md#updates) put this copy there. Then brings the core and the terminals to the program on disk, renews the [hooks](#hooks) of connected agents, and says so or which part stays behind and why; exits 1 when one does, or when it could not look. When a part is still changing after ten seconds it says so and exits 0, because that finishes by itself |
 | `vlad doctor` | Checks socket, versions, hooks, fonts and the graphics library |
 
 With `--on MACHINE`, anywhere before a lone `--`, `space`, `tab`, `config`, `core`, `tui` and `update` act on a machine
