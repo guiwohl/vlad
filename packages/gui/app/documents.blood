@@ -5,25 +5,30 @@ fn State.documents(state: State) -> Vec<contract.organisation.OpenDocument> {
     organisation.documents.clone()
 }
 
-fn State.document_path(state: State, document: contract.DocumentId) -> Option<contract.Path> {
-    for held in state.documents() { if held.document == document { return .Some(held.path.clone()) } }
+fn State.document_path(state: State, document: client.OnMachine<contract.DocumentId>) -> Option<contract.Path> {
+    let .Some(organisation) = state.organisation_of(document.machine) else { return .None }
+    for held in organisation.documents { if held.document == document.id { return .Some(held.path.clone()) } }
     .None
 }
 
-fn State.show_document(mut state: State, document: contract.DocumentId) {
-    state.document = .Some(document)
+fn State.show_document(mut state: State, document: client.OnMachine<contract.DocumentId>) {
+    state.take_up(document.machine)
+    if !state.is_at_hand(document) { return }
+    state.document = .Some(document.id)
     state.editor.comparison = .None
     state.page = .None
     state.keyboard = .Work
     if state.view == .Agents { state.panel = .LastFile }
     if state.document_path(document) is .Some(path) { state.turn_to_folder_of(path) }
     state.reveal_in_tree()
-    if state.watched_document == .Some(document) { state.focus_text() }
+    if state.watched_document == .Some(document.id) { state.focus_text() }
 }
+
+fn State.watches(state: State, document: client.OnMachine<contract.DocumentId>) -> bool { state.is_at_hand(document) && state.watched_document == .Some(document.id) }
 
 fn State.show_document_at(mut state: State, document: contract.DocumentId, line: Option<u64>) {
     if line is .Some(number) { state.editor.line_wanted = .Some(LineWanted { document, number }) }
-    state.show_document(document)
+    state.show_document(state.on_hand(document))
     state.go_to_line_wanted()
 }
 
@@ -35,8 +40,18 @@ fn State.go_to_line_wanted(mut state: State) {
     state.with_page { mut page, mut connection => page.go_to_line(mut connection, wanted.number) }
 }
 
-fn State.forget_document(mut state: State, document: contract.DocumentId) {
+fn State.forget_document(mut state: State, document: client.OnMachine<contract.DocumentId>) {
     if state.panel == .Discarding(document) { state.panel = .Closed }
+    if state.is_at_hand(document) { state.forget_document_at_hand(document.id) } else { state.workplace_elsewhere(document.machine) { mut left => left.forget_document(document.id) } }
+}
+
+priv fn Workplace.forget_document(mut left: Workplace, document: contract.DocumentId) {
+    left.editor.first_lines.remove(document)
+    left.editor.views.remove(document)
+    if left.document == .Some(document) { left.document = .None }
+}
+
+priv fn State.forget_document_at_hand(mut state: State, document: contract.DocumentId) {
     state.editor.first_lines.remove(document)
     state.editor.views.remove(document)
     if state.document != .Some(document) { return }
@@ -47,15 +62,22 @@ fn State.forget_document(mut state: State, document: contract.DocumentId) {
     if !remaining.is_empty() { state.document = .Some(remaining[remaining.len() - 1].document) }
 }
 
-fn State.renumber_document(mut state: State, before: contract.DocumentId, now: contract.DocumentId) {
+fn State.renumber_document(mut state: State, machine: contract.machines.Machine, before: contract.DocumentId, now: contract.DocumentId) {
+    if state.panel == .Discarding(client.OnMachine { machine, id: before }) { state.panel = .Discarding(client.OnMachine { machine, id: now }) }
+    if machine != state.at_hand {
+        return state.workplace_elsewhere(machine) { mut left =>
+            if left.document == .Some(before) { left.document = .Some(now) }
+            left.editor.renumber(before, now)
+        }
+    }
     if state.document == .Some(before) { state.document = .Some(now) }
     if state.watched_document == .Some(before) { state.watched_document = .Some(now) }
-    if state.panel == .Discarding(before) { state.panel = .Discarding(now) }
     state.editor.renumber(before, now)
 }
 
-fn State.tell_unreachable(mut state: State, document: contract.DocumentId, refusal: contract.Refusal) {
-    let .Some(held) = state.connection.mirror().document(document) else { return }
+fn State.tell_unreachable(mut state: State, document: client.OnMachine<contract.DocumentId>, refusal: contract.Refusal) {
+    let .Some(connection) = state.connection_of(document.machine) else { return }
+    let .Some(held) = connection.mirror().document(document.id) else { return }
     let path = held.path().to_owned()
     let file = gui.code.name_of(path.text)
     state.tell_of_document(.FileUnreachable, "$file cannot be reached", "What you see stays here. ${refusal.explanation}", document)
@@ -65,11 +87,11 @@ fn State.close_shown_file(mut state: State) {
     if state.editor.comparison is .Some(_) {
         state.leave_comparison()
     } else if state.document is .Some(document) {
-        state.close_document(document)
+        state.close_document(state.on_hand(document))
     }
 }
 
-fn State.close_document(mut state: State, document: contract.DocumentId) { state.act_on(document, .Close(.KeepAndRefuse)) }
+fn State.close_document(mut state: State, document: client.OnMachine<contract.DocumentId>) { state.act_on(document, .Close(.KeepAndRefuse)) }
 
 fn State.answer_discarding(mut state: State, answer: DiscardAnswer) {
     let .Discarding(document) = state.panel else { return }
@@ -84,12 +106,11 @@ fn State.answer_discarding(mut state: State, answer: DiscardAnswer) {
     }
 }
 
-fn State.act_on(mut state: State, document: contract.DocumentId, action: contract.document.Action) {
-    if state.connection.mirror().document(document) is .None {
-        state.ask(.Document(.Act { document, action: action.clone() }), .OnDocument(document))
-        return
-    }
-    if (try state.connection.act(document, action)).is_err() { state.refuse(.OnDocument(document), "It is still being opened.") }
+fn State.act_on(mut state: State, document: client.OnMachine<contract.DocumentId>, action: contract.document.Action) {
+    let is_loaded = state.connection_of(document.machine) is .Some(held) && held.mirror().document(document.id) is .Some(_)
+    if !is_loaded { return state.ask_of(document.machine, .Document(.Act { document: document.id, action: action.clone() }), .OnDocument(document.id)) }
+    let acted = try state.fleet.change_connection(document.machine) { mut connection => try connection.act(document.id, action) }
+    if acted is .Ok(.Err(_)) { state.refuse(document.machine, .OnDocument(document.id), "It is still being opened.") }
 }
 
 fn State.open_path(mut state: State, path: contract.Path) { state.ask(.Document(.Open(path.clone())), .OpenFile) }

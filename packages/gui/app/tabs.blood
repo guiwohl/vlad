@@ -3,17 +3,19 @@ namespace gui.app
 fn State.go_to_tab(mut state: State, position: u64) {
     let tabs = state.tabs()
     if position > tabs.len() { return }
-    state.select_tab(tabs[position - 1].tab)
+    state.select_tab(state.on_hand(tabs[position - 1].tab))
 }
 
 fn State.go_to_neighbour(mut state: State, direction: Direction) {
     let .Some(organisation) = state.organisation() else { return }
     let steps: i64 = if direction == .Next { 1 } else { -1 }
-    if state.desk.neighbour(organisation, steps) is .Some(tab) { state.select_tab(tab) }
+    if state.desk.neighbour(organisation, steps) is .Some(tab) { state.select_tab(state.on_hand(tab)) }
 }
 
-fn State.select_tab(mut state: State, tab: contract.TabId) {
-    state.choose_tab(tab)
+fn State.select_tab(mut state: State, tab: client.OnMachine<contract.TabId>) {
+    state.take_up(tab.machine)
+    if !state.is_at_hand(tab) { return }
+    state.choose_tab(tab.id)
     state.view = .Agents
     state.leave_crypt(.Some(tab))
     state.page = .None
@@ -28,7 +30,7 @@ fn State.choose_tab(mut state: State, tab: contract.TabId) {
 
 fn State.rename_current_tab(mut state: State) {
     let .Some(tab) = state.current_tab() else { return }
-    let started = gui.agents.TrailMessage.RenameStarted { tab: tab.tab, name: tab.name.clone() }
+    let started = gui.agents.TrailMessage.RenameStarted { tab: state.on_hand(tab.tab), name: tab.name.clone() }
     state.view = .Agents
     state.page = .None
     state.panel = .Closed
@@ -40,14 +42,14 @@ fn State.keep_name(mut state: State) {
     let .Some(renaming) = std.mem.take(mut state.trail.renaming) else { return }
     let name = renaming.name.trim()
     if name.is_empty() { return }
-    state.ask(.Organisation(.RenameTab { tab: renaming.tab, name }), .Other)
+    state.ask_of(renaming.tab.machine, .Organisation(.RenameTab { tab: renaming.tab.id, name }), .Other)
 }
 
 fn State.keep_name_left_behind(mut state: State) {
     let .Some(renaming) = state.trail.renaming else { return }
-    let is_being_given = state.view == .Agents && state.page is .None && state.panel == .Closed && state.keyboard == .Work && state.current_tab_id() == .Some(renaming.tab)
+    let is_being_given = state.view == .Agents && state.page is .None && state.panel == .Closed && state.keyboard == .Work && state.is_at_hand(renaming.tab) && state.current_tab_id() == .Some(renaming.tab.id)
     if is_being_given { return }
-    if state.tabs().any({ tab => tab.tab == renaming.tab }) { state.keep_name() } else { state.trail.renaming = .None }
+    if state.held_tab(renaming.tab) is .Some(_) { state.keep_name() } else { state.trail.renaming = .None }
 }
 
 fn State.open_tab(mut state: State, program: contract.organisation.Program) {
@@ -56,17 +58,17 @@ fn State.open_tab(mut state: State, program: contract.organisation.Program) {
         state.ask_for_space()
         return
     }
-    state.open_tab_in(space, program)
+    state.open_tab_in(state.on_hand(space), program)
 }
 
-fn State.open_tab_in(mut state: State, space: contract.SpaceId, program: contract.organisation.Program) {
-    let .Some(organisation) = state.organisation() else { return }
+fn State.open_tab_in(mut state: State, space: client.OnMachine<contract.SpaceId>, program: contract.organisation.Program) {
+    let .Some(organisation) = state.organisation_of(space.machine) else { return }
     let index: u32 = 0
-    for tab in organisation.tabs { if tab.place.space == space { index += 1 } }
-    state.ask(.Organisation(.CreateTab { place: contract.organisation.TabPlace { space, index }, program: program.clone() }), .NewTab)
+    for tab in organisation.tabs { if tab.place.space == space.id { index += 1 } }
+    state.ask_of(space.machine, .Organisation(.CreateTab { place: contract.organisation.TabPlace { space: space.id, index }, program: program.clone() }), .NewTab)
 }
 
-fn State.close_tab(mut state: State, tab: contract.TabId) {
+fn State.close_tab(mut state: State, tab: client.OnMachine<contract.TabId>) {
     match state.preferences.closing_question {
         .Always => state.ask_to_close(tab)
         .WhenWorking => state.end_tab(tab, .KeepAndRefuse)
@@ -74,15 +76,15 @@ fn State.close_tab(mut state: State, tab: contract.TabId) {
     }
 }
 
-fn State.ask_to_close(mut state: State, tab: contract.TabId) {
+fn State.ask_to_close(mut state: State, tab: client.OnMachine<contract.TabId>) {
     state.panel = .Closing(tab)
 }
 
-fn State.end_tab(mut state: State, tab: contract.TabId, ongoing_work: contract.organisation.OngoingWork) {
-    state.ask(.Organisation(.CloseTab { tab, ongoing_work }), .Closing(tab))
+fn State.end_tab(mut state: State, tab: client.OnMachine<contract.TabId>, ongoing_work: contract.organisation.OngoingWork) {
+    state.ask_of(tab.machine, .Organisation(.CloseTab { tab: tab.id, ongoing_work }), .Closing(tab.id))
 }
 
-fn State.answer_closing(mut state: State, tab: contract.TabId, verdict: gui.parts.Verdict) {
+fn State.answer_closing(mut state: State, tab: client.OnMachine<contract.TabId>, verdict: gui.parts.Verdict) {
     state.panel = .Closed
     if verdict == .Confirmed { state.end_tab(tab, .End) }
 }
@@ -90,12 +92,12 @@ fn State.answer_closing(mut state: State, tab: contract.TabId, verdict: gui.part
 fn State.restart_program(mut state: State) {
     let .Some(tab) = state.current_tab() else { return }
     if state.ending() is .None { return }
-    state.ask(.Terminal { terminal: tab.terminal, command: .Restart }, .Request(.ShowTab(tab.tab)))
+    state.ask(.Terminal { terminal: tab.terminal, command: .Restart }, .Request(.ShowTab(state.on_hand(tab.tab))))
 }
 
 priv fn State.key_of_text_size(state: State) -> str { if state.shows_document() { "editor.font_size" } else { "terminal.font_size" } }
 
-fn State.return_text_to_usual(mut state: State) { state.ask(.Settings(.Reset { key: contract.settings.Key { name: state.key_of_text_size() } }), .Other) }
+fn State.return_text_to_usual(mut state: State) { state.ask_here(.Settings(.Reset { key: contract.settings.Key { name: state.key_of_text_size() } }), .Other) }
 
 fn State.resize_text(mut state: State, points: i64) {
     let is_editing = state.shows_document()
@@ -104,5 +106,5 @@ fn State.resize_text(mut state: State, points: i64) {
     let .Some(setting) = settings.find(key) else { return }
     let number = size.to_i64() + points
     if (try setting.check(.Whole { number })).is_err() { return }
-    state.ask(.Settings(.Set { key: contract.settings.Key { name: key.clone() }, value: .Whole(number) }), .Other)
+    state.ask_here(.Settings(.Set { key: contract.settings.Key { name: key.clone() }, value: .Whole(number) }), .Other)
 }

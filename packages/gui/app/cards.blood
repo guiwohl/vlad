@@ -8,10 +8,10 @@ fn show_cards(state: State, mut v: ui.View<Message>) {
 
 fn State.tell(mut state: State, card: gui.notifications.Card) { state.cards.raise(card, state.now) }
 
-fn State.refuse(mut state: State, asked: Asked, explanation: str) {
-    if asked == .RefreshingUsage || state.refused_in_the_form(asked, explanation) { return }
+fn State.refuse(mut state: State, machine: contract.machines.Machine, asked: Asked, explanation: str) {
+    if asked == .RefreshingUsage || state.refused_in_the_form(machine, asked, explanation) { return }
     let kind: gui.notifications.Kind = if asked is .OpenFile | .OpenPath { .. } | .FileToOpen { .. } { .LinkNotFound } else { .Refused }
-    state.tell(gui.notifications.Card { kind, title: refused_title(asked), detail: explanation.clone(), click: state.home_of(asked) })
+    state.tell(gui.notifications.Card { kind, title: "${refused_title(asked)}${state.said_of(machine)}", detail: explanation.clone(), click: state.home_of(machine, asked) })
 }
 
 const UNANSWERED: str = "No answer came. See whether it is there."
@@ -22,14 +22,14 @@ fn State.tell_older_core(mut state: State) {
     state.tell(gui.notifications.Card { kind: .OlderVersion, title: OLDER_CORE, detail: client.CORE_IS_OLDER, click: .ShowSpaces })
 }
 
-fn State.tell_broken_connection(mut state: State, asked: Asked) {
-    if asked == .RefreshingUsage || state.refused_in_the_form(asked, UNANSWERED) { return }
+fn State.tell_broken_connection(mut state: State, machine: contract.machines.Machine, asked: Asked) {
+    if asked == .RefreshingUsage || state.refused_in_the_form(machine, asked, UNANSWERED) { return }
     state.tell(gui.notifications.Card {
-        kind: .CoreReturned, title: "The connection broke", detail: "The core had not answered yet. Check the result and try again if needed.", click: state.home_of(asked),
+        kind: .CoreReturned, title: "The connection${state.said_of(machine)} broke", detail: "The core had not answered yet. Check the result and try again if needed.", click: state.home_of(machine, asked),
     })
 }
 
-fn State.tell_of_document(mut state: State, kind: gui.notifications.Kind, title: str, detail: str, document: contract.DocumentId) {
+fn State.tell_of_document(mut state: State, kind: gui.notifications.Kind, title: str, detail: str, document: client.OnMachine<contract.DocumentId>) {
     state.tell(gui.notifications.Card { kind: kind.clone(), title: title.clone(), detail: detail.clone(), click: .ShowDocument(document) })
 }
 
@@ -52,23 +52,23 @@ priv fn refused_title(asked: Asked) -> str {
     }
 }
 
-fn State.home_of(state: State, asked: Asked) -> gui.notifications.Click {
+fn State.home_of(state: State, machine: contract.machines.Machine, asked: Asked) -> gui.notifications.Click {
     match asked {
-        .Closing(tab) => .ShowTab(tab)
-        .OnDocument(document) | .SavedPicture(document) | .PagePicture { document, .. } => .ShowDocument(document)
-        .OpenFile | .OpenPath { .. } | .FileToOpen { .. } | .LinkLookedAt(_) | .FilesFor(_) => .FindFile
-        .Difference { .. } | .Commit { .. } => .ShowChanges
-        .AddingFolder => .ShowFiles
+        .Closing(tab) => .ShowTab(client.OnMachine { machine, id: tab })
+        .OnDocument(document) | .SavedPicture(document) | .PagePicture { document, .. } => .ShowDocument(client.OnMachine { machine, id: document })
+        .OpenFile | .OpenPath { .. } | .FileToOpen { .. } | .LinkLookedAt(_) | .FilesFor(_) => .FindFile(machine)
+        .Difference { .. } | .Commit { .. } => .ShowChanges(machine)
+        .AddingFolder => .ShowFiles(machine)
         .Setting(_) => .ShowSettings
-        .ConnectingClaude => .ShowUsage
+        .ConnectingClaude => .ShowUsage(machine)
         .Request(home) => home.clone()
-        .Typing => state.tab_in_use()
+        .Typing => if machine == state.at_hand { state.tab_in_use() } else { .ShowSpaces }
         .NewTab | .NewSpace | .ChangingFolder | .RefreshingUsage | .Other => .ShowSpaces
     }
 }
 
 fn State.tab_in_use(state: State) -> gui.notifications.Click {
-    if state.current_tab_id() is .Some(tab) { .ShowTab(tab) } else { .ShowSpaces }
+    if state.current_tab_id() is .Some(tab) { .ShowTab(state.on_hand(tab)) } else { .ShowSpaces }
 }
 
 fn State.use_cards(mut state: State, event: gui.notifications.StackEvent) {
@@ -89,15 +89,26 @@ priv fn State.follow_card(mut state: State, click: gui.notifications.Click) {
             state.sidebar_shown = .Visible
         }
         .ShowDocument(document) => state.show_document(document)
-        .ShowFiles => state.show_project_side(.Files)
-        .ShowChanges => state.show_project_side(.Changes)
+        .ShowFiles(machine) => state.show_project_side_on(machine, .Files)
+        .ShowChanges(machine) => state.show_project_side_on(machine, .Changes)
         .ShowSettings => if state.page != .Some(.Settings) { state.turn_page(.Settings) }
-        .ShowUsage => if state.page != .Some(.Usage) { state.turn_page(.Usage) }
-        .FindFile => if state.panel != .FindingFile { state.find_file() }
+        .ShowUsage(machine) => {
+            state.take_up(machine)
+            if state.page != .Some(.Usage) { state.turn_page(.Usage) }
+        }
+        .FindFile(machine) => {
+            state.take_up(machine)
+            if state.panel != .FindingFile { state.find_file() }
+        }
         .CopyAddress(address) => state.effects.push(.WriteClipboard(address.clone()))
         .CopyReason(reason) => state.effects.push(.WriteClipboard(reason.clone()))
         .UpdateNow => state.update_now()
     }
+}
+
+priv fn State.show_project_side_on(mut state: State, machine: contract.machines.Machine, side: ProjectSide) {
+    state.take_up(machine)
+    if state.at_hand == machine { state.show_project_side(side) }
 }
 
 fn State.show_project_side(mut state: State, side: ProjectSide) {
@@ -107,7 +118,7 @@ fn State.show_project_side(mut state: State, side: ProjectSide) {
     state.editor.side = side
 }
 
-fn State.withdraw_news_of(mut state: State, tab: contract.TabId) {
+fn State.withdraw_news_of(mut state: State, tab: client.OnMachine<contract.TabId>) {
     state.cards.withdraw({ card => card.kind.is_about_an_agent() && card.click == .ShowTab(tab) }, state.now)
 }
 

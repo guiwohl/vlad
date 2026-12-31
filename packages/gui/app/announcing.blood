@@ -1,0 +1,101 @@
+namespace gui.app
+
+fn State.name_of_machine(state: State, machine: contract.machines.Machine) -> str {
+    for known in state.fleet.machines() { if known.machine == machine { return known.name.clone() } }
+    ""
+}
+
+fn State.machine_to_name(state: State, machine: contract.machines.Machine) -> Option<str> {
+    if machine == .ThisMachine && state.at_hand == .ThisMachine { return .None }
+    .Some(state.name_of_machine(machine))
+}
+
+fn State.said_of(state: State, machine: contract.machines.Machine) -> str {
+    if state.machine_to_name(machine) is .Some(name) { " on $name" } else { "" }
+}
+
+fn State.place_words(state: State, machine: contract.machines.Machine, place: str) -> str {
+    if state.machine_to_name(machine) is .Some(name) { "$place · $name" } else { place.clone() }
+}
+
+fn State.held_tab(state: State, tab: client.OnMachine<contract.TabId>) -> Option<contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation_of(tab.machine) else { return .None }
+    presenting.spaces.tab_of(organisation, tab.id)
+}
+
+fn State.place_of_tab(state: State, tab: client.OnMachine<contract.TabId>) -> str {
+    let .Some(held) = state.held_tab(tab) else { return "" }
+    let .Some(organisation) = state.organisation_of(tab.machine) else { return "" }
+    state.place_words(tab.machine, space_name(organisation, held.place.space))
+}
+
+fn State.announce(mut state: State, tab: client.OnMachine<contract.TabId>, status: contract.agent.Status) {
+    state.withdraw_news_of(tab)
+    let (wanted, words) = match status {
+        .Waiting => (state.preferences.when_waiting, "is waiting for you")
+        .Finished => (state.preferences.when_finished, "has finished")
+        .Working | .Idle => (Announcement.Silent, "")
+    }
+    if wanted == .Silent || state.is_on_screen(tab) { return }
+    let .Some(held) = state.held_tab(tab) else { return }
+    let title = "${held.name} $words"
+    let place = state.place_of_tab(tab)
+    if state.focus == .Elsewhere {
+        state.effects.push(.AnnounceNews(AgentNews { tab, title, text: place, sound: state.preferences.announcement_sound }))
+        return
+    }
+    if state.preferences.announcement_sound == .Notify { state.effects.push(.RingBell) }
+    if state.crypt.is_on() { return }
+    let agent: contract.agent.Kind = if held.program is .Agent(kind) { kind.clone() } else { .Other(held.name.clone()) }
+    let kind: gui.notifications.Kind = if status == .Waiting { .AgentWaiting(agent) } else { .AgentFinished(agent) }
+    state.tell(gui.notifications.Card { kind, title, detail: place, click: .ShowTab(tab) })
+}
+
+fn State.pass_to_desktop(mut state: State, tab: client.OnMachine<contract.TabId>, text: str) {
+    if state.preferences.when_notified == .Silent || state.focus == .Focused { return }
+    let .Some(held) = state.held_tab(tab) else { return }
+    state.effects.push(.AnnounceNews(AgentNews { tab, title: "${held.name}${state.said_of(tab.machine)}", text: text.clone(), sound: .Silent }))
+}
+
+fn State.open_news(mut state: State, tab: client.OnMachine<contract.TabId>) {
+    if state.held_tab(tab) is .None { return }
+    state.panel = .Closed
+    state.keyboard = .Work
+    state.select_tab(tab)
+    state.effects.push(.RaiseWindow)
+}
+
+fn space_name(organisation: contract.organisation.Snapshot, space: contract.SpaceId) -> str {
+    for held in organisation.spaces {
+        if held.space == space { return held.name.clone() }
+    }
+    ""
+}
+
+fn State.is_on_screen(state: State, tab: client.OnMachine<contract.TabId>) -> bool {
+    let .Some(current) = state.current_tab_id() else { return false }
+    !state.crypt.is_on() && state.focus == .Focused && state.view == .Agents && state.page is .None && state.on_hand(current) == tab
+}
+
+fn State.notice_seeing(mut state: State) {
+    if state.current_tab_id() is .Some(tab) && state.is_on_screen(state.on_hand(tab)) { state.withdraw_news_of(state.on_hand(tab)) }
+    let finished: Option<contract.TabId> = if state.current_tab() is .Some(tab) && tab.status == .Finished { .Some(tab.tab) } else { .None }
+    let .Some(tab) = finished else {
+        state.seeing = .None
+        return
+    }
+    if !state.is_on_screen(state.on_hand(tab)) || state.preferences.seen == .WhenTyped {
+        state.seeing = .None
+    } else if state.seeing is .None {
+        state.seeing = .Some(Seeing { tab, since: state.now })
+    }
+}
+
+fn State.see_finished_tab(mut state: State) {
+    if state.seen_at() is .Some(moment) && state.now >= moment { state.mark_seen() }
+}
+
+fn State.mark_seen(mut state: State) {
+    let .Some(tab) = state.current_tab() else { return }
+    if tab.status == .Finished { state.ask(.Organisation(.MarkTabSeen(tab.tab)), .Other) }
+}

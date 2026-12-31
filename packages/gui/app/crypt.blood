@@ -1,6 +1,6 @@
 namespace gui.app
 
-pub struct Glimpse { pub terminal: contract.TerminalId, pub screen: gui.terminal.Screen, pub life: contract.terminal.Life, pub scale: f32, pub attention: gui.terminal.Attention }
+pub struct Glimpse { pub terminal: client.OnMachine<contract.TerminalId>, pub screen: gui.terminal.Screen, pub life: contract.terminal.Life, pub scale: f32, pub attention: gui.terminal.Attention }
 
 fn Glimpse.text_size(glimpse: Glimpse) -> ui.Size {
     let shown = glimpse.screen.text_size()
@@ -12,16 +12,20 @@ fn Glimpse.look(glimpse: Glimpse, look: gui.terminal.Look) -> gui.terminal.Look 
 fn State.crypt_contents(state: State) -> gui.crypt.Contents {
     let natural = if state.screen.area is .Some(area) { area.w } else { state.window_size.w }
     let measure = state.theme.measure
-    let groups: Vec<gui.crypt.Group> = if state.organisation() is .Some(organisation) {
-        gui.crypt.groups_in(organisation, state.beams.across, { terminal => state.has_ended(terminal) })
-    } else { [] }
+    let groups: Vec<gui.crypt.Group> = []
+    for machine in state.machines_in_sight() {
+        let .Some(organisation) = state.organisation_of(machine) else { continue }
+        let place = gui.crypt.Place { machine, name: state.machine_to_name(machine) }
+        groups.append_move(gui.crypt.groups_at(place, organisation, state.beams_of(machine), { terminal => state.has_ended(client.OnMachine { machine, id: terminal }) }))
+    }
     gui.crypt.Contents { groups, room: gui.crypt.room_in(state.window_size, measure), fit: gui.crypt.fit_for(natural, measure) }
 }
 
-priv fn State.has_ended(state: State, terminal: contract.TerminalId) -> bool {
-    let mirror = state.connection.mirror()
-    if mirror.has_ended(terminal) { return true }
-    if mirror.terminal(terminal) is .Some(held) && held.life is .Ended(_) { return true }
+priv fn State.has_ended(state: State, terminal: client.OnMachine<contract.TerminalId>) -> bool {
+    let .Some(connection) = state.connection_of(terminal.machine) else { return false }
+    let mirror = connection.mirror()
+    if mirror.has_ended(terminal.id) { return true }
+    if mirror.terminal(terminal.id) is .Some(held) && held.life is .Ended(_) { return true }
     state.glimpses.any { glimpse => glimpse.terminal == terminal && glimpse.life is .Ended(_) }
 }
 
@@ -29,7 +33,7 @@ priv fn State.has_ended(state: State, terminal: contract.TerminalId) -> bool {
 enum FirstView { Awaited, Chosen }
 
 fn State.open_as_left(mut state: State) {
-    if state.first_view == .Chosen || state.organisation() is .None || state.connection.mirror().settings() is .None { return }
+    if state.first_view == .Chosen || state.organisation() is .None || state.connection().mirror().settings() is .None { return }
     state.first_view = .Chosen
     if state.preferences.opens_on == .Crypt && state.view == .Agents && !state.crypt.is_on() { state.turn_crypt() }
 }
@@ -38,12 +42,12 @@ priv fn State.remember_opening(mut state: State, opens_on: OpensOn) {
     if state.preferences.opens_on == opens_on { return }
     state.preferences.opens_on = opens_on
     let name = if opens_on == .Crypt { "crypt" } else { "session" }
-    state.ask(.Settings(.Set { key: contract.settings.Key { name: "appearance.opens_on" }, value: .Text { text: name.clone() } }), .Other)
+    state.ask_here(.Settings(.Set { key: contract.settings.Key { name: "appearance.opens_on" }, value: .Text { text: name.clone() } }), .Other)
 }
 
 fn State.turn_crypt(mut state: State) {
-    if state.crypt.is_on() { return state.leave_crypt(state.current_tab_id()) }
-    let from: Option<contract.TabId> = if state.view == .Agents && state.page is .None { state.current_tab_id() } else { .None }
+    if state.crypt.is_on() { return state.leave_crypt(state.tab_on_screen()) }
+    let from: Option<client.OnMachine<contract.TabId>> = if state.view == .Agents && state.page is .None { state.tab_on_screen() } else { .None }
     state.page = .None
     state.panel = .Closed
     state.more = .None
@@ -54,7 +58,7 @@ fn State.turn_crypt(mut state: State) {
     state.remember_opening(.Crypt)
 }
 
-fn State.leave_crypt(mut state: State, into: Option<contract.TabId>) {
+fn State.leave_crypt(mut state: State, into: Option<client.OnMachine<contract.TabId>>) {
     if !state.crypt.is_on() { return }
     state.crypt.leave(if state.view == .Agents { into } else { .None })
     state.remember_opening(.Session)
@@ -73,10 +77,10 @@ fn State.use_crypt(mut state: State, event: gui.crypt.Event) {
     for request in state.crypt.receive(event, contents) {
         match request {
             .Dive(tab) => state.select_tab(tab)
-            .OpenMenu { tab, at } => state.use_sidebar(.MenuWanted { node: .Tab(tab), at })
+            .OpenMenu { tab, at } => state.use_sidebar_of(tab.machine, .MenuWanted { node: .Tab(tab.id), at })
             .CreateSession(space) => state.open_tab_in(space, .Shell)
             .OpenOptions => state.turn_more_options()
-            .Leave => state.leave_crypt(state.current_tab_id())
+            .Leave => state.leave_crypt(state.tab_on_screen())
         }
     }
 }
@@ -85,7 +89,7 @@ fn State.wall_has_keyboard(state: State) -> bool { state.crypt.is_on() && state.
 
 priv fn State.rename_from_the_wall(mut state: State) {
     if !state.crypt.is_on() { return }
-    let .Some(.Tab(tab)) = state.sidebar.take_renaming() else { return }
+    let .Some(tab) = state.take_tab_to_rename() else { return }
     state.select_tab(tab)
     state.rename_current_tab()
 }
@@ -106,11 +110,11 @@ fn State.follow_crypt(mut state: State) {
     state.fade.turn(state.crypt.is_on(), state.preferences.motion, state.now)
 }
 
-priv fn State.watch_glimpses(mut state: State, in_sight: [contract.TerminalId]) {
+priv fn State.watch_glimpses(mut state: State, in_sight: [client.OnMachine<contract.TerminalId>]) {
     let watched = [glimpse.terminal for glimpse in state.glimpses]
     for terminal in watched {
         if in_sight.any({ seen => seen == terminal }) { continue }
-        if state.connection.mirror().subjects().contains(.Glimpse(terminal)) { state.connection.unfollow(.Glimpse(terminal)) }
+        state.unfollow_glimpse(terminal)
         if state.crypt.is_on() { state.drop_glimpse(terminal) }
     }
     for terminal in in_sight {
@@ -119,12 +123,26 @@ priv fn State.watch_glimpses(mut state: State, in_sight: [contract.TerminalId]) 
             screen.await_replay(state.now)
             state.glimpses.push(Glimpse { terminal, screen, life: .Running, scale: 1.0, attention: .Elsewhere })
         }
-        if !state.connection.mirror().subjects().contains(.Glimpse(terminal)) { state.connection.follow(.Glimpse(terminal)) }
+        state.follow_glimpse(terminal)
     }
 }
 
+priv fn State.follow_glimpse(mut state: State, terminal: client.OnMachine<contract.TerminalId>) {
+    state.fleet.change_connection(terminal.machine) { mut connection =>
+        if !connection.mirror().subjects().contains(.Glimpse(terminal.id)) { connection.follow(.Glimpse(terminal.id)) }
+    } catch { client.NotListed { .. } => return }
+}
+
+priv fn State.unfollow_glimpse(mut state: State, terminal: client.OnMachine<contract.TerminalId>) {
+    state.fleet.change_connection(terminal.machine) { mut connection =>
+        if connection.mirror().subjects().contains(.Glimpse(terminal.id)) { connection.unfollow(.Glimpse(terminal.id)) }
+    } catch { client.NotListed { .. } => return }
+}
+
+fn State.is_watched(state: State, terminal: client.OnMachine<contract.TerminalId>) -> bool { state.is_at_hand(terminal) && state.watched_terminal == .Some(terminal.id) }
+
 priv fn State.stands_in(state: State, glimpse: Glimpse) -> bool {
-    state.watched_terminal == .Some(glimpse.terminal) && glimpse.screen.is_live() && !state.screen.is_live()
+    state.is_watched(glimpse.terminal) && glimpse.screen.is_live() && !state.screen.is_live()
 }
 
 fn State.holds_spent_glimpses(state: State) -> bool { !state.crypt.is_on() && state.glimpses.any({ glimpse => !state.stands_in(glimpse) }) }
@@ -135,14 +153,15 @@ fn State.drop_spent_glimpses(mut state: State) {
     for terminal in spent { state.drop_glimpse(terminal) }
 }
 
-priv fn State.drop_glimpse(mut state: State, terminal: contract.TerminalId) {
+priv fn State.drop_glimpse(mut state: State, terminal: client.OnMachine<contract.TerminalId>) {
     let .Some(at) = state.glimpses.find_index({ glimpse => glimpse.terminal == terminal }) else { return }
     let Glimpse { screen, .. } = state.glimpses.remove(at) catch { std.NotFound { .. } => return }
     state.screen.retire(move screen)
 }
 
-fn State.replay_glimpse(mut state: State, terminal: contract.TerminalId, replay: [u8]) {
-    let .Some(held) = state.connection.mirror().glimpse(terminal) else { return }
+fn State.replay_glimpse(mut state: State, terminal: client.OnMachine<contract.TerminalId>, replay: [u8]) {
+    let .Some(connection) = state.connection_of(terminal.machine) else { return }
+    let .Some(held) = connection.mirror().glimpse(terminal.id) else { return }
     let size = held.size
     let life = held.life
     let look = state.look()
@@ -154,7 +173,7 @@ fn State.replay_glimpse(mut state: State, terminal: contract.TerminalId, replay:
     }
 }
 
-fn State.hear_glimpse(mut state: State, terminal: contract.TerminalId, event: contract.terminal.Event) {
+fn State.hear_glimpse(mut state: State, terminal: client.OnMachine<contract.TerminalId>, event: contract.terminal.Event) {
     let now = state.now
     for glimpse in mut state.glimpses {
         if glimpse.terminal != terminal { continue }
