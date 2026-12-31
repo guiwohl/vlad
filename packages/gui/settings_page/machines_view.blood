@@ -1,0 +1,211 @@
+namespace gui.settings_page
+
+priv const TILE: f32 = 32.0
+
+priv const CARD_PAD: f32 = gui.tokens.SPACE_MEDIUM
+
+priv const NAME_LEFT: f32 = CARD_PAD + TILE + gui.tokens.SPACE_MEDIUM
+
+priv const NAME_WIDTH: f32 = 220.0
+
+fn row_height(measure: gui.tokens.Measure) -> f32 { std.num.max<f32>(TILE, measure.line(.Label) + measure.line(.Caption)) + 2.0 * gui.tokens.SPACE_SMALL }
+
+fn machines_part(mut v: ui.View<Event>, page: Page) {
+    let .Some(desk) = page.state.desk else { return }
+    v.scope("machines", { move event => .Machines(event) }) { mut v => v.col("desk", ui.Box { gap: gui.tokens.SPACE_LARGE, pad: ui.Insets.xy(LINE_INSET, 0.0) }) { mut v => desk_parts(mut v, desk, page) } }
+}
+
+priv fn desk_parts(mut v: ui.View<MachineEvent>, desk: MachineDesk, page: Page) {
+    let look = page.look
+    let card = ui.Style { bg: .Some(look.theme.card_ink()), border: .Some(look.theme.hairline().ink()), border_w: gui.tokens.BORDER_WIDTH, radius: gui.tokens.RADIUS_MEDIUM }
+    let machines = desk.listing.machines
+    v.col("list", ui.Box { style: v.style(card) }) { mut v =>
+        for machine in machines { machine_row(mut v, desk, machine, page) }
+        address_row(mut v, desk, page)
+    }
+    if !presenting.machines.are_several(machines) {
+        return gui.parts.paragraph(mut v, "first", "Vlad reaches your other machines through your own ssh, with the names and keys you already have.", .Caption, look.theme.quiet_text, look.theme.measure)
+    }
+    v.row("updates", ui.Box { align: .Center, gap: gui.tokens.SPACE_LARGE }) { mut v =>
+        gui.parts.paragraph(mut v, "words", "Each machine looks after its own updates. You can also ask all of them now.", .Caption, look.theme.quiet_text, look.theme.measure)
+        v.row("ask", ui.Box { w: .Hug }) { mut v => gui.parts.button(mut v, "update", "Update every machine", .Secondary, look, .UpdateEveryAsked) }
+    }
+}
+
+priv fn machine_key(machine: presenting.machines.Key) -> str { "machine ${machine.number}" }
+
+priv fn machine_row(mut v: ui.View<MachineEvent>, desk: MachineDesk, machine: presenting.machines.Machine, page: Page) {
+    let look = page.look
+    let room = page.width - 2.0 * gui.tokens.BORDER_WIDTH
+    let inner = room - NAME_LEFT - CARD_PAD
+    let font = look.theme.measure.font(.Caption)
+    let entering = gui.motion.leaving_at_once(gui.motion.moving(ui.Style {}, .Move, look.motion))
+    let rows = wrapped(note_under(desk, machine), inner, { words => v.measure_text(words, font) })
+    v.col(machine_key(machine.key), ui.Box { w: .Fixed(room), style: v.style(entering) }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(row_height(look.theme.measure)), align: .Center, gap: gui.tokens.SPACE_MEDIUM, pad: ui.Insets { left: CARD_PAD, right: CARD_PAD - gui.tokens.SPACE_TIGHT } }) { mut v =>
+            tile(mut v, gui.parts.machine_icon(machine.place), name_ink(machine, look.theme), look)
+            machine_words(mut v, desk, machine, page)
+            v.space()
+            standing_side(mut v, machine, look)
+            let is_open = if desk.surface is .More { machine: held, .. } { held == machine.key } else { false }
+            gui.parts.menu_button(mut v, "more", "More for ${machine.name()}", .Action(.More), if is_open { .Open } else { .Closed }, look, { at => .MoreOpened { machine: machine.key, at } })
+        }
+        let detail = shown_detail(desk, machine, rows)
+        v.col("under", ui.Box { pad: ui.Insets { left: NAME_LEFT, right: CARD_PAD } }) { mut v => machine_detail(mut v, machine, detail, inner, look) }
+        separator(mut v, look)
+    }
+}
+
+priv fn shown_detail(desk: MachineDesk, machine: presenting.machines.Machine, rows: Vec<str>) -> MachineDetail {
+    if desk.surface is .Removing { machine: held } && held == machine.key { return MachineDetail { key: "removal", pieces: [.Note { rows: rows.clone() }, .Removal] } }
+    let .Elsewhere { standing, .. } = machine.place else { return MachineDetail { key: "", pieces: [] } }
+    detail_of(standing, rows)
+}
+
+priv fn note_under(desk: MachineDesk, machine: presenting.machines.Machine) -> str {
+    if desk.surface is .Removing { machine: held } && held == machine.key { return presenting.machines.removal_words(machine.name()) }
+    let .Elsewhere { standing, .. } = machine.place else { return "" }
+    standing.detail(machine.name()) ?? ""
+}
+
+priv fn separator(mut v: ui.View<MachineEvent>, look: gui.parts.Look) {
+    v.row("separator", ui.Box { pad: ui.Insets { left: NAME_LEFT } }) { mut v => v.rect("line", ui.Box { h: .Fixed(gui.tokens.BORDER_WIDTH), style: v.style(ui.Style { bg: .Some(look.theme.hairline().ink()) }) }) }
+}
+
+priv fn tile(mut v: ui.View<MachineEvent>, icon: icons.Name, ink: gui.theme.Rgb, look: gui.parts.Look) {
+    v.row("tile", ui.Box { w: .Fixed(TILE), h: .Fixed(TILE), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(look.theme.well_ink()), radius: gui.tokens.RADIUS_SMALL }) }) { mut v =>
+        v.decorative()
+        icons.show(mut v, "icon", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: ink.ink() })
+    }
+}
+
+priv fn machine_words(mut v: ui.View<MachineEvent>, desk: MachineDesk, machine: presenting.machines.Machine, page: Page) {
+    let look = page.look
+    if desk.surface is .Naming { machine: held, name } && held == machine.key {
+        return v.row("naming", ui.Box { w: .Fixed(NAME_WIDTH) }) { mut v =>
+            gui.parts.text_field(mut v, "name", "Name of this machine", name, .Fill, .Accepted, look, { move name => .NameTyped { name } })
+            v.on_key(.Enter, ui.Mods {}, .NameFinished)
+            gui.parts.when_left(mut v, { => .NameFinished })
+        }
+    }
+    let ink = name_ink(machine, look.theme)
+    let widest = page.width * 0.5
+    let caption = machine.caption()
+    v.col("words", ui.Box { w: .Hug }) { mut v =>
+        gui.parts.words_in(mut v, "name", machine.name(), .Label, ink, widest, look.theme.measure)
+        if !caption.is_empty() { gui.parts.words_in(mut v, "caption", caption, .Caption, look.theme.quiet_text, widest, look.theme.measure) }
+    }
+}
+
+priv fn name_ink(machine: presenting.machines.Machine, theme: gui.theme.Theme) -> gui.theme.Rgb {
+    if machine.place is .Elsewhere { standing, .. } && standing.tone() == .Resting { theme.quiet_text } else { theme.text }
+}
+
+priv fn standing_side(mut v: ui.View<MachineEvent>, machine: presenting.machines.Machine, look: gui.parts.Look) {
+    let .Elsewhere { standing, .. } = machine.place else { return }
+    gui.parts.standing_line(mut v, "standing", standing, look)
+    if standing.tone() != .Resting { return }
+    for offer in standing.offers() { offer_button(mut v, machine.key, offer, look) }
+}
+
+priv fn address_row(mut v: ui.View<MachineEvent>, desk: MachineDesk, page: Page) {
+    let look = page.look
+    let measure = look.theme.measure
+    v.col("adding", ui.Box {}) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(row_height(measure)), align: .Center, gap: gui.tokens.SPACE_MEDIUM, pad: ui.Insets.xy(CARD_PAD, 0.0) }) { mut v =>
+            tile(mut v, .Action(.Add), look.theme.quiet_text, look)
+            v.row("address", ui.Box {}) { mut v =>
+                gui.parts.text_field(mut v, "field", "Add a machine: user@host, or a name from your ssh", desk.address, .Fill, if desk.refused.is_some() { .Refused } else { .Accepted }, look, { move address => .AddressTyped { address } })
+                v.on_key(.Enter, ui.Mods {}, .AddAsked)
+                v.on_key(.Down, ui.Mods {}, .AddressStepped(.Down))
+                v.on_key(.Up, ui.Mods {}, .AddressStepped(.Up))
+            }
+            if desk.address.trim().is_empty() && desk.reached.is_none() { gui.parts.disabled_button(mut v, "add", "Add", "Type an address first", look) } else { gui.parts.button(mut v, "add", "Add", .Primary, look, .AddAsked) }
+        }
+        let room = page.width - NAME_LEFT - CARD_PAD - 2.0 * gui.tokens.BORDER_WIDTH
+        gui.parts.disclosure(mut v, "refusal", if desk.refused.is_some() { .Unfolded } else { .Folded }, measure.line(.Body) + gui.tokens.SPACE_MEDIUM) { mut v =>
+            if desk.refused is .Some(words) { v.row("told", ui.Box { pad: ui.Insets { left: NAME_LEFT, right: CARD_PAD } }) { mut v => gui.parts.notice(mut v, "notice", .Failure, words, look) } }
+        }
+        known_addresses(mut v, desk, room, look)
+    }
+}
+
+priv fn known_addresses(mut v: ui.View<MachineEvent>, desk: MachineDesk, room: f32, look: gui.parts.Look) {
+    let measure = look.theme.measure
+    let offered = desk.offered()
+    let font = measure.font(.Caption)
+    let shown = fitting(offered, room - v.measure_text(FROM_SSH, font) - gui.tokens.SPACE_SMALL, desk.reached ?? 0, { address => v.measure_text(address, font) + 2.0 * gui.tokens.SPACE_SMALL })
+    gui.parts.disclosure(mut v, "suggested", if offered.is_empty() { .Folded } else { .Unfolded }, measure.row() + gui.tokens.SPACE_MEDIUM) { mut v =>
+        if !offered.is_empty() { address_chips(mut v, desk, offered, shown, look) }
+    }
+}
+
+priv fn address_chips(mut v: ui.View<MachineEvent>, desk: MachineDesk, offered: Vec<str>, shown: Vec<u64>, look: gui.parts.Look) {
+    v.row("known", ui.Box { align: .Center, gap: gui.tokens.SPACE_TIGHT, pad: ui.Insets { left: NAME_LEFT, right: CARD_PAD } }) { mut v =>
+        gui.parts.words(mut v, "from", FROM_SSH, .Caption, look.theme.quiet_text, look.theme.measure)
+        v.spacer("apart", .Fixed(gui.tokens.SPACE_TIGHT), .Hug)
+        for at in shown { known_address(mut v, offered[at], if desk.reached == .Some(at) { .Chosen } else { .Offered }, look) }
+    }
+}
+
+priv const FROM_SSH: str = "From your ssh"
+
+fn fitting(addresses: [str], room: f32, reached: u64, width: str -> f32) -> Vec<u64> {
+    let first: u64 = 0
+    let shown: Vec<u64> = []
+    let taken: f32 = 0.0
+    for at in 0..addresses.len() {
+        let wide = width(addresses[at]) + gui.tokens.SPACE_TIGHT
+        if at > reached && taken + wide > room { break }
+        shown.push(at)
+        taken += wide
+        while taken > room && first < at {
+            taken -= width(addresses[first]) + gui.tokens.SPACE_TIGHT
+            first += 1
+        }
+    }
+    [at for at in shown if at >= first]
+}
+
+priv fn known_address(mut v: ui.View<MachineEvent>, address: str, state: gui.parts.OptionState, look: gui.parts.Look) {
+    let owner = v.scope_id().child(address)
+    let resting = ui.Style { radius: gui.tokens.RADIUS_SMALL, bg: .Some(look.theme.well_ink()), hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }
+    let ground = if state == .Chosen { gui.parts.lit_row(look.theme, 1.0) } else { resting }
+    v.row(address, ui.Box { w: .Hug, h: .Fixed(look.theme.measure.row()), align: .Center, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0), style: v.style(ground.with_focus_for(owner)) }) { mut v =>
+        v.on_click(.AddressPicked(address.clone()))
+        v.describe_click_label("Add $address")
+        gui.parts.words(mut v, "words", address, .Caption, look.theme.text, look.theme.measure)
+    }
+}
+
+fn machines_over(mut v: ui.View<Event>, state: State, look: gui.parts.Look) {
+    let menu: Option<gui.parts.Menu> = if state.desk is .Some(desk) && desk.surface is .More { menu: held, .. } { .Some(held.clone()) } else { .None }
+    let openness = gui.motion.presence(mut v, "machine menu openness", if menu is .Some(_) { .Here } else { .Away })
+    if menu is .Some(open) { gui.parts.menu(mut v, "machine menu", open, openness, look, { event => .Machines(.More(event)) }) }
+}
+
+pub fn MachinePlace.id(place: MachinePlace, state: State, page: ui.Id) -> ui.Id {
+    let list = page_area(page).child("scroll").child("content").child("machines").child("machines").child("desk").child("list")
+    match place {
+        .AddressField => list.child("adding").child("line").child("address").child("field"),
+        .NameField { machine } => list.child(machine_key(machine)).child("line").child("naming").child("name"),
+        .More { machine } => list.child(machine_key(machine)).child("line").child("more"),
+        .Removal { machine } => list.child(machine_key(machine)).child("under").child("detail").child("removal").child("answers").child("keep"),
+        .FirstOffer { machine } => first_offer_id(list.child(machine_key(machine)), state.standing_of(machine)),
+    }
+}
+
+priv fn State.standing_of(state: State, key: presenting.machines.Key) -> Option<presenting.machines.Standing> {
+    let .Some(desk) = state.desk else { return .None }
+    let .Some(machine) = desk.listing.machine(key) else { return .None }
+    if machine.place is .Elsewhere { standing, .. } { .Some(standing.clone()) } else { .None }
+}
+
+priv fn first_offer_id(row: ui.Id, asked: Option<presenting.machines.Standing>) -> ui.Id {
+    let .Some(standing) = asked else { return row }
+    let offers = pressed_offers(standing)
+    if offers.is_empty() { return row }
+    let offer = offers[0]
+    if standing.tone() == .Resting { return row.child("line").child(offer.words()) }
+    row.child("under").child("detail").child(detail_key(standing)).child("offers").child(offer.words())
+}

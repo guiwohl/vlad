@@ -1,0 +1,208 @@
+namespace gui.settings_page
+
+@derive(Eq, Show)
+pub enum MachinePlace { AddressField, NameField { machine: presenting.machines.Key }, FirstOffer { machine: presenting.machines.Key }, Removal { machine: presenting.machines.Key }, More { machine: presenting.machines.Key } }
+
+@derive(Eq, Show)
+pub enum MachineEvent {
+    AddressTyped { address: str },
+    AddressStepped { nudge: Nudge },
+    AddressPicked { address: str },
+    AddAsked,
+    Answered { machine: presenting.machines.Key, offer: presenting.machines.Offer },
+    MoreOpened { machine: presenting.machines.Key, at: ui.canvas.Pt },
+    More { event: gui.parts.MenuEvent },
+    NameTyped { name: str },
+    NameFinished,
+    RemovalConfirmed,
+    Dismissed,
+    UpdateEveryAsked,
+}
+
+@derive(Eq, Show)
+pub enum MachineRequest {
+    Add { address: str },
+    Answer { machine: presenting.machines.Key, offer: presenting.machines.Offer },
+    Rename { machine: presenting.machines.Key, name: str },
+    Pause { machine: presenting.machines.Key },
+    Remove { machine: presenting.machines.Key },
+    UpdateEvery,
+    Focus { place: MachinePlace },
+}
+
+enum DeskSurface {
+    Nothing,
+    More { machine: presenting.machines.Key, menu: gui.parts.Menu, choices: Vec<MachineChoice> },
+    Naming { machine: presenting.machines.Key, name: str },
+    Removing { machine: presenting.machines.Key },
+}
+
+@derive(Copy, Eq, Show)
+enum MachineChoice { Rename, Pause, Connect, Remove }
+
+struct MachineDesk {
+    listing: presenting.machines.Listing,
+    address: str,
+    reached: Option<u64>,
+    refused: Option<str>,
+    awaited: Option<str>,
+    surface: DeskSurface,
+}
+
+fn MachineDesk.of(listing: presenting.machines.Listing) -> MachineDesk {
+    MachineDesk { listing: listing.clone(), address: "", reached: .None, refused: .None, awaited: .None, surface: .Nothing }
+}
+
+fn MachineDesk.offered(desk: MachineDesk) -> Vec<str> { presenting.machines.addresses_to_offer(desk.listing.known_addresses, desk.listing.machines, desk.address) }
+
+fn MachineDesk.meaning_of_escape(desk: MachineDesk) -> Option<MachineEvent> {
+    if !(desk.surface is .Nothing) { return .Some(.Dismissed) }
+    if desk.address.is_empty() && desk.reached.is_none() { .None } else { .Some(.AddressTyped("")) }
+}
+
+fn MachineDesk.receive(mut desk: MachineDesk, move event: MachineEvent) -> Vec<MachineRequest> {
+    match event {
+        .AddressTyped { address } => {
+            desk.address = address.clone()
+            desk.reached = .None
+            desk.refused = .None
+            []
+        }
+        .AddressStepped { nudge } => { desk.reached = stepped(desk.reached, nudge, desk.offered().len()); [] }
+        .AddressPicked { address } => desk.add(address),
+        .AddAsked => desk.add(desk.address_meant()),
+        .Answered { machine, offer } => [.Answer { machine, offer }],
+        .MoreOpened { machine, at } => desk.open_more(machine, at),
+        .More { event: heard } => desk.on_more(heard),
+        .NameTyped { name } => {
+            if desk.surface is .Naming { machine, .. } { desk.surface = .Naming { machine, name: name.clone() } }
+            []
+        }
+        .NameFinished => desk.finish_name(),
+        .RemovalConfirmed => {
+            let .Removing { machine } = desk.surface else { return [] }
+            desk.surface = .Nothing
+            [.Remove(machine), .Focus(.AddressField)]
+        }
+        .Dismissed => desk.dismiss(),
+        .UpdateEveryAsked => [.UpdateEvery],
+    }
+}
+
+fn MachineDesk.follow(mut desk: MachineDesk, listing: presenting.machines.Listing) -> Vec<MachineRequest> {
+    let before = desk.listing.machines.clone()
+    desk.listing = listing.clone()
+    if desk.surface.machine() is .Some(machine) && listing.machine(machine).is_none() { desk.surface = .Nothing }
+    let .Some(address) = desk.awaited.clone() else { return [] }
+    let .Some(machine) = presenting.machines.machine_at(listing.machines, address) else { return [] }
+    if presenting.machines.machine_of(before, machine.key) == .Some(machine.clone()) { return [] }
+    let .Elsewhere { standing, .. } = machine.place else { return [] }
+    if standing.tone() == .Passing { return [] }
+    desk.awaited = if standing.tone() == .Asking { .Some(address) } else { .None }
+    if standing.offers().is_empty() || !desk.is_untouched() { [] } else { [.Focus(.FirstOffer(machine.key))] }
+}
+
+fn MachineDesk.refuse(mut desk: MachineDesk, address: str, explanation: str) {
+    desk.awaited = .None
+    desk.refused = .Some(explanation.clone())
+    if desk.address.is_empty() { desk.address = address.clone() }
+}
+
+priv fn MachineDesk.is_untouched(desk: MachineDesk) -> bool { desk.address.is_empty() && desk.surface is .Nothing }
+
+priv fn DeskSurface.machine(surface: DeskSurface) -> Option<presenting.machines.Key> {
+    match surface {
+        .Nothing => .None,
+        .More { machine, .. } | .Naming { machine, .. } | .Removing { machine } => .Some(machine),
+    }
+}
+
+priv fn stepped(reached: Option<u64>, nudge: Nudge, count: u64) -> Option<u64> {
+    if count == 0 { return .None }
+    let .Some(at) = reached else { return if nudge == .Down { .Some(0) } else { .None } }
+    if nudge == .Down { return .Some(std.num.min(at + 1, count - 1)) }
+    if at == 0 { .None } else { .Some(at - 1) }
+}
+
+priv fn MachineDesk.address_meant(desk: MachineDesk) -> str {
+    let offered = desk.offered()
+    if desk.reached is .Some(at) && at < offered.len() { offered[at].clone() } else { desk.address.trim().clone() }
+}
+
+priv fn MachineDesk.add(mut desk: MachineDesk, address: str) -> Vec<MachineRequest> {
+    if address.is_empty() { return [] }
+    if presenting.machines.machine_at(desk.listing.machines, address) is .Some(machine) {
+        desk.refused = .Some("${machine.name()} is already in the list.")
+        return []
+    }
+    desk.address = ""
+    desk.reached = .None
+    desk.refused = .None
+    desk.awaited = .Some(address.clone())
+    [.Add(address.clone())]
+}
+
+fn choices_for(machine: presenting.machines.Machine) -> Vec<MachineChoice> {
+    match machine.place {
+        .Here => [.Rename],
+        .Elsewhere { standing: .Paused, .. } => [.Rename, .Connect, .Remove],
+        .Elsewhere { .. } => [.Rename, .Pause, .Remove],
+    }
+}
+
+priv fn MachineChoice.item(choice: MachineChoice) -> gui.parts.MenuItem {
+    match choice {
+        .Rename => .Choice { icon: .Action(.Edit), label: "Rename" },
+        .Pause => .Choice { icon: .Space(.Moon), label: "Pause" },
+        .Connect => .Choice { icon: .Space(.Bolt), label: "Connect" },
+        .Remove => .Choice { icon: .Action(.Delete), label: "Remove", weight: .Destructive },
+    }
+}
+
+priv fn MachineDesk.open_more(mut desk: MachineDesk, key: presenting.machines.Key, at: ui.canvas.Pt) -> Vec<MachineRequest> {
+    let .Some(machine) = desk.listing.machine(key) else { return [] }
+    let choices = choices_for(machine)
+    desk.surface = .More { machine: key, menu: gui.parts.Menu.open(at, [choice.item() for choice in choices]), choices }
+    []
+}
+
+priv fn MachineDesk.on_more(mut desk: MachineDesk, event: gui.parts.MenuEvent) -> Vec<MachineRequest> {
+    let .More { machine, menu, choices } = desk.surface.clone() else { return [] }
+    let outcome = menu.on(event)
+    if outcome == .StillOpen {
+        desk.surface = .More { machine, menu, choices }
+        return []
+    }
+    desk.surface = .Nothing
+    if outcome is .Picked(index) { desk.choose(machine, choices[index]) } else { [.Focus(.More(machine))] }
+}
+
+priv fn MachineDesk.choose(mut desk: MachineDesk, key: presenting.machines.Key, choice: MachineChoice) -> Vec<MachineRequest> {
+    let .Some(machine) = desk.listing.machine(key) else { return [] }
+    match choice {
+        .Rename => {
+            desk.surface = .Naming { machine: key, name: machine.name() }
+            [.Focus(.NameField(key))]
+        }
+        .Pause => [.Pause(key), .Focus(.More(key))],
+        .Connect => [.Answer { machine: key, offer: .Connect }, .Focus(.More(key))],
+        .Remove => {
+            desk.surface = .Removing { machine: key }
+            [.Focus(.Removal(key))]
+        }
+    }
+}
+
+priv fn MachineDesk.finish_name(mut desk: MachineDesk) -> Vec<MachineRequest> {
+    let .Naming { machine: key, name } = desk.surface.clone() else { return [] }
+    desk.surface = .Nothing
+    let .Some(machine) = desk.listing.machine(key) else { return [] }
+    let wanted = name.trim().clone()
+    if wanted.is_empty() || wanted == machine.name() { [.Focus(.More(key))] } else { [.Rename { machine: key, name: wanted }, .Focus(.More(key))] }
+}
+
+priv fn MachineDesk.dismiss(mut desk: MachineDesk) -> Vec<MachineRequest> {
+    let machine = desk.surface.machine()
+    desk.surface = .Nothing
+    if machine is .Some(key) { [.Focus(.More(key))] } else { [] }
+}

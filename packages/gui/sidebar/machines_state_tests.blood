@@ -1,0 +1,101 @@
+namespace gui.sidebar
+
+test "what a tree asks for goes to its own machine and no other" {
+    let contents = three_machines()?
+    let state = MachinesState.new()
+    let _ = state.receive(of(2, press(1.5, 100.0)), contents)
+    let asked = state.receive(of(2, release(1.5, 100.0)), contents)
+    assert asked == [MachinesRequest.Of { machine: machine_key(2), request: fold_of_the_first_space(.Collapsed) }]
+}
+
+test "each machine keeps its own cursor" {
+    let contents = three_machines()?
+    let state = MachinesState.new()
+    let _ = state.receive(of(2, .Tree(.Walked(.Last))), contents)
+    let rows = contents.sections[0].rows()
+    assert state.member(machine_key(2)).cursor_row(rows, contents.sections[1].contents) == .Some(rows.len() - 1)
+    assert state.member(machine_key(3)).cursor_row(rows, contents.sections[2].contents) == .Some(0)
+}
+
+test "a machine that does not answer is asked to change nothing, but what is known can be opened" {
+    let contents = MachinesContents { sections: [section_here()?, section_elsewhere(2, away())?] }
+    let state = MachinesState.new()
+    assert state.receive(of(2, .Tree(.Performed(.Delete))), contents).is_empty()
+    assert state.receive(of(2, .Tree(.MenuAsked { at: at_row(1.5, 100.0), window: ui.canvas.Pt.new(0.0, 0.0) })), contents).is_empty()
+    assert !state.has_something_open()
+    let _ = state.receive(of(2, press(1.5, 100.0)), contents)
+    assert state.receive(of(2, release(1.5, 100.0)), contents).is_empty()
+    let _ = state.receive(of(2, .Tree(.Walked(.Last))), contents)
+    assert state.receive(of(2, .Tree(.Performed(.Open))), contents) == [MachinesRequest.Of { machine: machine_key(2), request: .SelectTab(contract.TabId { number: 23 }) }]
+}
+
+test "a machine is brought into focus once, from the top" {
+    let contents = three_machines()?
+    let state = MachinesState.new()
+    assert state.receive(.FocusWanted(.On(machine_key(2))), contents) == [MachinesRequest.SetFocus(.On(machine_key(2))), .Scroll(0.0)]
+    assert state.receive(.FocusWanted(.On(machine_key(2))), focused_on(contents, 2)).is_empty()
+}
+
+test "the keyboard walks and numbers the machines" {
+    let contents = three_machines()?
+    let state = MachinesState.new()
+    assert state.receive(.FocusStepped(.Next), focused_on(contents, 3)) == [MachinesRequest.SetFocus(.Everything), .Scroll(0.0)]
+    assert state.receive(.FocusNumbered(3), contents) == [MachinesRequest.SetFocus(.On(machine_key(3))), .Scroll(0.0)]
+    assert state.receive(.FocusNumbered(7), contents).is_empty()
+}
+
+test "the mark of agents waiting outside leads to the next of them" {
+    let state = MachinesState.new()
+    assert state.receive(.WaitingOutsideAsked, focused_on(three_machines()?, 1)) == [MachinesRequest.SetFocus(.On(machine_key(2))), .Scroll(0.0)]
+}
+
+test "the switcher offers all of them, each machine and a new one" {
+    let contents = three_machines()?
+    let state = MachinesState.new()
+    let at = ui.canvas.Pt.new(8.0, 80.0)
+    let _ = state.receive(.SwitcherOpened(at), contents)
+    assert state.has_something_open()
+    assert state.receive(.Switcher(.Pick(2)), contents) == [MachinesRequest.SetFocus(.On(machine_key(2))), .Scroll(0.0), .FocusSwitcher]
+    assert !state.has_something_open()
+    let _ = state.receive(.SwitcherOpened(at), contents)
+    assert state.receive(.Switcher(.Pick(5)), contents) == [MachinesRequest.AddMachine]
+    let _ = state.receive(.SwitcherOpened(at), contents)
+    assert state.receive(.Switcher(.Dismiss), contents) == [MachinesRequest.FocusSwitcher]
+}
+
+test "the arrows cross from the tree of one machine to the heading of the next and back" {
+    let contents = three_machines()?
+    let state = MachinesState.new()
+    let _ = state.receive(of(1, .Tree(.Walked(.Last))), contents)
+    assert state.receive(of(1, .Tree(.Walked(.Down))), contents) == [MachinesRequest.FocusHeading(machine_key(2))]
+    let entered = state.receive(.HeadingWalked { machine: machine_key(2), step: .Up }, contents)
+    assert entered[entered.len() - 1] == .Of { machine: machine_key(1), request: .Focus(.Tree) }
+    assert state.receive(.HeadingWalked { machine: machine_key(1), step: .Up }, contents) == [MachinesRequest.FocusSwitcher]
+    let _ = state.receive(of(2, .Tree(.Walked(.First))), contents)
+    assert state.receive(of(2, .Tree(.Walked(.Up))), contents) == [MachinesRequest.FocusHeading(machine_key(2))]
+}
+
+test "with one machine in focus the arrows stay in its tree" {
+    let contents = focused_on(three_machines()?, 1)
+    let state = MachinesState.new()
+    let _ = state.receive(of(1, .Tree(.Walked(.Last))), contents)
+    assert state.receive(of(1, .Tree(.Walked(.Down))), contents).is_empty()
+}
+
+test "a row far down is revealed at its place among all the machines" {
+    let contents = three_machines()?
+    let state = MachinesState.new()
+    state.place = gui.parts.ScrollPlace { offset: 0.0, content: 900.0, viewport: 200.0 }
+    let rooms = contents.rooms()
+    let third = rooms[2].top + rooms[2].heading
+    let row = gui.tokens.Measure.standard().row()
+    assert state.receive(of(3, .Tree(.Walked(.Last))), contents) == [MachinesRequest.Scroll(third + rooms[2].tree - 200.0)]
+    assert rooms[2].tree == row * contents.sections[2].rows().len().to_f32()
+}
+
+test "the meters name their machine while all of them are shown, and tell how far it is in focus" {
+    let selected = MachinesContents { selected: .Some(machine_key(2)), ..three_machines()? }
+    let .Some(followed) = selected.followed() else { assert false }
+    assert selected.told(followed).computer.map({ move line => line.words.clone() }) == .Some("forge2")
+    assert focused_on(selected, 2).told(followed).computer.map({ move line => line.words.clone() }) == .Some("12 ms away · Vlad 0.8.0")
+}

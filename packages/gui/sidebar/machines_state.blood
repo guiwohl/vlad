@@ -1,0 +1,157 @@
+namespace gui.sidebar
+
+priv struct Member { machine: presenting.machines.Key, state: State }
+
+@derive(Copy, Eq, Show)
+priv enum SwitcherChoice { Focus { focus: presenting.machines.Focus }, Add }
+
+priv struct Switcher { menu: gui.parts.Menu, choices: Vec<Option<SwitcherChoice>> }
+
+pub struct MachinesState { pub place: gui.parts.ScrollPlace, priv departed_from: f32, priv members: Vec<Member>, priv switcher: Option<Switcher> }
+
+pub fn MachinesState.new() -> MachinesState { MachinesState { place: gui.parts.ScrollPlace.top(), departed_from: 0.0, members: [], switcher: .None } }
+
+pub fn MachinesState.member(state: MachinesState, machine: presenting.machines.Key) -> State {
+    for member in state.members { if member.machine == machine { return member.state.clone() } }
+    State.new()
+}
+
+priv fn MachinesState.keep(mut state: MachinesState, machine: presenting.machines.Key, move held: State) {
+    for member in mut state.members { if member.machine == machine { member.state = held; return } }
+    state.members.push(Member { machine, state: held })
+}
+
+pub fn MachinesState.has_something_open(state: MachinesState) -> bool { state.switcher.is_some() || state.members.any({ member => member.state.has_something_open() }) }
+
+pub fn MachinesState.receive(mut state: MachinesState, move event: MachinesEvent, contents: MachinesContents) -> Vec<MachinesRequest> {
+    let machines = contents.machines()
+    match event {
+        .Of { machine, event: heard } => state.pass_on(machine, heard.clone(), contents),
+        .FocusWanted { focus } => state.refocus(focus, contents),
+        .FocusStepped { direction } => state.refocus(contents.focus.neighbour(machines, direction), contents),
+        .FocusNumbered { number } => {
+            let .Some(focus) = presenting.machines.focus_numbered(machines, number) else { return [] }
+            state.refocus(focus, contents)
+        }
+        .WaitingOutsideAsked => {
+            let .Some(focus) = contents.focus.next_waiting(machines) else { return [] }
+            state.refocus(focus, contents)
+        }
+        .SwitcherOpened { at } => { state.switcher = .Some(switcher_at(at, contents)); [] }
+        .Switcher { event: heard } => state.on_switcher(heard, contents),
+        .StandingAsked { machine } => [.ShowMachine(machine)],
+        .Offered { machine, offer } => [.Answer { machine, offer }],
+        .HeadingWalked { machine, step } => state.walk_from_heading(machine, step, contents),
+        .Scrolled { offset } => [.Scroll(offset)],
+    }
+}
+
+priv fn MachinesState.refocus(mut state: MachinesState, focus: presenting.machines.Focus, contents: MachinesContents) -> Vec<MachinesRequest> {
+    if focus == contents.focus { return [] }
+    state.departed_from = if contents.focus == .Everything { state.place.offset } else { 0.0 }
+    [.SetFocus(focus), .Scroll(0.0)]
+}
+
+priv fn switcher_at(at: ui.canvas.Pt, contents: MachinesContents) -> Switcher {
+    let items: Vec<gui.parts.MenuItem> = [.Place(gui.parts.PlaceRow { icon: .Space(.Layers), label: presenting.machines.EVERY_MACHINE, detail: "", waiting: 0, state: contents.state_of(.Everything) })]
+    let choices: Vec<Option<SwitcherChoice>> = [.Some(.Focus(.Everything))]
+    for machine in contents.machines() {
+        items.push(.Place(gui.parts.PlaceRow {
+            icon: gui.parts.machine_icon(machine.place),
+            label: machine.name(),
+            detail: if machine.place is .Elsewhere { standing, .. } { standing.glance() } else { "" },
+            waiting: machine.calls().waiting,
+            state: contents.state_of(.On(machine.key)),
+        }))
+        choices.push(.Some(.Focus(.On(machine.key))))
+    }
+    items.push(.Separator)
+    choices.push(.None)
+    items.push(.Choice { icon: .Action(.Add), label: "Add machine…" })
+    choices.push(.Some(.Add))
+    Switcher { menu: gui.parts.Menu.open(at, items), choices }
+}
+
+priv fn MachinesContents.state_of(contents: MachinesContents, focus: presenting.machines.Focus) -> gui.parts.OptionState { if contents.focus == focus { .Chosen } else { .Offered } }
+
+priv fn MachinesState.on_switcher(mut state: MachinesState, event: gui.parts.MenuEvent, contents: MachinesContents) -> Vec<MachinesRequest> {
+    let .Some(held) = state.switcher.clone() else { return [] }
+    let outcome = held.menu.on(event)
+    state.switcher = .None
+    match outcome {
+        .StillOpen | .Removed(_) => { state.switcher = .Some(held); [] }
+        .Dismissed => [.FocusSwitcher],
+        .Picked { index } => match held.choices.get_cloned(index) ?? .None {
+            .Some(.Focus { focus }) => {
+                let requests = state.refocus(focus, contents)
+                requests.push(.FocusSwitcher)
+                requests
+            }
+            .Some(.Add) => [.AddMachine],
+            .None => [],
+        },
+    }
+}
+
+priv fn MachinesState.pass_on(mut state: MachinesState, machine: presenting.machines.Key, move event: Event, contents: MachinesContents) -> Vec<MachinesRequest> {
+    let .Some(section) = contents.section(machine) else { return [] }
+    if !section.machine.answers() && event.changes_the_machine() { return [] }
+    if state.leaving(section, event, contents) is .Some(request) { return [request.clone()] }
+    let held = state.member(machine)
+    let top = contents.top_of_tree(machine)
+    held.tree_place = gui.parts.ScrollPlace { offset: state.place.offset - top, content: state.place.content - top, viewport: state.place.viewport }
+    let asked = held.receive(event, section.shown())
+    state.keep(machine, held)
+    [sent(request, machine, top) for request in asked if section.machine.answers() || !(request is .Organise(_))]
+}
+
+priv fn sent(request: Request, machine: presenting.machines.Key, top: f32) -> MachinesRequest {
+    if request is .ScrollTree { offset } { return .Scroll(ui.nonneg_f32(offset + top)) }
+    .Of { machine, request: request.clone() }
+}
+
+priv fn Event.changes_the_machine(event: Event) -> bool {
+    match event {
+        .Tree(.MenuAsked { .. }) | .Tree(.MenuAskedByKeyboard { .. }) | .Began { .. } | .MenuWanted { .. } => true,
+        .Tree(.Performed { act }) => act != .Open,
+        _ => false,
+    }
+}
+
+priv fn MachinesContents.top_of_tree(contents: MachinesContents, machine: presenting.machines.Key) -> f32 {
+    let rooms = contents.rooms()
+    for at in 0..rooms.len() { if contents.sections[at].machine.key == machine { return rooms[at].top + rooms[at].heading } }
+    0.0
+}
+
+priv fn MachinesState.leaving(state: MachinesState, section: MachineSection, event: Event, contents: MachinesContents) -> Option<MachinesRequest> {
+    if contents.focus != .Everything { return .None }
+    let .Tree(.Walked { walk }) = event else { return .None }
+    let rows = section.rows()
+    let here = state.member(section.machine.key).cursor_row(rows, section.contents)?
+    let at = contents.sections.find_index({ held => held.machine.key == section.machine.key })?
+    if walk == .Up && here == 0 { return .Some(.FocusHeading(section.machine.key)) }
+    if walk == .Down && here + 1 == rows.len() && at + 1 < contents.sections.len() { return .Some(.FocusHeading(contents.sections[at + 1].machine.key)) }
+    .None
+}
+
+priv fn MachinesState.walk_from_heading(mut state: MachinesState, machine: presenting.machines.Key, step: HeadingStep, contents: MachinesContents) -> Vec<MachinesRequest> {
+    let .Some(at) = contents.sections.find_index({ section => section.machine.key == machine }) else { return [] }
+    match step {
+        .Down => {
+            if !contents.sections[at].rows().is_empty() { return state.enter_tree(at, .First, contents) }
+            if at + 1 < contents.sections.len() { [.FocusHeading(contents.sections[at + 1].machine.key)] } else { [] }
+        }
+        .Up => {
+            if at == 0 { return [.FocusSwitcher] }
+            if contents.sections[at - 1].rows().is_empty() { [.FocusHeading(contents.sections[at - 1].machine.key)] } else { state.enter_tree(at - 1, .Last, contents) }
+        }
+    }
+}
+
+priv fn MachinesState.enter_tree(mut state: MachinesState, at: u64, walk: Walk, contents: MachinesContents) -> Vec<MachinesRequest> {
+    let machine = contents.sections[at].machine.key
+    let requests = state.pass_on(machine, .Tree(.Walked(walk)), contents)
+    requests.push(.Of { machine, request: .Focus(.Tree) })
+    requests
+}
