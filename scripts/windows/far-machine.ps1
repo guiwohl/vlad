@@ -11,7 +11,7 @@ $plain = { param([string] $path) $path.Replace('\', '/') }
 
 clang -O2 "$PSScriptRoot/far-bridge.c" -lws2_32 -o "$tools\far-bridge.exe"
 if ($LASTEXITCODE -ne 0) { throw 'the stand-in for the bridge was not built' }
-foreach ($key in 'host', 'person', 'other') { & "$Ssh\ssh-keygen.exe" -q -t ed25519 -N '""' -C trial -f "$Folder\$key" }
+foreach ($key in 'host', 'person', 'other') { & "$Ssh\ssh-keygen.exe" -q -t ed25519 -N '' -C trial -f "$Folder\$key" }
 Copy-Item "$Folder\person.pub" "$Folder\authorized"
 
 $scripts = @{

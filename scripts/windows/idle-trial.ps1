@@ -18,8 +18,10 @@ function Measure-Idle([string] $state) {
     $before = Get-Cost $parts
     $changes = [EchoMeter]::Changes(0, 0, 1024, 768, $Seconds)
     $after = Get-Cost $parts
-    "$state, $Seconds seconds: window $($after.window - $before.window) ms, core $($after.core - $before.core) ms, holder $($after.holder - $before.holder) ms of processor"
-    foreach ($change in $changes) { "  $change" }
+    "$state, $Seconds seconds: window $($after.window - $before.window) ms, core $($after.core - $before.core) ms, holder $($after.holder - $before.holder) ms of processor" | Out-Host
+    $places = $changes | Group-Object { $_ -replace '^after .* from ' } | Sort-Object Count -Descending | Select-Object -First 4
+    "  the picture changed $($changes.Count) times; most often: $(($places | ForEach-Object { "$($_.Count) times $($_.Name)" }) -join '; ')" | Out-Host
+    @{ Changes = $changes.Count; Cost = $after.window - $before.window }
 }
 
 try {
@@ -27,10 +29,15 @@ try {
     Invoke-Vlad space, add, web, $TrialHome
     Invoke-Vlad tab, open, web
     Invoke-Vlad
-    Measure-Idle 'a fresh window with its cursor blinking'
+    $null = Measure-Idle 'a fresh window, its cursor blinking'
     Save-Picture 'idle'
-    Invoke-Vlad config, set, terminal.cursor_blink, 'false'
-    Measure-Idle 'the cursor at rest'
+    Start-Sleep -Seconds 30
+    $null = Measure-Idle 'after a minute, the cursor at rest'
+    Invoke-Vlad config, set, sidebar.sections, 'usage,spaces,files'
+    $quiet = Measure-Idle 'without the meters'
+    Save-Picture 'quiet'
+    if ($quiet.Changes -gt 0 -or $quiet.Cost -gt 300) { throw 'an idle window draws' }
+    'AN IDLE WINDOW DRAWS NOTHING'
 } catch {
     Show-Evidence
     throw

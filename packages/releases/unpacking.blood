@@ -6,24 +6,39 @@ priv const DEEPEST: u64 = 8
 
 priv const MOST_FILES: u64 = 256
 
+priv const START_OF_A_ZIP: [u8; 4] = [0x50, 0x4B, 0x03, 0x04]
+
 priv const DAMAGED: str = "The new version is not packed as Vlad packs it, so it was left alone."
 
 struct Unpacked { path: str, bytes: Vec<u8> }
 
 fn unpacked(archive: [u8], shape: Shape, edition: Edition) -> Vec<Unpacked> fails { Trouble } {
-    let whole = std.compress.gzip.decompress(archive, LARGEST_UNPACKED) catch { _ => fail trouble(DAMAGED) }
-    let found = try { picked_from(whole, shape, edition)? } catch {
+    let is_for_windows = archive.starts_with(START_OF_A_ZIP)
+    let found = try { if is_for_windows { picked_from_zip(archive, edition)? } else { picked_from_tar(archive, shape, edition)? } } catch {
         Trouble { explanation } => fail trouble(explanation)
         _ => fail trouble(DAMAGED)
     }
     for name in edition.programs() {
-        let wanted = if shape == .Bundle { "$BUNDLE/$PROGRAMS_IN_BUNDLE/$name" } else { name }
+        let program = if is_for_windows { "$name$ENDING_ON_WINDOWS" } else { name }
+        let wanted = if shape == .Bundle { "$BUNDLE/$PROGRAMS_IN_BUNDLE/$program" } else { program }
         if !found.any({ file => file.path == wanted }) { fail trouble("The new version lacks a program, so it was left alone.") }
     }
     found
 }
 
-priv fn picked_from(whole: [u8], shape: Shape, edition: Edition) -> Vec<Unpacked> fails { tar.Error, Trouble } {
+priv fn picked_from_zip(archive: [u8], edition: Edition) -> Vec<Unpacked> fails { zip.Error } {
+    let limits = zip.Options { max_entries: MOST_FILES, max_entry_bytes: LARGEST_UNPACKED, max_inflated_bytes: LARGEST_UNPACKED, max_inflate_bytes: LARGEST_UNPACKED, ..zip.Options.default() }
+    let packed = zip.Archive.from_bytes_with(archive, limits)?
+    let found: Vec<Unpacked> = []
+    for name in edition.programs() {
+        let program = "$name$ENDING_ON_WINDOWS"
+        if packed.find("bin/$program") is .Some(at) { found.push(Unpacked { path: program, bytes: packed.bytes_at(at, limits)? }) }
+    }
+    found
+}
+
+priv fn picked_from_tar(archive: [u8], shape: Shape, edition: Edition) -> Vec<Unpacked> fails { std.compress.gzip.Error, tar.Error, Trouble } {
+    let whole = std.compress.gzip.decompress(archive, LARGEST_UNPACKED)?
     let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: LARGEST_UNPACKED, ..tar.Options.extract() })
     reader.push(whole)
     let found: Vec<Unpacked> = []
