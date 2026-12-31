@@ -98,10 +98,11 @@ try {
     Start-Sleep -Seconds 5
     $window = Get-Process -Id (Get-Keeper window.sock)
     $before = $window.TotalProcessorTime.TotalMilliseconds
-    Start-Sleep -Seconds 10
+    $changes = [EchoMeter]::Changes(0, 0, 1024, 712, 10)
     $window.Refresh()
     $cost = $window.TotalProcessorTime.TotalMilliseconds - $before
     "with three machines and no meters, 10 idle seconds cost the window $cost ms of processor"
+    $changes
     if ($cost -gt 750) { throw 'an idle window with several machines works' }
 
     Stop-Far $far.oak.Service
