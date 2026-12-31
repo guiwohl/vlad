@@ -224,12 +224,15 @@ test "an installation sends the script and the whole program, then speaks to the
         assert fleet.standing(ONE) == .Some(.Installing(.Placing))
         MemoryMachines.end_errand(ONE, Ended { code: 0, said: "placed 0.2.0\n", complained: "" })
         let told = stepped(mut fleet, at_ms(12))
-        assert told.contains(.Installed { machine: ONE, version: "0.2.0" })
+        assert told.contains(.Installed { machine: ONE, version: "0.2.0" }) && fleet.standing(ONE) == .Some(.Installing(.Starting))
         assert MemoryMachines.openings(ONE) == 2
+        greets(ONE, contract.CURRENT)?
+        let _ = stepped(mut fleet, at_ms(13))
+        assert fleet.standing(ONE) is .Some(.Connected { .. })
     }
 }
 
-test "an installation that fails says at which stage and offers the same again" {
+test "an installation that fails stays told until it is tried again or set aside" {
     provide { Lines.Memory } {
         let fleet = found_without_vlad()?
         fleet.install(ONE, OFFER)
@@ -237,7 +240,29 @@ test "an installation that fails says at which stage and offers the same again" 
         core_tells(HERE, .Reply { request: contract.RequestId { number: 1 }, outcome: .Refused(contract.Refusal { kind: .Failed, explanation: "no network" }) })?
         let told = stepped(mut fleet, at_ms(6))
         assert told.contains(.InstallationFailed { machine: ONE, stage: .Fetching, explanation: "no network" })
+        let failed = Standing.InstallationFailed { offer: OFFER, stage: .Fetching, explanation: "no network" }
+        for at in 7..2_000 { if at % 400 == 0 { let _ = stepped(mut fleet, at_ms(at)) } }
+        assert fleet.standing(ONE) == .Some(failed.clone())
+        fleet.install(ONE, OFFER)
+        assert fleet.standing(ONE) is .Some(.Installing(_))
+        let _ = stepped(mut fleet, at_ms(2_001))
+        core_tells(HERE, .Reply { request: contract.RequestId { number: 2 }, outcome: .Refused(contract.Refusal { kind: .Failed, explanation: "no network" }) })?
+        let _ = stepped(mut fleet, at_ms(2_002))
+        assert fleet.standing(ONE) == .Some(failed)
+        fleet.set_failure_aside(ONE)
         assert fleet.standing(ONE) == .Some(.WithoutVlad(OFFER))
+    }
+}
+
+test "an older Vlad is told with the contract it speaks" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        greets(ONE, contract.Version { major: 1, minor: 9 })?
+        for at in 1..4 { let _ = stepped(mut fleet, at_ms(at)) }
+        MemoryMachines.end_errand(ONE, Ended { code: 0, said: PROBED, complained: "" })
+        let _ = stepped(mut fleet, at_ms(5))
+        assert fleet.standing(ONE) == .Some(.OlderVlad { offer: OFFER, core: contract.Version { major: 1, minor: 9 } })
+        assert fleet.home(ONE) == .Some("/home/ana") && fleet.home(TWO) is .None
     }
 }
 
