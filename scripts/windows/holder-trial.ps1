@@ -7,7 +7,7 @@ $Expands = "$Place\100%PATH%"
 $Processor = 'HKCU:\Software\Microsoft\Command Processor'
 New-Item -ItemType Directory $Place, $Expands | Out-Null
 $sources = "$PSScriptRoot/holder-trial.c", "$Root/packages/holder/windows/program_lines.c", "$Root/packages/machine/windows/command_line.c", "$Root/packages/machine/windows/own_program.c", "$Root/packages/machine/windows/processes.c"
-clang -std=c23 -O1 -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE @sources -o "$Place\trial.exe" -lws2_32
+clang -std=c23 -O1 -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE @sources -o "$Place\trial.exe" -lws2_32 -lshell32
 if ($LASTEXITCODE -ne 0) { throw 'the trial was not built' }
 [IO.File]::WriteAllText("$Place\args.cmd", "@`"%~dp0trial.exe`" say %*`r`n")
 Copy-Item "$Place\args.cmd" $Expands
