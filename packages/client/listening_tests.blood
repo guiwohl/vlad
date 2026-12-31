@@ -1,0 +1,178 @@
+namespace client
+
+priv fn at(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: 1_000_000_000_000 + milliseconds * 1_000_000 } }
+
+priv fn Connection.looks(mut connection: Connection, milliseconds: u64) -> Vec<Change> needs { ByteStream } { connection.step(at(milliseconds)) { => CoreStart.Started } }
+
+priv fn says(message: contract.CoreMessage) needs { MemoryCore } fails { contract.FrameTooLarge } { MemoryCore.deliver(contract.frame(message.encode())?) }
+
+priv fn answers(request: u64) needs { MemoryCore } fails { contract.FrameTooLarge } { says(.Reply { request: contract.RequestId { number: request }, outcome: .Done(.Nothing) })? }
+
+priv fn commands() -> Vec<(u64, contract.Command)> needs { MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let frames = contract.FrameReader.new()
+    frames.receive(MemoryCore.take_received())
+    let heard: Vec<(u64, contract.Command)> = []
+    while frames.next_payload()? is .Some(payload) { if contract.ClientMessage.decode(payload)? is .Command { request, command } { heard.push((request.number, command.clone())) } }
+    heard
+}
+
+priv fn typing(text: str) -> contract.Command { .Terminal { terminal: contract.TerminalId { number: 20 }, command: .Input(std.bytes.of_str(text)) } }
+
+priv fn welcomed(move fresh: Connection) -> Connection needs { ByteStream, MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    MemoryCore.listen()
+    let connection = fresh
+    let _ = connection.looks(0)
+    says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 1 } })?
+    let _ = connection.looks(0)
+    let _ = commands()?
+    connection
+}
+
+priv fn silent_after_typing() -> Connection needs { ByteStream, MemoryCore } fails { contract.FrameTooLarge, std.Malformed } {
+    let connection = welcomed(Connection.new())?
+    let _ = connection.request(typing("a"))?
+    for moment in [0u64, 1_000, 3_500] { let _ = connection.looks(moment) }
+    assert connection.is_silent()
+    let _ = commands()?
+    connection
+}
+
+test "with nothing awaited the core is asked once after thirty quiet seconds" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.new())?
+        let _ = connection.looks(29_000)
+        assert commands()?.is_empty() && connection.wake_at() == .Some(at(30_000))
+        let _ = connection.looks(30_000)
+        assert commands()? == [(1, SOUNDING_COMMAND)]
+        answers(1)?
+        let _ = connection.looks(30_001)
+        assert !connection.is_silent() && connection.wake_at() == .Some(at(60_001))
+    }
+}
+
+test "a core on another machine is asked only when something is awaited" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.to_another_machine())?
+        assert connection.wake_at() is .None
+        let _ = connection.looks(600_000)
+        assert commands()?.is_empty()
+    }
+}
+
+test "typing that is not answered shows within four seconds that the core is silent" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.new())?
+        let _ = connection.request(typing("a"))?
+        let _ = connection.looks(0)
+        assert commands()? == [(1, typing("a"))] && connection.wake_at() == .Some(at(1_000))
+        let _ = connection.looks(1_000)
+        assert commands()? == [(2, SOUNDING_COMMAND)] && connection.wake_at() == .Some(at(3_500))
+        assert connection.looks(3_499).is_empty() && !connection.is_silent()
+        assert connection.looks(3_500) == [.AnsweringChanged]
+        assert connection.is_silent() && connection.status() == Status.Connected && connection.wake_at() is .None
+    }
+}
+
+test "a core that is busy for a second is not asked and not called silent" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.new())?
+        let _ = connection.request(typing("a"))?
+        let _ = connection.looks(0)
+        answers(1)?
+        let _ = connection.looks(990)
+        let _ = connection.looks(4_000)
+        assert commands()?.len() == 1 && !connection.is_silent()
+    }
+}
+
+test "a slow command is slow and not a silent core, and is asked about once" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.new())?
+        let _ = connection.request(typing("a"))?
+        for moment in [0u64, 1_000] { let _ = connection.looks(moment) }
+        answers(2)?
+        for moment in [1_100u64, 3_500, 9_000, 25_000] { let _ = connection.looks(moment) }
+        assert commands()?.len() == 2 && !connection.is_silent()
+    }
+}
+
+test "news from the core starts the wait anew" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.new())?
+        let _ = connection.request(typing("a"))?
+        let _ = connection.looks(0)
+        let news = contract.CoreMessage.Notice(.InputDropped { terminal: contract.TerminalId { number: 20 } })
+        says(news)?
+        let _ = connection.looks(900)
+        let _ = connection.looks(1_800)
+        assert commands()?.len() == 1
+        let _ = connection.looks(1_900)
+        assert commands()? == [(2, SOUNDING_COMMAND)]
+        says(news)?
+        let _ = connection.looks(4_000)
+        let _ = connection.looks(6_400)
+        assert !connection.is_silent()
+        let _ = connection.looks(6_500)
+        assert connection.is_silent()
+    }
+}
+
+test "a computer that slept gives the core the whole wait again" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.new())?
+        let _ = connection.request(typing("a"))?
+        for moment in [0u64, 1_000, 3_600_000] { let _ = connection.looks(moment) }
+        assert !connection.is_silent() && connection.wake_at() == .Some(at(3_602_500))
+        answers(1)?
+        answers(2)?
+        let _ = connection.looks(3_600_200)
+        assert !connection.is_silent() && connection.wake_at() == .Some(at(3_630_200))
+    }
+}
+
+test "a silent core that answers again gets everything in order and once" {
+    provide { ByteStream.Memory } {
+        let connection = silent_after_typing()?
+        MemoryCore.limit_room(3)
+        for text in ["b", "c"] { let _ = connection.request(typing(text))? }
+        let _ = connection.looks(5_000)
+        assert connection.is_silent()
+        let held = MemoryCore.take_received()
+        MemoryCore.limit_room(10_000)
+        answers(1)?
+        assert connection.looks(9_000).contains(.AnsweringChanged) && !connection.is_silent()
+        held.append_copy(MemoryCore.take_received())
+        let frames = contract.FrameReader.new()
+        frames.receive(held)
+        let arrived: Vec<u64> = []
+        while frames.next_payload()? is .Some(payload) { if contract.ClientMessage.decode(payload)? is .Command { request, .. } { arrived.push(request.number) } }
+        assert arrived == [3, 4]
+    }
+}
+
+test "a core that is still taking a long message is not called silent, and one that stops taking it is" {
+    provide { ByteStream.Memory } {
+        let connection = welcomed(Connection.new())?
+        let _ = connection.request(typing("a long text that leaves over a slow line, a few bytes at a time"))?
+        for moment in [0u64, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000] {
+            MemoryCore.limit_room(5)
+            let _ = connection.looks(moment)
+        }
+        assert !connection.is_silent()
+        for moment in [7_000u64, 8_000, 9_000, 9_500] { let _ = connection.looks(moment) }
+        assert connection.is_silent()
+    }
+}
+
+test "a silent core that dies is a lost core and no longer a silent one" {
+    provide { ByteStream.Memory } {
+        let connection = silent_after_typing()?
+        MemoryCore.cut()
+        let _ = connection.looks(5_000)
+        assert !connection.is_silent() && connection.status() is .Waiting { .. }
+    }
+}
+
+test "every core this program speaks with knows the question" {
+    assert contract.Version { major: contract.CURRENT.major, minor: 0 }.covers(SOUNDING_COMMAND.since())
+}

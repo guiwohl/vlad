@@ -137,6 +137,24 @@ What a step returns about the text of a document always describes exactly the te
 - Between steps only the person's own edits change the text. A choice between two versions and text too
   large to send take effect in the next step, which `wake_at` asks for at once.
 
+## A core that stops answering
+
+A core can hang without closing its connection. A client notices by asking, and it asks as little as it can.
+
+- Something is awaited when a command has no reply yet; typing in a terminal is such a command. After one second
+  without a word from the core the client asks a question every core since the first one answers at once: to stop
+  showing terminal 0, which does not exist. No reply for two and a half seconds more means that the core is silent.
+- A reply to a later command vouches for the earlier ones: a slow command is then slow, not lost, and is not asked about
+  again. Any word from the core starts the wait anew, so news alone keeps a busy core from being called silent.
+  So does a long message which is still leaving: a core that takes it is alive.
+- With nothing awaited the client asks once after thirty seconds without news, and only the core of this machine. While
+  meters or a terminal bring news it never asks.
+- A client that was itself asleep, stopped or starved looks later than it meant to. More than a second late, it
+  gives the core the whole wait again before it judges.
+- Silence is not a broken connection. The status stays `Connected`, nothing is sent twice and nothing is taken back: what
+  the person does waits and arrives in order. `Connection.is_silent` says it and `AnsweringChanged` tells each turn.
+  The first word from the core ends it. If the core dies instead, the rules for a lost core apply.
+
 ## Leaving safely
 
 An interface may leave when `Connection.is_settled` is true. It is true only when the core answered every

@@ -282,7 +282,7 @@ The same thing said twice is one card, which stays in place and starts its time 
 | Terminals lost, older holder, older core | card | the spaces |
 | A newer window is ready | card | becomes it |
 | The new window cannot start, or typing was not confirmed | card | copies the reason |
-| Reconnecting, sending the last typing before closing, answers to a jump | line at the bottom | |
+| The core does not answer, reconnecting, sending the last typing before closing, answers to a jump | line at the bottom | |
 | Usage or the state of the machine unreadable or too large | their own place | |
 
 ## Opening it twice
