@@ -10,6 +10,8 @@
 #include <tlhelp32.h>
 #include <winternl.h>
 
+#include "beginnings.h"
+
 enum {
     COMMAND_LINE_OF_PROCESS = 60,
     PARAMETERS_IN_PEB = 0x20,
@@ -18,6 +20,7 @@ enum {
     ENVIRONMENT_BYTES_IN_PARAMETERS = 0x3F0,
     LONGEST_ENVIRONMENT_BYTES = 1 << 20,
     LONGEST_PATH = 32768,
+    ENDED_BY_US = 1,
 };
 
 static const uint64_t FROM_1601_TO_1970 = 116444736000000000ULL;
@@ -147,15 +150,42 @@ int64_t vlad_machine_environment(int32_t number, uint8_t *into, uint64_t room) {
     return told;
 }
 
-static int64_t beginning_of(DWORD number) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, number);
-    if (!process) return -1;
+int64_t vlad_machine_beginning_of(HANDLE process) {
     FILETIME began, ended, kernel, user;
-    bool is_told = GetProcessTimes(process, &began, &ended, &kernel, &user);
-    CloseHandle(process);
-    if (!is_told) return -1;
+    if (!GetProcessTimes(process, &began, &ended, &kernel, &user)) return -1;
     uint64_t ticks = ((uint64_t)began.dwHighDateTime << 32) | began.dwLowDateTime;
     return (int64_t)((ticks - FROM_1601_TO_1970) * 100);
+}
+
+static int64_t beginning_of(DWORD number) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, number);
+    int64_t began = process ? vlad_machine_beginning_of(process) : -1;
+    if (process) CloseHandle(process);
+    return began;
+}
+
+static HANDLE still_running(int32_t number, int64_t began_ns, DWORD rights) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | rights, FALSE, (DWORD)number);
+    if (!process) return NULL;
+    if (vlad_machine_beginning_of(process) == began_ns && WaitForSingleObject(process, 0) == WAIT_TIMEOUT) return process;
+    CloseHandle(process);
+    return NULL;
+}
+
+int32_t vlad_machine_is_running(int32_t number, int64_t began_ns) {
+    HANDLE process = still_running(number, began_ns, 0);
+    if (process) CloseHandle(process);
+    return process ? 1 : 0;
+}
+
+int32_t vlad_machine_end_process(int32_t number, int64_t began_ns, int32_t patience_ms) {
+    HANDLE process = still_running(number, began_ns, PROCESS_TERMINATE);
+    if (!process) return vlad_machine_is_running(number, began_ns) ? refused() : 0;
+    TerminateProcess(process, ENDED_BY_US);
+    bool has_ended = WaitForSingleObject(process, (DWORD)patience_ms) == WAIT_OBJECT_0;
+    CloseHandle(process);
+    if (!has_ended) errno = ETIMEDOUT;
+    return has_ended ? 0 : -1;
 }
 
 int32_t vlad_machine_began_at(int32_t number, int64_t *moment_ns) {

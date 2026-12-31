@@ -46,6 +46,16 @@ try {
     if ((Read-Session 'after 0.7.0') -ne $before) { throw 'the session did not survive a good version' }
     Invoke-Vlad core, status
     'A VERSION THAT DOES NOT ANSWER ALWAYS GIVES WAY'
+
+    Publish-Version 0.8.0 own
+    $said = & $Program update 2>&1 | Out-String
+    "a version that starts slowly: $LASTEXITCODE $($said.Trim())"
+    Start-Sleep -Seconds 30
+    Assert-Version 0.8.0 'half a minute after a slow start'
+    Invoke-Vlad core, status
+    if ((Read-Session 'after 0.8.0') -ne $before) { throw 'the session did not survive a slow version' }
+    if ((Get-Cores).Count -ne 1) { throw 'there is more than one core' }
+    'A SLOW VERSION IS WAITED FOR'
 } catch {
     Show-Evidence
     throw

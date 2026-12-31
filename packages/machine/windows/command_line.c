@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "beginnings.h"
 #include "command_line.h"
 #include "own_program.h"
 
@@ -85,16 +86,23 @@ int32_t vlad_machine_let_former_end(void) {
     return 0;
 }
 
-int32_t vlad_machine_go_on_as(const uint8_t *words, uint64_t bytes) {
+int32_t vlad_machine_start_next(const uint8_t *words, uint64_t bytes, int64_t *began_ns) {
     wchar_t *line = vlad_machine_line_of(words, bytes);
     STARTUPINFOW how = {.cb = sizeof how};
     PROCESS_INFORMATION started = {0};
     tell_the_next_one();
     bool is_started = line && CreateProcessW(NULL, line, NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &how, &started);
     free(line);
-    if (is_started) ExitProcess(0);
+    if (is_started) {
+        *began_ns = vlad_machine_beginning_of(started.hProcess);
+        CloseHandle(started.hThread);
+        CloseHandle(started.hProcess);
+        return (int32_t)started.dwProcessId;
+    }
     DWORD reason = GetLastError();
     SetEnvironmentVariableW(FORMER, NULL);
     errno = reason == ERROR_FILE_NOT_FOUND ? ENOENT : EACCES;
     return -1;
 }
+
+int32_t vlad_machine_leave_to_the_next(void) { ExitProcess(0); }
