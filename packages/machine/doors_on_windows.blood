@@ -31,7 +31,9 @@ priv fn door_told_by(text: str) -> Option<Door> {
 
 priv fn words_of_door(door: Door) -> str { "${door.port} ${door.keeper}\n" }
 
-priv fn opened_door(path: str, backlog: i32) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn opened_door(path: str, backlog: i32) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, Kernel } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) catch { std.NotFound {} => fail std.sys.io(.Invalid, path) }
+    if !is_private_folder(folder)? { fail std.sys.io(.Denied, folder) }
     if std.sys.Fs.exists(path)? { fail std.sys.io_of(std.os.EADDRINUSE, path) }
     let listener = std.os.tcp_listen(LOOPBACK, ANY_PORT, backlog) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
     errdefer std.os.close_quiet(move listener)
@@ -51,14 +53,19 @@ priv fn entered_door(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, Ke
 priv fn line_to_keeper(door: Door) -> std.os.Fd needs { std.os.Libc, Kernel } fails { std.os.Errno } {
     let line = std.os.tcp_connect(LOOPBACK, door.port, .None)?
     errdefer std.os.close_quiet(move line)
-    if process_behind_on_windows(line) != .Some(door.keeper.to_u64()) { fail std.os.Errno { code: std.os.ECONNREFUSED } }
+    if own_peer(line) != .Some(door.keeper.to_u64()) { fail std.os.Errno { code: std.os.ECONNREFUSED } }
     line
 }
 
 priv fn admitted(listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc, Kernel } fails { std.os.Errno } {
-    let visitor = std.os.accept(listener)?
-    send_at_once(visitor)
-    visitor
+    loop {
+        let visitor = std.os.accept(listener)?
+        if own_peer(visitor).is_some() {
+            send_at_once(visitor)
+            return visitor
+        }
+        std.os.close_quiet(move visitor)
+    }
 }
 
 priv fn attended_door(path: str) -> Option<Door> needs { std.sys.Fs, Kernel } fails { std.sys.IoError } {
@@ -95,6 +102,12 @@ priv fn nonblocking_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc, Kernel
 
 priv fn process_behind_on_windows(socket: std.os.Fd) -> Option<u64> needs { Kernel } {
     let told = std.os.with_win32_socket(socket.borrow(), { raw => Kernel.process_behind(raw) ?? 0 })
+    let process = told ?? 0
+    if process > 0 { .Some(process.to_u64()) } else { .None }
+}
+
+priv fn own_peer(socket: std.os.Fd) -> Option<u64> needs { Kernel } {
+    let told = std.os.with_win32_socket(socket.borrow(), { raw => Kernel.own_peer(raw) ?? 0 })
     let process = told ?? 0
     if process > 0 { .Some(process.to_u64()) } else { .None }
 }

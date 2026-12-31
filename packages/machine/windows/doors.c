@@ -1,7 +1,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <aclapi.h>
 #include <errno.h>
 #include <iphlpapi.h>
 #include <stdbool.h>
@@ -9,10 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "command_line.h"
 #include "own_copy.h"
+#include "persons.h"
 
-enum { LARGEST_TOKEN_USER = 256 };
+enum { TICK_OF_THE_CLOCK = 156250 };
 
 static int32_t refused(int reason) {
     errno = reason;
@@ -26,34 +25,57 @@ static bool ends_of(SOCKET socket, struct sockaddr_in *ours, struct sockaddr_in 
         && ours->sin_family == AF_INET && theirs->sin_family == AF_INET && theirs->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
 }
 
-static MIB_TCPTABLE_OWNER_PID *connections(void) {
-    ULONG bytes = 1 << 16;
+static MIB_TCPTABLE_OWNER_MODULE *connections(void) {
+    ULONG bytes = 1 << 18;
     for (int attempt = 0; attempt < 8; attempt++) {
-        MIB_TCPTABLE_OWNER_PID *table = malloc(bytes);
+        MIB_TCPTABLE_OWNER_MODULE *table = malloc(bytes);
         if (!table) return NULL;
-        DWORD answer = GetExtendedTcpTable(table, &bytes, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        DWORD answer = GetExtendedTcpTable(table, &bytes, FALSE, AF_INET, TCP_TABLE_OWNER_MODULE_CONNECTIONS, 0);
         if (answer == NO_ERROR) return table;
         free(table);
         if (answer != ERROR_INSUFFICIENT_BUFFER) return NULL;
-        bytes += 1 << 14;
+        bytes += 1 << 16;
     }
     return NULL;
 }
 
-int32_t vlad_machine_peer_process(uint64_t socket) {
+typedef struct {
+    int32_t process;
+    int64_t connected_at;
+} Peer;
+
+static Peer peer_of(SOCKET socket) {
     struct sockaddr_in ours, theirs;
-    if (!ends_of((SOCKET)socket, &ours, &theirs)) return refused(ENOTCONN);
-    MIB_TCPTABLE_OWNER_PID *table = connections();
-    if (!table) return refused(ENOMEM);
-    int32_t process = 0;
-    for (DWORD at = 0; at < table->dwNumEntries && process == 0; at++) {
-        const MIB_TCPROW_OWNER_PID *row = &table->table[at];
+    Peer peer = {0};
+    MIB_TCPTABLE_OWNER_MODULE *table = ends_of(socket, &ours, &theirs) ? connections() : NULL;
+    for (DWORD at = 0; table && at < table->dwNumEntries && peer.process == 0; at++) {
+        const MIB_TCPROW_OWNER_MODULE *row = &table->table[at];
         bool is_their_end = row->dwLocalAddr == theirs.sin_addr.s_addr && (u_short)row->dwLocalPort == theirs.sin_port
             && row->dwRemoteAddr == ours.sin_addr.s_addr && (u_short)row->dwRemotePort == ours.sin_port;
-        if (is_their_end) process = (int32_t)row->dwOwningPid;
+        if (is_their_end) peer = (Peer){(int32_t)row->dwOwningPid, row->liCreateTimestamp.QuadPart};
     }
     free(table);
-    return process > 0 ? process : refused(ESRCH);
+    return peer;
+}
+
+int32_t vlad_machine_peer_process(uint64_t socket) {
+    Peer peer = peer_of((SOCKET)socket);
+    return peer.process > 0 ? peer.process : refused(ESRCH);
+}
+
+static bool was_there_before(HANDLE process, int64_t moment) {
+    FILETIME began, ended, in_system, in_program;
+    if (!GetProcessTimes(process, &began, &ended, &in_system, &in_program)) return false;
+    return (int64_t)(((uint64_t)began.dwHighDateTime << 32) | began.dwLowDateTime) <= moment + TICK_OF_THE_CLOCK;
+}
+
+int32_t vlad_machine_own_peer(uint64_t socket) {
+    Peer peer = peer_of((SOCKET)socket);
+    HANDLE process = peer.process > 0 ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)peer.process) : NULL;
+    if (!process) return refused(EACCES);
+    bool is_own = was_there_before(process, peer.connected_at) && vlad_machine_is_run_by_own_person(process);
+    CloseHandle(process);
+    return is_own ? peer.process : refused(EACCES);
 }
 
 int32_t vlad_machine_is_listening(int32_t process, uint32_t port) {
@@ -70,60 +92,6 @@ int32_t vlad_machine_is_listening(int32_t process, uint32_t port) {
     }
     free(table);
     return is_told ? is_listening : refused(EINVAL);
-}
-
-static bool person_of(HANDLE process, uint8_t *user) {
-    HANDLE token = NULL;
-    DWORD bytes = 0;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
-    bool is_told = GetTokenInformation(token, TokenUser, user, LARGEST_TOKEN_USER, &bytes);
-    CloseHandle(token);
-    return is_told;
-}
-
-int32_t vlad_machine_is_same_person(int32_t number) {
-    _Alignas(TOKEN_USER) uint8_t own[LARGEST_TOKEN_USER];
-    _Alignas(TOKEN_USER) uint8_t other[LARGEST_TOKEN_USER];
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)number);
-    if (!process) return refused(EACCES);
-    bool are_told = person_of(GetCurrentProcess(), own) && person_of(process, other);
-    CloseHandle(process);
-    if (!are_told) return refused(EACCES);
-    return EqualSid(((TOKEN_USER *)own)->User.Sid, ((TOKEN_USER *)other)->User.Sid) ? 1 : 0;
-}
-
-static bool is_a_crowd(PSID person) {
-    static const WELL_KNOWN_SID_TYPE CROWDS[] = {
-        WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid, WinInteractiveSid, WinNetworkSid, WinBuiltinGuestsSid, WinAnonymousSid,
-    };
-    for (size_t at = 0; at < sizeof CROWDS / sizeof *CROWDS; at++) {
-        if (IsWellKnownSid(person, CROWDS[at])) return true;
-    }
-    return false;
-}
-
-static bool lets_a_crowd_in(PACL list) {
-    if (!list) return true;
-    for (DWORD at = 0; at < list->AceCount; at++) {
-        void *entry = NULL;
-        if (!GetAce(list, at, &entry)) return true;
-        const ACCESS_ALLOWED_ACE *allowed = entry;
-        if (allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && is_a_crowd((PSID)&allowed->SidStart)) return true;
-    }
-    return false;
-}
-
-int32_t vlad_machine_is_private_place(const char *path) {
-    wchar_t *place = vlad_machine_wide(path, strlen(path));
-    PSECURITY_DESCRIPTOR description = NULL;
-    PACL list = NULL;
-    if (!place) return refused(EINVAL);
-    DWORD answer = GetNamedSecurityInfoW(place, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &list, NULL, &description);
-    free(place);
-    if (answer != ERROR_SUCCESS) return refused(EACCES);
-    bool is_private = !lets_a_crowd_in(list);
-    LocalFree(description);
-    return is_private ? 1 : 0;
 }
 
 int32_t vlad_machine_send_at_once(uint64_t socket) {
