@@ -19,8 +19,10 @@ try {
     $inner = [int] ((Get-Content -Raw $innerDoor).Trim().Split(' ')[1])
     $holder = Get-Keeper holder-1.sock
 
-    Move-Item $Program "$Program.older"
-    Copy-Item "$Program.older" $Program
+    if ((Get-Content -Raw "$Doors\holder-1.standing" -ErrorAction SilentlyContinue) -match 'older one goes on') { throw 'a holder of the program in place says it is outdated' }
+
+    Move-Item $Program "$Program.older-$PID"
+    Copy-Item "$Program.older-$PID" $Program
     (Get-Item $Program).LastWriteTime = Get-Date
     $core = Get-Keeper core.sock
     foreach ($attempt in 1..300) {
