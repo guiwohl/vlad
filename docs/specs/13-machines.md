@@ -22,12 +22,18 @@ hold one `Connection` per machine and show them together. Cores never speak to e
 | Connecting | Connecting | |
 | Connected | its version and round trip | |
 | Unknown key | the fingerprint, asked once | Trust, Cancel |
+| Key changed | that it is not the one ssh knows, and where ssh has it | Try again |
 | Key refused | what ssh said, and the ssh-copy-id line | Copy, Try again |
 | Without Vlad | Vlad is not installed there | Install |
 | Older major | Vlad there is too old | Update |
+| Newer major | Vlad here is too old | |
 | Unsupported | which system or processor it has | |
+| Installing | fetching, sending with how much, placing | |
 | Away | what ssh said, when it tries again | Try now |
 | Paused | Paused | Connect |
+
+Only the fingerprint a person said yes to is trusted: `ssh` itself is asked to add the key and is answered with that
+fingerprint, so another key shown in between is refused. A key that changed is never offered.
 
 A machine that goes away keeps its last known spaces on screen, quiet and marked with its standing. Nothing typed is
 sent to another machine or replayed blindly.
@@ -41,7 +47,8 @@ Asked of a person, once, naming the machine and the folder. Never automatic.
 3. The archive travels through ssh into a private temporary folder and is put in place as install.sh does, without root.
 4. The bridge is started again by its full path, so PATH there never has to be changed.
 
-A failure in any step leaves the former state there and says which step failed.
+A Vlad that the installer did not put there is never replaced. A failure in any step leaves the former state there and
+says which step failed.
 Afterwards that core looks after its own updates; "Update every machine" asks each one.
 
 ## On screen
@@ -59,4 +66,5 @@ Afterwards that core looks after its own updates; "Update every machine" asks ea
 ## Commands
 
 `vlad machine list | add ADDRESS [--name NAME] | remove | rename | pause | connect | install | update [--all]`, and
-`--on NAME` for every command that asks a core. `VLAD_HOST` keeps working.
+`--on NAME` for every command that asks a core. `VLAD_HOST` keeps working. The window does not take `--on`.
+A paused machine is not reached by `--on`; `connect` ends the pause.

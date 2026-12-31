@@ -20,6 +20,13 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad tab open SPACE [--agent claude\|codex\|opencode]` | Opens a tab |
 | `vlad tab close TAB [--stop-work]` | Closes a tab |
 | `vlad tab send TAB TEXT [--no-enter]` | Types text into a tab and presses Enter |
+| `vlad machine list` | Lists this machine and the others, and how each one stands |
+| `vlad machine add ADDRESS [--name NAME] [--trust FINGERPRINT]` | Adds a machine that `ssh` reaches and speaks to it. ADDRESS is an alias, a host or `user@host`, with `:port` when it needs one |
+| `vlad machine connect MACHINE [--trust FINGERPRINT]` | Speaks to it now, also after a pause; exits 1 or 3 when it cannot |
+| `vlad machine install MACHINE [--yes]` | Puts Vlad there, into the home of that account, after asking |
+| `vlad machine update MACHINE\|--all [--yes]` | Does there what `vlad update` does here; `--all` starts with this machine and leaves paused ones out |
+| `vlad machine rename MACHINE NAME` | Renames a machine, this one included |
+| `vlad machine pause\|remove MACHINE` | Stops speaking to it, or takes it out of the list; nothing changes there |
 | `vlad config list [SECTION]` | Every setting, its value and what it does |
 | `vlad config get\|set\|reset KEY` | One setting; a mistyped key is answered with the closest ones |
 | `vlad config path\|edit` | Where the settings file is; opens it in `VISUAL` or `EDITOR` |
@@ -30,7 +37,13 @@ Run `vlad --help`, or `--help` after any command, for the full list of arguments
 | `vlad update` | Looks for a new version, puts it in place and says what is new, if the [installer](install.md#updates) put this copy there. Then brings the core and the terminals to the program on disk, renews the [hooks](#hooks) of connected agents, and says so or which part stays behind and why; exits 1 when one does, or when it could not look |
 | `vlad doctor` | Checks socket, versions, hooks, fonts and the graphics library |
 
-With `VLAD_HOST=user@host` every command acts on the core of that machine, through `ssh`; see
+With `--on MACHINE`, anywhere before a lone `--`, `space`, `tab`, `config`, `core`, `tui` and `update` act on a machine
+of the list: `vlad --on server tab send 3 "go on"`.
+
+The first time `ssh` meets a machine it does not know its key. Vlad shows the fingerprint and asks. Without a terminal
+to ask in, it prints the line that trusts exactly that fingerprint. A key that changed is never offered for trust.
+
+With `VLAD_HOST=user@host` every command acts on the core of that machine, through `ssh`, without the list; see
 [Remote](specs/01-architecture.md#remote).
 
 A space or a tab is named by its number or by its name. A name shared by two asks for the number.
