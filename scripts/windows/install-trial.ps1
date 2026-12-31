@@ -4,8 +4,8 @@ if (-not $env:GITHUB_ACTIONS) { throw 'this changes the PATH of the person, so i
 
 . "$PSScriptRoot/trial.ps1" -Program $Program
 
-$env:VLAD_INSTANCE = ''
-$Doors = "$TrialHome\Local\vlad"
+Remove-Item Env:VLAD_INSTANCE
+$Doors = "$TrialHome\Local\vlad\default"
 $Bash = 'C:\Program Files\Git\bin\bash.exe'
 $Openssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
 $Root = (Resolve-Path "$PSScriptRoot/../..").Path

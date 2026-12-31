@@ -35,6 +35,7 @@ try {
     Send-Keys 'ping -t 127.0.0.1~'
     Start-Sleep -Seconds 2
     Send-Keys '^c'
+    Start-Sleep -Seconds 2
     Send-Keys '"once" >> times.txt~'
     $null = Wait-Text "$TrialHome\times.txt"
     Send-Keys '{UP}~'

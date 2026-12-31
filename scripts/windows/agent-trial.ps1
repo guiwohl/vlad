@@ -5,11 +5,23 @@ param([Parameter(Mandatory)][string] $Program)
 $Bash = 'C:\Program Files\Git\bin\bash.exe'
 $StandIns = (New-Item -ItemType Directory "$TrialHome\stand ins").FullName
 $Conversation = '{"session_id":"0199a1b2-0000-7000-8000-000000000001"}'
+
+function Invoke-Cmd([string] $line) {
+    $how = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/d /s /c `"$line`"")
+    $how.RedirectStandardInput = $how.RedirectStandardOutput = $how.RedirectStandardError = $true
+    $asked = [Diagnostics.Process]::Start($how)
+    $asked.StandardInput.Write($Conversation)
+    $asked.StandardInput.Close()
+    $asked.StandardOutput.ReadToEnd() + $asked.StandardError.ReadToEnd()
+    $asked.WaitForExit()
+    $global:LASTEXITCODE = $asked.ExitCode
+}
+
 $Shells = [ordered]@{
     'Git Bash' = { param($line) $Conversation | & $Bash -c $line }
     'Windows PowerShell' = { param($line) $Conversation | powershell -NoProfile -Command $line }
     'PowerShell 7' = { param($line) $Conversation | pwsh -NoProfile -Command $line }
-    'cmd' = { param($line) $Conversation | cmd /d /s /c "`"$line`"" }
+    'cmd' = { param($line) Invoke-Cmd $line }
 }
 
 function New-StandIn([string] $name) {
