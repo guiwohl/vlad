@@ -10,6 +10,8 @@ $env:APPDATA = "$home_folder\Roaming"
 $env:VLAD_INSTANCE = 'trial'
 $run = "$home_folder\Local\vlad\trial"
 
+$Tab = '2'
+
 function Show-Evidence {
     $core = Start-Process $Program -ArgumentList core, run -PassThru -NoNewWindow -RedirectStandardError "$home_folder\run.log" -RedirectStandardOutput "$home_folder\said.log"
     if ($core.WaitForExit(5000)) { "a core in the foreground ended with $($core.ExitCode)" } else { Stop-Process -Id $core.Id -Force }
@@ -41,8 +43,9 @@ try {
     Invoke-Vlad core, start
     Invoke-Vlad core, status
     Invoke-Vlad space, add, web, $home_folder
+    Invoke-Vlad tab, open, web
     Invoke-Vlad tab, list
-    Invoke-Vlad tab, send, 1, "`$kept = 'kept'; \"`$kept `$PID `$PWD\" | Out-File -Encoding ascii '$home_folder\before.txt'"
+    Invoke-Vlad tab, send, $Tab, ('$kept = 41 + 1; "$kept $PID $PWD" > ''' + "$home_folder\before.txt'")
     $before = Wait-Text "$home_folder\before.txt"
     "before the core restarts, the terminal says: $before"
 
@@ -56,7 +59,7 @@ try {
     if ((Get-Keeper holder-1.sock) -ne $holder) { throw 'the holder did not stay' }
 
     Invoke-Vlad tab, list
-    Invoke-Vlad tab, send, 1, "\"`$kept `$PID `$PWD\" | Out-File -Encoding ascii '$home_folder\after.txt'"
+    Invoke-Vlad tab, send, $Tab, ('"$kept $PID $PWD" > ''' + "$home_folder\after.txt'")
     $after = Wait-Text "$home_folder\after.txt"
     "after the core restarted, the terminal says:  $after"
     if ($after -ne $before) { throw 'the session did not survive' }
