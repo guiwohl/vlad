@@ -47,7 +47,7 @@ function Test-Lines([string] $agent, [string] $settings) {
         foreach ($told in @('UserPromptSubmit', 'working'), @('PermissionRequest', 'waiting'), @('Stop', 'finished')) {
             $line = Get-Line $settings $told[0]
             $said = & $Shells[$shell] $line 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0 -or $said) { throw "$shell does not read $line -> $LASTEXITCODE $said" }
+            if ($LASTEXITCODE -ne 0 -or $said.Trim()) { throw "$shell does not read $line -> $LASTEXITCODE $said" }
             Assert-Status $told[1] "after $line in $shell"
         }
         "$agent speaks to Vlad through $shell"

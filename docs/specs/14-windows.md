@@ -62,8 +62,9 @@ person is kept in letters no shell reads (`--chain-encoded`) and runs in the she
 
 ## Installing and updating
 
-A running `.exe` can be renamed, not replaced or deleted. So the program in use steps aside as `.vlad.exe.still-used-1`, the new
+A running `.exe` can be renamed, not replaced or deleted. So the program in use steps aside as `.vlad.still-used-1.exe`, the new
 one takes its name, and what stepped aside is deleted once nobody runs it: a holder may need it for days.
+`vlad update` says when open terminals stay with the version before; here that is no failure.
 The rest is [as elsewhere](11-updates-and-return.md#a-new-version), with `vlad-windows-x86_64.zip`.
 
 `scripts/install.ps1` writes the same receipt as `install.sh`, and beside it `installed-files`: the Start menu entry, the licence

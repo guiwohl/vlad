@@ -33,7 +33,7 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         catch [IO.IOException], [UnauthorizedAccessException] { $true }
     }
 
-    function Get-Neighbours { if (Test-Path -LiteralPath $programs) { Get-ChildItem -Force -File -LiteralPath $programs | Where-Object { $_.Name -match '^\.vlad(-window)?\.exe\.(new|former|still-used-\d+)$' } } }
+    function Get-Neighbours { if (Test-Path -LiteralPath $programs) { Get-ChildItem -Force -File -LiteralPath $programs | Where-Object { $_.Name -match '^\.vlad(-window)?\.(new|former|still-used-\d+)\.exe$' } } }
 
     function Clear-Neighbours {
         Remove-Item -Force -LiteralPath "$state\updates\change" -ErrorAction SilentlyContinue
@@ -54,13 +54,14 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
 
     function Set-Program([string] $from, [string] $name) {
         $place = "$programs\$name"
-        Copy-Item -LiteralPath $from "$programs\.$name.new"
+        $hidden = "$programs\.$($name.Replace('.exe', ''))"
+        Copy-Item -LiteralPath $from "$hidden.new.exe"
         if (Test-Path -LiteralPath $place) {
             $number = 1
-            while (Test-Path -LiteralPath "$programs\.$name.still-used-$number") { $number++ }
-            Move-Item -LiteralPath $place "$programs\.$name.still-used-$number"
+            while (Test-Path -LiteralPath "$hidden.still-used-$number.exe") { $number++ }
+            Move-Item -LiteralPath $place "$hidden.still-used-$number.exe"
         }
-        Move-Item -LiteralPath "$programs\.$name.new" $place
+        Move-Item -LiteralPath "$hidden.new.exe" $place
     }
 
     function Get-UserPath {
