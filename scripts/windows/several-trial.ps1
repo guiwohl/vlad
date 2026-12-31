@@ -18,6 +18,17 @@ function Assert-Typed([string] $machine, [string] $moment) {
     "$moment, $machine heard what was typed for it" | Out-Host
 }
 
+function Measure-Typing([string] $state) {
+    Click-At 200 15
+    $window = Get-Process -Id (Get-Keeper window.sock)
+    $before = $window.TotalProcessorTime.TotalMilliseconds
+    $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
+    $window.Refresh()
+    $cost = ($window.TotalProcessorTime.TotalMilliseconds - $before) / 80
+    "$state{0} from key to picture{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms, {4:N0} ms of processor for each key" -f ',', $waits[40], $waits[71], $waits[-1], $cost | Out-Host
+    if ($waits[40] -gt 4000) { throw "nothing typed was seen with $state" }
+}
+
 function Wait-Standing([string] $machine, [string] $words) {
     foreach ($attempt in 1..60) {
         $list = & $Program machine list 2>&1 | Out-String
@@ -59,9 +70,16 @@ try {
     foreach ($shown in $Views.Keys) {
         Send-Keys "^%$($Views[$shown])"
         Start-Sleep -Seconds 3
-        $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
-        "with three machines, $shown{0} from key to picture{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms" -f ',', $waits[40], $waits[71], $waits[-1]
-        if ($waits[40] -gt 4000) { throw "nothing typed was seen with $shown" }
+        Measure-Typing "with three machines, $shown"
+    }
+    Send-Keys '^%1'
+    Invoke-Vlad machine, pause, elm
+    Measure-Typing 'with two machines and one paused'
+    Invoke-Vlad machine, pause, oak
+    Measure-Typing 'with one machine and two paused'
+    foreach ($machine in $Ports.Keys) {
+        Invoke-Vlad machine, connect, $machine
+        Wait-Standing $machine 'Connected'
     }
     Invoke-Vlad config, set, sidebar.sections, 'usage,spaces,files'
     Start-Sleep -Seconds 5
@@ -97,10 +115,13 @@ try {
     if (Test-Path "$TrialHome\elm\left.txt") { throw "vlad tui ended: $(Get-Content -Raw $record)" }
     Invoke-Vlad tab, send, '3', '"typed in the terminal interface" > interface.txt'
     Wait-Text "$TrialHome\trial\interface.txt"
+    Click-At 200 15
     Send-Keys '^%3'
     Start-Sleep -Seconds 1
-    Click-At 115 322
+    Click-At 115 275
     Save-Picture 'interface'
+    Send-Keys '"seen in the window" > through.txt~'
+    Wait-Text "$TrialHome\trial\through.txt"
     foreach ($step in 1..2) {
         Send-Keys '^b'
         Send-Keys '+{DOWN}'
