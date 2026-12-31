@@ -1,0 +1,95 @@
+namespace gui.sidebar
+
+pub fn machines_sidebar(mut v: ui.View<MachinesEvent>, key: str, state: MachinesState, contents: MachinesContents, look: gui.parts.Look) {
+    let .Some(followed) = contents.followed() else { return }
+    let machine = followed.machine.key
+    let held = state.member(machine)
+    if !presenting.machines.are_several(contents.machines()) {
+        return v.scope(key, { move event => .Of { machine, event } }) { mut v => sidebar(mut v, "alone", state.alone(machine), followed.contents, look) }
+    }
+    let told = contents.told(followed)
+    let width = held.width(told.choices) - 2.0 * gui.tokens.BORDER_WIDTH
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
+        let travel = Travel.of(mut v, contents, look.motion)
+        v.col("parts", ui.Box { h: .Fill, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            v.scope("top", { move event => .Of { machine, event } }) { mut v => top_part(mut v, told, look) }
+            focus_switcher(mut v, state, contents, travel, width, look)
+            if !followed.machine.answers() { silent_machine(mut v, followed.machine, told, width, look) }
+            for part in told.choices.parts {
+                if !followed.machine.answers() && (part == .Meters || part == .Usage) { continue }
+                match part {
+                    .Meters => v.scope("computer", { move event => .Of { machine, event } }) { mut v => meters_part(mut v, told, width, look) },
+                    .Usage => v.scope("limits", { move event => .Of { machine, event } }) { mut v => usage_part(mut v, held, told, width, look) },
+                    .Files => v.scope("documents", { move event => .Of { machine, event } }) { mut v => files_part(mut v, told, width, look) },
+                    .Spaces => sections_part(mut v, state, contents, travel, width, look),
+                }
+            }
+        }
+        travelling_heading(mut v, state, contents, travel, told, width, look)
+        v.scope("frame", { move event => .Of { machine, event } }) { mut v =>
+            width_handle(mut v, held, told.choices, look)
+            if held.is_renaming() {
+                v.key(.Enter, ui.Mods {}, .Submitted)
+                v.key(.Escape, ui.Mods {}, .Dismissed)
+            }
+        }
+    }
+}
+
+priv fn MachinesState.alone(state: MachinesState, machine: presenting.machines.Key) -> State { State { tree_place: state.place, ..state.member(machine) } }
+
+priv fn sections_part(mut v: ui.View<MachinesEvent>, state: MachinesState, contents: MachinesContents, travel: Travel, width: f32, look: gui.parts.Look) {
+    v.col("spaces", ui.Box { h: .Fill }) { mut v =>
+        gui.parts.scroll_area(mut v, "area", state.place, look, { offset => .Scrolled(offset) }) { mut v =>
+            for at in 0..contents.sections.len() { machine_section(mut v, at, state, contents, travel, width, look) }
+        }
+    }
+}
+
+fn section_key(machine: presenting.machines.Key) -> str { "machine ${machine.number}" }
+
+priv fn machine_section(mut v: ui.View<MachinesEvent>, at: u64, state: MachinesState, contents: MachinesContents, travel: Travel, width: f32, look: gui.parts.Look) {
+    let section = contents.sections[at]
+    let machine = section.machine.key
+    let presence = travel.presences[at]
+    if presence <= 0.0 { return }
+    let rows = section.rows()
+    let heading = heading_height(at, look.theme.measure) * travel.headed
+    v.col(section_key(machine), ui.Box { h: .Fixed(contents.section_height(travel, at)), style: v.style(ui.Style { clip_children: presence < 1.0, opacity: presence, ..crossing(look) }) }) { mut v =>
+        if travel.headed > 0.0 {
+            v.col("above", ui.Box { h: .Fixed(heading), style: v.style(ui.Style { clip_children: travel.headed < 1.0 }) }) { mut v =>
+                if !(travel.is_under_way() && at == travel.leading(contents)) { machine_heading(mut v, section, above_heading(at), width, look) }
+            }
+        }
+        let shown = section.shown()
+        let .Some(organisation) = shown.organisation else { return }
+        if rows.is_empty() { return }
+        v.col("spaces", ui.Box { h: .Fixed(shown.arrangement(rows).total()), style: v.style(ui.Style { opacity: tree_presence(section.machine) }) }) { mut v =>
+            v.scope("of", { move event => .Of { machine, event } }) { mut v => tree_of(mut v, organisation, rows, state.member(machine), shown, width, look) }
+        }
+    }
+}
+
+pub fn machines_over(mut v: ui.View<MachinesEvent>, key: str, state: MachinesState, contents: MachinesContents, look: gui.parts.Look) {
+    v.scope(key, { move event => event }) { mut v =>
+        let openness = gui.motion.presence(mut v, "switcher openness", if state.switcher.is_some() { .Here } else { .Away })
+        if state.switcher is .Some(switcher) { gui.parts.menu(mut v, "switcher", switcher.menu, openness, look, { event => .Switcher(event) }) }
+        for section in contents.sections {
+            let machine = section.machine.key
+            v.scope(section_key(machine), { move event => .Of { machine, event } }) { mut v => over(mut v, "over", state.member(machine), section.contents, look) }
+        }
+    }
+}
+
+pub fn MachinesRequest.keyboard_place(request: MachinesRequest, state: MachinesState, sidebar: ui.Id, over: ui.Id) -> Option<ui.Id> {
+    let section = tree_area(sidebar).child("scroll").child("content")
+    match request {
+        .FocusSwitcher => .Some(sidebar.child("parts").child("switcher place").child("switcher")),
+        .FocusHeading { machine } => .Some(section.child(section_key(machine)).child("above").child("heading place").child("heading")),
+        .Of { machine, request: .Focus { target } } => {
+            let name = section_key(machine)
+            .Some(target.id_in(section.child(name).child("spaces").child("of").child("tree"), state.member(machine), over.child(name).child("over")))
+        }
+        _ => .None,
+    }
+}
