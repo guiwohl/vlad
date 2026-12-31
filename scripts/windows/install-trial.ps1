@@ -71,6 +71,7 @@ try {
     if (-not (Invoke-Installer '-Replace')) { throw 'the installer did not replace when asked' }
     Assert-Version 0.4.0 'after replacing when asked'
     if (-not (Invoke-Installer '-Uninstall')) { throw 'Vlad was not taken away the second time' }
+    Assert-NoConsole
     'INSTALL PROVEN'
 } catch {
     Show-Evidence

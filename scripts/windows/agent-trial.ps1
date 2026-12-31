@@ -98,6 +98,7 @@ try {
     }
     Invoke-Vlad tab, list
     Invoke-Vlad core, stop
+    Assert-NoConsole
     'AGENTS PROVEN'
 } catch {
     Show-Evidence

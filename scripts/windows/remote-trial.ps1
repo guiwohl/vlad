@@ -4,6 +4,7 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 . "$PSScriptRoot/screen.ps1" -Pictures $Pictures
 Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 function Measure-Echo([string] $where) {
+    Assert-InFront
     $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
     $told = @{ Median = $waits[40]; Worst = $waits[-1] }
     if ($told.Median -gt 4000) { throw "nothing typed $where was seen" }
@@ -52,6 +53,7 @@ try {
     $added = $away.Median - $near.Median
     "ssh adds {0:N1} ms to the median and {1:N1} ms to the worst" -f $added, ($away.Worst - $near.Worst)
     if ($added -gt 30) { throw 'typing through ssh is too slow' }
+    Assert-NoConsole
     'REMOTE CORE PROVEN'
 } catch {
     Save-Picture 'remote-failure'

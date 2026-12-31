@@ -43,6 +43,7 @@ function Measure-Typing([string] $state) {
     Click-At 200 15
     $window = Get-Process -Id (Get-Keeper window.sock)
     $before = $window.TotalProcessorTime.TotalMilliseconds
+    Assert-InFront
     $waits = [EchoMeter]::Measure(340, 90, 640, 200, $Letters)
     $window.Refresh()
     $cost = ($window.TotalProcessorTime.TotalMilliseconds - $before) / $Letters
@@ -144,6 +145,7 @@ try {
     }
     Save-Picture 'interface-oak'
     "the terminal interface typed on $(Wait-Text "$TrialHome\oak\interface.txt")"
+    Assert-NoConsole
     'SEVERAL MACHINES PROVEN'
 } catch {
     Save-Picture 'several-failure'
