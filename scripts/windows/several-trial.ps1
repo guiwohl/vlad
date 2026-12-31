@@ -55,9 +55,22 @@ try {
         Assert-Typed $machine 'together'
         Save-Picture "several-$machine"
     }
-    Send-Keys '^%2'
-    $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
-    "from key to picture on one of three machines, median {0:N1} ms, worst {1:N1} ms" -f $waits[40], $waits[-1]
+    foreach ($machine in 'trial', 'oak') {
+        Send-Keys "^%$($Machines[$machine])"
+        Start-Sleep -Seconds 3
+        $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
+        "with three machines, from key to picture on $machine{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms" -f ',', $waits[40], $waits[71], $waits[-1]
+        if ($waits[40] -gt 4000) { throw "nothing typed for $machine was seen" }
+    }
+    Invoke-Vlad config, set, sidebar.sections, 'usage,spaces,files'
+    Start-Sleep -Seconds 5
+    $window = Get-Process -Id (Get-Keeper window.sock)
+    $before = $window.TotalProcessorTime.TotalMilliseconds
+    Start-Sleep -Seconds 20
+    $window.Refresh()
+    $cost = $window.TotalProcessorTime.TotalMilliseconds - $before
+    "with three machines and no meters, 20 idle seconds cost the window $cost ms of processor"
+    if ($cost -gt 1500) { throw 'an idle window with several machines works' }
 
     taskkill /T /F /PID $far.oak.Process | Out-Host
     Start-Sleep -Seconds 3
@@ -68,7 +81,8 @@ try {
 
     Remove-Item -Recurse "$TrialHome\far\oak\sshd.log" -ErrorAction SilentlyContinue
     $far.oak.Process = (Start-Process -PassThru -WindowStyle Hidden "$env:SystemRoot\System32\OpenSSH\sshd.exe" -ArgumentList '-D', '-E', "$TrialHome\far\oak\sshd.log", '-f', "$TrialHome\far\oak\sshd_config").Id
-    Start-Sleep -Seconds 25
+    Start-Sleep -Seconds 40
+    Click-At 200 15
     Save-Picture 'several-back'
     Assert-Typed oak 'again'
     'IT CAME BACK BY ITSELF'

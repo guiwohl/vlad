@@ -6,6 +6,7 @@ Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 function Measure-Echo([string] $where) {
     $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
     $told = @{ Median = $waits[40]; Worst = $waits[-1] }
+    if ($told.Median -gt 4000) { throw "nothing typed $where was seen" }
     "from key to picture, $where{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms" -f ',', $told.Median, $waits[71], $told.Worst | Out-Host
     $told
 }
@@ -36,7 +37,8 @@ try {
     'ONLY THE APPROVED KEY WAS TRUSTED'
 
     Invoke-Vlad
-    Start-Sleep -Seconds 5
+    Start-Sleep -Seconds 6
+    Click-At 200 15
     Save-Picture 'near'
     $near = Measure-Echo 'on this machine'
     Close-Window
