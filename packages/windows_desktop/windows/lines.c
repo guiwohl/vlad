@@ -28,3 +28,5 @@ uint32_t vlad_windows_wake_on(uint64_t socket) {
     if (!InitOnceExecuteOnce(&once, begin_listening, NULL, &something_came)) return 0;
     return WSAEventSelect((SOCKET)socket, something_came, FD_READ | FD_ACCEPT | FD_CLOSE) == 0;
 }
+
+uint32_t vlad_windows_wake_no_longer_on(uint64_t socket) { return WSAEventSelect((SOCKET)socket, NULL, 0) == 0; }

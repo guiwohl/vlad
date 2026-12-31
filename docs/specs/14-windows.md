@@ -16,7 +16,9 @@ process that keeps it. Any program of the computer can reach a port, so both sid
   asked, and must have begun before the line did: a number the system gave to another program in between does not pass.
 
 The core, the holder and the window keep the same kind of door, so the check lives in the door and none can forget it. A visitor
-that says nothing costs the window no wait: it is heard bit by bit between frames and hung up on after a second.
+that says nothing costs the window no wait: it is heard bit by bit between frames and hung up on after a second. A socket that
+wakes the window cannot also be waited on, and Windows gives that trait to every line it accepts; so the window lets go of its door
+while it takes a visitor in, and holds it again after.
 
 The folder is private when only the person, the system and the administrators may enter it. Vlad makes its own folders with those
 three and nothing inherited, and opens no door in another. A Vlad run as administrator and one that is not
