@@ -98,7 +98,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `folder_picker` | Asking the desktop for folders through its portal, over the session bus | `mac_desktop`, `session_bus`, `windows_desktop` |
 | `desktop_motion` | Hearing from the desktop's portal how much motion the person wants | `mac_desktop`, `session_bus`, `windows_desktop` |
 | `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker`, `desktop_motion` |
-| `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
+| `tui` | The terminal interface | `client`, `contract`, `machine`, `settings`, `documents`, `vim`, `markdown`, `presenting`, `standings` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
 | `opening` | Opening the window: what it shows first, starting the core, noticing and becoming a new version | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `machine`, `renewal` |
 | `window` | The entry point of `vlad-window` on Linux and macOS | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `mac_desktop`, `machine`, `opening`, `session_bus` |

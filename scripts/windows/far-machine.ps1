@@ -1,5 +1,5 @@
 param([Parameter(Mandatory)][string] $Folder, [Parameter(Mandatory)][string] $Door, [Parameter(Mandatory)][string] $Version,
-    [string] $Name = 'faraway', [int] $Port = 22822)
+    [string] $Alias = 'faraway', [int] $Port = 22822)
 
 if (-not $env:GITHUB_ACTIONS) { throw 'this changes the configuration of ssh for the whole machine, so it runs only on a throwaway runner' }
 
@@ -34,7 +34,7 @@ ForceCommand "$(& $plain "$Git\bin\sh.exe")" "$(& $plain "$tools\enter.sh")"
 "@)
 New-Item -ItemType Directory -Force "$env:ProgramData\ssh" | Out-Null
 [IO.File]::AppendAllText("$env:ProgramData\ssh\ssh_config", @"
-Host $Name
+Host $Alias
     HostName 127.0.0.1
     Port $Port
     User $env:USERNAME

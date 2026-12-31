@@ -27,7 +27,7 @@ function Wait-Standing([string] $machine, [string] $words) {
 }
 
 function Start-Far([string] $machine) {
-    & "$PSScriptRoot/far-machine.ps1" -Folder (New-Item -ItemType Directory "$TrialHome\far\$machine").FullName -Door "$TrialHome\Local\vlad\$machine\core.sock" -Version (& $Program --version).Split(' ')[-1] -Name $machine -Port $Ports[$machine]
+    & "$PSScriptRoot/far-machine.ps1" -Folder (New-Item -ItemType Directory "$TrialHome\far\$machine").FullName -Door "$TrialHome\Local\vlad\$machine\core.sock" -Version (& $Program --version).Split(' ')[-1] -Alias $machine -Port $Ports[$machine]
 }
 
 try {
