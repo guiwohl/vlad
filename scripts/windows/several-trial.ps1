@@ -5,6 +5,7 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 
 $Machines = [ordered]@{ trial = '1'; oak = '2'; elm = '3' }
+$Views = [ordered]@{ 'all of them shown' = '0'; 'this one alone' = '1'; 'oak alone' = '2' }
 $Ports = [ordered]@{ oak = 22823; elm = 22824 }
 $far = @{}
 
@@ -55,12 +56,12 @@ try {
         Assert-Typed $machine 'together'
         Save-Picture "several-$machine"
     }
-    foreach ($machine in 'trial', 'oak') {
-        Send-Keys "^%$($Machines[$machine])"
+    foreach ($shown in $Views.Keys) {
+        Send-Keys "^%$($Views[$shown])"
         Start-Sleep -Seconds 3
         $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
-        "with three machines, from key to picture on $machine{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms" -f ',', $waits[40], $waits[71], $waits[-1]
-        if ($waits[40] -gt 4000) { throw "nothing typed for $machine was seen" }
+        "with three machines, $shown{0} from key to picture{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms" -f ',', $waits[40], $waits[71], $waits[-1]
+        if ($waits[40] -gt 4000) { throw "nothing typed was seen with $shown" }
     }
     Invoke-Vlad config, set, sidebar.sections, 'usage,spaces,files'
     Start-Sleep -Seconds 5
@@ -87,6 +88,7 @@ try {
     Assert-Typed oak 'again'
     'IT CAME BACK BY ITSELF'
 
+    Invoke-Vlad config, set, keys.prefix, 'Ctrl+B'
     $env:VLAD_INSTANCE = 'elm'
     Invoke-Vlad tab, open, place-of-elm
     Invoke-Vlad tab, send, '3', ('Remove-Item Env:VLAD_*; $env:VLAD_INSTANCE = ''trial''; & ''' + $Program + ''' tui; "left with $LASTEXITCODE" > left.txt')
@@ -95,8 +97,20 @@ try {
     if (Test-Path "$TrialHome\elm\left.txt") { throw "vlad tui ended: $(Get-Content -Raw $record)" }
     Invoke-Vlad tab, send, '3', '"typed in the terminal interface" > interface.txt'
     Wait-Text "$TrialHome\trial\interface.txt"
-    $shown = (Get-Content -Raw $record) -replace "$([char]27)\[[0-9;?]*[A-Za-z]", ' '
-    foreach ($name in 'place-of-trial', 'oak', 'elm') { if ($shown -notlike "*$name*") { throw "the terminal interface does not show $name`: $shown" } }
+    Send-Keys '^%3'
+    Start-Sleep -Seconds 1
+    Click-At 115 322
+    Save-Picture 'interface'
+    foreach ($step in 1..2) {
+        Send-Keys '^b'
+        Send-Keys '+{DOWN}'
+        Start-Sleep -Seconds 2
+        Send-Keys '"$env:VLAD_INSTANCE" > interface.txt~'
+        Start-Sleep -Seconds 3
+        if (Test-Path "$TrialHome\oak\interface.txt") { break }
+    }
+    Save-Picture 'interface-oak'
+    "the terminal interface typed on $(Wait-Text "$TrialHome\oak\interface.txt")"
     'SEVERAL MACHINES PROVEN'
 } catch {
     Save-Picture 'several-failure'
