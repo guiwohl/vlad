@@ -12,9 +12,14 @@ process that keeps it. Any program of the computer can reach a port, so both sid
 - who connects asks the system which process keeps that port, and refuses one that is not the process in the file or not of
   the same person;
 - once connected it asks again, and hangs up if the port went to another program meanwhile, before a byte is said;
-- who accepts asks which process connected, and hangs up unless it is of the same person.
+- who accepts asks which process connected, and hangs up unless it is of the same person. That process is held while it is
+  asked, and must have begun before the line did: a number the system gave to another program in between does not pass.
 
-The folder is private when none of the groups that hold everybody may enter it. A Vlad run as administrator and one that is not
+The core, the holder and the window keep the same kind of door, so the check lives in the door and none can forget it. A visitor
+that says nothing costs the window no wait: it is heard bit by bit between frames and hung up on after a second.
+
+The folder is private when only the person, the system and the administrators may enter it. Vlad makes its own folders with those
+three and nothing inherited, and opens no door in another. A Vlad run as administrator and one that is not
 cannot look at each other, so they do not meet.
 
 ## Terminals
@@ -58,8 +63,10 @@ Programs in a terminal get the environment of Windows, untouched.
 ## Agents
 
 An agent installed by npm is a script, `claude.cmd`. The holder finds it by its name and runs it through `cmd`, and Vlad
-looks through that `cmd` at the program it carries. A word with a quote, a percent sign or a line break is refused for a
-script, because `cmd` would read it for itself.
+looks through that `cmd` at the program it carries. `cmd` reads the line before the script does,
+so every word and the path of the script go in quotes, where `& | < > ^ ( )` mean nothing, and `!` means nothing because delayed
+expansion is turned off (`/v:off`), whatever the person set for `cmd`. A quote, a percent sign and a line break are read even
+in quotes, so a word or a path with one is refused.
 
 Claude runs a hook in Git Bash, or in PowerShell without it; Codex may use another shell. So the line of a hook has no word that
 they read differently: `C:/Users/ana/AppData/Local/Programs/Vlad/vlad.exe agent report working claude`. A path that needs quotes
@@ -100,6 +107,8 @@ of the programs come from their `package.blood`; the version there follows `PROD
 | `scripts/windows/window-trial.ps1` | The window opens, takes accents, Ctrl+C, arrows and paste, follows light and dark, chooses a folder, and becomes new; its pictures are kept with the run |
 | `scripts/windows/remote-trial.ps1` | A core behind a real `sshd`: another fingerprint is refused, the approved one is kept, and typing is measured from the key to the picture: `ssh` added 2 ms to a median of 156 ms, nearly all of it drawing without a graphics card |
 | `scripts/windows/several-trial.ps1` | This machine and two behind `sshd` in one window: each hears only what is typed for it, one goes away and returns by itself while the others work, and `vlad tui` shows all three |
+| `scripts/windows/strangers-trial.ps1` | A second account of the computer, made for the trial and removed after it, is heard neither by the window, nor by the core, nor by the holder |
+| `scripts/windows/holder-trial.ps1` | What a script hears of words made to run something else, on the code of the holder itself |
 | `scripts/windows/idle-trial.ps1` | Every change of the picture and the processor time over 30 seconds; without cursor and meters there is none |
 | `scripts/windows/agent-trial.ps1` | Stand-ins `claude.cmd` and `codex.cmd` start by name, and the lines of their hooks work in Git Bash, both PowerShells and `cmd` |
 | `scripts/windows/install-trial.ps1` | Installing, two updates with a live terminal, a stranger's signature, a version that does not answer, and taking it out, from a shelf with a throwaway key |

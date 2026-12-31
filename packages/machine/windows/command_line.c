@@ -23,9 +23,8 @@ static bool push(wchar_t *line, size_t *length, wchar_t letter, size_t times) {
     return true;
 }
 
-bool vlad_machine_push_word(wchar_t *line, const wchar_t *word) {
+static bool push_word(wchar_t *line, const wchar_t *word, bool is_plain) {
     size_t length = wcslen(line);
-    bool is_plain = *word && !wcspbrk(word, L" \t\n\v\"");
     bool fits = length == 0 || push(line, &length, L' ', 1);
     if (!is_plain) fits = fits && push(line, &length, L'"', 1);
     size_t slashes = 0;
@@ -41,6 +40,10 @@ bool vlad_machine_push_word(wchar_t *line, const wchar_t *word) {
     fits = fits && push(line, &length, L'\\', is_plain ? slashes : slashes * 2);
     return is_plain ? fits : fits && push(line, &length, L'"', 1);
 }
+
+bool vlad_machine_push_word(wchar_t *line, const wchar_t *word) { return push_word(line, word, *word && !wcspbrk(word, L" \t\n\v\"")); }
+
+bool vlad_machine_push_quoted(wchar_t *line, const wchar_t *word) { return push_word(line, word, false); }
 
 wchar_t *vlad_machine_line_of(const uint8_t *words, uint64_t bytes) {
     wchar_t *line = calloc(LONGEST_COMMAND_LINE + 1, sizeof *line);
