@@ -1,12 +1,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <errno.h>
 #include <iphlpapi.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "command_line.h"
 #include "own_copy.h"
 
 enum { LARGEST_TOKEN_USER = 256 };
@@ -87,6 +90,40 @@ int32_t vlad_machine_is_same_person(int32_t number) {
     CloseHandle(process);
     if (!are_told) return refused(EACCES);
     return EqualSid(((TOKEN_USER *)own)->User.Sid, ((TOKEN_USER *)other)->User.Sid) ? 1 : 0;
+}
+
+static bool is_a_crowd(PSID person) {
+    static const WELL_KNOWN_SID_TYPE CROWDS[] = {
+        WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid, WinInteractiveSid, WinNetworkSid, WinBuiltinGuestsSid, WinAnonymousSid,
+    };
+    for (size_t at = 0; at < sizeof CROWDS / sizeof *CROWDS; at++) {
+        if (IsWellKnownSid(person, CROWDS[at])) return true;
+    }
+    return false;
+}
+
+static bool lets_a_crowd_in(PACL list) {
+    if (!list) return true;
+    for (DWORD at = 0; at < list->AceCount; at++) {
+        void *entry = NULL;
+        if (!GetAce(list, at, &entry)) return true;
+        const ACCESS_ALLOWED_ACE *allowed = entry;
+        if (allowed->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && is_a_crowd((PSID)&allowed->SidStart)) return true;
+    }
+    return false;
+}
+
+int32_t vlad_machine_is_private_place(const char *path) {
+    wchar_t *place = vlad_machine_wide(path, strlen(path));
+    PSECURITY_DESCRIPTOR description = NULL;
+    PACL list = NULL;
+    if (!place) return refused(EINVAL);
+    DWORD answer = GetNamedSecurityInfoW(place, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &list, NULL, &description);
+    free(place);
+    if (answer != ERROR_SUCCESS) return refused(EACCES);
+    bool is_private = !lets_a_crowd_in(list);
+    LocalFree(description);
+    return is_private ? 1 : 0;
 }
 
 int32_t vlad_machine_send_at_once(uint64_t socket) {
