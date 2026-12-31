@@ -1,0 +1,51 @@
+namespace gui.app
+
+priv fn on_machines(event: gui.settings_page.MachineEvent) -> Message { .SettingsUsed(.Machines(event.clone())) }
+
+test "Add machine opens the settings at the address, and a refusal is told beside it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines([], [])?
+        stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(contract.settings.Snapshot { settings: [], problems: [] }) })?
+        stage.effects.clear()
+        stage.send(.SidebarUsed(.SwitcherOpened(ui.canvas.Pt.new(0.0, 0.0))))?
+        stage.send(.SidebarUsed(.Switcher(.Pick(4))))?
+        assert stage.state.page == .Some(.Settings)
+        let field = gui.settings_page.MachinePlace.AddressField.id(stage.state.settings_page, page_contents_id(.Settings))
+        assert stage.effects.contains(.FocusOn(field)) && stage.effects.contains(.ReadKnownAddresses)
+        stage.send(on_machines(.AddressPicked("mill")))?
+        assert stage.asked(.Machines(.Add { address: "mill", name: .None }))
+        stage.answer(.Refused(contract.Refusal { kind: .Invalid, explanation: "That is no address." }))?
+        assert stage.state.cards.newest() is .None
+    }
+}
+
+test "every answer about a machine reaches that machine alone" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines([], [])?
+        stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(contract.settings.Snapshot { settings: [], problems: [] }) })?
+        stage.send(.PageTurned(.Settings))?
+        stage.told.clear()
+        stage.state.answer_offer(FORGE, .Cancel)
+        stage.exchange()?
+        assert stage.asked(.Machines(.Pause(contract.MachineId { number: 4 })))
+        stage.lists([forge_kept(.Paused)])?
+        assert stage.state.fleet.standing(FORGE) == .Some(.Paused)
+        stage.state.answer_offer(FORGE, .Connect)
+        stage.exchange()?
+        assert stage.asked(.Machines(.Connect(contract.MachineId { number: 4 })))
+    }
+}
+
+test "every machine that answers is asked for its own update, and one that fails is named" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines([], [])?
+        stage.state.update_every_machine()
+        assert commands_in(stage.told_on_forge()?) == [contract.Command.Updates(.Look)]
+        let news = contract.updates.News { version: "9.0.0", changes: [] }
+        stage.forge_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Updates(.Ready(news)) })?
+        assert commands_in(stage.told_on_forge()?) == [contract.Command.Updates(.Place)]
+        stage.forge_says(.Snapshot { revision: contract.Revision { number: 2 }, state: .Updates(.Failed("No space left.")) })?
+        assert stage.state.cards.newest() is .Some(card) && card.title == "Not updated on Forge"
+        assert stage.state.updating_there.is_empty()
+    }
+}

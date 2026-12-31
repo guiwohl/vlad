@@ -1,0 +1,43 @@
+namespace gui.app
+
+fn State.update_every_machine(mut state: State) {
+    for known in state.fleet.machines() {
+        if known.machine == .ThisMachine { continue }
+        if known.standing is .OlderVlad { offer, .. } { state.fleet.install(known.machine, offer) }
+        if known.standing is .Connected { .. } && !state.updating_there.contains(known.machine) { state.look_for_an_update_on(known.machine) }
+    }
+}
+
+priv fn State.look_for_an_update_on(mut state: State, machine: contract.machines.Machine) {
+    state.fleet.follow(machine, .Updates) catch { client.NotListed { .. } => return }
+    state.updating_there.push(machine)
+    state.ask_of(machine, .Updates(.Look), .Request(.ShowSettings))
+}
+
+fn State.hear_of_an_update(mut state: State, machine: contract.machines.Machine, change: client.Change) {
+    if !state.updating_there.contains(machine) || !(change is .Loaded(.Updates)) { return }
+    let .Some(connection) = state.connection_of(machine) else { return }
+    let .Some(told) = connection.mirror().updates() else { return }
+    match told.to_owned() {
+        .Unknown | .Looking | .Fetching { .. } | .Placing(_) => ()
+        .Ready(_) => state.ask_of(machine, .Updates(.Place), .Request(.ShowSettings))
+        .Current | .Placed(_) => state.stop_updating_there(machine)
+        .Out(news) => {
+            state.stop_updating_there(machine)
+            state.tell_not_updated_there(machine, "Vlad ${news.version} is out. Update it there the way it was installed.")
+        }
+        .Failed(explanation) => {
+            state.stop_updating_there(machine)
+            state.tell_not_updated_there(machine, explanation)
+        }
+    }
+}
+
+priv fn State.stop_updating_there(mut state: State, machine: contract.machines.Machine) {
+    state.updating_there.retain { updating => updating != machine }
+    state.fleet.unfollow(machine, .Updates) catch { client.NotListed { .. } => return }
+}
+
+priv fn State.tell_not_updated_there(mut state: State, machine: contract.machines.Machine, explanation: str) {
+    state.tell(gui.notifications.Card { kind: .UpdateFailed, title: "Not updated${state.said_of(machine)}", detail: explanation.clone(), click: .CopyReason(explanation.clone()) })
+}

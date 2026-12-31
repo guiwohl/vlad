@@ -3,11 +3,22 @@ namespace gui.app
 @derive(Copy, Eq, Show)
 pub enum Keyboard { Work, Sidebar, Trail, Options, Recorder, Crypt }
 
-fn sidebar_id() -> ui.Id {
-    side_content_of(.Agents).child("spaces").child("sidebar")
+priv fn sidebar_frame() -> ui.Id { side_content_of(.Agents).child("spaces").child("sidebar") }
+
+fn sidebar_id() -> ui.Id { sidebar_frame().child("alone") }
+
+fn State.sidebar_place(state: State) -> ui.Id { if state.has_several_machines() { sidebar_frame() } else { sidebar_id() } }
+
+fn State.sidebar_part(state: State, part: str) -> ui.Id {
+    let parts = state.sidebar_place().child("parts")
+    if state.has_several_machines() { parts.child(part) } else { parts }
 }
 
-fn over_id() -> ui.Id { ui.key("window").child("sidebar over").child("over") }
+priv fn over_frame() -> ui.Id { ui.key("window").child("sidebar over").child("over") }
+
+fn over_of(machine: presenting.machines.Key) -> ui.Id { over_frame().child(gui.sidebar.section_key(machine)).child("over") }
+
+fn over_id() -> ui.Id { over_of(standings.key_of(.ThisMachine)) }
 
 fn sidebar_choices(chosen: [contract.settings.Setting]) -> gui.sidebar.Choices {
     let read = try gui.sidebar.Choices.read(contract.settings.Snapshot { settings: chosen.to_vec(), problems: [] })
@@ -19,7 +30,7 @@ fn sidebar_choices(chosen: [contract.settings.Setting]) -> gui.sidebar.Choices {
 
 fn State.parts_look(state: State) -> gui.parts.Look { gui.parts.Look { theme: state.theme, motion: state.preferences.motion } }
 
-fn State.sidebar_width(state: State) -> f32 { state.sidebar.width(state.preferences.sidebar) }
+fn State.sidebar_width(state: State) -> f32 { state.sidebar.member(standings.key_of(state.at_hand)).width(state.preferences.sidebar) }
 
 fn State.held_usage(state: State) -> Option<contract.usage.Snapshot> {
     let .Some(snapshot) = state.connection().mirror().usage() else { return .None }
@@ -39,27 +50,48 @@ fn State.take_readings(mut state: State) {
     state.meters_told = state.meters_told.followed_by(lines, if state.is_typing() { .Typing } else { .Reading })
 }
 
-fn State.sidebar_contents(state: State) -> gui.sidebar.Contents {
-    let organisation: Option<contract.organisation.Snapshot> = if state.organisation() is .Some(held) { .Some(held.to_owned()) } else { .None }
-    gui.sidebar.Contents {
+fn State.contents_of(state: State, machine: contract.machines.Machine) -> gui.sidebar.Contents {
+    let organisation: Option<contract.organisation.Snapshot> = if state.organisation_of(machine) is .Some(held) { .Some(held.to_owned()) } else { .None }
+    let known = gui.sidebar.Contents {
         choices: state.preferences.sidebar.clone(),
         organisation,
+        meters: .None,
+        usage: .None,
+        selected_space: .None,
+        selected_tab: .None,
+        shown_document: .None,
+        home: state.home_on(machine),
+        starting_folder: .Some(state.starting_folder_on(machine)),
+        now: state.clock,
+        jump_codes: state.jump_codes_of(machine),
+        letters: state.letters_of(machine),
+        measure: state.theme.measure,
+        space_avatars: state.preferences.space_avatars,
+        beams_across: state.beams_of(machine),
+        stride: state.stride,
+        folder_choice: state.folder_choice_on(machine),
+    }
+    if machine != state.at_hand { return known }
+    gui.sidebar.Contents {
         meters: state.held_meters(),
         usage: state.held_usage(),
         selected_space: state.current_space(),
         selected_tab: state.current_tab_id(),
         shown_document: if state.view == .Editor { state.document } else if state.panel == .LastFile { state.document } else { .None },
-        home: contract.Path { text: state.home_directory.clone() },
-        now: state.clock,
-        jump_codes: state.jump_codes_of(state.at_hand),
-        letters: state.letters_of(state.at_hand),
-        measure: state.theme.measure,
-        space_avatars: state.preferences.space_avatars,
-        beams_across: state.beams_of(state.at_hand),
-        stride: state.stride,
         meters_told: state.meters_told.clone(),
-        folder_choice: state.folder_choice(),
+        ..known
     }
+}
+
+fn State.home_on(state: State, machine: contract.machines.Machine) -> contract.Path {
+    contract.Path { text: if machine == .ThisMachine { state.home_directory.clone() } else { state.fleet.home(machine) ?? "" } }
+}
+
+priv fn State.starting_folder_on(state: State, machine: contract.machines.Machine) -> contract.Path {
+    let home = state.home_on(machine)
+    if !home.text.is_empty() { return home }
+    if state.organisation_of(machine) is .Some(organisation) && !organisation.spaces.is_empty() { return organisation.spaces[0].directory.clone() }
+    contract.Path { text: "/" }
 }
 
 fn State.follow_readings(mut state: State) {
@@ -85,35 +117,55 @@ fn State.focus_sidebar(mut state: State) {
     state.view = .Agents
     state.panel = .Closed
     state.sidebar_shown = .Visible
-    state.give_keyboard_to_sidebar(.Tree)
+    state.give_keyboard_to_sidebar(if state.organisation() is .None { .FocusSwitcher } else { .Of { machine: standings.key_of(state.at_hand), request: .Focus(.Tree) } })
 }
 
-priv fn State.give_keyboard_to_sidebar(mut state: State, target: gui.sidebar.FocusTarget) {
+fn State.give_keyboard_to_sidebar(mut state: State, wanted: gui.sidebar.MachinesRequest) {
+    let place: Option<ui.Id> = if state.has_several_machines() {
+        wanted.keyboard_place(state.sidebar, sidebar_frame(), over_frame())
+    } else if wanted is .Of { machine, request: .Focus { target } } {
+        .Some(target.id(state.sidebar.member(machine), sidebar_id(), over_id()))
+    } else { .None }
+    let .Some(id) = place else { return }
     state.keyboard = .Sidebar
-    state.effects.push(.FocusOn(target.id(state.sidebar, sidebar_id(), over_id())))
+    state.effects.push(.FocusOn(id))
 }
 
-fn State.ask_for_space(mut state: State) { state.use_sidebar(.Began(.NewSpace)) }
+fn State.ask_for_space(mut state: State) {
+    let machine = state.at_hand
+    state.use_sidebar_of(machine, .Began(.NewSpace))
+}
 
-fn State.use_sidebar_of(mut state: State, machine: contract.machines.Machine, event: gui.sidebar.Event) { if machine == state.at_hand { state.use_sidebar(event) } }
+fn State.use_sidebar_of(mut state: State, machine: contract.machines.Machine, event: gui.sidebar.Event) { state.use_sidebar(.Of { machine: standings.key_of(machine), event: event.clone() }) }
 
 fn State.take_tab_to_rename(mut state: State) -> Option<client.OnMachine<contract.TabId>> {
-    let .Some(.Tab(tab)) = state.sidebar.take_renaming() else { return .None }
-    .Some(state.on_hand(tab))
+    let .Some((machine, .Tab(tab))) = state.sidebar.take_renaming() else { return .None }
+    .Some(client.OnMachine { machine: standings.machine_with(machine), id: tab })
 }
 
-fn State.use_sidebar(mut state: State, event: gui.sidebar.Event) {
+fn State.use_sidebar(mut state: State, event: gui.sidebar.MachinesEvent) {
     let had_something_open = state.sidebar.has_something_open()
     if takes_keyboard(event) { state.keyboard = .Sidebar }
-    let contents = state.sidebar_contents()
+    let contents = state.machines_contents()
     let requests = state.sidebar.receive(event.clone(), contents)
     if !had_something_open && state.sidebar.has_something_open() { state.keyboard_before_sidebar = state.origins.keyboard }
-    let returns = had_something_open && !state.sidebar.has_something_open() && !(event is .Tree(.Pressed(_))) && state.keyboard_before_sidebar != .Sidebar
-    for request in requests { if !returns || request != .Focus(.Tree) { state.grant_sidebar(request) } }
+    let is_pressed_elsewhere = event is .Of { event: .Tree(.Pressed(_)), .. }
+    let returns = had_something_open && !state.sidebar.has_something_open() && !is_pressed_elsewhere && state.keyboard_before_sidebar != .Sidebar
     if returns { state.keyboard = .Work }
+    for request in requests { if !returns || !is_way_back(request) { state.grant_sidebar(request) } }
 }
 
-priv fn takes_keyboard(event: gui.sidebar.Event) -> bool {
+priv fn is_way_back(request: gui.sidebar.MachinesRequest) -> bool { request is .FocusSwitcher | .Of { request: .Focus(.Tree), .. } }
+
+priv fn takes_keyboard(event: gui.sidebar.MachinesEvent) -> bool {
+    match event {
+        .Of { event: heard, .. } => is_meant_for_the_tree(heard)
+        .SwitcherOpened(_) | .Switcher(_) | .HeadingWalked { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_meant_for_the_tree(event: gui.sidebar.Event) -> bool {
     match event {
         .Tree(.PointerMoved(_)) | .Tree(.PointerLeft) | .Tree(.KeyboardLeft) | .Tree(.Abandoned) => false
         .WidthDragged(_) | .WidthSettled | .WidthStepped(_) | .TreeScrolled(_) | .OptionsAsked | .DashboardAsked | .UsageRefreshAsked | .DocumentAsked(_) => false
@@ -122,22 +174,37 @@ priv fn takes_keyboard(event: gui.sidebar.Event) -> bool {
     }
 }
 
-fn State.grant_sidebar(mut state: State, request: gui.sidebar.Request) {
+priv fn State.grant_sidebar(mut state: State, request: gui.sidebar.MachinesRequest) {
     match request {
-        .Organise(command) => state.ask(.Organisation(command.clone()), asked_by(command, state.now))
-        .SelectSpace(space) => state.choose_space(state.on_hand(space))
-        .SelectTab(tab) => state.select_tab(state.on_hand(tab))
+        .Of { machine, request: asked } => state.grant_of(standings.machine_with(machine), asked)
+        .SetFocus(focus) => state.look_at(focus)
+        .Scroll(offset) => state.scroll_to(.Spaces, offset)
+        .FocusHeading(_) | .FocusSwitcher => state.give_keyboard_to_sidebar(request)
+        .AddMachine => state.show_machines(.AddressField)
+        .ShowMachine(machine) => state.show_machine(standings.machine_with(machine))
+        .Answer { machine, offer } => state.answer_offer(standings.machine_with(machine), offer)
+    }
+}
+
+priv fn State.grant_of(mut state: State, machine: contract.machines.Machine, request: gui.sidebar.Request) {
+    match request {
+        .Organise(command) => state.ask_of(machine, .Organisation(command.clone()), asked_by(command, state.now))
+        .SelectSpace(space) => state.choose_space(client.OnMachine { machine, id: space })
+        .SelectTab(tab) => state.select_tab(client.OnMachine { machine, id: tab })
         .PickFolder(wish) => state.effects.push(.PickFolders(.Sidebar(wish)))
         .OpenOptions => state.turn_more_options()
-        .OpenDashboard => state.turn_page(.Usage)
-        .RefreshUsage => state.ask(.RefreshUsage, .RefreshingUsage)
-        .OpenDocument(document) => state.show_document(state.on_hand(document.document))
+        .OpenDashboard => {
+            state.take_up(machine)
+            state.turn_page(.Usage)
+        }
+        .RefreshUsage => state.ask_of(machine, .RefreshUsage, .RefreshingUsage)
+        .OpenDocument(document) => state.show_document(client.OnMachine { machine, id: document.document })
         .SetWidth(width) => {
             let key = contract.settings.Key { name: "sidebar.width" }
             state.ask_here(.Settings(.Set { key, value: .Whole(width) }), .Request(.ShowSettings))
         }
         .ScrollTree(offset) => state.scroll_to(.Spaces, offset)
-        .Focus(target) => state.give_keyboard_to_sidebar(target)
+        .Focus(_) => state.give_keyboard_to_sidebar(.Of { machine: standings.key_of(machine), request: request.clone() })
     }
 }
 
@@ -167,14 +234,14 @@ fn State.choose_space(mut state: State, space: client.OnMachine<contract.SpaceId
 }
 
 fn show_spaces(state: State, mut v: ui.View<Message>) {
-    v.scope("spaces", { move event: gui.sidebar.Event => Message.SidebarUsed(event) }) { mut v =>
-        gui.sidebar.sidebar(mut v, "sidebar", state.sidebar, state.sidebar_contents(), state.parts_look())
+    v.scope("spaces", { move event: gui.sidebar.MachinesEvent => Message.SidebarUsed(event) }) { mut v =>
+        gui.sidebar.machines_sidebar(mut v, "sidebar", state.sidebar, state.machines_contents(), state.parts_look())
     }
     if state.keyboard == .Sidebar { v.key(.Escape, ui.Mods {}, Message.KeyboardReturned) }
 }
 
 fn show_over_sidebar(state: State, mut v: ui.View<Message>) {
-    v.scope("sidebar over", { move event: gui.sidebar.Event => Message.SidebarUsed(event) }) { mut v =>
-        gui.sidebar.over(mut v, "over", state.sidebar, state.sidebar_contents(), state.parts_look())
+    v.scope("sidebar over", { move event: gui.sidebar.MachinesEvent => Message.SidebarUsed(event) }) { mut v =>
+        gui.sidebar.machines_over(mut v, "over", state.sidebar, state.machines_contents(), state.parts_look())
     }
 }
