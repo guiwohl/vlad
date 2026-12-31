@@ -1,5 +1,7 @@
 namespace cli
 
+priv const ONLY_ITS_OWNER: u32 = 0o600
+
 priv const LIBRARY_NAME: str = "libwgpu_native.so"
 
 pub fn examine() -> Vec<Finding> needs { Reach, std.sys.Fs, std.sys.Process } {
@@ -22,7 +24,7 @@ priv fn core_finding() -> Finding needs { Reach } {
     }
 }
 
-priv fn found_socket() -> Finding needs { std.sys.Env, std.sys.Fs } {
+priv fn found_socket() -> Finding needs { std.sys.Env, std.sys.Fs, machine.Kernel } {
     let elsewhere = try host_of_core()
     match elsewhere {
         .Ok(.Some(host)) => return finding("socket", .Note, "The core is on $host. Check its socket there: ssh $host vlad doctor")
@@ -34,12 +36,17 @@ priv fn found_socket() -> Finding needs { std.sys.Env, std.sys.Fs } {
         .Ok(socket) => {
             let status = try std.sys.Fs.stat(socket)
             match status {
-                .Ok(found) => socket_finding(socket, .Some(found.mode.to_u32() & PERMISSION_BITS))
+                .Ok(found) => socket_finding(socket, .Some(if std.os.target() is .Windows { permissions_of_folder(socket) } else { found.mode.to_u32() & PERMISSION_BITS }))
                 .Err(_) => socket_finding(socket, .None)
             }
         }
         .Err(problem) => finding("socket", .Problem, problem.explanation())
     }
+}
+
+priv fn permissions_of_folder(socket: str) -> u32 needs { std.sys.Fs, machine.Kernel } {
+    let folder = std.path.parent_in(.Posix, socket) ?? "/"
+    if machine.is_private_folder(folder) ?? false { ONLY_ITS_OWNER } else { PERMISSION_BITS }
 }
 
 priv fn found_fonts() -> Vec<Finding> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -60,12 +67,12 @@ priv fn font_findings(text: str, installed: Option<Vec<str>>) -> Vec<Finding> {
     for setting in settings.catalogue() {
         if !(setting.kind is .FontFamily { .. }) { continue }
         let value = resolved.value(setting.key()) ?? setting.kind.default_value()
-        findings.push(if draws_with_the_system() { font_finding_on_mac(setting.key(), value.text()) } else { font_finding(setting.key(), value.text(), installed) })
+        findings.push(if draws_with_the_system() { font_finding_of_system(setting.key(), value.text(), if std.os.target() is .Windows { "Windows" } else { "macOS" }) } else { font_finding(setting.key(), value.text(), installed) })
     }
     findings
 }
 
-priv fn draws_with_the_system() -> bool { std.os.target() is .MacOs }
+priv fn draws_with_the_system() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
 
 priv fn installed_families() -> Option<Vec<str>> needs { std.sys.Process } {
     if draws_with_the_system() { return .None }
