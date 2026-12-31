@@ -1,27 +1,39 @@
 namespace core.edges
 
-priv const ENDED_WITHIN_MS: i32 = 5_000
+priv const ENDED_WITHIN_MS: i32 = 2_000
 
 fn tell_first_new_core(house: releases.Storehouse, first: machine.KnownProcess) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text(house.new_cores_path(), line_of(first))?
 }
 
-fn tell_own_core(house: releases.Storehouse) needs { std.sys.Fs, machine.Kernel } fails { std.sys.IoError } {
-    let .Some(own) = machine.this_known_process() else { return }
+fn forget_new_cores(house: releases.Storehouse) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(house.new_cores_path(), "")? }
+
+fn tell_core(house: releases.Storehouse, core: machine.KnownProcess) needs { std.sys.Fs } fails { std.sys.IoError } {
     let list = std.sys.Fs.open(house.new_cores_path(), .Append)?
     defer std.sys.Fs.close_quiet(move list)
-    std.sys.Fs.write_all(list, std.bytes.of_str(line_of(own)))?
+    std.sys.Fs.write_all(list, std.bytes.of_str(line_of(core)))?
 }
 
-fn new_core_is_running(house: releases.Storehouse) -> bool needs { std.sys.Fs, machine.Kernel } {
-    new_cores_in(std.sys.Fs.read_text(house.new_cores_path()) ?? "").any { known => known.is_running() }
+fn cores_told(house: releases.Storehouse) -> Vec<machine.KnownProcess> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(house.new_cores_path()) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        std.Malformed { .. } => return []
+    }
+    new_cores_in(text)
 }
 
-fn end_new_cores(house: releases.Storehouse) needs { std.sys.Fs, machine.Kernel } fails { std.sys.IoError } {
-    for known in new_cores_in(std.sys.Fs.read_text(house.new_cores_path()) ?? "") { known.end_within(ENDED_WITHIN_MS)? }
+fn running_among(cores: [machine.KnownProcess]) -> Vec<machine.KnownProcess> needs { std.sys.Fs, machine.Kernel } {
+    [core for core in cores if core.is_running()]
 }
 
-fn line_of(known: machine.KnownProcess) -> str { "${known.number} ${known.began_ns}\n" }
+fn end_each_once(cores: [machine.KnownProcess]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, machine.Kernel } fails { std.sys.IoError } {
+    let failure: Option<std.sys.IoError> = .None
+    for core in cores { core.end_within(ENDED_WITHIN_MS) catch { error => { failure = .Some(error) } } }
+    if failure is .Some(refused) { fail refused }
+}
+
+fn line_of(known: machine.KnownProcess) -> str { "${known.number} ${known.began}\n" }
 
 fn new_cores_in(text: str) -> Vec<machine.KnownProcess> {
     let known: Vec<machine.KnownProcess> = []
@@ -33,6 +45,6 @@ priv fn new_core_in(line: str) -> Option<machine.KnownProcess> {
     let words = line.split(" ")
     if words.len() != 2 { return .None }
     let number: Option<u32> = try std.num.parse_u32(words[0])
-    let began_ns: Option<i64> = try std.num.parse_i64(words[1])
-    .Some(machine.KnownProcess { number: number?, began_ns: began_ns? })
+    let began: Option<i64> = try std.num.parse_i64(words[1])
+    .Some(machine.KnownProcess { number: number?, began: began? })
 }

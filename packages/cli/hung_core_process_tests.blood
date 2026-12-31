@@ -1,0 +1,85 @@
+namespace cli
+
+priv const BACK_WITHIN_NS: u64 = 60_000_000_000
+
+@target(os: "linux")
+@tag("processes")
+@timeout(ms: 900_000)
+test "a new core that hangs is ended while a client keeps asking for a core, and no terminal misses anything" {
+    provide { ShelfHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = installed_in(folder.path(), .Programs)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve_shelf(listener, place.shelf) }
+            let gone_through: Option<()> = try outlive_a_core_that_hangs(place, port)
+            close_shelf(port)
+            std.tasks.Task.join_ok(move server)
+            assert gone_through is .Some(_)
+        }
+    }
+}
+
+priv fn outlive_a_core_that_hangs(place: Installation, port: u16) needs { RemoteHost } fails { std.Malformed, std.sys.IoError } {
+    let environment = place.environment(port)
+    defer stop(place.trial)
+    assert vlad(place.trial, ["space", "add", "web"], environment)?.code == 0
+    assert vlad(place.trial, ["tab", "open", "web"], environment)?.code == 0
+    let core_before = core_process(place.trial)?
+    let holder_before = holder_process(place.trial)?
+
+    let hanging = from_shelf.VERSION_WHOSE_CORES_HANG.clone()
+    put_version(place.base, "${place.shelf}/$hanging", place.form, hanging)?
+    publish(place, hanging)?
+    let _ = vlad(place.trial, ["update"], environment)?
+    keep_asking_for_a_core(place, environment)?
+
+    assert core_process(place.trial)? != core_before
+    assert machine.known_process(core_before.to_u32()).is_none()
+    assert holder_process(place.trial)? == holder_before && runs_whole(place, "0.1.0", environment)?
+}
+
+priv fn keep_asking_for_a_core(place: Installation, environment: Vec<str>) needs { RemoteHost } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + BACK_WITHIN_NS
+    let asked = vlad(place.trial, ["core", "start"], environment)?
+    while asked.code != 0 && std.sys.Clock.now() < deadline { asked = vlad(place.trial, ["core", "start"], environment)? }
+    assert asked.code == 0
+}
+
+@target(os: "linux")
+@tag("processes")
+@timeout(ms: 900_000)
+test "a new core that hangs at its first start after the computer went off gives way too" {
+    provide { ShelfHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = installed_in(folder.path(), .Programs)?
+        let environment = place.environment(port_nobody_answers()?)
+        defer stop(place.trial)
+        put_version(place.base, "${place.shelf}/0.2.0", place.form, "0.2.0")?
+        publish(place, "0.2.0")?
+        put_in_place_before_the_computer_went_off(place, "0.2.0")?
+
+        let terminals = "${place.state()}/terminals.json"
+        prepare("mkfifo", [terminals.clone()], "")?
+        assert vlad(place.trial, ["core", "start"], environment)?.code != 0
+        std.sys.Fs.remove(terminals)?
+        keep_asking_for_a_core(place, environment)?
+        assert vlad(place.trial, ["--version"], environment)?.said.contains("0.1.0")
+        assert runs_what_is_at(core_process(place.trial)?, place.trial.program)?
+    }
+}
+
+priv fn put_in_place_before_the_computer_went_off(place: Installation, version: str) needs { RemoteHost } fails { releases.Trouble, std.Malformed, std.sys.IoError } {
+    let house = releases.Storehouse { state_folder: place.state() }
+    let bulletins = "${place.shelf}/latest/download"
+    house.remember(std.sys.Fs.read("$bulletins/latest.json")?, std.sys.Fs.read("$bulletins/latest.json.sig")?)?
+    let .Some(release) = house.recall([std.enc.base64_str(std.crypto.ed25519_public(TRIAL_SEED), .Standard)]) else { fail std.sys.io(.NotFound, place.shelf) }
+    let .Some(installed) = releases.Receipt.read(std.sys.Fs.read_text(releases.receipt_path(place.state()))?) else { fail std.sys.io(.NotFound, place.shelf) }
+    let _ = house.add(release.packages[0], std.sys.Fs.read("${place.shelf}/download/v$version/vlad.tar.gz")?)?
+    house.prepare(release, release.packages[0], installed)?
+    house.put_in_place(installed, release)?
+}

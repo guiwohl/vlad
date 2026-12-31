@@ -43,8 +43,22 @@ fn Change.read(text: str) -> Option<Change> {
 }
 
 fn Storehouse.last_change(house: Storehouse) -> Option<Change> needs { std.sys.Fs } {
-    let text: Option<str> = try std.sys.Fs.read_text(house.change_path())
-    Change.read(text?)
+    let there: Option<Option<Change>> = try house.change_there()
+    there?
+}
+
+fn Storehouse.change_there(house: Storehouse) -> Option<Change> needs { std.sys.Fs } fails { Trouble } {
+    let .Some(text) = text_kept(house.change_path())? else { return .None }
+    Change.read(text)
+}
+
+fn text_kept(path: str) -> Option<str> needs { std.sys.Fs } fails { Trouble } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, path: place } => fail trouble_with(path, std.sys.IoError { kind, path: place })
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
 }
 
 pub fn Storehouse.put_in_place(house: Storehouse, installed: Receipt, release: Release) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
@@ -57,6 +71,7 @@ pub fn Storehouse.put_in_place(house: Storehouse, installed: Receipt, release: R
     }
     try {
         for unit in change.units() { unit.keep_former()? }
+        write_kept(house.new_cores_path(), "")?
         write_kept(house.change_path(), change.text())?
         for unit in change.units() { unit.take_place()? }
         write_kept(receipt_path(house.state_folder), change.receipt_of_new().text())?
@@ -166,9 +181,14 @@ pub fn Storehouse.bring_back(house: Storehouse) needs { std.sys.Fs } fails { Tro
 }
 
 pub fn Storehouse.refuse_new(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
-    let change = house.last_change()
-    house.bring_back()?
-    if change is .Some(refused) { write_kept(house.refused_path(), refused.to) catch { error => fail trouble_with(house.refused_path(), error) } }
+    let .Some(change) = house.change_there()? else { return house.bring_back()? }
+    write_kept(house.refused_path(), change.to) catch { error => fail trouble_with(house.refused_path(), error) }
+    house.bring_back() catch {
+        problem => {
+            drop_file(house.refused_path())
+            fail problem
+        }
+    }
 }
 
 pub fn Storehouse.forget_former(house: Storehouse) needs { std.sys.Fs } {
@@ -190,9 +210,14 @@ pub fn Storehouse.count_start(house: Storehouse, own_version: str) -> Option<str
         let _ = counted
         return .None
     }
-    let brought: Option<()> = try house.bring_back_unanswered()
+    let brought: Option<()> = try house.go_back_from_this_process()
     let _ = brought?
     change.main_program()
+}
+
+priv fn Storehouse.go_back_from_this_process(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
+    write_kept(house.new_cores_path(), "") catch { error => fail trouble_with(house.new_cores_path(), error) }
+    house.bring_back_unanswered()?
 }
 
 pub fn Storehouse.give_up_new(house: Storehouse, own_version: str) needs { std.sys.Fs } fails { Trouble } {
@@ -200,6 +225,6 @@ pub fn Storehouse.give_up_new(house: Storehouse, own_version: str) needs { std.s
 }
 
 pub fn Storehouse.has_answered(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
-    let .Some(change) = house.last_change() else { return }
+    let .Some(change) = house.change_there()? else { return }
     write_kept(house.change_path(), Change { starts: MOST_STARTS + 1, ..change }.text()) catch { error => fail trouble_with(house.change_path(), error) }
 }

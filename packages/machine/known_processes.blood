@@ -1,21 +1,46 @@
 namespace machine
 
-@derive(Copy, Eq, Show) pub struct KnownProcess { pub number: u32, pub began_ns: i64 }
+priv const ENDED: i32 = 9
 
-pub fn this_known_process() -> Option<KnownProcess> needs { Kernel } {
-    if !(std.os.target() is .Windows) { return .None }
-    let number = std.os.current_pid()
-    let .Some(.Moment(began_ns)) = beginning_by_name(number.to_u64()) else { return .None }
-    .Some(KnownProcess { number, began_ns })
+priv const CONDITION: u64 = 0
+
+priv const LOOKED_AT_EVERY_NS: u64 = 5_000_000
+
+@derive(Copy, Eq, Show) pub struct KnownProcess { pub number: u32, pub began: i64 }
+
+pub fn known_process(number: u32) -> Option<KnownProcess> needs { std.sys.Fs, Kernel } {
+    if !(std.os.target() is .Linux) {
+        let .Some(.Moment(began)) = beginning_by_name(number.to_u64()) else { return .None }
+        return .Some(KnownProcess { number, began })
+    }
+    if is_only_remembered(number) { return .None }
+    let began: Option<i64> = try std.num.parse_i64(status_field(number.to_u64(), STARTED_AT)?)
+    .Some(KnownProcess { number, began: began? })
 }
 
-pub fn KnownProcess.is_running(known: KnownProcess) -> bool needs { Kernel } {
-    if std.os.target() is .Windows { Kernel.is_running(known.number.to_i32(), known.began_ns) == 1 } else { false }
+pub fn this_known_process() -> Option<KnownProcess> needs { std.sys.Fs, Kernel } { known_process(std.os.current_pid()) }
+
+pub fn KnownProcess.is_running(known: KnownProcess) -> bool needs { std.sys.Fs, Kernel } {
+    if std.os.target() is .Windows { return Kernel.is_running(known.number.to_i32(), known.began) == 1 }
+    known_process(known.number) == .Some(known)
 }
 
-pub fn KnownProcess.end_within(known: KnownProcess, milliseconds: i32) needs { Kernel } fails { std.sys.IoError } {
-    if !(std.os.target() is .Windows) { return }
-    let _ = Kernel.end_process(known.number.to_i32(), known.began_ns, milliseconds) catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, "process ${known.number}")
+pub fn KnownProcess.end_within(known: KnownProcess, milliseconds: i32) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Kernel } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let _ = Kernel.end_process(known.number.to_i32(), known.began, milliseconds) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "process ${known.number}")
+        }
+        return
+    }
+    if !known.is_running() { return }
+    std.sys.Process.kill(known.number.to_u64(), ENDED) catch {
+        std.os.Errno { code } => if code != std.os.ESRCH { fail std.sys.io_of(code, "process ${known.number}") }
+    }
+    let deadline = std.sys.Clock.now() + milliseconds.to_u64() * 1_000_000
+    while known.is_running() {
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "process ${known.number}") }
+        std.sys.Clock.sleep(std.time.nanos(LOOKED_AT_EVERY_NS))
     }
 }
+
+priv fn is_only_remembered(process: u32) -> bool needs { std.sys.Fs } { status_field(process.to_u64(), CONDITION) == .Some("Z") }
