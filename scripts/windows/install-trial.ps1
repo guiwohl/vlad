@@ -117,7 +117,8 @@ try {
     "a version whose core does not start: $LASTEXITCODE $said"
     foreach ($attempt in 1..60) { if ((& $Program --version) -eq '0.3.0') { break }; Start-Sleep -Seconds 1 }
     Assert-Version 0.3.0 'after a version that does not answer'
-    Invoke-Vlad core, start
+    foreach ($attempt in 1..60) { $null = & $Program core status 2>&1; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Milliseconds 500 }
+    Invoke-Vlad core, status
     if ((Read-Session 'after a return') -ne $before) { throw 'the session did not survive the return' }
     'A VERSION THAT DOES NOT ANSWER GIVES WAY'
 
