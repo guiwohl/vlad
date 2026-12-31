@@ -43,6 +43,7 @@ sent to another machine or replayed blindly.
 Asked of a person, once, naming the machine and the folder. Never automatic.
 
 1. Probe through ssh: system, processor and its features, C library, home, and `vlad` on PATH or in ~/.local/bin.
+   A Linux machine that cannot open the window, or that already holds Vlad for servers, is offered Vlad for servers.
 2. This machine fetches the published archive for that system and checks it exactly as an update is checked.
 3. The archive travels through ssh into a private temporary folder and is put in place as install.sh does, without root.
 4. The bridge is started again by its full path, so PATH there never has to be changed.
