@@ -18,6 +18,20 @@ function Save-Picture([string] $name) {
     "picture $name, $($screen.Width) by $($screen.Height)"
 }
 
+Add-Type -Name Pointer -Namespace Trial -MemberDefinition '
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint what, uint x, uint y, uint data, UIntPtr extra);
+'
+
+function Click-At([int] $x, [int] $y) {
+    [Trial.Pointer]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 300
+    [Trial.Pointer]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
+    [Trial.Pointer]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+}
+
 function Send-Keys([string] $keys) {
     [System.Windows.Forms.SendKeys]::SendWait($keys)
     Start-Sleep -Milliseconds 300
@@ -60,10 +74,7 @@ try {
     $parts = [ordered]@{ window = $window; core = Get-Keeper core.sock; holder = Get-Keeper holder-1.sock }
     $before = @{}
     foreach ($part in $parts.Keys) { $before[$part] = (Get-Process -Id $parts[$part]).TotalProcessorTime.TotalMilliseconds }
-    $threads = @{}
-    (Get-Process -Id $window).Threads | ForEach-Object { $threads[$_.Id] = $_.TotalProcessorTime.TotalMilliseconds }
     Start-Sleep -Seconds 10
-    (Get-Process -Id $window).Threads | ForEach-Object { "thread $($_.Id) $($_.TotalProcessorTime.TotalMilliseconds - $threads[$_.Id]) user $($_.UserProcessorTime.TotalMilliseconds)" }
     foreach ($part in $parts.Keys) { "ten idle seconds cost the $part $((Get-Process -Id $parts[$part]).TotalProcessorTime.TotalMilliseconds - $before[$part]) ms of processor" }
 
     Set-ItemProperty $Look AppsUseLightTheme 1
@@ -72,7 +83,21 @@ try {
     Save-Picture 'settings'
     Send-Keys '{ESC}'
     Send-Keys '^q'
+    Click-At 148 228
+    Start-Sleep -Seconds 2
+    Save-Picture 'folder-dialog'
+    New-Item -ItemType Directory "$TrialHome\garden" | Out-Null
+    Set-Content "$TrialHome\garden\roses.md" "# Roses`n`n- [ ] water them`n"
+    Send-Keys "$TrialHome\garden~"
     Save-Picture 'editor'
+    if (-not (Select-String -Quiet 'garden' "$Doors\editor-folders.json")) { throw 'the chosen folder did not arrive' }
+
+    $windowProgram = Join-Path (Split-Path $Program) 'vlad-window.exe'
+    Move-Item $windowProgram "$windowProgram.older"
+    Copy-Item "$windowProgram.older" $windowProgram
+    (Get-Item $windowProgram).LastWriteTime = Get-Date
+    Start-Sleep -Seconds 12
+    Save-Picture 'update'
     if (-not (Get-Process -Id $window -ErrorAction SilentlyContinue)) { throw 'the window ended' }
     'WINDOW PROVEN'
 } catch {
