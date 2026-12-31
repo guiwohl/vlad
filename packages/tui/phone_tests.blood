@@ -1,0 +1,222 @@
+namespace tui
+
+priv const PHONES: [(u64, u64); 4] = [(40, 20), (45, 30), (45, 14), (60, 15)]
+
+priv fn Stage.turns_to(mut stage: Stage, columns: u64, rows: u64) needs { Core } fails { contract.FrameTooLarge, std.Malformed } { stage.send(.Resized { columns, rows })? }
+
+test "a phone reaches every session and comes back with arrows, Enter, Escape and the prefix alone" {
+    provide { client.Lines.Memory } {
+        for (columns, rows) in PHONES {
+            let stage = Stage.at_work(columns, rows)?
+            assert stage.state.is_list_alone() && !stage.screen().contains("cargo test")
+            let sessions = stage.state.sessions_in_order()
+            for index in 0..sessions.len() {
+                stage.presses(["Home"])?
+                while stage.state.cursor != .Some(.Node(client.OnMachine { machine: sessions[index].machine, id: presenting.spaces.Node.Tab(sessions[index].id) })) { stage.presses(["Down"])? }
+                assert stage.screen().contains("needs you") || rows < 18
+                stage.presses(["Enter"])?
+                assert !stage.state.is_list_alone() && stage.state.tab_at_hand() == .Some(sessions[index])
+                stage.presses(["Ctrl+B"])?
+                assert stage.state.is_list_alone()
+                stage.presses(["Escape"])?
+                assert !stage.state.is_list_alone()
+                stage.presses(["Ctrl+B", "1"])?
+                assert stage.state.tab_at_hand() == .Some(sessions[0])
+                stage.presses(["Ctrl+B"])?
+            }
+        }
+    }
+}
+
+test "at home the same keys do the same things without the prefix" {
+    provide { client.Lines.Memory } {
+        for before in [["Home"], ["Ctrl+B"]] {
+            let stage = Stage.at_work(45, 30)?
+            stage.presses(before)?
+            stage.presses(["c"])?
+            assert stage.told.any({ message => message is .Command { command: .Organisation(.CreateTab { .. }), .. } })
+            stage.presses(["s"])?
+            assert stage.state.place == .Settings
+            stage.answer_everything()?
+            stage.presses(["Ctrl+B", "d"])?
+            assert stage.effects.contains(.Leave)
+        }
+    }
+}
+
+test "the prefix twice still reaches the program of a phone, and nothing else does" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(45, 30)?
+        stage.presses(["1"])?
+        stage.replays(20, "$ ")?
+        stage.presses(["Ctrl+B", "Down", "Ctrl+B"])?
+        assert !stage.typed(20, "\u{2}")
+        stage.presses(["Ctrl+B"])?
+        assert stage.typed(20, "\u{2}") && !stage.state.is_list_alone()
+    }
+}
+
+test "what is asked of a terminal at home goes back to it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(45, 30)?
+        stage.presses(["1"])?
+        stage.replays(20, "${std.text.repeat("old\r\n", 60)}$ ")?
+        stage.presses(["Ctrl+B", "["])?
+        assert stage.state.is_reading() && !stage.state.is_list_alone()
+        stage.presses(["Escape", "Ctrl+B", "t"])?
+        assert stage.screen().contains("Scroll, select")
+        stage.presses(["s"])?
+        assert stage.state.is_reading()
+    }
+}
+
+test "a phone that only lists the sessions leaves the size of every terminal alone" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(45, 30)?
+        assert !stage.told.any({ message => message is .Command { command: .Terminal { .. }, .. } })
+        stage.presses(["Enter"])?
+        assert stage.asked(.Terminal { terminal: terminal_id(20), command: .Attach(stage.state.pane_size()) })
+    }
+}
+
+test "the line below the terminal says where one is and how to come home, and can be turned off" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(45, 14)?
+        stage.presses(["1"])?
+        assert stage.screen().contains("api server") && stage.screen().contains("Ctrl+B list")
+        stage.chooses([("terminal_app.phone_line", .Switch(false))])?
+        assert !stage.screen().contains("Ctrl+B list")
+    }
+}
+
+test "the keyboard of a phone may open and it may turn without losing the place" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(45, 30)?
+        stage.presses(["Down", "Down"])?
+        let cursor = stage.state.cursor
+        for (columns, rows) in [(45u64, 12u64), (90, 18), (45, 30)] {
+            stage.turns_to(columns, rows)?
+            assert stage.state.cursor == cursor && stage.state.focus == .List
+        }
+        assert stage.state.is_list_alone()
+    }
+}
+
+test "every key is in one column that rolls with the arrows" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(45, 14)?
+        stage.presses(["?"])?
+        let before = stage.screen()
+        stage.presses(["Down", "Down", "Down"])?
+        assert stage.screen() != before
+        stage.presses(["Escape", "t"])?
+        let .Some((column, _)) = spot_of(stage.screen(), "➜") else { assert false }
+        for line in stage.screen().split("\n") { if line.contains("➜") { assert spot_of(line, "➜") == .Some((column, 0)) } }
+    }
+}
+
+test "the letters of the sessions have the whole width" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(45, 30)?
+        stage.holds(coded([(20u64, "a"), (21u64, "r"), (22u64, "c"), (23u64, "i")]))?
+        stage.presses(["1", "Ctrl+Space"])?
+        stage.waits_for(1_000)?
+        assert stage.screen().contains("a api server") && stage.screen().contains("checkout page")
+        stage.presses(["c"])?
+        assert stage.state.current_tab().map({ move tab => tab.tab }) == .Some(tab_id(22))
+    }
+}
+
+test "the phone view follows the size and its setting" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 40)?
+        assert !stage.state.is_phone()
+        stage.turns_to(45, 35)?
+        assert stage.state.is_phone()
+        stage.turns_to(120, 40)?
+        assert !stage.state.is_phone()
+        stage.chooses([("terminal_app.phone_view", .Text("on"))])?
+        assert stage.state.is_phone()
+        stage.chooses([("terminal_app.phone_view", .Text("off"))])?
+        stage.turns_to(45, 35)?
+        assert !stage.state.is_phone()
+    }
+}
+
+test "a session of the phone tells its state and its place where there is height" {
+    provide { client.Lines.Memory } {
+        let tall = Stage.at_work(45, 30)?.screen()
+        assert tall.contains("needs you") && tall.contains("Claude in ")
+        assert !Stage.at_work(60, 15)?.screen().contains("Claude in ")
+    }
+}
+
+test "the touch row types what a phone cannot and Ctrl waits for the next key" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(60, 15)?
+        assert !stage.screen().contains("Ctrl")
+        stage.clicks("api server")?
+        stage.replays(20, "$ ")?
+        assert stage.state.touch_rows() == 1
+        stage.clicks("Esc")?
+        assert stage.typed(20, "\u{1b}")
+        stage.clicks("Tab")?
+        assert stage.typed(20, "\t")
+        stage.clicks(" Ctrl ")?
+        stage.press(["r"])?
+        assert stage.typed(20, "\u{12}")
+        stage.press(["r"])?
+        assert stage.typed(20, "r")
+        stage.clicks("List")?
+        assert stage.state.is_list_alone()
+        stage.clicks("Keys")?
+        assert stage.state.panel is .Keys(_)
+    }
+}
+
+test "the touch row can be hidden" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(60, 15)?
+        stage.clicks("api server")?
+        stage.chooses([("terminal_app.touch_row", .Switch(false))])?
+        assert stage.state.touch_rows() == 0
+    }
+}
+
+test "panels fill a phone" {
+    provide { client.Lines.Memory } {
+        for (columns, rows) in PHONES {
+            for key in [",", "N", "?", "x"] {
+                let stage = Stage.at_work(columns, rows)?
+                stage.presses([key.clone()])?
+                let lines = stage.screen().split("\n")
+                assert lines[0].starts_with("╭") && lines[rows - 1].starts_with("╰")
+            }
+        }
+    }
+}
+
+test "phone: the list, a terminal, the keys, a menu, settings and usage" {
+    provide { RecordsHost, client.Lines.Memory } {
+        for (columns, rows) in PHONES {
+            looks_as_recorded(Stage.at_work(columns, rows)?, "phone-list")?
+            for (name, keys) in [
+                ("phone-terminal", ["1"]), ("phone-closing", ["x"]), ("phone-renaming", [","]), ("phone-settings", ["s"]), ("phone-keys", ["?"]), ("phone-group", ["t"]),
+            ] {
+                let stage = Stage.at_work(columns, rows)?
+                stage.presses(keys)?
+                stage.replays(20, "$ cargo test\r\n   Compiling vlad v0.1.0\r\n$ ")?
+                stage.waits_for(400)?
+                looks_as_recorded(stage, name)?
+            }
+            let menu = Stage.at_work(columns, rows)?
+            menu.presses(["Down", "Space"])?
+            looks_as_recorded(menu, "phone-menu")?
+            let usage = Stage.with_usage(columns, rows)?
+            usage.press(["u"])?
+            looks_as_recorded(usage, "phone-usage")?
+            usage.press(["End"])?
+            looks_as_recorded(usage, "phone-usage-end")?
+        }
+    }
+}

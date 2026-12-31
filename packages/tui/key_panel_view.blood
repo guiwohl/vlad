@@ -19,17 +19,17 @@ priv const ROWS_LEFT_ABOVE: u64 = 3
 fn State.draw_key_panel(state: State, mut canvas: tui.drawing.Canvas) {
     let .Some(group) = state.key_panel_group() else { return }
     let .Leading { top, .. } = state.keyboard else { return }
-    let whole = tui.drawing.Area { column: 0, row: 0, width: state.columns, height: state.rows }
+    let whole = tui.drawing.Area { column: 0, row: 0, width: state.columns, height: state.rows.saturating_sub(state.touch_rows()) }
     let columns = state.key_columns(group)
     let rows = tallest(columns)
     let shown = std.num.min(rows, state.most_key_rows())
     tui.drawing.cover(mut canvas, whole)
     let first = std.num.min(top, rows - shown)
-    let area = whole.at_the_foot(whole.width, shown + FRAME_ROWS)
+    let area = if state.is_phone() { whole } else { whole.at_the_foot(whole.width, shown + FRAME_ROWS) }
     let title = tui.drawing.boxed(mut canvas, area)
     let _ = tui.drawing.write(mut canvas, title, " ${group.trail(state.shortcuts.prefix)}  ${group.title()} ", .Accent)
     let foot = area.line(area.height - 1).after(2).before(2)
-    let offered: Vec<(str, str)> = if shown < rows { [("Ctrl+D", "more"), ("Ctrl+U", "back")] } else { [] }
+    let offered: Vec<(str, str)> = if shown < rows { [(if state.is_phone() { "PageDown" } else { "Ctrl+D" }, "more"), (if state.is_phone() { "PageUp" } else { "Ctrl+U" }, "back")] } else { [] }
     if group.parent() is .Some(_) { offered.push(("Backspace", "up")) }
     offered.push(("Escape", "close"))
     let taken = tui.drawing.width_of_hints(offered) + 2
@@ -46,13 +46,19 @@ fn State.draw_key_panel(state: State, mut canvas: tui.drawing.Canvas) {
     }
 }
 
-priv fn State.most_key_rows(state: State) -> u64 { std.num.max(state.rows.saturating_sub(FRAME_ROWS + ROWS_LEFT_ABOVE), 1) }
+priv fn State.most_key_rows(state: State) -> u64 { std.num.max(state.rows.saturating_sub(FRAME_ROWS + (if state.is_phone() { state.touch_rows() } else { ROWS_LEFT_ABOVE })), 1) }
 
 priv fn State.key_columns(state: State, group: tui.keymap.Group) -> Vec<Vec<KeyCell>> {
     let cells = state.key_cells(group)
     let width = state.columns.saturating_sub(4)
+    if state.is_phone() { return [[KeyCell { lead: "", ..cell.clone() } for cell in cells]] }
     let columns = columns_that_fit(cells, width)
     if tallest(columns) <= state.most_key_rows() { columns } else { columns_that_fit([KeyCell { lead: "", ..cell.clone() } for cell in cells], width) }
+}
+
+fn State.key_shown(state: State, entry: tui.keymap.Entry) -> Option<str> {
+    let others = tui.keymap.other_keys_of(entry)
+    if state.is_phone() && tui.keymap.is_a_sign(entry.key) && !others.is_empty() { .Some(tui.drawing.shown_key(others[0])) } else { panel_key(entry) }
 }
 
 fn State.roll_key_panel(mut state: State, lines: i64) {
@@ -65,11 +71,11 @@ priv fn State.key_cells(state: State, group: tui.keymap.Group) -> Vec<KeyCell> {
     let cells: Vec<KeyCell> = []
     for entry in tui.keymap.entries_of(group) {
         if tui.keymap.is_told_in_a_group(entry) { continue }
-        let .Some(key) = panel_key(entry) else { continue }
+        let .Some(key) = state.key_shown(entry) else { continue }
         let leads = entry.meaning is .Lead(_) || entry.meaning == .Do(.GoToSession)
         let standing: Standing = if state.lacking(entry.meaning) is .Some(_) { .Lacking } else { .Offered }
         let title = if leads { "+${entry.meaning.title()}" } else { entry.meaning.title() }
-        let cell = KeyCell { pressed: entry.key.clone(), key, lead: if state.look.glyphs == .NerdFont { entry.meaning.glyph().leading(.NerdFont) } else { "" }, title, shortcut: tui.keymap.shortcut_of(entry).map({ move key => "  $key" }) ?? "", standing, kind: if leads { .Group } else { .Key } }
+        let cell = KeyCell { pressed: entry.key.clone(), key, lead: if state.look.glyphs == .NerdFont { entry.meaning.glyph().leading(.NerdFont) } else { "" }, title, shortcut: tui.keymap.shortcut_of(entry).filter({ short => short != entry.key }).map({ move key => "  $key" }) ?? "", standing, kind: if leads { .Group } else { .Key } }
         cells.push(cell)
     }
     cells

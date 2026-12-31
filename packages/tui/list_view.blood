@@ -3,10 +3,12 @@ namespace tui
 struct Sections { above: Vec<tui.page.Line>, rows: tui.drawing.Area, below: Vec<tui.page.Line>, foot: tui.drawing.Area }
 
 fn State.sections(state: State, area: tui.drawing.Area) -> Sections {
-    let news: u64 = if state.version_news.is_empty() { 1 } else { 2 }
+    let hinted = if state.is_phone() { tui.drawing.rows_of_hints(state.home_keys(), area.width.saturating_sub(1)) } else { 1 }
+    let news = hinted + (if state.version_news.is_empty() { 0u64 } else { 1 })
     let body = area.above(news)
     let foot = area.below(area.height.saturating_sub(news))
     if state.place == .Editor { return Sections { above: [], rows: body, below: [], foot } }
+    if state.is_phone() { return Sections { above: [], rows: body, below: [], foot } }
     let (above, below) = state.figures_around(area.width, area.height)
     let before = if above.is_empty() { 0u64 } else { above.len() + 1 }
     let after = if below.is_empty() { 0u64 } else { below.len() + 2 }
@@ -20,14 +22,17 @@ fn State.draw_list(state: State, mut canvas: tui.drawing.Canvas, area: tui.drawi
     let sections = state.sections(area)
     state.draw_list_foot(mut canvas, sections.foot)
     if state.place == .Editor { return state.draw_files(mut canvas, sections.rows) }
-    if state.waiting.is_on() { return state.draw_letters(mut canvas, area) }
+    if state.waiting.is_on() { return state.draw_letters(mut canvas, if state.is_phone() { sections.rows } else { area }) }
     state.draw_figures(mut canvas, area, sections)
     let rows = state.list_rows(.AsLeft)
-    let first = state.first_agent_row(rows, sections.rows)
+    let lines = state.lines_of(rows)
+    let first = state.first_agent_line(rows, lines, sections.rows)
     let shown = state.spot_in_sight(rows)
-    for step in 0..std.num.min(sections.rows.height, rows.len() - first) {
-        offer_row(mut canvas, sections.rows.line(step), rows[first + step], first + step)
-        state.draw_list_row(mut canvas, sections.rows.line(step), rows[first + step], [], shown)
+    for step in 0..std.num.min(sections.rows.height, lines.len() - first) {
+        let line = sections.rows.line(step)
+        let row = rows[lines[first + step].row].clone()
+        offer_row(mut canvas, line, row, lines[first + step].row)
+        if lines[first + step].part == .Place { state.draw_place(mut canvas, line, row, shown) } else { state.draw_list_row(mut canvas, line, row, [], shown) }
     }
 }
 
@@ -36,6 +41,7 @@ priv fn State.draw_list_foot(state: State, mut canvas: tui.drawing.Canvas, foot:
         let lead = tui.drawing.write(mut canvas, foot.line(0).after(1), tui.drawing.Glyph.Package.leading(canvas.look.glyphs), .Finished)
         let _ = tui.drawing.write(mut canvas, lead, state.version_news, .Quiet)
     }
+    if state.is_phone() { return tui.drawing.hints(mut canvas, foot.below(if state.version_news.is_empty() { 0 } else { 1 }).after(1), state.home_keys()) }
     let line = foot.line(foot.height.saturating_sub(1)).after(1)
     if state.focus != .List {
         tui.drawing.offer(mut canvas, line, .Lead)
@@ -61,6 +67,10 @@ fn State.draw_list_row(state: State, mut canvas: tui.drawing.Canvas, line: tui.d
         .Machine(machine) => state.draw_heading(mut canvas, line, machine)
         .Item { machine, row: item, guides } => state.draw_row(mut canvas, line, client.OnMachine { machine, id: item.clone() }, guides, letters)
     }
+    state.paint_row(mut canvas, line, row, shown)
+}
+
+fn State.paint_row(state: State, mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, row: ListRow, shown: Option<Spot>) {
     if state.focus == .List && state.cursor == .Some(row.spot()) { return tui.drawing.paint(mut canvas, line, .Chosen) }
     if shown != .Some(row.spot()) || state.place != .Agents { return }
     tui.drawing.paint(mut canvas, line, .Current)
@@ -97,9 +107,11 @@ fn State.draw_figures(state: State, mut canvas: tui.drawing.Canvas, area: tui.dr
     for index in 0..sections.below.len() { sections.below[index].draw(mut canvas, below.line(index + 1)) }
 }
 
-priv fn State.first_agent_row(state: State, rows: Vec<ListRow>, body: tui.drawing.Area) -> u64 {
-    let shown = if state.focus == .List { state.cursor } else { state.spot_in_sight(rows) }
-    state.first_in_list(position_of(rows, shown) ?? 0, rows.len(), body.height)
+priv fn State.first_agent_line(state: State, rows: [ListRow], lines: [ListLine], body: tui.drawing.Area) -> u64 { state.first_in_list(state.chosen_line(rows, lines), lines.len(), body.height) }
+
+priv fn State.chosen_line(state: State, rows: [ListRow], lines: [ListLine]) -> u64 {
+    let chosen = position_of(rows, if state.focus == .List { state.cursor } else { state.spot_in_sight(rows) }) ?? 0
+    lines.find_index({ line => line.row == chosen }) ?? 0
 }
 
 fn State.list_standing(state: State, area: tui.drawing.Area) -> (u64, u64, u64) {
@@ -109,7 +121,8 @@ fn State.list_standing(state: State, area: tui.drawing.Area) -> (u64, u64, u64) 
         return (entries.len(), state.chosen_file_row(entries), state.first_file_row(entries, body))
     }
     let rows = state.list_rows(.AsLeft)
-    (rows.len(), position_of(rows, if state.focus == .List { state.cursor } else { state.spot_in_sight(rows) }) ?? 0, state.first_agent_row(rows, body))
+    let lines = state.lines_of(rows)
+    (lines.len(), state.chosen_line(rows, lines), state.first_agent_line(rows, lines, body))
 }
 
 priv fn State.draw_row(state: State, mut canvas: tui.drawing.Canvas, line: tui.drawing.Area, named: client.OnMachine<presenting.spaces.Row>, guides: [presenting.spaces.Guide], letters: [presenting.jumping.Letter]) {
@@ -144,7 +157,8 @@ priv fn State.draw_tab_row(state: State, mut canvas: tui.drawing.Canvas, place: 
     let tab = named.id
     let ink = status_ink(tab.status)
     let is_current = state.tab_at_hand() == .Some(client.OnMachine { machine: named.machine, id: tab.tab })
-    let rest = if tab.status == .Waiting { tui.drawing.write_at_end(mut canvas, place.before(1), "needs you", ink) } else { place.before(1) }
+    let start = if state.is_phone() && letter is .None { tui.drawing.write(mut canvas, place, state.number_of(client.OnMachine { machine: named.machine, id: tab.tab }), .Accent) } else { place }
+    let rest = if tab.status == .Waiting || state.is_phone() { tui.drawing.write_at_end(mut canvas, start.before(1), status_words(tab.status), ink) } else { start.before(1) }
     let name = if letter is .Some(shown) { draw_letter(mut canvas, rest, shown) } else { tui.drawing.write(mut canvas, rest, "${state.status_mark(tab.status, tab.program)} ", ink) }
     let _ = tui.drawing.write(mut canvas, name, tab.name, if is_current { .Strong } else { .Plain })
 }

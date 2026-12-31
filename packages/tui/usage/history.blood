@@ -4,6 +4,8 @@ priv const WIDEST_PAGE: u64 = 120
 
 priv const ROOMY_TABLE: u64 = 110
 
+priv const NARROWEST_TABLE: u64 = 60
+
 priv const LEGEND_WIDTH: u64 = 48
 
 priv const COLUMN_TITLES: [str; 5] = ["Input", "Output", "Cache read", "Cache write", "Total"]
@@ -15,11 +17,13 @@ fn Page.history_lines(page: Page, usage: Option<contract.usage.Snapshot>, now: c
     let .Some(known) = usage else { return [quiet("Reading past usage…")] }
     if known.history.is_empty() { return nothing_used(width) }
     let summary = presenting.usage.summarise(known.history, page.period, presenting.usage.day_of(now))
-    let lines: Vec<tui.page.Line> = [inked(summary.finding(), .Strong), page.period_line(), quiet("")]
+    let lines: Vec<tui.page.Line> = [inked(words, .Strong) for words in tui.drawing.wrapped(summary.finding(), width)]
+    lines.push(page.period_line())
+    lines.push(quiet(""))
     if summary.total == 0 { return lines }
     lines.append_move(chart_lines(summary, page.pointed, width))
     lines.push(quiet(""))
-    lines.append_move(page.legend_lines(summary))
+    lines.append_move(page.legend_lines(summary, std.num.min(width, LEGEND_WIDTH)))
     lines.push(quiet(""))
     lines.append_move(table_lines(summary, width))
     lines
@@ -41,7 +45,7 @@ priv fn Page.period_line(page: Page) -> tui.page.Line {
     line
 }
 
-priv fn Page.legend_lines(page: Page, summary: presenting.usage.Summary) -> Vec<tui.page.Line> {
+priv fn Page.legend_lines(page: Page, summary: presenting.usage.Summary, width: u64) -> Vec<tui.page.Line> {
     let (title, total) = match page.pointed {
         .Some(position) => (presenting.usage.day_text(summary.days[position].day), summary.days[position].total),
         .None => ("Last ${summary.period.title()}", summary.total),
@@ -54,13 +58,13 @@ priv fn Page.legend_lines(page: Page, summary: presenting.usage.Summary) -> Vec<
         let tokens = if page.pointed is .Some(position) { summary.days[position].tokens[place] } else { series.tokens }
         let line = tui.page.Line { spans: [] }
         line.add("${series_mark(place, count)} ", series_ink(place, count).pen())
-        line.add(filled(series.series.name(), LEGEND_WIDTH - 16), tui.drawing.Ink.Plain.pen())
+        line.add(filled(series.series.name(), width - 16), tui.drawing.Ink.Plain.pen())
         line.add(at_end(presenting.usage.short_count(tokens), 7), tui.drawing.Ink.Plain.pen())
         line.add(at_end(presenting.usage.share_text(tokens, total), 7), tui.drawing.Ink.Quiet.pen())
         lines.push(line)
     }
     let sum = tui.page.Line { spans: [] }
-    sum.add(filled("All tokens, cache included", LEGEND_WIDTH - 14), tui.drawing.Ink.Quiet.pen())
+    sum.add(filled("All tokens, cache included", width - 14), tui.drawing.Ink.Quiet.pen())
     sum.add(at_end(presenting.usage.short_count(total), 7), tui.drawing.Ink.Plain.pen())
     lines.push(sum)
     lines
@@ -70,22 +74,26 @@ priv fn Page.legend_lines(page: Page, summary: presenting.usage.Summary) -> Vec<
 priv enum CountWriting { Whole, Short }
 
 @derive(Copy, Eq, Show)
-priv struct Table { width: u64, writing: CountWriting }
+priv enum Kinds { Each, OnlyTheTotal }
+
+@derive(Copy, Eq, Show)
+priv struct Table { width: u64, writing: CountWriting, kinds: Kinds }
 
 priv fn Table.column(table: Table, index: u64) -> u64 {
     if table.writing == .Whole { 16 } else { std.num.max<u64>(tui.drawing.width_of(COLUMN_TITLES[index]) + 2, 8) }
 }
 
 priv fn Table.line(table: Table, name: str, figures: [str], ink: tui.drawing.Ink) -> tui.page.Line {
+    let from = if table.kinds == .Each { 0u64 } else { figures.len() - 1 }
     let taken: u64 = 0
-    for index in 0..figures.len() { taken += table.column(index) }
+    for index in from..figures.len() { taken += table.column(index) }
     let words = filled(name, table.width.saturating_sub(taken))
-    for index in 0..figures.len() { words.push(at_end(figures[index], table.column(index))) }
+    for index in from..figures.len() { words.push(at_end(figures[index], table.column(index))) }
     inked(words, ink)
 }
 
 priv fn table_lines(summary: presenting.usage.Summary, width: u64) -> Vec<tui.page.Line> {
-    let table = Table { width, writing: if width >= ROOMY_TABLE { .Whole } else { .Short } }
+    let table = Table { width, writing: if width >= ROOMY_TABLE { .Whole } else { .Short }, kinds: if width >= NARROWEST_TABLE { .Each } else { .OnlyTheTotal } }
     let rule = quiet(std.text.repeat("─", width))
     let lines: Vec<tui.page.Line> = [table.line("Model", COLUMN_TITLES, .Quiet), rule.clone()]
     for provider in PROVIDERS {
