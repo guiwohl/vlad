@@ -37,10 +37,15 @@ try {
     "what was typed in the window arrived in the terminal: $(Wait-Text "$TrialHome\typed.txt")"
     Save-Picture 'typed'
 
-    $before = (Get-Process -Id $window).TotalProcessorTime.TotalMilliseconds
+    Start-Sleep -Seconds 5
+    $parts = [ordered]@{ window = $window; core = Get-Keeper core.sock; holder = Get-Keeper holder-1.sock }
+    $before = @{}
+    foreach ($part in $parts.Keys) { $before[$part] = (Get-Process -Id $parts[$part]).TotalProcessorTime.TotalMilliseconds }
+    $threads = @{}
+    (Get-Process -Id $window).Threads | ForEach-Object { $threads[$_.Id] = $_.TotalProcessorTime.TotalMilliseconds }
     Start-Sleep -Seconds 10
-    $after = (Get-Process -Id $window).TotalProcessorTime.TotalMilliseconds
-    "ten idle seconds cost the window $($after - $before) ms of processor"
+    (Get-Process -Id $window).Threads | ForEach-Object { "thread $($_.Id) $($_.TotalProcessorTime.TotalMilliseconds - $threads[$_.Id]) user $($_.UserProcessorTime.TotalMilliseconds)" }
+    foreach ($part in $parts.Keys) { "ten idle seconds cost the $part $((Get-Process -Id $parts[$part]).TotalProcessorTime.TotalMilliseconds - $before[$part]) ms of processor" }
 
     Set-ItemProperty $Look AppsUseLightTheme 1
     Save-Picture 'light'
