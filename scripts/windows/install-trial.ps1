@@ -60,7 +60,7 @@ function Read-Session([string] $moment) {
 
 function Assert-Version([string] $wanted, [string] $moment) {
     $said = & $Program --version
-    if ($said -ne "vlad $wanted") { throw "$moment, vlad says $said and not $wanted" }
+    if ($said -ne $wanted) { throw "$moment, vlad says $said and not $wanted" }
     "$moment, vlad is $wanted"
 }
 
@@ -115,7 +115,7 @@ try {
     Publish-Version 0.4.0 own
     $said = & $Program update 2>&1 | Out-String
     "a version whose core does not start: $LASTEXITCODE $said"
-    foreach ($attempt in 1..60) { if ((& $Program --version) -eq 'vlad 0.3.0') { break }; Start-Sleep -Seconds 1 }
+    foreach ($attempt in 1..60) { if ((& $Program --version) -eq '0.3.0') { break }; Start-Sleep -Seconds 1 }
     Assert-Version 0.3.0 'after a version that does not answer'
     Invoke-Vlad core, start
     if ((Read-Session 'after a return') -ne $before) { throw 'the session did not survive the return' }

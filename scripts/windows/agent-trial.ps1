@@ -13,8 +13,10 @@ $Shells = [ordered]@{
 }
 
 function New-StandIn([string] $name) {
-    Set-Content "$StandIns\$name.cmd" '@echo off', ('"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0' + $name + '.ps1" %*')
-    Set-Content "$StandIns\$name.ps1" "[IO.File]::WriteAllText(`"$TrialHome\$name.txt`", `"`$env:VLAD_TERMINAL `$PID `$args`n`")", 'while ($true) { Start-Sleep -Seconds 1 }'
+    New-Item -ItemType Directory -Force "$StandIns\kept" | Out-Null
+    clang -O2 "$PSScriptRoot/stand-in.c" -o "$StandIns\kept\$name.exe"
+    if ($LASTEXITCODE -ne 0) { throw "the stand-in of $name was not built" }
+    Set-Content "$StandIns\$name.cmd" '@echo off', ('"%~dp0kept\' + $name + '.exe" "' + "$TrialHome\$name.txt" + '" %*')
 }
 
 function Get-Line([string] $settings, [string] $event) { (Get-Content -Raw $settings | ConvertFrom-Json).hooks.$event[0].hooks[0].command }

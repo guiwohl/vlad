@@ -25,7 +25,7 @@ try {
         $told = (Get-Item $program).VersionInfo
         if (-not "$($told.FileVersion)".StartsWith($Version) -or $told.ProductName -ne 'Vlad') { throw "$program says it is $($told.ProductName) $($told.FileVersion) and not $Version" }
     }
-    if ((Invoke-Vlad --version) -ne "vlad $Version") { throw 'the program and the release do not agree on the version' }
+    if ((Invoke-Vlad --version) -ne $Version) { throw 'the program and the release do not agree on the version' }
     Invoke-Vlad space add web $trial
     Invoke-Vlad tab open web
     Invoke-Vlad tab send 2 "'answered' > '$trial\answer.txt'"
