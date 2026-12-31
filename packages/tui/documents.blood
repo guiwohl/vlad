@@ -7,19 +7,19 @@ priv const PAGE_MARGIN: u64 = 2
 fn State.follow_document(mut state: State) {
     if state.document == state.watched_document { return }
     state.end_insertion()
-    if state.watched_document is .Some(old) { state.connection.unfollow(.Document(old)) }
+    if state.watched_document is .Some(old) { state.unfollow(.Document(old)) }
     state.watched_document = state.document
     state.remember_vim()
     state.reader = .None
-    if state.document is .Some(document) { state.connection.follow(.Document(document)) }
+    if state.document is .Some(document) { state.follow(.Document(document)) }
 }
 
 fn State.adopt_document(mut state: State, document: contract.DocumentId) {
     if state.watched_document != .Some(document) { return }
-    let .Some(held) = state.connection.mirror().document(document) else { return }
+    state.remember_vim()
+    let .Some(held) = state.fleet.at(state.at_hand).mirror().document(document) else { return }
     let .Text(working) = held.body() else { return }
     let is_page = is_markdown(held.path().text) && state.values.name("markdown.view") != "source"
-    state.remember_vim()
     let reader = std.mem.replace(mut state.reader, .None) ?? Reader.of(document, "", if is_page { .Page } else { .Source })
     reader.adopt(working.text())
     let is_unplaced = working.selections().len() == 0
@@ -48,17 +48,17 @@ priv fn State.change_text(mut state: State, change: |mut tui.vim_keys.VimKeys| -
 
 fn State.document_text(state: State) -> Option<view client.WorkingText> {
     let .Some(document) = state.watched_document else { return .None }
-    let .Some(held) = state.connection.mirror().document(document) else { return .None }
+    let .Some(held) = state.connection().mirror().document(document) else { return .None }
     if held.body() is .Text(text) { .Some(text) } else { .None }
 }
 
 fn State.standing(state: State) -> contract.document.Standing {
     let .Some(document) = state.watched_document else { return .Saved }
-    if state.connection.mirror().document(document) is .Some(held) { held.standing() } else { .Saved }
+    if state.connection().mirror().document(document) is .Some(held) { held.standing() } else { .Saved }
 }
 
 fn State.conflict_words(state: State) -> presenting.ConflictWords {
-    let cause: Option<client.ConflictCause> = if state.watched_document is .Some(document) && state.connection.mirror().document(document) is .Some(held) { held.conflict_cause() } else { .None }
+    let cause: Option<client.ConflictCause> = if state.watched_document is .Some(document) && state.connection().mirror().document(document) is .Some(held) { held.conflict_cause() } else { .None }
     match cause ?? .FileChanged {
         .FileChanged => presenting.file_changed_words()
         .CoreLostTrack => presenting.core_lost_track_words()
@@ -139,7 +139,7 @@ priv fn State.leave_reader(mut state: State, mut reader: Reader) {
 
 fn State.shows_markdown(state: State) -> bool {
     let .Some(document) = state.watched_document else { return false }
-    state.connection.mirror().document(document) is .Some(held) && is_markdown(held.path().text)
+    state.connection().mirror().document(document) is .Some(held) && is_markdown(held.path().text)
 }
 
 priv fn State.surface_requests(state: State, mut reader: Reader, press: tui.keys.Press) -> Vec<tui.editing.Request> {
@@ -152,9 +152,9 @@ fn State.carry_out_edits(mut state: State, requests: [tui.editing.Request]) {
     let .Some(document) = state.watched_document else { return }
     for request in requests {
         let outcome: Option<()> = match request {
-            .Edit(replacements) => try state.connection.edit(document, replacements)
-            .Select(selection) => try state.connection.select(document, [selection])
-            .SelectEach(selections) => try state.connection.select(document, selections)
+            .Edit(replacements) => state.change_connection { mut connection => try connection.edit(document, replacements) }
+            .Select(selection) => state.change_connection { mut connection => try connection.select(document, [selection]) }
+            .SelectEach(selections) => state.change_connection { mut connection => try connection.select(document, selections) }
         }
         if outcome is .None { state.tell("The file changed meanwhile. Try again.") }
         if outcome is .Some(_) && request is .Edit(replacements) { state.change_text({ mut keys => keys.change(replacements) }) }

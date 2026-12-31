@@ -1,0 +1,159 @@
+namespace tui
+
+test "with equal numbers on two machines, what is typed reaches only the one that is shown" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.press(["a"])?
+        assert commands_in(stage.told).any(is_typing) && !commands_in(stage.told_on_forge()?).any(is_typing)
+        stage.goes_to_forge()?
+        assert stage.screen().contains("on the forge") && stage.screen().contains("vlad · Forge")
+        stage.told.clear()
+        stage.press(["b"])?
+        assert commands_in(stage.told_on_forge()?).any(is_typing) && !commands_in(stage.told).any(is_typing)
+        stage.press(["Ctrl+Space", "0"])?
+        stage.state.select_tab(here(tab_id(20)))
+        stage.send(.TimePassed)?
+        let _ = stage.told_on_forge()?
+        stage.press(["c"])?
+        assert !commands_in(stage.told_on_forge()?).any(is_typing)
+    }
+}
+
+test "what is typed before the terminal of a machine arrives never reaches another" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.state.select_tab(there(tab_id(21)))
+        stage.press(["x"])?
+        stage.state.select_tab(here(tab_id(21)))
+        stage.told.clear()
+        stage.send(.TimePassed)?
+        stage.replays(21, "ready")?
+        assert !commands_in(stage.told).any(is_typing) && !commands_in(stage.told_on_forge()?).any(is_typing)
+    }
+}
+
+test "an answer is taken by the question of its own machine, though both have the same number" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.state.asked = Map.new()
+        let request = contract.RequestId { number: 900 }
+        let _ = stage.state.asked.insert(here(request), Asked.OpenFile)
+        let _ = stage.state.asked.insert(there(request), Asked.OpenFile)
+        stage.send(.CoreChanged(.Heard { machine: FORGE, change: .CommandEnded { request, fate: .Answered(.Done(.DocumentOpened(NOTES))) } }))?
+        assert stage.state.document == .None && stage.state.asked.get_cloned(here(request)) == .Some(Asked.OpenFile)
+    }
+}
+
+test "the question whether to close a tab waits until its machine is shown, and closes it only there" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.state.ask_to_close_on(there(tab_id(20)))
+        stage.send(.TimePassed)?
+        assert stage.state.panel == .Closed
+        stage.goes_to_forge()?
+        assert stage.state.panel is .Asking(_)
+        stage.told.clear()
+        stage.clock += 1_000
+        stage.press(["Enter"])?
+        let closing = contract.Command.Organisation(.CloseTab { tab: tab_id(20), ongoing_work: .End })
+        assert commands_in(stage.told_on_forge()?).contains(closing) && !stage.asked(closing)
+    }
+}
+
+test "news of another machine say where they come from" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.forge_says(.Event { revision: contract.Revision { number: 2 }, event: .Organisation(.TabStatusChanged { tab: tab_id(20), status: .Waiting }) })?
+        assert stage.state.notice is .Some(notice) && notice.text == "api server on Forge is waiting for you"
+    }
+}
+
+test "a machine that goes away keeps its spaces, quiet, and typing goes on in another" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        client.MemoryMachines.break_line(FORGE, "Connection refused")
+        stage.exchange()?
+        assert stage.screen().contains("Forge") && stage.state.organisation_of(FORGE) is .Some(_)
+        stage.told.clear()
+        stage.press(["a"])?
+        assert stage.typed(20, "a")
+        stage.press(["Ctrl+Space", "D"])?
+        stage.answer_everything()?
+        stage.send(.TimePassed)?
+        assert stage.effects.contains(.Leave)
+    }
+}
+
+test "leaving waits for every machine that can be reached and says which one holds it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.goes_to_forge()?
+        stage.press(["b"])?
+        stage.answer_everything()?
+        stage.press(["Ctrl+Space", "D"])?
+        assert !stage.effects.contains(.Leave)
+        assert stage.state.notice is .Some(notice) && notice.text.contains("the core of Forge")
+    }
+}
+
+test "a machine taken off the list while it is shown gives the screen back to this one" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.goes_to_forge()?
+        stage.lists([])?
+        assert stage.state.at_hand == .ThisMachine && stage.state.watched_terminal == .Some(terminal_id(20))
+        assert !stage.screen().contains("Forge")
+    }
+}
+
+test "the letters of another machine begin with its number" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.holds(coded([(20u64, "a"), (21u64, "b")]))?
+        stage.forge_holds(coded([(20u64, "a"), (21u64, "b")]))?
+        stage.press(["Ctrl+B"])?
+        assert stage.screen().contains("2a ")
+        stage.press(["2", "b"])?
+        assert stage.state.tab_at_hand() == .Some(there(tab_id(21)))
+    }
+}
+
+test "a machine is added at an address of ssh and is then waited for in the list" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.at_work(120, 30)?
+        stage.answer_everything()?
+        stage.press(["Ctrl+Space", "N"])?
+        assert stage.effects.contains(.ReadKnownAddresses)
+        stage.send(.KnownAddressesRead(["forge", "anvil"]))?
+        assert stage.screen().contains("from your ssh: forge, anvil")
+        stage.press(["Down", "Down", "Enter"])?
+        assert stage.asked(.Machines(.Add { address: "anvil", name: .None }))
+        stage.answer(.Done(.MachineAdded(contract.MachineId { number: 4 })))?
+        assert stage.state.focus == .List && stage.state.cursor == .Some(.Machine(FORGE))
+    }
+}
+
+test "a new space on another machine is made there, in a folder of that machine" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.state.focus = .List
+        stage.state.cursor = .Some(.Machine(FORGE))
+        stage.told.clear()
+        stage.press(["N", "x", "Enter"])?
+        let asked = commands_in(stage.told_on_forge()?)
+        assert asked.any { command => command is .Organisation(.CreateSpace { directory, .. }) && directory.text == "/home/ada/vlad" }
+        assert !commands_in(stage.told).any { command => command is .Organisation(.CreateSpace { .. }) }
+    }
+}
+
+priv fn followed_there(stage: Stage) -> Vec<contract.Subject> { stage.state.fleet.at(FORGE).mirror().subjects() }
+
+test "only the figures and the terminal shown are asked of another machine" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        assert !followed_there(stage).any({ subject => subject is .Terminal(_) | .Meters | .Usage })
+        stage.goes_to_forge()?
+        assert followed_there(stage).contains(.Terminal(terminal_id(20))) && followed_there(stage).contains(.Meters)
+        assert !stage.state.here().mirror().subjects().any({ subject => subject is .Terminal(_) | .Meters | .Usage })
+    }
+}

@@ -17,6 +17,7 @@ enum Asked {
     OpenFile
     Files { query: str }
     Request
+    AddingMachine
     Typing { terminal: contract.TerminalId }
     Other
 }
@@ -31,7 +32,13 @@ struct Seeing { tab: contract.TabId, since: std.time.Instant }
 struct Notice { text: str, until: std.time.Instant }
 
 struct State {
-    connection: client.Connection
+    fleet: client.Fleet
+    core_place: client.CorePlace
+    at_hand: contract.machines.Machine
+    in_focus: presenting.machines.Focus
+    elsewhere: Vec<Workplace>
+    known_addresses: Vec<str>
+    updating_there: Vec<contract.machines.Machine>
     values: tui.preferences.Values
     shortcuts: tui.preferences.Shortcuts
     figures: presenting.figures.Choices
@@ -46,7 +53,7 @@ struct State {
     attention: tui.pane.Attention
     panel: Panel
     desk: presenting.spaces.Desk
-    cursor: Option<presenting.spaces.Node>
+    cursor: Option<Spot>
     pane: Option<tui.pane.Pane>
     gallery: tui.pane.Gallery
     tree: tui.files.Tree
@@ -60,9 +67,9 @@ struct State {
     version_told: str
     start_failure: Option<str>
     seeing: Option<Seeing>
-    asked: Map<contract.RequestId, Asked>
+    asked: Map<client.OnMachine<contract.RequestId>, Asked>
     early_typing: Vec<Typed>
-    postponed: Vec<Dialog>
+    postponed: Vec<Postponed>
     struck: Option<Struck>
     held_since_asked: Option<Struck>
     awaited_tab: Option<contract.TabId>
@@ -73,16 +80,24 @@ struct State {
     watched_space: Option<contract.SpaceId>
     effects: Vec<Effect>
     waiting: presenting.jumping.Waiting
-    visits: presenting.jumping.Visits<contract.TabId>
-    needs: presenting.jumping.Needs<contract.TabId>
+    visits: presenting.jumping.Visits<client.OnMachine<contract.TabId>>
+    needs: presenting.jumping.Needs<client.OnMachine<contract.TabId>>
 }
 
-fn State.starting(home_directory: str, columns: u64, rows: u64, now: Moment) -> State {
-    let connection = client.Connection.new()
-    for subject in [contract.Subject.Settings, contract.Subject.Organisation, contract.Subject.Meters, contract.Subject.Usage, contract.Subject.Jumping, contract.Subject.Updates] { connection.follow(subject) }
+fn State.starting(home_directory: str, core_place: client.CorePlace, columns: u64, rows: u64, now: Moment) -> State {
+    let fleet = client.Fleet.new(core_place)
+    for subject in [contract.Subject.Settings, .Organisation, .Meters, .Usage, .Jumping, .Updates] {
+        fleet.follow(.ThisMachine, subject) catch { client.NotListed { .. } => break }
+    }
     let values = tui.preferences.Values.over_defaults([])
     State {
-        connection,
+        fleet: move fleet,
+        core_place: core_place.clone(),
+        at_hand: .ThisMachine,
+        in_focus: .Everything,
+        elsewhere: [],
+        known_addresses: [],
+        updating_there: [],
         shortcuts: tui.preferences.Shortcuts.read(values),
         figures: tui.figures.choices_in(values),
         values,
@@ -129,7 +144,7 @@ fn State.starting(home_directory: str, columns: u64, rows: u64, now: Moment) -> 
     }
 }
 
-fn State.organisation(state: State) -> Option<view contract.organisation.Snapshot> { state.connection.mirror().organisation() }
+fn State.organisation(state: State) -> Option<view contract.organisation.Snapshot> { state.connection().mirror().organisation() }
 
 fn State.tabs(state: State) -> Vec<contract.organisation.Tab> {
     let .Some(organisation) = state.organisation() else { return [] }
@@ -149,7 +164,7 @@ fn State.current_space(state: State) -> Option<contract.SpaceId> {
 
 fn State.ending(state: State) -> Option<contract.terminal.Ending> {
     let .Some(terminal) = state.watched_terminal else { return .None }
-    let .Some(held) = state.connection.mirror().terminal(terminal) else { return .None }
+    let .Some(held) = state.connection().mirror().terminal(terminal) else { return .None }
     if held.life is .Ended(ending) { .Some(ending) } else { .None }
 }
 
@@ -158,13 +173,13 @@ fn State.shows_document(state: State) -> bool { state.place == .Editor || state.
 fn State.wakes_at(state: State) -> Option<std.time.Instant> {
     let notice: Option<std.time.Instant> = if state.notice is .Some(notice) { .Some(notice.until) } else { .None }
     let told = earliest(notice, state.waiting.hints_due())
-    earliest(earliest(earliest(state.connection.wake_at(), state.leaves_at()), told), earliest(state.seen_at(), state.next_age()))
+    earliest(earliest(earliest(state.fleet.wake_at(state.now.instant), state.leaves_at()), told), earliest(earliest(state.seen_at(), state.next_age()), state.counts_down_at()))
 }
 
 priv const AGE_STEP: u64 = 60_000_000_000
 
 priv fn State.next_age(state: State) -> Option<std.time.Instant> {
-    if state.connection.mirror().usage() is .None { return .None }
+    if state.connection().mirror().usage() is .None { return .None }
     .Some(std.time.Instant { ns: (state.now.instant.ns / AGE_STEP + 1) * AGE_STEP })
 }
 

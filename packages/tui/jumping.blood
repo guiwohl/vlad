@@ -3,7 +3,7 @@ namespace tui
 fn State.jump_takes(mut state: State, press: tui.keys.Press) -> bool {
     if !state.looks_at_session() { return false }
     let .Some(pressed) = press.for_jumping() else { return false }
-    let codes = [known.code.clone() for known in state.jump_codes()]
+    let codes = [known.code.clone() for known in state.tabs_by_code()]
     let step = state.waiting.press(pressed, state.jump_prefix(), codes, state.now.instant)
     match step {
         .Pass => return false
@@ -11,7 +11,7 @@ fn State.jump_takes(mut state: State, press: tui.keys.Press) -> bool {
         .TypePrefix => if state.types_into_pane() { state.type_into_pane(press) }
         .Jump(code) => state.jump_to(state.tab_with_code(code), "That session is gone.")
         .GoBack => state.jump_to(state.visits.before(), "No other session was shown yet.")
-        .GoToNeed => state.jump_to(state.needs.next(state.current_tab().map({ move tab => tab.tab })), "No other agent needs you.")
+        .GoToNeed => state.jump_to(state.needs.next(state.tab_at_hand()), "No other agent needs you.")
         .Search => state.panel = .Seeking(tui.agents.Seeking.new())
         .ShowWall => ()
     }
@@ -21,36 +21,64 @@ fn State.jump_takes(mut state: State, press: tui.keys.Press) -> bool {
 fn State.jump_prefix(state: State) -> Option<str> { state.values.chord("keys.jump").map({ move chord => chord.text() }) }
 
 fn State.jump_hints(state: State) -> Option<Vec<presenting.jumping.Hint>> {
-    state.waiting.hints(state.jump_prefix(), if state.needs.next(state.current_tab().map({ move tab => tab.tab })) is .Some(_) { .Offered } else { .Faded })
+    state.waiting.hints(state.jump_prefix(), if state.needs.next(state.tab_at_hand()) is .Some(_) { .Offered } else { .Faded })
 }
 
-fn State.jump_codes(state: State) -> Vec<contract.jumping.TabCode> {
-    if state.connection.mirror().jump_codes() is .Some(known) { known.codes.clone() } else { [] }
+priv struct KnownCode { tab: client.OnMachine<contract.TabId>, code: str }
+
+priv fn State.codes_of(state: State, machine: contract.machines.Machine) -> Vec<contract.jumping.TabCode> {
+    let .Some(connection) = state.fleet.connection(machine) else { return [] }
+    let .Some(known) = connection.mirror().jump_codes() else { return [] }
+    let machines = state.fleet.machines()
+    let before = machines.find_index({ listed => listed.machine == machine }) ?? 0
+    presenting.jumping.codes_on_a_machine(known.codes, presenting.jumping.MachinePosition { number: before + 1, count: machines.len() })
 }
 
-priv fn State.tab_with_code(state: State, code: str) -> Option<contract.TabId> {
-    state.jump_codes().find({ known => known.code == code }).map({ move known => known.tab })
+priv fn State.tabs_by_code(state: State) -> Vec<KnownCode> {
+    let known: Vec<KnownCode> = []
+    for listed in state.fleet.machines() {
+        for held in state.codes_of(listed.machine) { known.push(KnownCode { tab: client.OnMachine { machine: listed.machine, id: held.tab }, code: held.code.clone() }) }
+    }
+    known
 }
 
-fn State.letters(state: State) -> Option<Vec<presenting.jumping.Letter>> { state.waiting.letters(state.jump_codes()) }
+priv fn State.tab_with_code(state: State, code: str) -> Option<client.OnMachine<contract.TabId>> {
+    for known in state.tabs_by_code() { if known.code == code { return .Some(known.tab) } }
+    .None
+}
 
-fn State.jump_to(mut state: State, tab: Option<contract.TabId>, otherwise: str) {
-    let .Some(organisation) = state.organisation() else { return }
+fn State.letters_of(state: State, machine: contract.machines.Machine) -> Vec<presenting.jumping.Letter> { state.waiting.letters(state.codes_of(machine)) ?? [] }
+
+fn State.jump_to(mut state: State, tab: Option<client.OnMachine<contract.TabId>>, otherwise: str) {
     let .Some(wanted) = tab else { return state.tell(otherwise) }
-    if presenting.spaces.tab_of(organisation, wanted).is_none() { return state.tell(otherwise) }
+    if state.held_tab(wanted).is_none() { return state.tell(otherwise) }
     state.select_tab(wanted)
 }
 
 fn State.follow_sessions(mut state: State) {
-    let tabs: Vec<presenting.jumping.Need<contract.TabId>> = if state.organisation() is .Some(organisation) { [presenting.jumping.Need { tab: tab.tab, status: tab.status } for tab in organisation.tabs] } else { return }
-    state.needs.follow(tabs)
+    if state.organisation_of(.ThisMachine) is .None { return }
+    let needs: Vec<presenting.jumping.Need<client.OnMachine<contract.TabId>>> = []
+    for listed in state.fleet.machines() {
+        let .Some(organisation) = state.organisation_of(listed.machine) else { continue }
+        for tab in organisation.tabs { needs.push(presenting.jumping.Need { tab: client.OnMachine { machine: listed.machine, id: tab.tab }, status: tab.status }) }
+    }
+    state.needs.follow(needs)
     if !state.looks_at_session() { state.waiting.end() }
-    if state.place == .Agents { state.visits.show(state.current_tab().map({ move tab => tab.tab })) }
+    if state.place == .Agents { state.visits.show(state.tab_at_hand()) }
+}
+
+fn State.grounds(state: State) -> Vec<tui.agents.Ground> {
+    let grounds: Vec<tui.agents.Ground> = []
+    for listed in state.fleet.machines() {
+        let .Some(organisation) = state.organisation_of(listed.machine) else { continue }
+        let name = if listed.machine == .ThisMachine { "" } else { state.name_of_machine(listed.machine) }
+        grounds.push(tui.agents.Ground { machine: listed.machine, name, organisation: organisation.to_owned() })
+    }
+    grounds
 }
 
 fn State.press_seeking(mut state: State, move seeking: tui.agents.Seeking, press: tui.keys.Press) {
-    let .Some(organisation) = state.organisation() else { return }
-    match seeking.press(press, organisation) {
+    match seeking.press(press, state.grounds()) {
         .Nothing => state.panel = .Seeking(seeking)
         .Close => state.panel = .Closed
         .Go(tab) => state.jump_to(.Some(tab), "That session is gone.")
@@ -63,7 +91,7 @@ priv fn State.looks_at_session(state: State) -> bool {
 }
 
 fn State.draft_letter(mut state: State, tab: contract.TabId) {
-    let codes = state.jump_codes()
+    let codes = if state.connection().mirror().jump_codes() is .Some(known) { known.codes.clone() } else { [] }
     let code = codes.find({ known => known.tab == tab }).map({ move known => known.code.clone() }) ?? ""
     state.panel = .Drafting(tui.agents.Draft.tab_code(tab, code))
 }

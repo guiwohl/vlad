@@ -2,32 +2,54 @@ namespace tui
 
 fn State.press_list(mut state: State, press: tui.keys.Press) {
     if state.place == .Editor { return state.press_files(press) }
-    let .Some(known) = state.organisation() else { return }
-    let organisation = known.to_owned()
+    if state.organisation_of(.ThisMachine) is .None { return }
     let chord = press.chord()
-    let rows = presenting.spaces.rows_of(organisation)
     if chord == "Escape" {
         state.focus = .Main
         return
     }
-    let at = state.cursor.and_then({ move node => presenting.spaces.position_of(rows, node) })
+    let rows = state.list_rows(.AsLeft)
+    let at = position_of(rows, state.cursor)
     if state.walk(rows, at, chord) { return }
-    let act = tui.agents.act_of(chord)
-    let .Some(row) = at else {
-        if act == .Some(.NewSpace) || act == .Some(.NewFolder) || chord == "Enter" { state.perform_anywhere(act ?? .NewSpace) }
-        return
-    }
-    let node = rows[row].node()
+    let .Some(row) = at else { return state.perform_without_a_row(chord) }
     match chord {
-        "Enter" => state.open_row(rows[row])
-        "Left" => state.fold_or_climb(rows, row)
-        "Right" => state.unfold_or_enter(rows, row)
-        "Space" | "M" => state.panel = .Menu(tui.agents.Menu.of(organisation, node))
-        _ => if act is .Some(wanted) { state.perform(wanted, node) }
+        "Left" => return state.fold_or_climb(rows, row)
+        "Right" => return state.unfold_or_enter(rows, row)
+        _ => ()
+    }
+    match rows[row] {
+        .Everything(_) => if chord == "Enter" || chord == "Space" { state.look_at(.Everything) }
+        .Machine(machine) => state.press_machine_row(standings.machine_with(machine.key), chord)
+        .Item { machine, row: item, .. } => {
+            state.take_up(machine)
+            state.press_item(item, chord)
+        }
     }
 }
 
-priv fn State.walk(mut state: State, rows: [presenting.spaces.Row], at: Option<u64>, chord: str) -> bool {
+priv fn State.press_machine_row(mut state: State, machine: contract.machines.Machine, chord: str) {
+    if chord == "Enter" || chord == "Space" || chord == "M" { return state.open_machine_menu(machine) }
+    if tui.agents.act_of(chord) is .Some(act) && (act == .NewSpace || act == .NewFolder) {
+        state.take_up(machine)
+        state.perform_anywhere(act)
+    }
+}
+
+priv fn State.press_item(mut state: State, row: presenting.spaces.Row, chord: str) {
+    let .Some(organisation) = state.organisation() else { return }
+    match chord {
+        "Enter" => state.open_row(row)
+        "Space" | "M" => state.panel = .Menu(tui.agents.Menu.of(organisation, row.node()))
+        _ => if tui.agents.act_of(chord) is .Some(wanted) { state.perform(wanted, row.node()) }
+    }
+}
+
+priv fn State.perform_without_a_row(mut state: State, chord: str) {
+    let act = tui.agents.act_of(chord)
+    if act == .Some(.NewSpace) || act == .Some(.NewFolder) || chord == "Enter" { state.perform_anywhere(act ?? .NewSpace) }
+}
+
+priv fn State.walk(mut state: State, rows: [ListRow], at: Option<u64>, chord: str) -> bool {
     if rows.len() == 0 { return false }
     let last = rows.len() - 1
     let next = match chord {
@@ -37,13 +59,13 @@ priv fn State.walk(mut state: State, rows: [presenting.spaces.Row], at: Option<u
         "End" => last
         _ => return false
     }
-    state.cursor = .Some(rows[next].node())
+    state.cursor = .Some(rows[next].spot())
     true
 }
 
 fn State.open_row(mut state: State, row: presenting.spaces.Row) {
     match row.subject {
-        .Tab(tab) => state.select_tab(tab.tab)
+        .Tab(tab) => state.select_tab(state.on_hand(tab.tab))
         .Space { space, .. } => {
             state.desk.choose_space(space.space)
             state.focus = .Main
@@ -54,29 +76,35 @@ fn State.open_row(mut state: State, row: presenting.spaces.Row) {
 
 fn State.fold(mut state: State, item: contract.organisation.Item, fold: contract.organisation.Fold) { state.organise(.SetFold { item, fold }, .Other) }
 
-priv fn fold_of(row: presenting.spaces.Row) -> Option<contract.organisation.Fold> {
-    match row.subject {
+priv fn fold_of(row: ListRow) -> Option<contract.organisation.Fold> {
+    let .Item { row: item, .. } = row else { return .None }
+    match item.subject {
         .Folder { folder, .. } => .Some(folder.fold)
         .Space { space, .. } => .Some(space.fold)
         .Tab(_) => .None
     }
 }
 
-priv fn State.fold_or_climb(mut state: State, rows: [presenting.spaces.Row], at: u64) {
-    if fold_of(rows[at]) == .Some(.Expanded) && rows[at].node().item() is .Some(item) { return state.fold(item, .Collapsed) }
+priv fn State.fold_there(mut state: State, row: ListRow, fold: contract.organisation.Fold) {
+    let .Item { machine, row: item, .. } = row else { return }
+    if item.node().item() is .Some(folded) { state.ask_of(machine, .Organisation(.SetFold { item: folded, fold }), .Other) }
+}
+
+priv fn State.fold_or_climb(mut state: State, rows: [ListRow], at: u64) {
+    if fold_of(rows[at]) == .Some(.Expanded) { return state.fold_there(rows[at], .Collapsed) }
     let above = at
     while above > 0 {
         above -= 1
-        if rows[above].depth < rows[at].depth {
-            state.cursor = .Some(rows[above].node())
+        if rows[above].depth() < rows[at].depth() {
+            state.cursor = .Some(rows[above].spot())
             return
         }
     }
 }
 
-priv fn State.unfold_or_enter(mut state: State, rows: [presenting.spaces.Row], at: u64) {
-    if fold_of(rows[at]) == .Some(.Collapsed) && rows[at].node().item() is .Some(item) { return state.fold(item, .Expanded) }
-    if at + 1 < rows.len() && rows[at + 1].depth > rows[at].depth { state.cursor = .Some(rows[at + 1].node()) }
+priv fn State.unfold_or_enter(mut state: State, rows: [ListRow], at: u64) {
+    if fold_of(rows[at]) == .Some(.Collapsed) { return state.fold_there(rows[at], .Expanded) }
+    if at + 1 < rows.len() && rows[at + 1].depth() > rows[at].depth() { state.cursor = .Some(rows[at + 1].spot()) }
 }
 
 priv fn State.perform_anywhere(mut state: State, act: tui.agents.Act) {

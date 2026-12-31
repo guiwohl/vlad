@@ -1,0 +1,118 @@
+namespace tui
+
+struct Workplace { machine: contract.machines.Machine, desk: presenting.spaces.Desk, document: Option<contract.DocumentId> }
+
+fn State.connection(state: State) -> view client.Connection { state.fleet.at(state.at_hand) }
+
+fn State.here(state: State) -> view client.Connection { state.fleet.at(.ThisMachine) }
+
+fn State.on_hand<Id>(state: State, move id: Id) -> client.OnMachine<Id> { client.OnMachine { machine: state.at_hand, id } }
+
+fn State.change_connection<Answer>(mut state: State, change: (mut client.Connection) -> Answer) -> Answer {
+    state.fleet.change_connection(state.at_hand, change) catch { client.NotListed { .. } => assert false }
+}
+
+fn State.follow(mut state: State, subject: contract.Subject) { state.change_connection { mut connection => connection.follow(subject) } }
+
+fn State.unfollow(mut state: State, subject: contract.Subject) { state.change_connection { mut connection => connection.unfollow(subject) } }
+
+fn State.ask(mut state: State, command: contract.Command, asked: Asked) {
+    let machine = state.at_hand
+    state.ask_of(machine, command, asked)
+}
+
+fn State.ask_here(mut state: State, command: contract.Command, asked: Asked) { state.ask_of(.ThisMachine, command, asked) }
+
+fn State.ask_of(mut state: State, machine: contract.machines.Machine, command: contract.Command, asked: Asked) {
+    let request = state.fleet.request(machine, command) catch {
+        client.NotListed { .. } => return
+        contract.FrameTooLarge { .. } => return state.tell("That is too large to send at once.")
+    }
+    let _ = state.asked.insert(request, asked.clone())
+}
+
+fn State.organise(mut state: State, command: contract.organisation.Command, asked: Asked) { state.ask(.Organisation(command.clone()), asked) }
+
+fn State.organisation_of(state: State, machine: contract.machines.Machine) -> Option<view contract.organisation.Snapshot> {
+    let .Some(connection) = state.fleet.connection(machine) else { return .None }
+    connection.mirror().organisation()
+}
+
+fn State.held_tab(state: State, tab: client.OnMachine<contract.TabId>) -> Option<contract.organisation.Tab> {
+    let .Some(organisation) = state.organisation_of(tab.machine) else { return .None }
+    presenting.spaces.tab_of(organisation, tab.id)
+}
+
+fn State.tab_at_hand(state: State) -> Option<client.OnMachine<contract.TabId>> {
+    if state.current_tab() is .Some(tab) { .Some(state.on_hand(tab.tab)) } else { .None }
+}
+
+fn State.has_unsent_bytes(state: State) -> bool {
+    state.fleet.machines().any { known => known.standing is .Connected { .. } && state.fleet.connection(known.machine) is .Some(held) && held.has_unsent_bytes() }
+}
+
+fn State.take_up(mut state: State, machine: contract.machines.Machine) {
+    if machine == state.at_hand || state.fleet.connection(machine) is .None { return }
+    if state.fleet.connection(state.at_hand) is .Some(_) { state.let_go_of_what_is_shown() }
+    state.forget_what_was_shown()
+    let former = state.at_hand
+    let arriving = state.workplace_left_at(machine) ?? Workplace { machine, desk: presenting.spaces.Desk.new(), document: .None }
+    let Workplace { machine: _, desk, document } = arriving
+    state.elsewhere.push(Workplace { machine: former, desk: std.mem.replace(mut state.desk, desk), document: std.mem.replace(mut state.document, document) })
+    state.at_hand = machine
+    if state.in_focus is .On(_) { state.in_focus = .On(standings.key_of(machine)) }
+    for subject in FIGURES_FOLLOWED { state.follow(subject) }
+}
+
+priv const FIGURES_FOLLOWED: [contract.Subject; 2] = [.Meters, .Usage]
+
+priv fn State.workplace_left_at(mut state: State, machine: contract.machines.Machine) -> Option<Workplace> {
+    let at = state.elsewhere.find_index({ left => left.machine == machine })?
+    state.elsewhere.try_remove(at)
+}
+
+priv fn State.let_go_of_what_is_shown(mut state: State) {
+    state.end_insertion()
+    state.remember_vim()
+    for subject in FIGURES_FOLLOWED { state.unfollow(subject) }
+    if state.watched_terminal is .Some(terminal) {
+        state.unfollow(.Terminal(terminal))
+        state.ask(.Terminal { terminal, command: .Detach }, .Other)
+    }
+    if state.watched_document is .Some(document) { state.unfollow(.Document(document)) }
+    if state.watched_space is .Some(space) {
+        state.unfollow(.Tree(space))
+        state.unfollow(.Git(space))
+    }
+}
+
+priv fn State.forget_what_was_shown(mut state: State) {
+    state.watched_terminal = .None
+    state.watched_document = .None
+    state.watched_space = .None
+    state.awaited_tab = .None
+    state.pane = .None
+    state.gallery.empty()
+    state.reader = .None
+    state.early_typing = []
+    state.seeing = .None
+    state.panel = .Closed
+    let (hidden, order) = (state.tree.hidden, state.tree.order)
+    state.tree = tui.files.Tree { hidden, order, ..tui.files.Tree.new() }
+}
+
+fn State.follow_the_list(mut state: State) {
+    let known = [machine.machine for machine in state.fleet.machines()]
+    if !known.contains(state.at_hand) { state.take_up(.ThisMachine) }
+    state.elsewhere.retain { left => known.contains(left.machine) }
+    state.postponed.retain { waiting => known.contains(waiting.machine) }
+    for machine in known { state.follow_letters(machine) }
+    let machines = state.listing().machines
+    state.in_focus = if presenting.machines.are_several(machines) { state.in_focus.held(machines) } else { .Everything }
+}
+
+priv fn State.follow_letters(mut state: State, machine: contract.machines.Machine) {
+    let is_followed = state.fleet.connection(machine) is .Some(connection) && connection.mirror().subjects().contains(.Jumping)
+    if is_followed { return }
+    state.fleet.follow(machine, .Jumping) catch { client.NotListed { .. } => return }
+}

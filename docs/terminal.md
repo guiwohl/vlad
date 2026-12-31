@@ -37,6 +37,23 @@ undo stay with theirs.
 Ctrl+B (`keys.jump`) shows the letter of every session: press the letter to go there. Twice it reaches the program once.
 When nothing follows for a second, a panel at the foot says what else can be pressed. In Markdown Ctrl+B stays Bold.
 
+## Several machines
+
+With more than one machine in [the list](commands.md) each has a heading in the list, with its spaces below, how it stands
+and how many agents wait there. The header, news and questions name the machine when it is another one. What is typed goes
+only to the terminal shown, and what waits for another machine is asked when that one is shown again.
+
+| Key | Does |
+|---|---|
+| Prefix `N` | Adds a machine; the arrows walk through the aliases of `~/.ssh/config`, which is only read |
+| Prefix `Shift+Down` `Shift+Up` | Shows only the next or the previous machine |
+| Prefix `Alt+1`-`Alt+9` | Shows only that machine, in the order of the list; the first line of the list leads back |
+| Prefix `0` | Shows all machines |
+| Enter on a heading | Its menu: trust the key, install, try again, connect, rename, pause, update, take off the list |
+
+The letter of a session on another machine begins with the number of that machine, such as `2a`. A machine that is away
+keeps its last known spaces, without colours of work, and Vlad does not wait for it when leaving.
+
 ## Mouse and clipboard
 
 Dragging selects text in a terminal or a rendered page. Shift does so in a program that uses the mouse itself.
