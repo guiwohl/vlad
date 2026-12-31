@@ -64,6 +64,7 @@ person is kept in letters no shell reads (`--chain-encoded`) and runs in the she
 
 A running `.exe` can be renamed, not replaced or deleted. So the program in use steps aside as `.vlad.still-used-1.exe`, the new
 one takes its name, and what stepped aside is deleted once nobody runs it: a holder may need it for days.
+The new core is another process, so the program that minds it gives it ten seconds to listen before it brings the former one back.
 `vlad update` says when open terminals stay with the version before; here that is no failure.
 The rest is [as elsewhere](11-updates-and-return.md#a-new-version), with `vlad-windows-x86_64.zip`.
 
