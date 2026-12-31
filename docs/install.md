@@ -18,9 +18,9 @@ the terminals, every command and `vlad tui`. It needs no library and runs on pro
 machine reaches it through [`ssh`](specs/13-machines.md). Once installed it stays Vlad for servers, in every update; to
 change to the one with the window, take it out and install again.
 
-On other Linux systems it puts `vlad` and `vlad-window` in `~/.local/bin` and Vlad among your applications. On macOS it puts `Vlad.app` in
-`~/Applications` and a link to `vlad` in `~/.local/bin`. It checks that what arrived is whole, and that it starts, before it
-changes anything.
+With the window, it puts `vlad` and `vlad-window` in `~/.local/bin` and Vlad among your applications. On macOS it puts
+`Vlad.app` in `~/Applications` and a link to `vlad` in `~/.local/bin`. It checks that what arrived is whole, and that it
+starts, before it changes anything.
 
 On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet. If macOS refuses to open it, go to System Settings, Privacy & Security, and choose Open Anyway.
 
