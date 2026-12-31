@@ -1,0 +1,98 @@
+param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $Pictures)
+
+. "$PSScriptRoot/trial.ps1" -Program $Program
+. "$PSScriptRoot/screen.ps1" -Pictures $Pictures
+Add-Type -Path "$PSScriptRoot/echo-meter.cs"
+
+$Machines = [ordered]@{ trial = '1'; oak = '2'; elm = '3' }
+$Ports = @{ oak = 22823; elm = 22824 }
+$far = @{}
+
+function Assert-Typed([string] $machine, [string] $moment) {
+    Send-Keys "^%$($Machines[$machine])"
+    Start-Sleep -Seconds 1
+    Send-Keys ('"$env:VLAD_INSTANCE $PWD" > ' + "$moment.txt~")
+    $told = Wait-Text "$TrialHome\$machine\$moment.txt"
+    if ($told -ne "$machine $TrialHome\$machine") { throw "what was typed for $machine arrived at $told" }
+    "$moment, $machine heard what was typed for it" | Out-Host
+}
+
+function Wait-Standing([string] $machine, [string] $words) {
+    foreach ($attempt in 1..60) {
+        $list = & $Program machine list 2>&1 | Out-String
+        if ($list -split "`n" | Where-Object { $_ -match "\b$machine\b" -and $_ -match $words }) { return }
+        Start-Sleep -Seconds 1
+    }
+    throw "$machine never read $words`: $list"
+}
+
+function Start-Far([string] $machine) {
+    & "$PSScriptRoot/far-machine.ps1" -Folder (New-Item -ItemType Directory "$TrialHome\far\$machine").FullName -Door "$TrialHome\Local\vlad\$machine\core.sock" -Version (& $Program --version).Split(' ')[-1] -Name $machine -Port $Ports[$machine]
+}
+
+try {
+    foreach ($machine in $Machines.Keys) {
+        $env:VLAD_INSTANCE = $machine
+        New-Item -ItemType Directory "$TrialHome\$machine" | Out-Null
+        Invoke-Vlad core, start
+        Invoke-Vlad space, add, "place-of-$machine", "$TrialHome\$machine"
+        Invoke-Vlad tab, open, "place-of-$machine"
+        Invoke-Vlad config, set, terminal.cursor_blink, 'false'
+    }
+    $env:VLAD_INSTANCE = 'trial'
+    foreach ($machine in $Ports.Keys) {
+        $far[$machine] = Start-Far $machine
+        Invoke-Vlad machine, add, $machine, --trust, $far[$machine].Fingerprint
+        Wait-Standing $machine 'Connected'
+    }
+    Invoke-Vlad machine, list
+
+    Invoke-Vlad
+    Start-Sleep -Seconds 8
+    Click-At 200 15
+    Save-Picture 'several'
+    foreach ($machine in 'oak', 'elm', 'trial') {
+        Assert-Typed $machine 'together'
+        Save-Picture "several-$machine"
+    }
+    Send-Keys '^%2'
+    $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
+    "from key to picture on one of three machines, median {0:N1} ms, worst {1:N1} ms" -f $waits[40], $waits[-1]
+
+    taskkill /T /F /PID $far.oak.Process | Out-Host
+    Start-Sleep -Seconds 3
+    Save-Picture 'several-away'
+    Assert-Typed trial 'alone'
+    Assert-Typed elm 'alone'
+    'A MACHINE THAT WENT AWAY LEFT THE OTHERS AT WORK'
+
+    Remove-Item -Recurse "$TrialHome\far\oak\sshd.log" -ErrorAction SilentlyContinue
+    $far.oak.Process = (Start-Process -PassThru -WindowStyle Hidden "$env:SystemRoot\System32\OpenSSH\sshd.exe" -ArgumentList '-D', '-E', "$TrialHome\far\oak\sshd.log", '-f', "$TrialHome\far\oak\sshd_config").Id
+    Start-Sleep -Seconds 25
+    Save-Picture 'several-back'
+    Assert-Typed oak 'again'
+    'IT CAME BACK BY ITSELF'
+
+    $env:VLAD_INSTANCE = 'elm'
+    Invoke-Vlad tab, open, place-of-elm
+    Invoke-Vlad tab, send, '3', ('Remove-Item Env:VLAD_*; $env:VLAD_INSTANCE = ''trial''; & ''' + $Program + ''' tui; "left with $LASTEXITCODE" > left.txt')
+    $record = "$TrialHome\Local\vlad\elm\terminals\3"
+    Start-Sleep -Seconds 10
+    if (Test-Path "$TrialHome\elm\left.txt") { throw "vlad tui ended: $(Get-Content -Raw $record)" }
+    Invoke-Vlad tab, send, '3', '"typed in the terminal interface" > interface.txt'
+    Wait-Text "$TrialHome\trial\interface.txt"
+    $shown = (Get-Content -Raw $record) -replace "$([char]27)\[[0-9;?]*[A-Za-z]", ' '
+    foreach ($name in 'place-of-trial', 'oak', 'elm') { if ($shown -notlike "*$name*") { throw "the terminal interface does not show $name`: $shown" } }
+    'SEVERAL MACHINES PROVEN'
+} catch {
+    Save-Picture 'several-failure'
+    Show-Evidence
+    throw
+} finally {
+    foreach ($one in $far.Values) { Stop-Process -Id $one.Process -Force -ErrorAction SilentlyContinue }
+    Remove-Item "$env:ProgramData\ssh\ssh_config" -ErrorAction SilentlyContinue
+    foreach ($machine in $Machines.Keys) {
+        $Doors = "$TrialHome\Local\vlad\$machine"
+        Stop-Trial
+    }
+}

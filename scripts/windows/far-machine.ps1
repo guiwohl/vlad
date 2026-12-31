@@ -1,8 +1,8 @@
-param([Parameter(Mandatory)][string] $Folder, [Parameter(Mandatory)][string] $Door, [Parameter(Mandatory)][string] $Version)
+param([Parameter(Mandatory)][string] $Folder, [Parameter(Mandatory)][string] $Door, [Parameter(Mandatory)][string] $Version,
+    [string] $Name = 'faraway', [int] $Port = 22822)
 
 if (-not $env:GITHUB_ACTIONS) { throw 'this changes the configuration of ssh for the whole machine, so it runs only on a throwaway runner' }
 
-$Port = 22822
 $Ssh = "$env:SystemRoot\System32\OpenSSH"
 $Git = 'C:\Program Files\Git'
 if (-not (Test-Path "$Ssh\sshd.exe")) { throw "there is no sshd in $Ssh" }
@@ -33,14 +33,15 @@ LogLevel VERBOSE
 ForceCommand "$(& $plain "$Git\bin\sh.exe")" "$(& $plain "$tools\enter.sh")"
 "@)
 New-Item -ItemType Directory -Force "$env:ProgramData\ssh" | Out-Null
-[IO.File]::WriteAllText("$env:ProgramData\ssh\ssh_config", @"
-Host faraway
+[IO.File]::AppendAllText("$env:ProgramData\ssh\ssh_config", @"
+Host $Name
     HostName 127.0.0.1
     Port $Port
     User $env:USERNAME
     IdentityFile $(& $plain "$Folder\person")
     IdentitiesOnly yes
     UserKnownHostsFile $(& $plain "$Folder\known")
+
 "@)
 
 $sshd = Start-Process -PassThru -WindowStyle Hidden "$Ssh\sshd.exe" -ArgumentList '-D', '-E', "$Folder\sshd.log", '-f', "$Folder\sshd_config"

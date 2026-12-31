@@ -57,6 +57,7 @@ try {
     throw
 } finally {
     if ($far) { Stop-Process -Id $far.Process -Force -ErrorAction SilentlyContinue }
+    Remove-Item "$env:ProgramData\ssh\ssh_config" -ErrorAction SilentlyContinue
     $env:VLAD_HOST = ''
     foreach ($Doors in "$TrialHome\Local\vlad\faraway", "$TrialHome\Local\vlad\trial") { Stop-Trial }
 }
