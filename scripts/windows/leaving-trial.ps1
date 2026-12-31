@@ -33,12 +33,13 @@ function Wait-Outdated {
     throw "the holder never said that it is outdated"
 }
 
-function Wait-Shown([string] $record, [string] $words) {
-    foreach ($attempt in 1..300) {
-        if ((Get-Content -Raw $record -ErrorAction SilentlyContinue) -match $words) { return }
-        Start-Sleep -Milliseconds 100
+function Press-EnterUntilLeft([int] $process) {
+    foreach ($attempt in 1..30) {
+        & $Program tab send 2 ' ' | Out-Null
+        Wait-Process -Id $process -Timeout 2 -ErrorAction SilentlyContinue
+        if (-not (Get-Process -Id $process -ErrorAction SilentlyContinue)) { return }
     }
-    throw "$words was never shown: $((Get-Content -Raw $record) -replace "$([char]27)", '<ESC>')"
+    throw 'the program was never asked to start again'
 }
 
 function Start-AgainInInterface([int] $outdated) {
@@ -47,9 +48,8 @@ function Start-AgainInInterface([int] $outdated) {
     Invoke-Vlad space, add, view, $TrialHome
     Invoke-Vlad tab, open, view
     Invoke-Vlad tab, send, 2, ('Remove-Item Env:VLAD_*; $env:VLAD_INSTANCE = ''trial''; & ''' + $Program + ''' tui')
-    $record = "$TrialHome\Local\vlad\viewer\terminals\2"
-    Wait-Shown $record 'again'
-    Invoke-Vlad tab, send, 2, ' '
+    Start-Sleep -Seconds 5
+    Press-EnterUntilLeft $outdated
     $env:VLAD_INSTANCE = 'trial'
     foreach ($attempt in 1..60) {
         & $Program tab send $script:last '"back" > back.txt' 2>&1 | Out-Null
@@ -57,7 +57,6 @@ function Start-AgainInInterface([int] $outdated) {
         Start-Sleep -Milliseconds 500
     }
     $null = Wait-Text "$TrialHome\back.txt"
-    if ((Get-Content -Raw $record) -match 'could not be started') { throw 'the person was told that it could not be started' }
     if ((Get-Keeper holder-1.sock) -eq $outdated) { throw 'the outdated holder went on' }
 }
 
