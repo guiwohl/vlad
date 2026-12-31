@@ -1,0 +1,62 @@
+# Machines
+
+One window, any number of machines. With one machine nothing about Vlad looks or behaves differently.
+
+## Decision
+
+Every machine keeps its own core, holder, sessions, files and settings. The window, `vlad tui` and the commands
+hold one `Connection` per machine and show them together. Cores never speak to each other.
+
+- An identifier means something only together with its machine. The pair is a type; a bare identifier never crosses
+  from one machine to another.
+- One machine that is slow, away or broken affects its own part of the screen and nothing else.
+- The list of machines belongs to the core of this machine, like the folders of the editor: subject `Machines`,
+  contract 2.7. A core elsewhere needs only 2.6, because it never learns that it is one of several.
+- `ssh` does the reaching: its keys, agent, configuration and jump hosts. No port, no encryption, no stored secret of
+  our own. An address is what `ssh` accepts: an alias, a host or user@host, with an optional port.
+
+## Standing of a machine
+
+| Standing | A person reads | Offered |
+|---|---|---|
+| Connecting | Connecting | |
+| Connected | its version and round trip | |
+| Unknown key | the fingerprint, asked once | Trust, Cancel |
+| Key refused | what ssh said, and the ssh-copy-id line | Copy, Try again |
+| Without Vlad | Vlad is not installed there | Install |
+| Older major | Vlad there is too old | Update |
+| Unsupported | which system or processor it has | |
+| Away | what ssh said, when it tries again | Try now |
+| Paused | Paused | Connect |
+
+A machine that goes away keeps its last known spaces on screen, quiet and marked with its standing. Nothing typed is
+sent to another machine or replayed blindly.
+
+## Installing there
+
+Asked of a person, once, naming the machine and the folder. Never automatic.
+
+1. Probe through ssh: system, processor and its features, C library, home, and `vlad` on PATH or in ~/.local/bin.
+2. This machine fetches the published archive for that system and checks it exactly as an update is checked.
+3. The archive travels through ssh into a private temporary folder and is put in place as install.sh does, without root.
+4. The bridge is started again by its full path, so PATH there never has to be changed.
+
+A failure in any step leaves the former state there and says which step failed.
+Afterwards that core looks after its own updates; "Update every machine" asks each one.
+
+## On screen
+
+- One machine: no heading, no switcher, no word about machines except "Add machine" in the menu and the settings.
+- Two or more: the sidebar has one heading per machine, with its name, its standing and how many agents wait there. Its
+  spaces sit under it. This machine comes first and is called "This machine" until renamed.
+- Focus: one machine fills the window; spaces, Crypt, editor folders, meters and usage are its own. The switcher at the
+  top of the sidebar always says what is in focus, "All machines" included, and shows agents waiting outside of it.
+- Meters and usage follow the machine in focus, else the machine of the selected session, and name it.
+- A new session or space belongs to the machine of what is selected, or the one in focus.
+- Notifications, the Crypt and the breadcrumb name the machine when it is another one.
+- Everything is reachable by keyboard: next and former machine, all machines, focus by number.
+
+## Commands
+
+`vlad machine list | add ADDRESS [--name NAME] | remove | rename | pause | connect | install | update [--all]`, and
+`--on NAME` for every command that asks a core. `VLAD_HOST` keeps working.
