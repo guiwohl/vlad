@@ -93,7 +93,7 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
     function Restore-Program([string] $name, [string] $former) {
         $place = "$programs\$name"
         if (Test-Path -LiteralPath $place) { Move-Item -LiteralPath $place (Get-FreePlace $name) }
-        if (Test-Path -LiteralPath $former) { Move-Item -LiteralPath $former $place }
+        if ($former) { Move-Item -LiteralPath $former $place }
     }
 
     function Set-Programs([string] $arrived, [scriptblock] $finish) {
@@ -103,8 +103,9 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
             foreach ($name in $names) { Copy-Item -LiteralPath "$arrived\$name" (Get-Hidden $name 'new') }
             foreach ($name in $names) {
                 $aside = Get-FreePlace $name
+                $hasFormer = Test-Path -LiteralPath "$programs\$name"
                 Move-IntoPlace (Get-Hidden $name 'new') "$programs\$name" $aside
-                $moved[$name] = $aside
+                $moved[$name] = if ($hasFormer) { $aside } else { '' }
             }
             & $finish
             $isDone = $true
