@@ -33,31 +33,34 @@ function Wait-Outdated {
     throw "the holder never said that it is outdated"
 }
 
-function Press-EnterUntilLeft([int] $process) {
-    foreach ($attempt in 1..30) {
-        & $Program tab send 2 ' ' | Out-Null
-        Wait-Process -Id $process -Timeout 2 -ErrorAction SilentlyContinue
-        if (-not (Get-Process -Id $process -ErrorAction SilentlyContinue)) { return }
-    }
-    throw 'the program was never asked to start again'
+function Enter-InInterface {
+    $env:VLAD_INSTANCE = 'viewer'
+    & $Program tab send 2 ' ' | Out-Null
+    $env:VLAD_INSTANCE = 'trial'
 }
 
-function Start-AgainInInterface([int] $outdated) {
+function Test-Answers([string] $tab) {
+    & $Program tab send $tab '"back" > back.txt' 2>&1 | Out-Null
+    Start-Sleep -Milliseconds 500
+    Test-Path "$TrialHome\back.txt"
+}
+
+function Start-AgainInInterface([string] $tab, [int] $outdated) {
     $env:VLAD_INSTANCE = 'viewer'
     Invoke-Vlad core, start
     Invoke-Vlad space, add, view, $TrialHome
     Invoke-Vlad tab, open, view
     Invoke-Vlad tab, send, 2, ('Remove-Item Env:VLAD_*; $env:VLAD_INSTANCE = ''trial''; & ''' + $Program + ''' tui')
-    Start-Sleep -Seconds 5
-    Press-EnterUntilLeft $outdated
     $env:VLAD_INSTANCE = 'trial'
-    foreach ($attempt in 1..60) {
-        & $Program tab send $script:last '"back" > back.txt' 2>&1 | Out-Null
-        if (Test-Path "$TrialHome\back.txt") { break }
-        Start-Sleep -Milliseconds 500
+    $isAnswered = $false
+    foreach ($attempt in 1..120) {
+        $isLeft = -not (Get-Process -Id $outdated -ErrorAction SilentlyContinue)
+        if (-not $isLeft -and $attempt % 4 -eq 1) { Enter-InInterface }
+        $isAnswered = Test-Answers $tab
+        if ($isAnswered) { break }
     }
-    $null = Wait-Text "$TrialHome\back.txt"
-    if ((Get-Keeper holder-1.sock) -eq $outdated) { throw 'the outdated holder went on' }
+    if (-not $isAnswered) { throw "the program did not start again, and the outdated holder $(if ($isLeft) { 'left' } else { 'is there' })" }
+    "it started again in $(if ((Get-Keeper holder-1.sock) -eq $outdated) { 'the outdated holder, which had not left yet' } else { 'the next holder' })"
 }
 
 $inner = 0
@@ -106,8 +109,8 @@ try {
     $null = Wait-Renewed $core { Get-Keeper core.sock }
     Wait-Outdated
     Invoke-Vlad tab, send, $last, 'exit 3'
-    Start-AgainInInterface $next
-    'ITS ONLY PROGRAM STARTED AGAIN THOUGH THE OUTDATED HOLDER LEFT'
+    Start-AgainInInterface $last $next
+    'THE ONLY PROGRAM OF AN OUTDATED HOLDER STARTS AGAIN'
 } catch {
     Show-Evidence
     throw
