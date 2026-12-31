@@ -42,7 +42,7 @@ bool vlad_machine_push_word(wchar_t *line, const wchar_t *word) {
     return is_plain ? fits : fits && push(line, &length, L'"', 1);
 }
 
-static wchar_t *joined(const uint8_t *words, uint64_t bytes) {
+wchar_t *vlad_machine_line_of(const uint8_t *words, uint64_t bytes) {
     wchar_t *line = calloc(LONGEST_COMMAND_LINE + 1, sizeof *line);
     uint64_t from = 0;
     while (line && from < bytes) {
@@ -60,7 +60,7 @@ static wchar_t *joined(const uint8_t *words, uint64_t bytes) {
 }
 
 int32_t vlad_machine_go_on_as(const uint8_t *words, uint64_t bytes) {
-    wchar_t *line = joined(words, bytes);
+    wchar_t *line = vlad_machine_line_of(words, bytes);
     STARTUPINFOW how = {.cb = sizeof how};
     PROCESS_INFORMATION started = {0};
     bool is_started = line && CreateProcessW(NULL, line, NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, NULL, &how, &started);
