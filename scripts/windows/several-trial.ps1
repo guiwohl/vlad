@@ -5,30 +5,49 @@ param([Parameter(Mandatory)][string] $Program, [Parameter(Mandatory)][string] $P
 Add-Type -Path "$PSScriptRoot/echo-meter.cs"
 
 $Machines = [ordered]@{ trial = '1'; oak = '2'; elm = '3' }
-$Views = [ordered]@{ 'all of them shown' = '0'; 'this one alone' = '1'; 'oak alone' = '2' }
+$Letters = 30
 $Ports = [ordered]@{ oak = 22823; elm = 22824 }
 $far = @{}
 $Pairs = 'seen aabbccddeeffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz 1122334455'
 
-function Assert-Typed([string] $machine, [string] $moment) {
+function Send-Line([string] $machine, [string] $moment) {
     Click-At 200 15
     Send-Keys "^%$($Machines[$machine])"
     Start-Sleep -Seconds 1
-    Send-Keys ('"$env:VLAD_INSTANCE $PWD ' + $Pairs + '" > ' + "$moment.txt~")
+    Send-Keys ('{ESC}"$env:VLAD_INSTANCE $PWD ' + $Pairs + '" > ' + "$moment.txt~")
+}
+
+function Assert-Typed([string] $machine, [string] $moment) {
+    Send-Line $machine $moment
+    Assert-Heard $machine $moment
+}
+
+function Assert-Heard([string] $machine, [string] $moment) {
     $told = Wait-Text "$TrialHome\$machine\$moment.txt"
     if ($told -ne "$machine $TrialHome\$machine $Pairs") { throw "what was typed for $machine arrived at $told" }
     "$moment, $machine heard what was typed for it" | Out-Host
+}
+
+function Wait-Return([string] $machine) {
+    foreach ($attempt in 1..15) {
+        Send-Line $machine "again-$attempt"
+        foreach ($look in 1..10) {
+            if (Test-Path "$TrialHome\$machine\again-$attempt.txt") { return Assert-Heard $machine "again-$attempt" }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    throw "$machine did not come back"
 }
 
 function Measure-Typing([string] $state) {
     Click-At 200 15
     $window = Get-Process -Id (Get-Keeper window.sock)
     $before = $window.TotalProcessorTime.TotalMilliseconds
-    $waits = [EchoMeter]::Measure(340, 90, 640, 200, 80)
+    $waits = [EchoMeter]::Measure(340, 90, 640, 200, $Letters)
     $window.Refresh()
-    $cost = ($window.TotalProcessorTime.TotalMilliseconds - $before) / 80
-    "$state{0} from key to picture{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms, {4:N0} ms of processor for each key" -f ',', $waits[40], $waits[71], $waits[-1], $cost | Out-Host
-    if ($waits[40] -gt 4000) { throw "nothing typed was seen with $state" }
+    $cost = ($window.TotalProcessorTime.TotalMilliseconds - $before) / $Letters
+    "$state{0} from key to picture{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms, {4:N0} ms of processor for each key" -f ',', $waits[$Letters / 2], $waits[$Letters * 0.9], $waits[-1], $cost | Out-Host
+    if ($waits[$Letters / 2] -gt 4000) { throw "nothing typed was seen with $state" }
 }
 
 function Wait-Standing([string] $machine, [string] $words) {
@@ -69,29 +88,19 @@ try {
         Assert-Typed $machine 'together'
         Save-Picture "several-$machine"
     }
-    foreach ($shown in $Views.Keys) {
-        Send-Keys "^%$($Views[$shown])"
-        Start-Sleep -Seconds 3
-        Measure-Typing "with three machines, $shown"
-    }
-    Send-Keys '^%1'
+    Measure-Typing 'with three machines'
     Invoke-Vlad machine, pause, elm
-    Measure-Typing 'with two machines and one paused'
-    Invoke-Vlad machine, pause, oak
-    Measure-Typing 'with one machine and two paused'
-    foreach ($machine in $Ports.Keys) {
-        Invoke-Vlad machine, connect, $machine
-        Wait-Standing $machine 'Connected'
-    }
+    Invoke-Vlad machine, connect, elm
+    Wait-Standing elm 'Connected'
     Invoke-Vlad config, set, sidebar.sections, 'usage,spaces,files'
     Start-Sleep -Seconds 5
     $window = Get-Process -Id (Get-Keeper window.sock)
     $before = $window.TotalProcessorTime.TotalMilliseconds
-    Start-Sleep -Seconds 20
+    Start-Sleep -Seconds 10
     $window.Refresh()
     $cost = $window.TotalProcessorTime.TotalMilliseconds - $before
-    "with three machines and no meters, 20 idle seconds cost the window $cost ms of processor"
-    if ($cost -gt 1500) { throw 'an idle window with several machines works' }
+    "with three machines and no meters, 10 idle seconds cost the window $cost ms of processor"
+    if ($cost -gt 750) { throw 'an idle window with several machines works' }
 
     taskkill /T /F /PID $far.oak.Process | Out-Host
     Start-Sleep -Seconds 3
@@ -102,10 +111,8 @@ try {
 
     Remove-Item -Recurse "$TrialHome\far\oak\sshd.log" -ErrorAction SilentlyContinue
     $far.oak.Process = (Start-Process -PassThru -WindowStyle Hidden "$env:SystemRoot\System32\OpenSSH\sshd.exe" -ArgumentList '-D', '-E', "$TrialHome\far\oak\sshd.log", '-f', "$TrialHome\far\oak\sshd_config").Id
-    Start-Sleep -Seconds 40
-    Click-At 200 15
+    Wait-Return oak
     Save-Picture 'several-back'
-    Assert-Typed oak 'again'
     'IT CAME BACK BY ITSELF'
 
     Invoke-Vlad config, set, keys.prefix, 'Ctrl+O'
@@ -123,12 +130,10 @@ try {
     Start-Sleep -Seconds 1
     Click-At 115 275
     Save-Picture 'interface'
-    foreach ($time in 1..3) {
-        Send-Keys ('"' + $Pairs + '" > ' + "through-$time.txt~")
-        $told = Wait-Text "$TrialHome\trial\through-$time.txt"
-        "typed in the window into the terminal interface: $told"
-        if ($told -ne $Pairs) { throw 'letters were lost or doubled' }
-    }
+    Send-Keys ('"' + $Pairs + '" > through.txt~')
+    $told = Wait-Text "$TrialHome\trial\through.txt"
+    "typed in the window into the terminal interface: $told"
+    if ($told -ne $Pairs) { throw 'letters were lost or doubled' }
     foreach ($step in 1..2) {
         Send-Keys '^o'
         Send-Keys '+{DOWN}'

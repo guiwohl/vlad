@@ -13,7 +13,8 @@ $Doors = "$TrialHome\Local\vlad\trial"
 function Show-Evidence {
     Get-ChildItem -Recurse -File $TrialHome | Where-Object { $_.FullName -notlike "$TrialHome\AppData\*" } | ForEach-Object {
         "--- $($_.FullName) ($($_.Length) bytes)"
-        if ($_.Length -lt 20000 -and $_.Extension -in '.log', '.sock', '.txt', '.standing', '.json') { Get-Content $_.FullName -ErrorAction SilentlyContinue }
+        if ($_.DirectoryName -like '*\terminals') { "the terminal showed: $((Get-Content -Raw $_.FullName -ErrorAction SilentlyContinue) -replace "$([char]27)", '<ESC>')" }
+        elseif ($_.Length -lt 20000 -and $_.Extension -in '.log', '.sock', '.txt', '.standing', '.json') { Get-Content $_.FullName -ErrorAction SilentlyContinue }
     }
     Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*vlad*.exe*' } | Format-List ProcessId, ParentProcessId, CommandLine
 }
@@ -31,6 +32,15 @@ function Wait-Text([string] $path) {
         Start-Sleep -Milliseconds 100
     }
     throw "$path was not written"
+}
+
+function Wait-Lines([string] $path, [string[]] $wanted) {
+    foreach ($attempt in 1..300) {
+        $found = @(Get-Content $path -ErrorAction SilentlyContinue)
+        if (($found -join '|') -eq ($wanted -join '|')) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "$path holds $($found -join '|') and not $($wanted -join '|')"
 }
 
 function Wait-Written([string] $path) {

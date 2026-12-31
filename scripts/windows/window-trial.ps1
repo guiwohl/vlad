@@ -39,9 +39,7 @@ try {
     Send-Keys '"once" >> times.txt~'
     $null = Wait-Text "$TrialHome\times.txt"
     Send-Keys '{UP}~'
-    Start-Sleep -Seconds 1
-    $times = @(Get-Content "$TrialHome\times.txt").Count
-    if ($times -ne 2) { throw "the arrow up and Enter ran the line $times times" }
+    Wait-Lines "$TrialHome\times.txt" 'once', 'once'
     Set-Clipboard '"pasted" > pasted.txt'
     Send-Keys '^+v'
     Send-Keys '~'

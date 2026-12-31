@@ -2,9 +2,20 @@ param([Parameter(Mandatory)][string] $Program)
 
 . "$PSScriptRoot/shelf.ps1" -Program $Program
 
-$Failing = [ordered]@{ '0.4.0' = 'ends at once'; '0.5.0' = 'hangs before it listens'; '0.6.0' = 'listens and never answers' }
+$Failing = [ordered]@{ '0.4.0' = 'ends at once'; '0.5.0' = 'hangs before it listens'; '0.6.0' = 'listens and never answers'; '0.9.0' = 'hangs while a client keeps asking for a core' }
+$asking = $null
 
 function Get-Cores { @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*vlad*.exe' -and $_.CommandLine -match '"?core"? "?run"?' }) }
+
+function Start-Asking {
+    $line = "while (`$true) { & '$Program' core start *>> '$TrialHome\asked.log'; Start-Sleep -Milliseconds 200 }"
+    Start-Process -PassThru -WindowStyle Hidden pwsh -ArgumentList '-NoProfile', '-Command', "`"$line`""
+}
+
+function Stop-Asking {
+    if ($asking) { Stop-Process -Id $asking.Id -Force -ErrorAction SilentlyContinue }
+    $script:asking = $null
+}
 
 try {
     Open-Shelf
@@ -21,6 +32,7 @@ try {
     foreach ($version in $Failing.Keys) {
         Publish-Version $version own
         $clock = [Diagnostics.Stopwatch]::StartNew()
+        if ($version -eq '0.9.0') { $asking = Start-Asking }
         $said = & $Program update 2>&1 | Out-String
         "a version that $($Failing[$version]): $LASTEXITCODE $($said.Trim())"
         $isBack = $false
@@ -35,6 +47,8 @@ try {
         Assert-Version 0.1.0 "after a version that $($Failing[$version])"
         if ((Read-Session "after $version") -ne $before) { throw 'the session did not survive' }
         if ((Get-Keeper holder-1.sock) -ne $holder) { throw 'the holder did not stay' }
+        if ($asking -and -not (Test-Path "$TrialHome\asked.log")) { throw 'nobody asked for a core' }
+        Stop-Asking
         $cores = Get-Cores
         if ($cores.Count -ne 1) { throw "there are $($cores.Count) cores: $($cores.CommandLine)" }
         "ENDED AND BACK: $($Failing[$version])"
@@ -60,6 +74,7 @@ try {
     Show-Evidence
     throw
 } finally {
+    Stop-Asking
     Stop-Trial
     Close-Shelf
 }
