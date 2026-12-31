@@ -24,7 +24,6 @@ enum {
 typedef struct Terminal {
     struct Terminal *next;
     HPCON console;
-    HANDLE job;
     HANDLE process;
     HANDLE keyboard;
     HANDLE screen;
@@ -56,7 +55,6 @@ static void let_go(Terminal *terminal) {
     if (terminal->keyboard) CloseHandle(terminal->keyboard);
     if (terminal->screen) CloseHandle(terminal->screen);
     if (terminal->process) CloseHandle(terminal->process);
-    if (terminal->job) CloseHandle(terminal->job);
     if (terminal->drained) CloseHandle(terminal->drained);
     if (terminal->line != INVALID_SOCKET) closesocket(terminal->line);
     free(terminal);
@@ -159,7 +157,7 @@ static DWORD open_console(Terminal *terminal, uint32_t cells) {
 
 static void let_children_hear_control_c(void) { SetConsoleCtrlHandler(NULL, FALSE); }
 
-static DWORD start_in_console(Terminal *terminal, const wchar_t *program, wchar_t *line, const wchar_t *folder, wchar_t *environment) {
+static DWORD ready_in_console(Terminal *terminal, const wchar_t *program, wchar_t *line, const wchar_t *folder, wchar_t *environment, HANDLE *resting) {
     wchar_t interpreter[MAX_PATH] = {0};
     STARTUPINFOEXW how = {.StartupInfo = {.cb = sizeof how, .dwFlags = STARTF_USESTDHANDLES}};
     PROCESS_INFORMATION started = {0};
@@ -179,9 +177,7 @@ static DWORD start_in_console(Terminal *terminal, const wchar_t *program, wchar_
     if (!is_started) return reason;
     terminal->process = started.hProcess;
     terminal->number = started.dwProcessId;
-    AssignProcessToJobObject(terminal->job, started.hProcess);
-    ResumeThread(started.hThread);
-    CloseHandle(started.hThread);
+    *resting = started.hThread;
     return ERROR_SUCCESS;
 }
 
@@ -197,6 +193,25 @@ static void abandon(Terminal *terminal) {
     let_go(terminal);
 }
 
+static void let_the_console_close_unheard(Terminal *terminal) {
+    CloseHandle(terminal->screen);
+    terminal->screen = NULL;
+}
+
+static bool carry_both_ways(Terminal *terminal) {
+    if (!begin(carry_the_screen, terminal)) {
+        let_the_console_close_unheard(terminal);
+        return false;
+    }
+    return begin(carry_the_keyboard, terminal) && begin(wait_for_the_end, terminal);
+}
+
+static void end_what_never_ran(Terminal *terminal) {
+    TerminateProcess(terminal->process, NUMBER_OF_KILL);
+    shutdown(terminal->line, SD_BOTH);
+    close_console(terminal);
+}
+
 int32_t vlad_holder_spawn(const uint8_t *words, uint64_t words_bytes, const uint8_t *folder, uint64_t folder_bytes, const uint8_t *environment,
                           uint64_t environment_bytes, uint32_t cells, uint64_t line, int32_t *process) {
     Terminal *terminal = calloc(1, sizeof *terminal);
@@ -206,19 +221,19 @@ int32_t vlad_holder_spawn(const uint8_t *words, uint64_t words_bytes, const uint
     }
     terminal->line = (SOCKET)line;
     terminal->holders = 1;
-    terminal->job = CreateJobObjectW(NULL, NULL);
     terminal->drained = CreateEventW(NULL, TRUE, FALSE, NULL);
     wchar_t *place = vlad_holder_full_place(folder, folder_bytes);
     wchar_t *surroundings = vlad_machine_wide((const char *)environment, (size_t)environment_bytes);
     wchar_t *name = vlad_machine_wide((const char *)words, strnlen((const char *)words, (size_t)words_bytes));
     wchar_t *program = calloc(LONGEST_PATH, sizeof *program);
+    HANDLE resting = NULL;
     DWORD reason = ERROR_NOT_ENOUGH_MEMORY;
-    if (terminal->job && terminal->drained && surroundings && name && program) {
+    if (terminal->drained && surroundings && name && program) {
         reason = vlad_holder_find_program(name, place, vlad_holder_value_in(surroundings, L"PATH"), program) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
         wchar_t *said = reason == ERROR_SUCCESS ? vlad_holder_line_for(program, words, words_bytes) : NULL;
         if (reason == ERROR_SUCCESS && !said) reason = ERROR_INVALID_PARAMETER;
         if (reason == ERROR_SUCCESS) reason = open_console(terminal, cells);
-        if (reason == ERROR_SUCCESS) reason = start_in_console(terminal, program, said, place, surroundings);
+        if (reason == ERROR_SUCCESS) reason = ready_in_console(terminal, program, said, place, surroundings, &resting);
         free(said);
     }
     free(place);
@@ -229,12 +244,14 @@ int32_t vlad_holder_spawn(const uint8_t *words, uint64_t words_bytes, const uint
         abandon(terminal);
         return error_of(reason);
     }
-    *process = (int32_t)terminal->number;
-    enlist(terminal);
-    begin(carry_the_screen, terminal);
-    begin(carry_the_keyboard, terminal);
-    begin(wait_for_the_end, terminal);
-    return 0;
+    bool is_carried = carry_both_ways(terminal);
+    if (is_carried) {
+        *process = (int32_t)terminal->number;
+        enlist(terminal);
+        ResumeThread(resting);
+    } else end_what_never_ran(terminal);
+    CloseHandle(resting);
+    return is_carried ? 0 : ENOMEM;
 }
 
 static Terminal *held(int32_t process) {
@@ -282,7 +299,7 @@ int32_t vlad_holder_signal(int32_t process, int32_t signal) {
     case INTERRUPT: WriteFile(terminal->keyboard, &STOP, 1, &written, NULL); break;
     case KILL:
         terminal->ended_by = NUMBER_OF_KILL;
-        TerminateJobObject(terminal->job, NUMBER_OF_KILL);
+        TerminateProcess(terminal->process, NUMBER_OF_KILL);
         break;
     default: close_with(terminal, NUMBER_OF_TERMINATE); break;
     }
@@ -312,7 +329,7 @@ int32_t vlad_holder_end(int32_t process, int32_t patience_ms) {
     Terminal *terminal = held(process);
     if (!terminal) return 0;
     close_with(terminal, NUMBER_OF_HANGUP);
-    if (WaitForSingleObject(terminal->process, (DWORD)patience_ms) != WAIT_OBJECT_0) TerminateJobObject(terminal->job, NUMBER_OF_KILL);
+    if (WaitForSingleObject(terminal->process, (DWORD)patience_ms) != WAIT_OBJECT_0) TerminateProcess(terminal->process, NUMBER_OF_KILL);
     delist(terminal);
     let_go(terminal);
     return 0;

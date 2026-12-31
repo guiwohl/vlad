@@ -24,8 +24,13 @@ cannot look at each other, so they do not meet.
 
 ## Terminals
 
-The holder opens a pseudo console (ConPTY) for each terminal and puts the program in a job, so closing the terminal ends all of
-it. Three threads carry the bytes to a line that the holder waits on like any other. Ctrl+C is typed, not sent as a signal.
+The holder opens a pseudo console (ConPTY) for each terminal. Three threads carry the bytes to a line that the holder waits on like
+any other; when the system has no thread to give, the program never runs and the terminal is refused. Ctrl+C is typed, not sent as
+a signal.
+
+Closing a terminal ends the program and everybody who uses its console. Who left the console goes on: a Vlad core, a holder or a
+window started from inside a terminal outlives it, with the terminals of its own. That is what Linux does with a program in a session
+of its own (`setsid`). A job would hold them all, and closing one tab would end every terminal of the other core.
 
 A pseudo console belongs to the process that made it and cannot be handed over. So **a holder never becomes a new program while
 it holds terminals**. It says so in its standing file, goes on as it was, and leaves after its last terminal ends; the next one
