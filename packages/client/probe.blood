@@ -12,6 +12,7 @@ command -v sha256sum >/dev/null || command -v shasum >/dev/null || echo "lacks s
 for vlad in "$(command -v vlad)" "$HOME/.local/bin/vlad"; do
     if [ -x "$vlad" ]; then echo "vlad $vlad"; break; fi
 done
+if [ -x "$HOME/.local/bin/vlad" ] && [ ! -e "$HOME/.local/bin/vlad-window" ]; then echo "holds server"; fi
 "#
 
 priv const OLDEST_LIBRARY: (u64, u64) = (2, 39)
@@ -24,6 +25,7 @@ priv const OLDEST_LIBRARY: (u64, u64) = (2, 39)
     home: str
     lacking: Vec<str>
     vlad: Option<str>
+    holds_server: bool
 }
 
 @derive(Eq, Show) enum Suitability {
@@ -34,7 +36,7 @@ priv const OLDEST_LIBRARY: (u64, u64) = (2, 39)
 fn surroundings_in(text: str) -> Option<Surroundings> {
     let lines = text.lines()
     let start = lines.find_index { line => line == "vlad probe 1" }?
-    let found = Surroundings { system: "", processor: "", has_avx2: false, library: "", home: "", lacking: [], vlad: .None }
+    let found = Surroundings { system: "", processor: "", has_avx2: false, library: "", home: "", lacking: [], vlad: .None, holds_server: false }
     for line in lines.view_of()[start + 1..] {
         let words = line.split(" ")
         let rest = std.text.join(words.view_of()[1..].to_vec(), " ")
@@ -46,6 +48,7 @@ fn surroundings_in(text: str) -> Option<Surroundings> {
             "home" => { found.home = rest }
             "lacks" => found.lacking.push(rest)
             "vlad" => { found.vlad = .Some(rest) }
+            "holds" => { found.holds_server = found.holds_server || rest == "server" }
             _ => {}
         }
     }
@@ -56,24 +59,36 @@ fn Surroundings.weigh(there: Surroundings) -> Suitability {
     if there.vlad is .Some(path) && path != "${there.home}/.local/bin/vlad" {
         return .DoesNotSuit("Vlad there is $path, which its installer did not put there. Update it the way it was installed.")
     }
-    if there.objection() is .Some(explanation) { return .DoesNotSuit(explanation) }
+    let target = there.target() catch { objection => return .DoesNotSuit(objection.explanation) }
     if !there.lacking.is_empty() { return .DoesNotSuit("Installing needs ${std.text.join(there.lacking, ", ")}, which that machine lacks.") }
-    if there.system == "Darwin" { return .Suits(Offer { target: "macos-arm64", folder: "${there.home}/Applications" }) }
-    .Suits(Offer { target: "linux-x86_64", folder: "${there.home}/.local/bin" })
+    .Suits(Offer { target, folder: "${there.home}/${if there.system == "Darwin" { "Applications" } else { ".local/bin" }}" })
 }
 
-priv fn Surroundings.objection(there: Surroundings) -> Option<str> {
+priv struct Objection { explanation: str }
+
+priv fn Surroundings.target(there: Surroundings) -> str fails { Objection } {
     match there.system {
-        "Darwin" => if there.processor == "arm64" { .None } else { .Some("Vlad needs a Mac with Apple silicon, and this one has ${there.processor}.") }
+        "Darwin" => if there.processor == "arm64" { "macos-arm64" } else { fail Objection { explanation: "Vlad needs a Mac with Apple silicon, and this one has ${there.processor}." } }
         "Linux" => {
-            if there.processor != "x86_64" { return .Some("Vlad needs an x86_64 processor on Linux, and this one is ${there.processor}.") }
-            if !there.has_avx2 { return .Some("Vlad needs a processor with AVX2, and this one is older.") }
-            if is_library_recent(there.library) { return .None }
-            let has = if there.library.is_empty() { "another C library" } else { there.library.clone() }
-            .Some("Vlad needs glibc ${OLDEST_LIBRARY.0}.${OLDEST_LIBRARY.1} or newer, and this machine has $has.")
+            let .Some(processor) = published_processor(there.processor) else {
+                fail Objection { explanation: "Vlad needs an x86_64 or ARM64 processor on Linux, and this one is ${there.processor}." }
+            }
+            if there.can_open_the_window() && !there.holds_server { "linux-$processor" } else { "linux-$processor-server" }
         }
-        _ => .Some("Vlad runs on Linux and macOS, and this machine runs ${there.system}.")
+        _ => fail Objection { explanation: "Vlad runs on Linux and macOS, and this machine runs ${there.system}." }
     }
+}
+
+priv fn published_processor(processor: str) -> Option<str> {
+    match processor {
+        "x86_64" => .Some("x86_64")
+        "aarch64" => .Some("arm64")
+        _ => .None
+    }
+}
+
+priv fn Surroundings.can_open_the_window(there: Surroundings) -> bool {
+    there.processor == "x86_64" && there.has_avx2 && is_library_recent(there.library)
 }
 
 priv fn is_library_recent(library: str) -> bool {

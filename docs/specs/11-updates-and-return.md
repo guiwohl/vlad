@@ -50,8 +50,9 @@ flowchart LR
   150 MiB. A broken download goes on where it stopped.
 - On Linux only `bin/vlad` and `bin/vlad-window` are taken from the archive, by those exact names; on macOS only plain files
   under `Vlad.app/Contents`. A link or a path that leaves the archive refuses all of it.
-- The installer leaves a receipt, `installed` in the state folder: version, path and sum of both programs. Vlad replaces them
-  only while the receipt names the running program and both sums still fit. Every other copy is only told of a version.
+- The installer leaves a receipt, `installed` in the state folder: version, path and sum of each program: both, or `vlad` alone
+  on a server. The receipt decides which archive an update takes, so a server stays a server. Vlad replaces the programs
+  only while the receipt names the running program and every sum still fits. Every other copy is only told of a version.
 - Each new program is written beside the former one, which gets a second name. Then a journal, `updates/change`, is on disk
   before the first of two renames.
 - On macOS the whole `Vlad.app` is written beside the former one and checked with `codesign --verify`. Then both change
