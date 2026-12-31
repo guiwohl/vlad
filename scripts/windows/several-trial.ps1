@@ -50,6 +50,7 @@ function Measure-Typing([string] $state) {
     $cost = ($window.TotalProcessorTime.TotalMilliseconds - $before) / $Letters
     "$state{0} from key to picture{0} median {1:N1} ms, nine of ten under {2:N1} ms, worst {3:N1} ms, {4:N0} ms of processor for each key" -f ',', $waits[$Letters / 2], $waits[$Letters * 0.9], $waits[-1], $cost | Out-Host
     if ($waits[$Letters / 2] -gt 4000) { throw "nothing typed was seen with $state" }
+    $cost
 }
 
 function Wait-Rest {
@@ -101,7 +102,7 @@ try {
         Assert-Typed $machine 'together'
         Save-Picture "several-$machine"
     }
-    Measure-Typing 'with three machines'
+    $costOfOneKey = Measure-Typing 'with three machines'
     Invoke-Vlad machine, pause, elm
     Invoke-Vlad machine, connect, elm
     Wait-Standing elm 'Connected'
@@ -114,7 +115,7 @@ try {
     $cost = $window.TotalProcessorTime.TotalMilliseconds - $before
     "with three machines and no meters, 10 idle seconds cost the window $cost ms of processor"
     $changes
-    if ($cost -gt 750) { throw 'an idle window with several machines works' }
+    if ($cost -gt 3 * $costOfOneKey) { throw 'an idle window with several machines works' }
 
     Stop-Far $far.oak.Service
     Start-Sleep -Seconds 3
