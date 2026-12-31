@@ -1,0 +1,44 @@
+namespace machine
+
+test "a program of Windows is told by plain slashes and without its suffix" {
+    let words: Vec<str> = ["C:\\Program Files\\nodejs\\node.EXE", "C:\\Users\\ana\\claude.js", "a\\b"]
+    assert plain_words(words) == ["C:/Program Files/nodejs/node", "C:/Users/ana/claude.js", "a\\b"]
+}
+
+test "a script of cmd is only the carrier of what it runs, and a cmd somebody types in is not" {
+    assert carries_a_script(["C:/Windows/system32/cmd", "/d", "/s", "/C", "claude.cmd"]) && carries_a_script(["CMD", "/c", "x"])
+    assert !carries_a_script(["C:/Windows/system32/cmd"]) && !carries_a_script(["C:/tools/node", "/c"]) && !carries_a_script([])
+}
+
+priv fn wait_for_a_child(process: u64) needs { Processes, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while Processes.children(process).is_empty() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a running program of Windows tells its words, environment, folder, beginning and children" {
+    provide { Real } { provide { Processes.Running } {
+        let folder = std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+        let command = std.sys.Command {
+            args: ["/d", "/c", "ping -n 60 127.0.0.1 >nul"], cwd: folder.clone(), env: .Some(["GREETING=hello there", "PATH=C:\\Windows\\System32", "SystemRoot=C:\\Windows"]),
+            ..std.sys.command("C:\\Windows\\System32\\cmd.exe"),
+        }
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let process = std.sys.IoChild.pid(child).to_u64()
+        wait_for_a_child(process)
+        let children = Processes.children(process)
+        let leader = Processes.foreground_leader(process)
+        let words = Processes.words(process)
+        let environment = Processes.environment(process)
+        let there = Processes.folder(process)
+        let beginning = Processes.beginning(process)
+        std.sys.IoChild.abort(move child)
+
+        assert children.len() == 1 && leader == children.get_cloned(0)
+        assert words.get_cloned(0) == .Some("C:/Windows/System32/cmd")
+        assert std.text.join(environment, "|").contains("|GREETING=hello there|")
+        assert there == .Some(rooted_place(folder, drive_of(current_folder() ?? "")))
+        assert beginning.is_some()
+    } }
+}

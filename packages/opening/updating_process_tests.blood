@@ -1,0 +1,143 @@
+namespace opening
+
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live }
+
+priv const SOON_NS: u64 = 60_000_000_000
+
+priv const SPACE: contract.SpaceId = contract.SpaceId { number: 1 }
+
+@derive(Copy, Eq, Show) priv enum Lost { TooLate }
+
+priv struct Visitor { heard: contract.FrameReader, followed: Vec<contract.TerminalId>, has_left: bool }
+
+priv fn terminal_of(tab: u64) -> contract.TerminalId { contract.TerminalId { number: tab + 100 } }
+
+priv fn organisation() -> contract.organisation.Snapshot {
+    let space = contract.organisation.Space {
+        space: SPACE, place: contract.organisation.ItemPlace { parent: .None, index: 0 }, name: "garden",
+        icon: contract.organisation.Icon { name: "folder" }, colour: .Blue, directory: contract.Path { text: "/garden" }, fold: .Expanded,
+    }
+    let tabs = [
+        contract.organisation.Tab {
+            tab: contract.TabId { number }, terminal: terminal_of(number), name: "tab $number", program: .Shell, status: .Idle,
+            place: contract.organisation.TabPlace { space: SPACE, index: number.to_u32() - 1 },
+        }
+        for number in 1..=2
+    ]
+    contract.organisation.Snapshot { folders: [], spaces: [space], tabs, documents: [] }
+}
+
+priv fn say_to(line: std.os.Fd, message: contract.CoreMessage) needs { std.sys.Net } {
+    let framed = try contract.frame(message.encode())
+    let .Ok(bytes) = framed else { assert false }
+    let _ = try std.sys.Net.send(line, bytes)
+}
+
+priv fn welcome(listener: std.os.Fd, number: u64) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Lost, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    loop {
+        match move (try std.sys.Unix.accept(listener)) {
+            .Ok(line) => {
+                errdefer std.sys.Net.close_quiet(move line)
+                std.sys.Net.set_nonblocking(line, true)?
+                say_to(line, .Greeting { version: contract.CURRENT, client: contract.ClientId { number } })
+                say_to(line, .Snapshot { revision: contract.Revision { number: 1 }, state: .Organisation(organisation()) })
+                return line
+            }
+            .Err(_) => {
+                if std.sys.Clock.now() > deadline { fail .TooLate }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+    }
+}
+
+priv fn Visitor.attend(mut visitor: Visitor, line: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let received = std.bytes.Bytes.new()
+    match (try std.sys.Net.recv_upto(line, mut received, 1_000_000)) {
+        .Ok(0) => visitor.has_left = true
+        .Ok(_) => visitor.heard.receive(received.view_of())
+        .Err(problem) => if problem.kind == .WouldBlock { std.sys.Clock.sleep(std.time.millis(5)) } else { visitor.has_left = true }
+    }
+    while (try visitor.heard.next_payload()) is .Ok(.Some(payload)) {
+        let read: Option<contract.ClientMessage> = try contract.ClientMessage.decode(payload)
+        let .Some(message) = read else { assert false }
+        match message {
+            .Subscribe(.Terminal(terminal)) => visitor.followed.push(terminal)
+            .Command { request, .. } => say_to(line, .Reply { request, outcome: .Done(.Nothing) })
+            _ => ()
+        }
+    }
+}
+
+priv fn attend_until(mut visitor: Visitor, line: std.os.Fd, reached: Visitor -> bool) needs { std.sys.Net, std.sys.Clock } fails { Lost } {
+    let deadline = std.sys.Clock.now() + SOON_NS
+    while !reached(visitor) {
+        if std.sys.Clock.now() > deadline { fail .TooLate }
+        visitor.attend(line)
+    }
+}
+
+priv fn newcomer_at_the_door() -> Visitor { Visitor { heard: contract.FrameReader.new(), followed: [], has_left: false } }
+
+priv fn nobody_waits(listener: std.os.Fd) -> bool needs { std.sys.Unix, std.sys.Net } {
+    match move (try std.sys.Unix.accept(listener)) {
+        .Ok(line) => {
+            std.sys.Net.close_quiet(move line)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn see_it_leave_and_return(listener: std.os.Fd, program: str) -> Visitor
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Lost, std.sys.IoError } {
+    {
+        let line = welcome(listener, 7)?
+        defer std.sys.Net.close_quiet(move line)
+        let first = newcomer_at_the_door()
+        attend_until(mut first, line) { visitor => visitor.followed.contains(terminal_of(2)) }?
+        std.sys.Fs.rename("$program.new", program)?
+        attend_until(mut first, line) { visitor => visitor.has_left }?
+    }
+    let line = welcome(listener, 8)?
+    defer std.sys.Net.close_quiet(move line)
+    let second = newcomer_at_the_door()
+    attend_until(mut second, line) { visitor => !visitor.followed.is_empty() }?
+    for _ in 0..100 { second.attend(line) }
+    second
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a window replaced on disk becomes the new one when asked, and returns once to the tab it showed" {
+    provide { TrialHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_update")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.path().clone()
+        let program = "$place/vlad-window"
+        let built = std.sys.Process.run_status(std.sys.Command { args: ["build", "window.unseen.main", "--dev", "-o", program.clone()], ..std.sys.command("blood") })?
+        assert built.status == .Code(0)
+        let copied = std.sys.Process.run_status(std.sys.Command { args: [program.clone(), "$program.new"], ..std.sys.command("cp") })?
+        assert copied.status == .Code(0)
+        for part in ["vlad", "vlad/update"] { std.sys.Fs.create_dir_mode("$place/$part", 0o700)? }
+        let listener = std.sys.Unix.listen("$place/vlad/update/core.sock", 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+
+        let environment: Vec<str> = [
+            "PATH=/usr/bin:/bin", "HOME=$place", "VLAD_INSTANCE=update", "XDG_RUNTIME_DIR=$place", "XDG_STATE_HOME=$place/state",
+            "XDG_CONFIG_HOME=$place/config", "XDG_CACHE_HOME=$place/cache", "LD_LIBRARY_PATH=${std.sys.Env.var("LD_LIBRARY_PATH") ?? ""}",
+        ]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(std.sys.Command { env: .Some(environment), ..std.sys.command(program) }, options)?
+        let returned: Option<Visitor> = try see_it_leave_and_return(listener, program)
+        let ended = try child.try_wait()
+        std.sys.IoChild.abort(move child)
+
+        assert ended is .Ok(.None)
+        let .Some(second) = returned else { assert false }
+        assert second.followed == [terminal_of(2)] && !second.has_left
+        assert nobody_waits(listener)
+    }
+}

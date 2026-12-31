@@ -24,7 +24,8 @@ people have it, change the secret, and drop the old entry in a later version.
 
 ## Each version
 
-1. Set `PRODUCT_VERSION` in `packages/contract/identity.blood`.
+1. Set `PRODUCT_VERSION` in `packages/contract/identity.blood`, and the same `version` in `packages/cli/package.blood` and
+   `packages/windows_window/package.blood`, which Windows shows.
 2. Write a section `## 1.2.3 - 2027-01-31` in `CHANGELOG.md`, one line for each thing that is new. People read these lines in
    the window, where about two of them fit: put the best first, in plain words.
 3. Merge to `main` through a pull request. It rehearses all of this without publishing anything.
@@ -41,10 +42,12 @@ A published release that turns out bad is answered by a newer version. Deleting 
 | Tests | The fast suite fails |
 | Linux | A program needs a library that no desktop is sure to have |
 | macOS | `Vlad.app` is not sealed, does not tell the version, or needs a library that macOS does not have |
+| Windows | A program needs a library that no Windows is sure to have |
 | Servers | `vlad` for servers needs a library, does not start on an old processor, or does not install, open a terminal that answers, draw `vlad tui` and uninstall on Debian 12, Ubuntu 22.04 and Alpine, on x86-64 and ARM64 |
 | List | `CHANGELOG.md` has no section for the version |
 | Containers | Installing, drawing a frame, opening a terminal or uninstalling fails on Ubuntu 24.04, Fedora or Arch |
 | Mac installer | Installing, drawing a frame, opening a terminal or uninstalling fails on macOS 15, a foreign `Vlad.app` is touched, or something carries `com.apple.quarantine` |
+| Windows installer | Installing, a terminal that answers or uninstalling fails, or a program does not show the version |
 | Sign | The secret `VLAD_RELEASE_KEY` is missing, or its public half is not compiled in |
 | Draft | GitHub refuses |
 
@@ -57,6 +60,7 @@ The secret is given to the signing step alone. GitHub attests where the files we
 |---|---|
 | `vlad-linux-x86_64.tar.gz` | `bin/vlad`, `bin/vlad-window` and `share/` |
 | `vlad-macos-arm64.tar.gz` | `Vlad.app`, signed ad hoc, never notarised |
+| `vlad-windows-x86_64.zip` | `bin/vlad.exe` and `bin/vlad-window.exe`, without a signature of Microsoft |
 | `vlad-linux-x86_64-server.tar.gz`, `vlad-linux-arm64-server.tar.gz` | `bin/vlad` alone, linked with musl, for servers |
 | `latest.json`, `latest.json.sig` | What Vlad reads: version, date, what is new, and the size and SHA-256 of each file |
 | `SHA256SUMS` | What the installer reads |

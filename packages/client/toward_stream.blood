@@ -6,6 +6,7 @@ priv enum Passage {
     Shut
     Socket { socket: std.os.Fd, core: Option<u64> }
     Command { running: CommandLine }
+    Carried { carried: CarriedLine }
 }
 
 pub layer ByteStream.Toward(place: CorePlace): ByteStream
@@ -35,7 +36,7 @@ priv fn opened_line(place: CorePlace) -> Passage
             let core = process_at(socket)
             .Socket { socket, core }
         }
-        .Elsewhere(bridge) => .Command(started_line(bridge)?)
+        .Elsewhere(bridge) => if std.os.target() is .Windows { .Carried(carried_line(bridge)?) } else { .Command(started_line(bridge)?) }
     }
 }
 
@@ -44,10 +45,11 @@ priv fn descriptor_of(passage: Passage) -> Option<i32> {
         .Shut => .None
         .Socket { socket, .. } => .Some(socket.borrow().raw_fd())
         .Command(running) => running.watched
+        .Carried(carried) => .Some(carried.line.borrow().raw_fd())
     }
 }
 
-priv fn receive_toward(mut passage: Passage, mut into: std.bytes.Bytes) -> Arrival needs { std.sys.Net, std.sys.Process } fails { Broken } {
+priv fn receive_toward(mut passage: Passage, mut into: std.bytes.Bytes) -> Arrival needs { std.sys.Net, std.sys.Process, machine.Kernel } fails { Broken } {
     match move std.mem.replace(mut passage, .Shut) {
         .Shut => .Ended
         .Socket { socket, core } => {
@@ -60,10 +62,15 @@ priv fn receive_toward(mut passage: Passage, mut into: std.bytes.Bytes) -> Arriv
             end_toward(std.mem.replace(mut passage, .Command(move running)))
             arrival?
         }
+        .Carried(carried) => {
+            let arrival = try receive_carried(carried, mut into)
+            end_toward(std.mem.replace(mut passage, .Carried(move carried)))
+            arrival?
+        }
     }
 }
 
-priv fn send_toward(mut passage: Passage, bytes: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net, std.sys.Process } fails { Broken } {
+priv fn send_toward(mut passage: Passage, bytes: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net, std.sys.Process, machine.Kernel } fails { Broken } {
     match move std.mem.replace(mut passage, .Shut) {
         .Shut => fail not_open()
         .Socket { socket, core } => {
@@ -76,6 +83,11 @@ priv fn send_toward(mut passage: Passage, bytes: std.bytes.Bytes, from: u64) -> 
             end_toward(std.mem.replace(mut passage, .Command(move running)))
             sent?
         }
+        .Carried(carried) => {
+            let sent = try send_carried(carried, bytes, from)
+            end_toward(std.mem.replace(mut passage, .Carried(move carried)))
+            sent?
+        }
     }
 }
 
@@ -83,13 +95,12 @@ priv fn retire_toward(passage: Passage) needs { std.sys.Process } fails { Broken
     match passage {
         .Shut => fail not_open()
         .Socket { core, .. } => end_core(core)?
-        .Command(_) => fail Broken { explanation: "The core on that machine is older than this program. Update Vlad there, then open this program again." }
+        .Command(_) | .Carried(_) => fail Broken { explanation: "The core on that machine is older than this program. Update Vlad there, then open this program again." }
     }
 }
 
 priv fn process_at(socket: std.os.Fd) -> Option<u64> needs { std.sys.Unix, machine.Kernel } {
-    let peer: Option<std.os.UnixPeer> = try std.sys.Unix.peer(socket)
-    machine.process_of(peer?, socket)
+    machine.process_beyond(socket)
 }
 
 priv fn end_core(core: Option<u64>) needs { std.sys.Process } fails { Broken } {
@@ -106,6 +117,7 @@ priv fn end_toward(move passage: Passage) needs { std.sys.Net, std.sys.Process }
         .Shut => {}
         .Socket { socket, .. } => std.sys.Net.close_quiet(move socket)
         .Command(running) => end_line(move running)
+        .Carried(carried) => end_carried(move carried)
     }
 }
 

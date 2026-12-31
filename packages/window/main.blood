@@ -1,137 +1,25 @@
 namespace window
 
-bundle EntryHost = { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.os.Libc }
-
-bundle Host = { EntryHost, machine.Kernel }
-
-@derive(Copy, Eq, Show)
-enum Mistake { NotDone, WrongUsage, CoreUnreachable }
-
-struct Refusal { mistake: Mistake, explanation: str }
-
-priv const TELL_VERSION: str = "--version"
-
-pub fn main() -> u8 needs { EntryHost } {
+pub fn main() -> u8 needs { opening.EntryHost } {
     std.sys.Process.ignore_sigpipe()
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
     let arguments = std.os.args()
-    if arguments == [TELL_VERSION] {
-        say("vlad-window ${contract.PRODUCT_VERSION}\n")
+    if arguments == [opening.TELL_VERSION] {
+        opening.tell_version()
         return 0
     }
     if std.os.target() is .MacOs {
         provide {
-            machine.Kernel, ui.WindowHost, mac_desktop.MacDesktop, ui.desktop.DesktopSys, ui.desktop.Host.Live, gui.app.Desktop.Mac(home),
+            machine.Kernel, ui.WindowHost, mac_desktop.MacDesktop, ui.desktop.DesktopSys, ui.desktop.Host.Live, DesktopOnMac(home),
             folder_picker.FolderPicker.Panel, desktop_motion.DesktopMotion.Workspace,
         } {
             mac_desktop.MacDesktop.repeat_held_keys()
-            begun(home, arguments)
+            opening.begun(home, arguments)
         }
     } else {
         provide {
             machine.Kernel, ui.WindowHost, gui.app.Desktop.Linux(home),
             folder_picker.FolderPicker.Portal(session_bus.address()), desktop_motion.DesktopMotion.Portal(session_bus.address()),
-        } { begun(home, arguments) }
+        } { opening.begun(home, arguments) }
     }
-}
-
-priv fn begun(home: str, arguments: [str]) -> u8 needs { Host, ui.WindowHost, gui.app.Desktop, folder_picker.FolderPicker, desktop_motion.DesktopMotion } {
-    if arguments == [REHEARSE] { rehearse(home) } else { exit_code_of(try open(home, arguments)) }
-}
-
-priv fn exit_code_of(ended: Result<gui.app.Opening, Refusal>) -> u8 needs { std.sys.Stdio } {
-    match ended {
-        .Ok(.Closed) => 0
-        .Ok(.AlreadyOpen) => {
-            say(client.WINDOW_WAS_OPEN)
-            0
-        }
-        .Err(refusal) => {
-            std.sys.Stdio.eprintln(refusal.explanation)
-            refusal.mistake.exit_code()
-        }
-    }
-}
-
-fn rehearse(home: str) -> u8 needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost, gui.app.Desktop } {
-    let .Err(problem) = try gui.app.rehearse(home) else { return 0 }
-    std.sys.Stdio.eprintln(problem.explanation())
-    Mistake.NotDone.exit_code()
-}
-
-priv fn Mistake.exit_code(mistake: Mistake) -> u8 {
-    match mistake {
-        .NotDone => 1
-        .WrongUsage => 2
-        .CoreUnreachable => 3
-    }
-}
-
-priv fn open(home_directory: str, arguments: [str]) -> gui.app.Opening needs { Host, ui.WindowHost, gui.app.Desktop, folder_picker.FolderPicker, desktop_motion.DesktopMotion } fails { Refusal } {
-    if home_directory.is_empty() { fail Refusal { mistake: .NotDone, explanation: "HOME is not set." } }
-    let place = client.core_place() catch {
-        client.NoCorePlace.NoSocket { problem } => fail Refusal { mistake: .CoreUnreachable, explanation: problem.explanation() }
-        client.NoCorePlace.NoHost { problem } => fail Refusal { mistake: .WrongUsage, explanation: problem.explanation() }
-    }
-    let visit = visit_for(home_directory, arguments, place)?
-    let starter = CoreStarter.for_place(place)
-    defer starter.release()
-    let watch = UpdateWatch.begin()
-    defer watch.release()
-    provide { client.Lines.Live, client.Errands.Live } {
-        gui.app.run(visit, { => say(client.WINDOW_IS_UP) }, { words => problem_of_renewal(words) }, { => watch.look() }) { => starter.advance() } catch {
-            problem => fail Refusal { mistake: .NotDone, explanation: problem.explanation() }
-        }
-    }
-}
-
-fn visit_for(home_directory: str, arguments: [str], place: client.CorePlace) -> gui.app.Visit needs { std.sys.Env } fails { Refusal } {
-    let return_words = words_of_return(arguments)
-    gui.app.Visit {
-        home_directory: home_directory.clone(),
-        doorbell: doorbell()?,
-        wanted_path: if return_words is .Some(_) { .None } else { wanted_path(arguments)? },
-        core_place: place.clone(),
-        place: gui.app.SavedPlace.read(return_words ?? []),
-    }
-}
-
-priv const RETURN: str = "--return"
-
-priv fn words_of_return(arguments: [str]) -> Option<Vec<str>> {
-    if arguments.is_empty() || arguments[0] != RETURN { return .None }
-    .Some(arguments[1..arguments.len()].to_vec())
-}
-
-fn problem_of_renewal(place: [str]) -> str needs { renewal.ExecutingHost, std.sys.Process } {
-    let words: Vec<str> = [RETURN.clone()]
-    words.append_move(place.to_vec())
-    let renewed = try renewal.renew_from_disk(words)
-    match renewed {
-        .Ok(_) | .Err(.AlreadyThatProgram) => "The new version of this window is not installed yet."
-        .Err(.CannotExecute(explanation)) => could_not_start(explanation)
-    }
-}
-
-priv fn wanted_path(arguments: [str]) -> Option<contract.Path> fails { Refusal } {
-    if arguments.is_empty() { return .None }
-    if arguments.len() > 1 || !arguments[0].starts_with("/") {
-        fail Refusal { mistake: .WrongUsage, explanation: "vlad-window takes one path that starts with /. Open the window with: vlad" }
-    }
-    .Some(contract.Path { text: arguments[0].clone() })
-}
-
-priv fn doorbell() -> str needs { std.sys.Env } fails { Refusal } {
-    let socket = client.socket_path() catch { problem => fail Refusal { mistake: .CoreUnreachable, explanation: problem.explanation() } }
-    let host = client.named_host() catch { problem => fail Refusal { mistake: .WrongUsage, explanation: problem.explanation() } }
-    window_socket_beside(socket, if host is .Some(named) { .Some(named.name().to_owned()) } else { .None })
-}
-
-fn window_socket_beside(core_socket: str, host: Option<str>) -> str {
-    let folder = core_socket.strip_suffix("core.sock") ?? core_socket
-    if host is .Some(name) { "${folder}window-$name.sock" } else { "${folder}window.sock" }
-}
-
-priv fn say(sentence: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(sentence) catch { std.sys.IoError { .. } => return }
 }

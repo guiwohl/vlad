@@ -4,6 +4,19 @@ priv const CURRENT_WITHIN_NS: u64 = 10_000_000_000
 
 priv const ASKED_EVERY_NS: u64 = 200_000_000
 
+priv const TERMINALS_STAY: str = "Vlad is current. The open terminals go on in the version before until the last of them closes, because Windows cannot hand them over."
+
+@derive(Copy, Eq) priv enum OpenTerminals {
+    MoveAlong
+    StayUntilClosed
+}
+
+priv const CORE_GOES_ON: str = "The update is in place. The core and the terminals still change to it; that finishes by itself in a moment. If the new version does not answer, the one before comes back by itself. There is nothing more to do."
+
+priv const NEW_ONE_STARTS: str = "The new version has not answered yet. It goes on by itself as soon as it does, and otherwise the one before comes back by itself. There is nothing more to do."
+
+priv const TERMINALS_GO_ON: str = "The update is in place and the core runs it. The terminals still change to it; that finishes by itself in a moment, and there is nothing more to do."
+
 priv const ALL_CURRENT: str = "Vlad is current: the core and the terminals run the program on disk."
 
 pub fn brought_up_to_date() -> Answer needs { std.sys.Process, Reach } fails { Failure } {
@@ -15,9 +28,18 @@ pub fn brought_up_to_date() -> Answer needs { std.sys.Process, Reach } fails { F
 fn everything_brought_up_to_date() -> Answer needs { std.sys.Process, Reach } fails { Failure } {
     start_core()?
     let taken = try new_version_taken()
-    let parts = try parts_brought_up_to_date()
-    if taken is .Ok(.Placed(news)) && parts.is_ok() { make_sure_it_answers(news)? }
+    let parts = if taken is .Ok(.Placed(news)) { try parts_brought_up_to(news) } else { try parts_brought_up_to_date() }
     told_with_new_version(parts, taken)?
+}
+
+priv fn parts_brought_up_to(news: contract.updates.News) -> Answer needs { Reach } fails { Failure } {
+    let parts = parts_brought_up_to_date() catch { failure => return while_it_starts(failure)? }
+    make_sure_it_answers(news) catch { failure => return while_it_starts(failure)? }
+    parts
+}
+
+priv fn while_it_starts(failure: Failure) -> Answer fails { Failure } {
+    if failure.kind == .CoreUnreachable { told(NEW_ONE_STARTS) } else { fail failure.clone() }
 }
 
 priv fn told_with_new_version(parts: Result<Answer, Failure>, taken: Result<contract.updates.Standing, Failure>) -> Answer fails { Failure } {
@@ -46,7 +68,7 @@ priv fn parts_brought_up_to_date() -> Answer needs { std.sys.Process, Reach } fa
         if heard.is_ok() || latest.is_err() { latest = heard }
     }
     match latest {
-        .Ok(parts) => conclusion_on(parts)?
+        .Ok(parts) => conclusion_on(parts, open_terminals_there()?)?
         .Err(failure) => fail failure.clone()
     }
 }
@@ -83,18 +105,23 @@ priv fn is_undecided(heard: Result<contract.parts.Parts, Failure>) -> bool {
     }
 }
 
-priv fn conclusion_on(parts: contract.parts.Parts) -> Answer fails { Failure } {
+priv fn open_terminals_there() -> OpenTerminals needs { Reach } fails { Failure } {
+    if std.os.target() is .Windows && host_of_core()?.is_none() { .StayUntilClosed } else { .MoveAlong }
+}
+
+priv fn conclusion_on(parts: contract.parts.Parts, open: OpenTerminals) -> Answer fails { Failure } {
     match parts.core {
-        .Renewing => fail not_done("The core still runs the version before and is about to change; run vlad update again in a moment.")
+        .Renewing => return told(CORE_GOES_ON)
         .Behind(hindrance) => fail not_done(match hindrance {
             .NewOneRefused(explanation) => "The core still runs the version before, because the new one was refused: $explanation."
             .CannotRenewItself => "The core runs a version that cannot renew itself; it moves to the new one after the next restart of the computer."
         })
         .Current => {}
     }
+    if open == .StayUntilClosed && parts.terminals is .Behind(_) { return told(TERMINALS_STAY) }
     match parts.terminals {
         .Current => told(ALL_CURRENT)
-        .Renewing => fail not_done("The terminals still run the version before and are about to change; run vlad update again in a moment.")
+        .Renewing => told(TERMINALS_GO_ON)
         .Behind(hindrance) => fail not_done(match hindrance {
             .NewOneRefused(explanation) => "The terminals still run the version before, because the new one was refused: $explanation."
             .CannotRenewItself => "The terminals were opened by a version that cannot renew itself; they move to the new one after the next restart of the computer."

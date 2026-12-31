@@ -36,6 +36,7 @@ so it almost never needs an update.
   half received, and tries each file on disk once.
 - A holder tells what it can in `holder-1.standing` beside its socket: that it can renew itself, and which
   program it refused and why. The core never sends the request to a holder that did not tell.
+- On Windows a holder cannot be handed over; it goes on as it was until it holds nothing ([why](14-windows.md#terminals)).
 - A holder with another protocol version keeps serving its terminals until they end.
 
 ## Two programs
@@ -43,7 +44,7 @@ so it almost never needs an update.
 | Program | Holds | Needs |
 |---|---|---|
 | `vlad` | The commands, the core, the holder, the bridge and the terminal interface | The C library only, so it runs on a server |
-| `vlad-window` | The desktop window | On Linux wgpu, Wayland and the font libraries; on macOS only the system |
+| `vlad-window` | The desktop window | On Linux wgpu, Wayland and the font libraries; on macOS and Windows only the system |
 
 `vlad` starts `vlad-window`, found beside itself and then on `PATH`, as a process apart from the terminal. The
 prompt returns once the window says it is up. A window that is not installed, or lacks a library, is
@@ -82,8 +83,9 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `usage` | Meter readings, agent limits and token history, from text to figures | nothing of ours |
 | `cursor_request` | Whether a program has asked for a cursor shape, read from its output | nothing of ours |
 | `project` | Files, watching and git of one directory | `machine`, `ordering` |
-| `machine` | What the operating system tells and does: processes, private folders, shared memory, the trash; one form for Linux, one for macOS | nothing of ours |
+| `machine` | What the operating system tells and does: processes, private folders, shared memory, the trash; one form each for Linux, macOS and Windows | nothing of ours |
 | `mac_desktop` | The calls to AppKit and Core Text: light and dark, less motion, the folder panel, the names of fonts | nothing of ours |
+| `windows_desktop` | The calls to Win32 for the window: light and dark, less motion, the folder dialog, the names of fonts, notices, and waking the window when a socket has something | nothing of ours |
 | `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | `machine` |
 | `releases` | Reading and checking a published version, fetching it, putting it in place and bringing the former one back | nothing of ours |
 | `holder` | The holder process and its protocol | `machine`, `renewal` |
@@ -93,12 +95,14 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `icons` | Icon names and the drawing behind each one | nothing of ours |
 | `avatars` | The drawing a name gives a space, in ten families, and the mark of Vlad | nothing of ours |
 | `session_bus` | The small client of the session bus: its address, its messages, one line to it | nothing of ours |
-| `folder_picker` | Asking the desktop for folders through its portal, over the session bus | `mac_desktop`, `session_bus` |
-| `desktop_motion` | Hearing from the desktop's portal how much motion the person wants | `mac_desktop`, `session_bus` |
-| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker`, `desktop_motion`, `mac_desktop` |
-| `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
+| `folder_picker` | Asking the desktop for folders through its portal, over the session bus | `mac_desktop`, `session_bus`, `windows_desktop` |
+| `desktop_motion` | Hearing from the desktop's portal how much motion the person wants | `mac_desktop`, `session_bus`, `windows_desktop` |
+| `gui` | The desktop interface | `client`, `contract`, `cursor_request`, `settings`, `documents`, `vim`, `markdown`, `icons`, `avatars`, `presenting`, `renewal`, `folder_picker`, `desktop_motion` |
+| `tui` | The terminal interface | `client`, `contract`, `machine`, `settings`, `documents`, `vim`, `markdown`, `presenting`, `standings` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
-| `window` | The entry point of `vlad-window` | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `mac_desktop`, `machine`, `renewal`, `session_bus` |
+| `opening` | Opening the window: what it shows first, starting the core, noticing and becoming a new version | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `machine`, `renewal` |
+| `window` | The entry point of `vlad-window` on Linux and macOS | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `mac_desktop`, `machine`, `opening`, `session_bus` |
+| `windows_window` | The entry point of `vlad-window` on Windows | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `machine`, `opening`, `windows_desktop` |
 | `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `contract`, `core`, `gui`, `holder`, `machine`, `releases`, `renewal` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 

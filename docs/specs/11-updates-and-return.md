@@ -57,8 +57,11 @@ flowchart LR
   before the first of two renames.
 - On macOS the whole `Vlad.app` is written beside the former one and checked with `codesign --verify`. Then both change
   places in one step, so there is never a moment without a `Vlad.app`. This is the only difference; it lives in `units.blood`.
+- On Windows the programs in use [step aside](14-windows.md#installing-and-updating) instead.
 - As the core gives way, the former program stays behind for a moment as `vlad core mind`. It waits until the new core has
-  answered, for up to 30 seconds.
+  answered, for up to 30 seconds. If the new one hangs, it ends every new core first, brings the former programs back and starts them,
+  also when another start has already brought them back. A core that answers is never ended.
+- `vlad update` waits ten seconds for all of this. What still goes on by then is no failure: it says so and exits 0.
 
 | What goes wrong | What happens |
 |---|---|
@@ -73,13 +76,13 @@ flowchart LR
 | Power cut between the two renames | The next start brings the former programs back |
 | The new core cannot be executed | The former one goes on and its programs come back |
 | The new core ends at once, or does not answer | The former program that minds it brings the former version back and starts it |
-| The new core ends three times before it answers | The fourth start brings the former one back |
+| The new core ends three times before it answers | The fourth start brings the former one back. Only a start that holds the claim of the core counts, so asking for a core while one hangs uses up nothing |
 | The new window cannot draw | The core brings the former programs back |
 
 A version that was refused is not offered again. The former programs are kept until the new window has opened, or for a day.
 
-If the power goes in the moment between the new core starting and answering, and that core cannot count its own starts, nothing
-is left to bring the former version back. Running the installer again repairs it.
+If the power goes in the moment between the new core starting and answering, the next start asks the former program to mind it again.
+If that core cannot even get as far as counting its starts, nothing is left to bring the former version back. Running the installer again repairs it.
 
 ## Return after the end of everything
 

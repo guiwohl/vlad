@@ -1,0 +1,52 @@
+namespace core.edges
+
+priv const THE_FIRST_OF_ALL: u32 = 1
+
+test "the new cores told in a list are read back, and a line cut short is left out" {
+    let first = machine.KnownProcess { number: 412, began: 1_700_000_000_123_456_700 }
+    let second = machine.KnownProcess { number: 7, began: 1_700_000_001_000_000_000 }
+    assert new_cores_in("${line_of(first)}${line_of(second)}") == [first, second]
+    assert new_cores_in("${line_of(first)}98") == [first] && new_cores_in("").is_empty()
+}
+
+@target(os: "linux")
+@tag("processes")
+test "one new core that cannot be ended keeps none of the others alive, and the files are told to stay" {
+    provide { TrialHost, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-cores")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let .Some(first_of_all) = machine.known_process(THE_FIRST_OF_ALL) else { assert false }
+        let others = [sleeper()?, sleeper()?]
+        let ended = try minded_with([first_of_all, others[0], others[1]], folder.path())?.end_all(locations_in(folder.path()), 200_000_000)
+        assert ended is .Err(_) && !others[0].is_running() && !others[1].is_running() && first_of_all.is_running()
+    }
+}
+
+@target(os: "linux", os: "macos")
+@tag("processes")
+test "every new core that was told is ended" {
+    provide { TrialHost, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-cores")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let cores = [sleeper()?, sleeper()?]
+        assert minded_with(cores, folder.path())?.end_all(locations_in(folder.path()), ALL_ENDED_WITHIN_NS)? == .All
+        assert !cores[0].is_running() && !cores[1].is_running()
+    }
+}
+
+priv fn locations_in(folder: str) -> Locations { Locations { runtime: folder.clone(), state: folder.clone(), ..trial_locations() } }
+
+priv fn minded_with(cores: [machine.KnownProcess], folder: str) -> Minded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let house = releases.Storehouse { state_folder: folder.clone() }
+    std.sys.Fs.make_dir_all("$folder/updates")?
+    for core in cores { tell_core(house, core)? }
+    Minded { house, rivals: releases.Rivals { version: "0.2.0", former: "", new: "" }, first: .None, new_file: .None }
+}
+
+priv fn sleeper() -> machine.KnownProcess needs { std.sys.Fs, std.sys.Process, machine.Kernel } fails { std.sys.IoError } {
+    let started = std.sys.Process.run_status(std.sys.Command { args: ["-c", "sleep 60 >/dev/null 2>&1 & echo $$!"], ..std.sys.command("/bin/sh") })?
+    let number: Option<u32> = try std.num.parse_u32(started.stdout.trim())
+    let .Some(process) = number else { fail std.sys.io(.Invalid, "sleep") }
+    let .Some(known) = machine.known_process(process) else { fail std.sys.io(.NotFound, "sleep") }
+    known
+}

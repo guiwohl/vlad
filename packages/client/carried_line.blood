@@ -1,0 +1,49 @@
+namespace client
+
+priv struct CarriedLine { line: std.os.Fd, complaints: std.os.Fd, program: str }
+
+priv const LAST_WORDS_WITHIN_MS: i32 = 500
+
+priv fn carried_line(bridge: BridgeCommand) -> CarriedLine
+    needs { std.sys.Unix, std.sys.Fs, machine.Kernel } fails { Unreachable } {
+    let words: Vec<str> = [bridge.program.clone()]
+    words.append_move(bridge.arguments.clone())
+    let machine.CarriedProgram { line, complaints } = machine.carried_program(words) catch {
+        std.sys.IoError { kind, .. } => fail Unreachable.Failed("${bridge.program} could not be started: ${kind.message()}.")
+    }
+    CarriedLine { line: move line, complaints: move complaints, program: bridge.program.clone() }
+}
+
+priv fn receive_carried(carried: CarriedLine, mut into: std.bytes.Bytes) -> Arrival needs { std.sys.Net, machine.Kernel } fails { Broken } {
+    let arrival = receive_from(carried.line, mut into) catch { broken => fail carried_ended_because(carried, broken.explanation) }
+    if arrival != .Ended { return arrival }
+    let said = last_words_of(carried)
+    if said.is_empty() { return .Ended }
+    fail ended_saying(carried, said)
+}
+
+priv fn send_carried(carried: CarriedLine, bytes: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net, machine.Kernel } fails { Broken } {
+    send_to(carried.line, bytes, from) catch { broken => fail carried_ended_because(carried, broken.explanation) }
+}
+
+priv fn carried_ended_because(carried: CarriedLine, cause: str) -> Broken needs { std.sys.Net, machine.Kernel } {
+    let said = last_words_of(carried)
+    ended_saying(carried, if said.is_empty() { cause } else { said })
+}
+
+priv fn ended_saying(carried: CarriedLine, words: str) -> Broken { Broken { explanation: "${carried.program} ended: $words" } }
+
+priv fn last_words_of(carried: CarriedLine) -> str needs { std.sys.Net, machine.Kernel } {
+    let complaints = std.bytes.Bytes.new()
+    while machine.has_words_within(carried.complaints, LAST_WORDS_WITHIN_MS) {
+        if (receive_from(carried.complaints, mut complaints) catch { Broken { .. } => .Ended }) != .Bytes { break }
+    }
+    drop_all_but_the_end(mut complaints)
+    std.text.from_utf8_lossy(complaints.view_of()).trim()
+}
+
+priv fn end_carried(move carried: CarriedLine) needs { std.sys.Net } {
+    let CarriedLine { line, complaints, program: _ } = move carried
+    std.sys.Net.close_quiet(move line)
+    std.sys.Net.close_quiet(move complaints)
+}

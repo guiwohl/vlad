@@ -12,13 +12,13 @@ pub fn standing_of_holder(residence: Residence, program: str) -> Standing needs 
     if !std.sys.Fs.exists(residence.socket_path())? { return .Absent }
     let written: Option<str> = try std.sys.Fs.read_text(residence.standing_path())
     let .Some(told) = written else { return .TooOld }
-    standing_told(told, edition_run_by(told.lines().get_cloned(0) ?? ""), machine.edition_of(program)?)
+    standing_told(told, edition_run_by(told), machine.edition_of(program)?)
 }
 
-priv fn edition_run_by(process: str) -> Option<machine.Edition> needs { std.sys.Fs, machine.Kernel } {
-    let number: Option<u32> = try std.num.parse_u32(process)
+priv fn edition_run_by(told: str) -> Option<machine.Edition> needs { std.sys.Fs, machine.Kernel } {
+    let number: Option<u32> = try std.num.parse_u32(told.lines().get_cloned(0)?)
     let running: Option<machine.Edition> = try machine.edition_run_by(number?)
-    running
+    if std.os.target() is .Windows && running.is_some() { edition_named(told.lines().get_cloned(3)?) } else { running }
 }
 
 priv fn standing_told(told: str, running: Option<machine.Edition>, wanted: machine.Edition) -> Standing {
@@ -33,12 +33,30 @@ priv fn written_standing(process: u32, refused: Option<(machine.Edition, str)>) 
     "$process\n${name_of(edition)}\n${explanation.replace("\n", " ")}\n"
 }
 
+priv fn own_name_on_windows() -> str needs { std.sys.Fs, machine.Kernel } {
+    if !(std.os.target() is .Windows) { return "" }
+    let own: Option<machine.Edition> = try machine.own_edition()
+    if own is .Some(edition) { "${name_of(edition)}\n" } else { "" }
+}
+
+priv fn edition_named(name: str) -> Option<machine.Edition> {
+    let parts = name.split("-")
+    if parts.len() != 4 { return .None }
+    let dev: Option<u64> = try std.num.parse_u64(parts[0])
+    let low: Option<u64> = try std.num.parse_u64(parts[1])
+    let high: Option<u64> = try std.num.parse_u64(parts[2])
+    let changed_ns: Option<i64> = try std.num.parse_i64(parts[3])
+    .Some(machine.Edition { file: std.sys.FileId { dev: dev?, low: low?, high: high? }, changed_ns: changed_ns? })
+}
+
 priv fn name_of(edition: machine.Edition) -> str {
     "${edition.file.dev}-${edition.file.low}-${edition.file.high}-${edition.changed_ns}"
 }
 
-priv fn tell_standing(residence: Residence, refused: Option<(machine.Edition, str)>) needs { std.sys.Fs, std.os.Libc } {
-    std.sys.Fs.write_atomic(residence.standing_path(), std.bytes.of_str(written_standing(std.os.current_pid(), refused))) catch {
-        error => log_failure("tell that it can be renewed", "$error"),
-    }
+priv fn tell_standing(residence: Residence, refused: Option<(machine.Edition, str)>) needs { std.sys.Fs, std.os.Libc, machine.Kernel } {
+    write_standing(residence, refused) catch { error => log_failure("tell that it can be renewed", "$error") }
+}
+
+priv fn write_standing(residence: Residence, refused: Option<(machine.Edition, str)>) needs { std.sys.Fs, machine.Kernel } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(residence.standing_path(), std.bytes.of_str("${written_standing(std.os.current_pid(), refused)}${own_name_on_windows()}"))?
 }

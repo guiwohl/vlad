@@ -42,7 +42,7 @@ fetch() {
 find_target() {
     case $(uname -s) in
         Linux | Darwin) ;;
-        MINGW* | MSYS* | CYGWIN*) fail "Windows is not supported yet. It is coming soon." ;;
+        MINGW* | MSYS* | CYGWIN*) fail "this installer is for Linux and macOS. On Windows, open PowerShell and run: irm https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.ps1 | iex" ;;
         *) fail "$(uname -s) is not supported. Vlad runs on Linux and macOS." ;;
     esac
     case $(uname -sm) in

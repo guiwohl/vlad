@@ -1,0 +1,188 @@
+namespace machine
+
+priv fn heard_through(near: std.os.Fd, far: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.send(near, b"hello")?
+    let into: [u8; 8] = [0; 8]
+    let count = std.os.recv(far, mut into)?
+    std.text.from_utf8_lossy(into[..count])
+}
+
+priv fn is_refused(path: str) -> bool needs { std.sys.Unix, std.os.Libc } {
+    let reached = try std.sys.Unix.connect(path)
+    match move reached {
+        .Ok(socket) => {
+            std.os.close_quiet(move socket)
+            false
+        }
+        .Err(error) => error.kind == .Other(std.os.ECONNREFUSED)
+    }
+}
+
+priv fn visited(path: str, listener: std.os.Fd) -> str
+    needs { std.sys.Unix, std.sys.Process, std.os.Libc, Kernel } fails { std.sys.IoError, std.os.Errno } {
+    let near = std.sys.Unix.connect(path)?
+    defer std.os.close_quiet(move near)
+    let far = std.sys.Unix.accept(listener)?
+    defer std.os.close_quiet(move far)
+    let own = std.sys.Process.pid().to_u64()
+    if process_beyond(far) != .Some(own) || process_beyond(near) != .Some(own) || !is_own_person_beyond(far) { return "a stranger" }
+    heard_through(near, far)?
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a door lets in only its own person, tells who came and is gone when nobody keeps it" {
+    provide { Real } { provide { DoorsOnWindows } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-door")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        assert !is_attended(path)
+        let listener = std.sys.Unix.listen_with_mode(path, 4, 0o600)?
+        assert is_attended(path)
+        let heard: Option<str> = try visited(path, listener)
+        std.os.close_quiet(move listener)
+        assert heard == .Some("hello")
+        assert !is_attended(path)
+        assert is_refused(path)
+    } }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a watched folder of Windows tells what came, was written and went" {
+    provide { Real } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-notices")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let notices = FolderNotices.open()?
+        let number = notices.follow(folder.path(), 0)
+        assert number.is_some() && !notices.wait(50)?
+        std.sys.write_text(folder.join("a word.txt")?, "one")?
+        assert notices.wait(5_000)?
+        let into: [u8; 4096] = [0; 4096]
+        let count = notices.read(mut into)
+        assert count >= 32
+        assert std.text.from_utf8_lossy(into[16..count]).contains("a word.txt")
+        notices.close()
+    }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a program that is replaced while it runs is still known by its own file" {
+    provide { Real } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-edition")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let program = folder.join("waits.exe")?
+        let _ = std.sys.Fs.copy_file("C:\\Windows\\System32\\PING.EXE", program)?
+        let child = std.sys.spawn_io(std.sys.Command { args: ["-n", "60", "127.0.0.1"], ..std.sys.command(program) },
+            std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let process = std.sys.IoChild.pid(child)
+        let before = try edition_run_by(process)
+        let moved = try std.sys.Fs.rename(program, "$program.older")
+        let after = try edition_run_by(process)
+        std.sys.IoChild.abort(move child)
+        moved?
+        assert before?.file == after?.file
+    }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a program that nobody replaced is the edition in its place" {
+    provide { Real } {
+        assert own_edition()? == edition_of(program_path_on_windows(std.os.current_pid())?)?
+    }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a port that another program took after the door was read is hung up on without a word" {
+    provide { Real } {
+        let listener = std.os.tcp_listen(LOOPBACK, ANY_PORT, 4)?
+        defer std.os.close_quiet(move listener)
+        let port = std.os.port_of(listener)?
+        let own = std.sys.Process.pid()
+        let kept = line_to_keeper(Door { port, keeper: own })?
+        std.os.close_quiet(move kept)
+        let taken = try line_to_keeper(Door { port, keeper: own + 4 })
+        let is_hung_up_on = match move taken {
+            .Ok(line) => {
+                std.os.close_quiet(move line)
+                false
+            }
+            .Err(std.os.Errno { code }) => code == std.os.ECONNREFUSED
+        }
+        assert is_hung_up_on
+    }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "a file on a named drive is written, listed, moved and removed by its rooted place" {
+    provide { Real } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-drive")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = "/${with_plain_slashes(folder.path())}"
+        assert place[2..3] == ":"
+        provide { FilesOnWindows } {
+            assert (try std.sys.Fs.make_dir_all("$place/notes")) == .Ok(())
+            assert (try std.sys.write_text("$place/notes/one.md", "one")) == .Ok(())
+            assert std.sys.Fs.read_text("$place/notes/one.md")? == "one"
+            assert std.sys.Fs.list("$place/notes")?.len() == 1 && std.sys.Fs.stat("$place/notes")?.kind is .Dir
+            assert (try std.sys.Fs.rename("$place/notes/one.md", "$place/notes/two.md")) == .Ok(())
+            assert !std.sys.Fs.exists("$place/notes/one.md")? && std.sys.Fs.exists("$place/notes/two.md")?
+            assert (try std.sys.Fs.remove_tree("$place/notes")) == .Ok(())
+            assert !std.sys.Fs.exists("$place/notes")?
+        }
+    }
+}
+
+@target(os: "windows")
+@tag("processes")
+test "whoever waits for the console is woken by any of its lines, and again by what was left unread" {
+    provide { Real } { provide { DoorsOnWindows } { provide { SocketsThatRing } {
+        let (quiet, silent) = std.sys.Unix.pair_nonblocking()?
+        defer std.os.close_quiet(move quiet)
+        defer std.os.close_quiet(move silent)
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        defer std.os.close_quiet(move near)
+        defer std.os.close_quiet(move far)
+        assert !something_came_within(50)
+        let _ = std.os.send(far, b"hello")?
+        assert something_came_within(5_000)
+        let half: [u8; 2] = [0; 2]
+        assert std.os.recv(near, mut half)? == 2
+        assert something_came_within(5_000)
+        let rest: [u8; 8] = [0; 8]
+        assert std.os.recv(near, mut rest)? == 3
+        assert !something_came_within(50)
+    } } }
+}
+
+priv fn let_in(person: str, folder: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let granted = std.sys.Process.run_status(std.sys.Command { args: [folder.clone(), "/grant", "$person:(OI)(CI)R"], ..std.sys.command("C:\\Windows\\System32\\icacls.exe") })?
+    assert granted.status == .Code(0)
+}
+
+priv const LOCAL_ACCOUNTS: str = "*S-1-5-113"
+
+@target(os: "windows")
+@tag("processes")
+test "a folder is private only while nobody but its person and the system is let in, and no door opens in another" {
+    provide { Real } { provide { DoorsOnWindows } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-private")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        assert is_private_folder(folder.path())?
+        let_in(LOCAL_ACCOUNTS, folder.path())?
+        let is_private = is_private_folder(folder.path())?
+        let opened = try std.sys.Unix.listen_with_mode(folder.join("core.sock")?, 4, 0o600)
+        let is_open = match move opened {
+            .Ok(listener) => {
+                std.os.close_quiet(move listener)
+                true
+            }
+            .Err(_) => false
+        }
+        assert !is_private && !is_open
+    } }
+}

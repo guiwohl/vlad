@@ -4,52 +4,175 @@ priv const NEW_ONE_ANSWERS_WITHIN_NS: u64 = 30_000_000_000
 
 priv const LEFT_TO_OTHERS_FOR_NS: u64 = 3_000_000_000
 
+priv const ALL_ENDED_WITHIN_NS: u64 = 15_000_000_000
+
 priv const MINDED_EVERY_NS: u64 = 20_000_000
 
 priv const MIND: str = "\"$@\" </dev/null >/dev/null 2>&1 &"
 
-priv fn have_the_former_mind_the_new(house: releases.Storehouse, locations: Locations) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let .Some(rivals) = house.rivals() else { return }
-    let words: Vec<str> = ["-c", MIND.clone(), "sh", rivals.former, "core", "mind", "${std.sys.Process.pid()}"]
-    let _ = std.sys.Process.run_status(std.sys.Command { args: words, cwd: "/", ..std.sys.command("/bin/sh") }) catch {
-        error => return note(locations, "nobody minds whether the new version answers: $error")
+@derive(Copy, Eq) priv enum Verdict { Settled, GivenUp, GivenUpByAnother }
+
+@derive(Copy, Eq, Show) enum Ended { All, AllButOneThatAnswers }
+
+struct Minded { house: releases.Storehouse, rivals: releases.Rivals, first: Option<machine.KnownProcess>, new_file: Option<std.sys.FileId> }
+
+priv fn leave_to(program: str, own_arguments: [str], house: releases.Storehouse, locations: Locations)
+    needs { renewal.ExecutingHost, std.sys.Process, std.sys.Stdio } fails { renewal.NotRenewed } {
+    if std.os.target() is .Windows {
+        let successor = renewal.start_successor(program, own_arguments)?
+        have_the_former_mind(successor, house, locations)
+        return machine.leave_to_the_next()
     }
+    if machine.this_known_process() is .Some(own) { have_the_former_mind(own, house, locations) }
+    renewal.execute_in_place(program, own_arguments, []) catch {
+        problem => {
+            forget_new_cores(house) catch { std.sys.IoError { kind, .. } => note(locations, "the list of new cores stays: ${kind.message()}") }
+            fail problem
+        }
+    }
+}
+
+priv fn have_the_former_mind(first: machine.KnownProcess, house: releases.Storehouse, locations: Locations) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let .Some(rivals) = house.rivals()? else { return }
+        tell_first_new_core(house, first)?
+        start_minding(rivals.former, first)?
+    } catch {
+        releases.Trouble { explanation } => note(locations, "nobody minds whether the new version answers: $explanation")
+        std.sys.IoError { kind, .. } => note(locations, "nobody minds whether the new version answers: ${kind.message()}")
+    }
+}
+
+priv fn start_minding(former: str, minded: machine.KnownProcess) needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = ["core", "mind", "${minded.number}"]
+    if std.os.target() is .Windows { return start(former, words)? }
+    let through_a_shell: Vec<str> = ["-c", MIND.clone(), "sh", former.clone()]
+    through_a_shell.append_move(words)
+    let _ = std.sys.Process.run_status(std.sys.Command { args: through_a_shell, cwd: "/", ..std.sys.command("/bin/sh") })?
+}
+
+fn begin_unanswered(house: releases.Storehouse, own_version: str, locations: Locations) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, machine.Kernel } {
+    let .Unanswered(starts) = house.fate_of(own_version) else { return }
+    let .Some(own) = machine.this_known_process() else { return }
+    try {
+        if is_minded(house, own, starts)? { return }
+        tell_core(house, own)?
+        if house.rivals()? is .Some(rivals) { start_minding(rivals.former, own)? }
+    } catch {
+        releases.Trouble { explanation } => note(locations, "nobody minds whether this version answers: $explanation")
+        std.sys.IoError { kind, .. } => note(locations, "nobody minds whether this version answers: ${kind.message()}")
+    }
+}
+
+priv fn is_minded(house: releases.Storehouse, own: machine.KnownProcess, starts: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_left_by_one_that_tells = std.sys.Fs.exists(house.new_cores_path())?
+    if is_left_by_one_that_tells { cores_told(house)?.contains(own) } else { starts == 1 }
 }
 
 pub fn mind_new_version(process: u32, own_arguments: [str]) needs { Host, std.sys.Env, machine.Kernel } fails { LocationError } {
     let locations = Locations.from_environment()?
     let house = releases.Storehouse { state_folder: locations.state.clone() }
-    let .Some(rivals) = house.rivals() else { return }
-    if !is_given_up(house, locations, process, rivals) { return }
-    if runs(process, rivals.new) { end(process, locations) }
-    house.bring_back_unanswered() catch { releases.Trouble { explanation } => return note(locations, explanation) }
-    note(locations, "the new version did not answer, so the version before is back.")
-    start(rivals.new, own_arguments) catch { error => note(locations, "the version before could not be started: $error") }
+    let .Some(rivals) = rivals_learned(house) else { return }
+    let new: Option<machine.Edition> = try machine.edition_of(rivals.new)
+    let new_file: Option<std.sys.FileId> = if new is .Some(edition) { .Some(edition.file) } else { .None }
+    let minded = Minded { house, first: machine.known_process(process), new_file, rivals }
+    match minded.verdict() {
+        .Settled => {}
+        .GivenUp => minded.give_up(locations, own_arguments)
+        .GivenUpByAnother => minded.end_what_was_given_up(locations, own_arguments)
+    }
 }
 
-priv fn is_given_up(house: releases.Storehouse, locations: Locations, process: u32, rivals: releases.Rivals) -> bool needs { Host, machine.Kernel } {
+priv fn rivals_learned(house: releases.Storehouse) -> Option<releases.Rivals> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + LEFT_TO_OTHERS_FOR_NS
+    loop {
+        let read = try house.rivals()
+        if read is .Ok(rivals) { return rivals.clone() }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.nanos(MINDED_EVERY_NS))
+    }
+}
+
+priv fn Minded.verdict(minded: Minded) -> Verdict needs { std.sys.Fs, std.sys.Clock, machine.Kernel } {
     let begun_ns = std.sys.Clock.now()
     let last_seen_ns = begun_ns
-    while house.starts_without_answer() is .Some(starts) {
+    loop {
         let now_ns = std.sys.Clock.now()
-        if now_ns >= begun_ns + NEW_ONE_ANSWERS_WITHIN_NS { return true }
-        if runs(process, rivals.former) || runs(process, rivals.new) { last_seen_ns = now_ns } else {
-            if starts == 0 || now_ns >= last_seen_ns + LEFT_TO_OTHERS_FOR_NS { return true }
-            if someone_listens(locations.socket()) { return false }
+        match minded.house.fate_of(minded.rivals.version) {
+            .Answered | .Settled => return .Settled
+            .Refused => return .GivenUpByAnother
+            .Unanswered(starts) => {
+                if minded.has_a_core_running() { last_seen_ns = now_ns } else if now_ns >= last_seen_ns + patience_with_absence(starts) { return .GivenUp }
+            }
+            .Unreadable => {}
+        }
+        if now_ns >= begun_ns + NEW_ONE_ANSWERS_WITHIN_NS { return .GivenUp }
+        std.sys.Clock.sleep(std.time.nanos(MINDED_EVERY_NS))
+    }
+}
+
+priv fn patience_with_absence(starts: u64) -> u64 { if starts == 0 { 0 } else { LEFT_TO_OTHERS_FOR_NS } }
+
+priv fn Minded.has_a_core_running(minded: Minded) -> bool needs { std.sys.Fs, machine.Kernel } {
+    if minded.first is .Some(first) && first.is_running() { return true }
+    let cores = minded.new_cores() catch { std.sys.IoError { .. } => return true }
+    !running_among(cores).is_empty()
+}
+
+fn Minded.new_cores(minded: Minded) -> Vec<machine.KnownProcess> needs { std.sys.Fs, machine.Kernel } fails { std.sys.IoError } {
+    let cores = cores_told(minded.house)?
+    if minded.first is .Some(first) && minded.runs_the_new(first) { cores.push(first) }
+    cores
+}
+
+priv fn Minded.runs_the_new(minded: Minded, core: machine.KnownProcess) -> bool needs { std.sys.Fs, machine.Kernel } {
+    let running: Option<machine.Edition> = try machine.edition_run_by(core.number)
+    running is .Some(own) && minded.new_file == .Some(own.file) && core.is_running()
+}
+
+priv fn Minded.is_answered(minded: Minded, locations: Locations) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, machine.Kernel } {
+    let .Some(answering) = process_that_answers(locations) else { return false }
+    let cores = minded.new_cores() catch { std.sys.IoError { .. } => return true }
+    cores.any({ core => core.number == answering })
+}
+
+priv fn Minded.give_up(minded: Minded, locations: Locations, own_arguments: [str]) needs { Host, machine.Kernel } {
+    let ended = minded.end_all(locations, ALL_ENDED_WITHIN_NS) catch { error => return note(locations, "the new version could not be ended, so its programs stay in place: $error") }
+    if ended == .AllButOneThatAnswers { return }
+    let brought = try minded.house.bring_back_unanswered()
+    let ended_since = try minded.end_all(locations, ALL_ENDED_WITHIN_NS)
+    if ended_since is .Err(error) { note(locations, "the new version could not be ended: $error") }
+    note(locations, if brought is .Err(trouble) { trouble.explanation } else { "the new version did not answer, so the version before is back." })
+    minded.start_what_is_in_place(locations, own_arguments)
+}
+
+priv fn Minded.end_what_was_given_up(minded: Minded, locations: Locations, own_arguments: [str]) needs { Host, machine.Kernel } {
+    if !minded.has_a_new_core_running() { return }
+    let ended = minded.end_all(locations, ALL_ENDED_WITHIN_NS) catch { error => return note(locations, "the new version was given up and could not be ended: $error") }
+    if ended == .AllButOneThatAnswers { return }
+    note(locations, "the new version was given up and still ran without answering, so it was ended.")
+    minded.start_what_is_in_place(locations, own_arguments)
+}
+
+priv fn Minded.has_a_new_core_running(minded: Minded) -> bool needs { std.sys.Fs, machine.Kernel } {
+    let cores = minded.new_cores() catch { std.sys.IoError { .. } => return true }
+    !running_among(cores).is_empty()
+}
+
+fn Minded.end_all(minded: Minded, locations: Locations, patience_ns: u64) -> Ended needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc, machine.Kernel } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + patience_ns
+    loop {
+        if minded.is_answered(locations) { return .AllButOneThatAnswers }
+        let ended = try end_each_once(running_among(minded.new_cores()?))
+        if !minded.has_a_new_core_running() { return .All }
+        if std.sys.Clock.now() >= deadline {
+            ended?
+            fail std.sys.io(.TimedOut, minded.rivals.new)
         }
         std.sys.Clock.sleep(std.time.nanos(MINDED_EVERY_NS))
     }
-    false
 }
 
-priv fn runs(process: u32, program: str) -> bool needs { std.sys.Fs, machine.Kernel } {
-    let running: Option<machine.Edition> = try machine.edition_run_by(process)
-    let there: Option<machine.Edition> = try machine.edition_of(program)
-    running is .Some(own) && there is .Some(found) && own.file == found.file
+priv fn Minded.start_what_is_in_place(minded: Minded, locations: Locations, own_arguments: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    start(minded.rivals.new, own_arguments) catch { error => note(locations, "the version before could not be started: $error") }
 }
-
-priv fn end(process: u32, locations: Locations) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    std.sys.Process.kill(process.to_u64(), KILLED) catch { error => note(locations, "the new version could not be ended: $error") }
-}
-
-priv const KILLED: i32 = 9

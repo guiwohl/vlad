@@ -4,6 +4,18 @@ priv const MARK: str = "\nversion of this trial: "
 
 pub const VERSION_WITHOUT_A_CORE: str = "0.4.0"
 
+priv const VERSION_THAT_HANGS: str = "0.5.0"
+
+priv const VERSION_THAT_NEVER_ANSWERS: str = "0.6.0"
+
+priv const VERSION_THAT_IS_SLOW: str = "0.8.0"
+
+pub const VERSION_WHOSE_CORES_HANG: str = "0.9.0"
+
+priv const AS_LONG_AS_A_SCAN: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+
+priv const LONGER_THAN_ANYBODY_WAITS: std.time.Duration = std.time.Duration { ns: 600_000_000_000 }
+
 priv const LONGEST_MARK: u64 = 64
 
 pub fn main() -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.ProcSys } {
@@ -14,12 +26,50 @@ pub fn main() -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Random, std.sy
     match (try cli.parse_versioned<cli.Grammar>("vlad", version, asked.words)) {
         .Ok(.Holder { .. }) => provide { holder.HolderHost } { cli.hold_terminals() }
         .Ok(.Core(.Run)) => {
-            if version == VERSION_WITHOUT_A_CORE { return 1 }
-            provide { std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, core.MachineHost, releases.Publisher.At(shelf, .OnlyThisMachine, [key], version) } { cli.serve_core() }
+            if failure_of(version) is .Some(code) { return code }
+            provide { std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, core.MachineHost, releases.Publisher.At(shelf, .OnlyThisMachine, [key], version) } {
+                if version == VERSION_WHOSE_CORES_HANG { return provide { HangsOverItsTerminals } { cli.serve_core() } }
+                cli.serve_core()
+            }
         }
         .Ok(command) => provide { machine.Kernel } { cli.obey(command, asked) }
         .Err(usage) => cli.report(usage.clone())
     }
+}
+
+pub layer HangsOverItsTerminals: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if path.ends_with("/terminals.json") { std.sys.Clock.sleep(LONGER_THAN_ANYBODY_WAITS) }
+        std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+@derive(Copy, Eq) priv enum Stuck { BeforeListening, AfterListening }
+
+pub fn failure_of(version: str) -> Option<u8> needs { core.edges.Host, std.sys.Env } {
+    if version == VERSION_WITHOUT_A_CORE { return .Some(1) }
+    if version == VERSION_THAT_IS_SLOW { std.sys.Clock.sleep(AS_LONG_AS_A_SCAN) }
+    if version == VERSION_THAT_HANGS { return .Some(code_after(.BeforeListening)) }
+    if version == VERSION_THAT_NEVER_ANSWERS { .Some(code_after(.AfterListening)) } else { .None }
+}
+
+priv fn code_after(stuck: Stuck) -> u8 needs { core.edges.Host, std.sys.Env } {
+    let found: Option<core.edges.Locations> = try core.edges.Locations.from_environment()
+    if found is .Some(locations) && (try stay_stuck(locations, stuck)).is_ok() { 0 } else { 1 }
+}
+
+priv fn stay_stuck(locations: core.edges.Locations, stuck: Stuck) needs { core.edges.Host } fails { std.sys.IoError } {
+    let claim = std.sys.Fs.lock_path_within(locations.claim(), LONGER_THAN_ANYBODY_WAITS)?
+    defer std.sys.Fs.Lock.release(move claim)
+    if stuck == .AfterListening {
+        if std.sys.Fs.exists(locations.socket())? { std.sys.Fs.remove(locations.socket())? }
+        let listener = std.sys.Unix.listen_with_mode(locations.socket(), 4, 0o600)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Clock.sleep(LONGER_THAN_ANYBODY_WAITS)
+        return
+    }
+    std.sys.Clock.sleep(LONGER_THAN_ANYBODY_WAITS)
 }
 
 priv fn version_kept_in_this_bundle() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
@@ -29,8 +79,9 @@ priv fn version_kept_in_this_bundle() -> Option<str> needs { std.sys.Fs, std.sys
     version
 }
 
-priv fn version_at_the_end_of_this_program() -> Option<str> needs { std.sys.Fs } {
-    let read: Option<Vec<u8>> = try std.sys.Fs.read("/proc/self/exe")
+pub fn version_at_the_end_of_this_program() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let own: Option<str> = if std.os.linux() { .Some("/proc/self/exe") } else { try std.sys.Process.self_path() }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(own?)
     let program = read?
     let end = program[program.len() - std.num.min(LONGEST_MARK, program.len())..].to_vec()
     let mark = std.bytes.of_str(MARK)

@@ -1,0 +1,90 @@
+namespace releases
+
+priv const HOME_OF_ANA: str = "C:/Users/Ana Maria/AppData/Local/Programs/Vlad"
+
+priv fn windows_receipt(version: str) -> Receipt {
+    Receipt { version: version.clone(), programs: [Installed { path: "$HOME_OF_ANA/$name.exe", sha256: sum_of(b"x") } for name in PROGRAMS] }
+}
+
+priv fn zip_with(places: [str]) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for place in places { archive.put(place, std.bytes.of_str(place), .Deflated)? }
+    archive.to_bytes()
+}
+
+test "a receipt of Windows names its programs on their drive" {
+    let receipt = windows_receipt("0.1.0")
+    assert Receipt.read(receipt.text()) == .Some(receipt.clone())
+    for other in ["C:Users", "Users/Ana", "C:\\Users"] { assert Receipt.read(receipt.text().replace("C:/Users", other)).is_none() }
+}
+
+test "a change of Windows is read back, and names the program that speaks" {
+    let programs: Vec<Replaced> = [Replaced { path: installed.path.clone(), former: sum_of(b"a"), new: sum_of(b"b") } for installed in windows_receipt("0.1.0").programs]
+    let change = Change { from: "0.1.0", to: "0.2.0", starts: 1, programs }
+    assert Change.read(change.text()) == .Some(change.clone())
+    assert change.main_program() == .Some("$HOME_OF_ANA/vlad.exe")
+}
+
+test "a new version for Windows comes in a zip, and only its two programs are taken" {
+    let files = unpacked(zip_with(["LICENSE", "bin/vlad.exe", "bin/vlad-window.exe", "bin/other.exe", "../vlad.exe"])?, .Program, .Full)?
+    assert [file.path.clone() for file in files] == ["vlad-window.exe", "vlad.exe"]
+    assert files[1].bytes == std.bytes.of_str("bin/vlad.exe")
+}
+
+test "a zip that lacks a program or is damaged is left alone" {
+    let .Err(lacking) = try unpacked(zip_with(["bin/vlad.exe"])?, .Program, .Full) else { assert false }
+    assert lacking.explanation.contains("lacks a program")
+    let whole = zip_with(["bin/vlad.exe", "bin/vlad-window.exe"])?
+    let .Err(damaged) = try unpacked(whole.view_of()[..whole.len() - 9], .Program, .Full) else { assert false }
+    assert damaged.explanation == DAMAGED
+}
+
+test "what is kept beside a program of Windows ends so that Windows starts it" {
+    let unit = unit_with("$HOME_OF_ANA/vlad.exe")
+    assert unit.former_beside() == "$HOME_OF_ANA/.vlad.former.exe" && unit.new_beside() == "$HOME_OF_ANA/.vlad.new.exe"
+    assert unit_with("/home/ana/.local/bin/vlad").former_beside() == "/home/ana/.local/bin/.vlad.former"
+}
+
+test "a program steps aside for the new one, comes back, and one that is missing is put there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-aside")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let place = folder.path().replace("\\", "/")
+        let unit = unit_with("$place/vlad.exe")
+        std.sys.write_text(unit.path, "one")?
+        std.sys.write_text(unit.new_beside(), "two")?
+        std.sys.write_text(unit.former_beside(), "zero")?
+        unit.step_aside_for(unit.new_beside(), unit.former_beside())?
+        assert std.sys.Fs.read_text(unit.path)? == "two" && std.sys.Fs.read_text(unit.former_beside())? == "one"
+        unit.step_aside_for(unit.former_beside(), unit.new_beside())?
+        assert std.sys.Fs.read_text(unit.path)? == "one" && std.sys.Fs.read_text(unit.new_beside())? == "two"
+        assert (try unit.step_aside_for("$place/nothing", unit.former_beside())) is .Err(_)
+        assert std.sys.Fs.read_text(unit.path)? == "one"
+        std.sys.Fs.remove(unit.former_beside())?
+        std.sys.Fs.rename(unit.path, unit.former_beside())?
+        unit.step_aside_for(unit.former_beside(), unit.new_beside())?
+        assert std.sys.Fs.read_text(unit.path)? == "one"
+    }
+}
+
+priv layer PowerLostBeforeTheLastRename(place: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to == place { fail std.sys.io(.TimedOut, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+test "the power going out between two steps never leaves a place without its program" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let folder = std.r#test.TempDir.with_prefix("vlad-power")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let unit = unit_with("${folder.path().replace("\\", "/")}/vlad.exe")
+        std.sys.write_text(unit.path, "one")?
+        std.sys.write_text(unit.new_beside(), "two")?
+        provide { PowerLostBeforeTheLastRename(unit.path) } { assert (try unit.step_aside_for(unit.new_beside(), unit.former_beside())) is .Err(_) }
+        assert std.sys.Fs.read_text(unit.path)? == "one"
+        unit.step_aside_for(unit.new_beside(), unit.former_beside())?
+        assert std.sys.Fs.read_text(unit.path)? == "two" && std.sys.Fs.read_text(unit.former_beside())? == "one"
+    }
+}

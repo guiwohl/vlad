@@ -2,6 +2,8 @@ namespace client
 
 priv const NOT_HERE: str = "vlad was not found here"
 
+pub const WINDOWS_IS_NOT_REACHED: str = "A machine with Windows cannot be reached from another one yet."
+
 priv const REACH: [str; 9] = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
 
 const NAME_PRIVATE_FOLDER: str = r#"if [ -z "$XDG_RUNTIME_DIR" ] && [ "$(uname -s)" != Darwin ]; then XDG_RUNTIME_DIR=/run/user/$(id -u); [ -d "$XDG_RUNTIME_DIR" ] || { XDG_RUNTIME_DIR=$HOME/.local/state/vlad/run; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"; }; export XDG_RUNTIME_DIR; fi"#
@@ -23,6 +25,7 @@ ssh "$@" </dev/null
 
 @derive(Eq, Show) enum Saying {
     VladIsNotThere
+    RunsWindows
     KeyIsUnknown
     KeyChanged { explanation: str }
     KeyRefused
@@ -46,14 +49,24 @@ fn asking_for_key(address: contract.machines.Address) -> BridgeCommand {
 }
 
 fn trusting(address: contract.machines.Address, key: HostKey) -> BridgeCommand {
-    let arguments: Vec<str> = ["-c", TRUST_ONE_KEY.clone(), "sh", key.fingerprint.clone(), "-T"]
+    if std.os.target() is .Windows { trusting_without_shell(address, key) } else { trusting_by_shell(address, key) }
+}
+
+fn trusting_by_shell(address: contract.machines.Address, key: HostKey) -> BridgeCommand {
+    let arguments: Vec<str> = ["-c", TRUST_ONE_KEY.clone(), "sh", key.fingerprint.clone()]
+    arguments.append_move(asking_about_key(address))
+    BridgeCommand { program: "sh", arguments }
+}
+
+fn asking_about_key(address: contract.machines.Address) -> Vec<str> {
+    let arguments: Vec<str> = ["-T"]
     for option in ["StrictHostKeyChecking=ask", "BatchMode=no", "PreferredAuthentications=none", "ConnectTimeout=8"] {
         arguments.push("-o")
         arguments.push(option.clone())
     }
     arguments.append_move(destination(address))
     arguments.push("true")
-    BridgeCommand { program: "sh", arguments }
+    arguments
 }
 
 priv fn reaching(address: contract.machines.Address, extra: [str], command: str) -> Vec<str> {
@@ -78,6 +91,7 @@ fn copying_the_key(address: contract.machines.Address) -> str {
 
 fn what_ssh_says(text: str) -> Saying {
     if text.contains(NOT_HERE) { return .VladIsNotThere }
+    if text.contains("'sh'") || text.contains(WINDOWS_IS_NOT_REACHED) { return .RunsWindows }
     if text.contains("HOST IDENTIFICATION HAS CHANGED") { return .KeyChanged(about_the_changed_key(text)) }
     if text.contains("Host key verification failed") { return .KeyIsUnknown }
     if text.contains("Permission denied (") || text.contains("Too many authentication failures") { return .KeyRefused }

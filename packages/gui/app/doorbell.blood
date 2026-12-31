@@ -3,7 +3,9 @@ namespace gui.app
 @derive(Copy, Eq, Show)
 pub enum Opening { Closed, AlreadyOpen }
 
-linear struct Doorbell { claim: std.sys.Fs.Lock, listener: std.os.Fd }
+linear struct Doorbell { claim: std.sys.Fs.Lock, listener: std.os.Fd, visitors: Vec<Visitor> }
+
+priv linear struct Visitor { line: std.os.Fd, heard: std.bytes.Bytes, awaited_until: u64 }
 
 @derive(Eq, Show)
 enum Knock { Rung { wanted_path: Option<contract.Path> }, Quiet }
@@ -14,9 +16,15 @@ priv const PRIVATE_SOCKET: u32 = 0o600
 
 priv const RINGS_WAITING: i32 = 8
 
+priv const VISITORS_AT_ONCE: u64 = 32
+
 priv const LONGEST_WORDS: u64 = 65_536
 
-priv const PATIENCE_WITH_A_VISITOR: u64 = 50_000_000
+priv const PATIENCE_WITH_A_VISITOR: u64 = 1_000_000_000
+
+priv const LISTENED_AGAIN_AFTER: u64 = 10_000_000
+
+priv const PATIENCE_WITH_THE_WINDOW: u64 = 10_000_000_000
 
 fn hang_doorbell(path: str) -> Option<Doorbell> needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let folder = gui.code.parent_of(path)
@@ -27,49 +35,85 @@ fn hang_doorbell(path: str) -> Option<Doorbell> needs { std.sys.Fs, std.sys.Unix
     let listener = std.sys.Unix.listen_with_mode(path, RINGS_WAITING, PRIVATE_SOCKET)?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
-    .Some(Doorbell { claim: move claim, listener: move listener })
+    .Some(Doorbell { claim: move claim, listener: move listener, visitors: [] })
 }
 
 priv fn make_private_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode(path, PRIVATE_FOLDER) catch { problem => if problem.kind != .Exists { fail problem } }
 }
 
-fn ring_doorbell(path: str, wanted: Option<contract.Path>) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+fn ring_doorbell(path: str, wanted: Option<contract.Path>) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let line = std.sys.Unix.connect(path)?
     defer std.sys.Net.close_quiet(move line)
     if wanted is .Some(place) { std.sys.Net.send(line, std.bytes.of_str(place.text).view_of())? }
+    if std.os.target() is .Windows { stay_until_let_in(line)? }
 }
 
-fn Doorbell.answer(doorbell: Doorbell) -> Knock needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
-    match move (try std.sys.Unix.accept(doorbell.listener)) {
-        .Ok(visitor) => {
-            let words = heard_from(visitor)
-            std.sys.Net.close_quiet(move visitor)
-            .Rung { wanted_path: if words.starts_with("/") { .Some(contract.Path { text: words }) } else { .None } }
-        }
-        .Err(_) => .Quiet
-    }
+priv fn stay_until_let_in(line: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.shutdown_write(line)?
+    std.sys.Net.set_nonblocking(line, true)?
+    let nothing = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + PATIENCE_WITH_THE_WINDOW
+    while std.sys.Clock.now() < deadline && heard_more(line, mut nothing) is .Later { std.sys.Clock.sleep(std.time.millis(5)) }
 }
 
-priv fn heard_from(visitor: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
-    let heard = std.bytes.Bytes.new()
-    if (try std.sys.Net.set_nonblocking(visitor, true)).is_err() { return "" }
-    let deadline = std.sys.Clock.now() + PATIENCE_WITH_A_VISITOR
-    while heard.len() < LONGEST_WORDS && std.sys.Clock.now() < deadline {
-        match (try std.sys.Net.recv_upto(visitor, mut heard, LONGEST_WORDS - heard.len())) {
-            .Ok(0) => break
-            .Ok(_) => ()
-            .Err(problem) => {
-                if problem.kind != .WouldBlock { return "" }
-                std.sys.Clock.sleep(std.time.millis(1))
+fn Doorbell.answer(mut doorbell: Doorbell) -> Knock needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    while (try std.sys.Unix.accept(doorbell.listener)) is .Ok(line) { doorbell.receive(move line) }
+    let now = std.sys.Clock.now()
+    let rung: Knock = .Quiet
+    let present = std.mem.replace(mut doorbell.visitors, [])
+    for visitor in move present {
+        let Visitor { line, heard, awaited_until } = move visitor
+        let hearing = if rung is .Quiet { heard_more(line, mut heard) } else { Hearing.Later }
+        match hearing {
+            .Whole => {
+                std.sys.Net.close_quiet(move line)
+                rung = .Rung { wanted_path: path_in(heard) }
             }
+            .Later if now < awaited_until => doorbell.visitors.push(Visitor { line: move line, heard, awaited_until })
+            .Later | .Broken => std.sys.Net.close_quiet(move line)
         }
     }
-    std.text.from_utf8_lossy(heard.view_of())
+    rung
+}
+
+fn Doorbell.listens_again_at(doorbell: Doorbell, now: std.time.Instant) -> Option<std.time.Instant> {
+    if doorbell.visitors.is_empty() { .None } else { .Some(after(now, LISTENED_AGAIN_AFTER)) }
+}
+
+priv fn Doorbell.receive(mut doorbell: Doorbell, move line: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(line, true)).is_err() || doorbell.visitors.len() >= VISITORS_AT_ONCE {
+        std.sys.Net.close_quiet(move line)
+        return
+    }
+    doorbell.visitors.push(Visitor { line: move line, heard: std.bytes.Bytes.new(), awaited_until: std.sys.Clock.now() + PATIENCE_WITH_A_VISITOR })
+}
+
+@derive(Copy, Eq, Show)
+priv enum Hearing { Whole, Later, Broken }
+
+priv fn heard_more(line: std.os.Fd, mut heard: std.bytes.Bytes) -> Hearing needs { std.sys.Net } {
+    while heard.len() < LONGEST_WORDS {
+        match (try std.sys.Net.recv_upto(line, mut heard, LONGEST_WORDS - heard.len())) {
+            .Ok(0) => return .Whole
+            .Ok(_) => ()
+            .Err(problem) => return if problem.kind == .WouldBlock { .Later } else { .Broken }
+        }
+    }
+    .Broken
+}
+
+priv fn path_in(heard: std.bytes.Bytes) -> Option<contract.Path> {
+    let words = std.text.from_utf8_lossy(heard.view_of())
+    if words.starts_with("/") { .Some(contract.Path { text: words }) } else { .None }
 }
 
 fn take_down(move doorbell: Doorbell, path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
-    let Doorbell { claim, listener } = move doorbell
+    let Doorbell { claim, listener, visitors } = move doorbell
+    for visitor in move visitors {
+        let Visitor { line, .. } = move visitor
+        std.sys.Net.close_quiet(move line)
+    }
     std.sys.Net.close_quiet(move listener)
     if (try std.sys.Fs.remove(path)) is .Err(problem) { std.sys.Stdio.eprintln("Vlad could not tidy $path: $problem") }
     std.sys.Fs.Lock.release(move claim)

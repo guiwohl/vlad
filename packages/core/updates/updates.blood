@@ -6,6 +6,8 @@ pub const LOOKED_EVERY_MS: u64 = 86_400_000
 
 pub const TRIED_AGAIN_MS: u64 = 3_600_000
 
+pub const TOLD_AGAIN_MS: u64 = 250
+
 pub const SPREAD_MS: u64 = 1_800_000
 
 @derive(Copy, Eq, Show) pub enum Checks { Daily, OnlyWhenAsked }
@@ -25,6 +27,7 @@ pub const SPREAD_MS: u64 = 1_800_000
 
 @derive(Eq, Show) pub enum Errand {
     Recall
+    TellAnswered
     Look
     Fetch { offer: Offer }
     Prepare { offer: Offer }
@@ -35,6 +38,8 @@ pub const SPREAD_MS: u64 = 1_800_000
 
 @derive(Eq, Show) pub enum Happening {
     Recalled { memory: Memory }
+    AnswerTold
+    AnswerUntold
     NothingToFollow
     Looked { offer: Option<Offer> }
     LookFailed { cause: Cause, explanation: str }
@@ -57,33 +62,42 @@ pub struct State {
     priv origin: Origin
     priv pursuit: Pursuit
     priv look_at_ms: Option<u64>
+    priv tell_at_ms: Option<u64>
     priv spread_ms: u64
     priv is_recalling: bool
     priv has_taken_over: bool
 }
 
 pub fn State.unwatched() -> State {
-    State { standing: .Unknown, offer: .None, origin: .SomethingElse, pursuit: .Resting, look_at_ms: .None, spread_ms: 0, is_recalling: false, has_taken_over: false }
+    State { standing: .Unknown, offer: .None, origin: .SomethingElse, pursuit: .Resting, look_at_ms: .None, tell_at_ms: .None, spread_ms: 0, is_recalling: false, has_taken_over: false }
 }
 
 pub fn State.begin(mut state: State, chance: u64) -> core.Reaction {
     state.spread_ms = chance % SPREAD_MS
     state.is_recalling = true
-    asking(.Recall)
+    let reaction = asking(.Recall)
+    reaction.then(asking(.TellAnswered))
+    reaction
 }
 
 pub fn State.standing(state: State) -> contract.updates.Standing { state.standing.clone() }
 
-pub fn State.next_deadline(state: State, checks: Checks) -> Option<u64> {
+pub fn State.next_deadline(state: State, checks: Checks) -> Option<u64> { core.sooner(state.tell_at_ms, state.next_look(checks)) }
+
+priv fn State.next_look(state: State, checks: Checks) -> Option<u64> {
     if checks == .Daily && state.pursuit == .Resting { state.look_at_ms } else { .None }
 }
 
 pub fn State.time_passed(mut state: State, checks: Checks, now_ms: u64) -> core.Reaction {
-    let .Some(due_ms) = state.next_deadline(checks) else { return core.Reaction.none() }
-    if due_ms > now_ms { return core.Reaction.none() }
+    let reaction = core.Reaction.none()
+    if is_due(state.tell_at_ms, now_ms) {
+        state.tell_at_ms = .None
+        reaction.then(asking(.TellAnswered))
+    }
+    if !is_due(state.next_look(checks), now_ms) { return reaction }
     state.look_at_ms = .None
     state.pursuit = .ByItself
-    let reaction = if state.standing is .Placed(_) { asking(.KeepNew) } else { core.Reaction.none() }
+    if state.standing is .Placed(_) { reaction.then(asking(.KeepNew)) }
     reaction.then(asking(.Look))
     reaction
 }
@@ -120,7 +134,11 @@ pub fn State.new_program_failed(mut state: State, explanation: str) -> core.Reac
 pub fn State.happened(mut state: State, happening: Happening, checks: Checks, now_ms: u64) -> core.Reaction {
     match happening {
         .Recalled(memory) => state.recall(memory, checks, now_ms)
-        .NothingToFollow => core.Reaction.none()
+        .NothingToFollow | .AnswerTold => core.Reaction.none()
+        .AnswerUntold => {
+            state.tell_at_ms = .Some(now_ms + TOLD_AGAIN_MS)
+            core.Reaction.none()
+        }
         .Looked(found) => {
             let .Some(offer) = found else {
                 state.offer = .None
@@ -217,6 +235,8 @@ priv fn State.stand(mut state: State, standing: contract.updates.Standing) -> co
 priv fn State.may_look_when_asked(state: State) -> bool {
     (state.is_recalling || state.origin == .ThisInstaller) && !(state.standing is .Ready(_) | .Placing(_)) && (state.has_taken_over || !(state.standing is .Placed(_)))
 }
+
+priv fn is_due(at_ms: Option<u64>, now_ms: u64) -> bool { if at_ms is .Some(due_ms) { due_ms <= now_ms } else { false } }
 
 priv fn asking(errand: Errand) -> core.Reaction { core.Reaction.asking(.Errand(.Updates(errand.clone()))) }
 
