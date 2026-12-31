@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string] $Program)
 $ErrorActionPreference = 'Stop'
 $Program = (Resolve-Path $Program).Path
 $TrialHome = Join-Path $env:USERPROFILE "vlad-trial-$PID"
-New-Item -ItemType Directory $TrialHome, "$TrialHome\Local", "$TrialHome\Roaming" | Out-Null
+New-Item -ItemType Directory $TrialHome, "$TrialHome\Local", "$TrialHome\Roaming", "$TrialHome\Desktop", "$TrialHome\Documents" | Out-Null
 $env:USERPROFILE = $TrialHome
 $env:LOCALAPPDATA = "$TrialHome\Local"
 $env:APPDATA = "$TrialHome\Roaming"
@@ -11,7 +11,7 @@ $env:VLAD_INSTANCE = 'trial'
 $Doors = "$TrialHome\Local\vlad\trial"
 
 function Show-Evidence {
-    Get-ChildItem -Recurse -File $TrialHome | ForEach-Object {
+    Get-ChildItem -Recurse -File $TrialHome | Where-Object { $_.FullName -notlike "$TrialHome\AppData\*" } | ForEach-Object {
         "--- $($_.FullName) ($($_.Length) bytes)"
         if ($_.Length -lt 20000 -and $_.Extension -in '.log', '.sock', '.txt', '.standing', '.json') { Get-Content $_.FullName -ErrorAction SilentlyContinue }
     }

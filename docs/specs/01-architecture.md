@@ -36,6 +36,7 @@ so it almost never needs an update.
   half received, and tries each file on disk once.
 - A holder tells what it can in `holder-1.standing` beside its socket: that it can renew itself, and which
   program it refused and why. The core never sends the request to a holder that did not tell.
+- On Windows a holder cannot be handed over; it goes on as it was until it holds nothing ([why](13-windows.md#terminals)).
 - A holder with another protocol version keeps serving its terminals until they end.
 
 ## Two programs
@@ -43,7 +44,7 @@ so it almost never needs an update.
 | Program | Holds | Needs |
 |---|---|---|
 | `vlad` | The commands, the core, the holder, the bridge and the terminal interface | The C library only, so it runs on a server |
-| `vlad-window` | The desktop window | On Linux wgpu, Wayland and the font libraries; on macOS only the system |
+| `vlad-window` | The desktop window | On Linux wgpu, Wayland and the font libraries; on macOS and Windows only the system |
 
 `vlad` starts `vlad-window`, found beside itself and then on `PATH`, as a process apart from the terminal. The
 prompt returns once the window says it is up. A window that is not installed, or lacks a library, is
@@ -81,7 +82,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `usage` | Meter readings, agent limits and token history, from text to figures | nothing of ours |
 | `cursor_request` | Whether a program has asked for a cursor shape, read from its output | nothing of ours |
 | `project` | Files, watching and git of one directory | `machine`, `ordering` |
-| `machine` | What the operating system tells and does: processes, private folders, shared memory, the trash; one form for Linux, one for macOS | nothing of ours |
+| `machine` | What the operating system tells and does: processes, private folders, shared memory, the trash; one form each for Linux, macOS and Windows | nothing of ours |
 | `mac_desktop` | The calls to AppKit and Core Text: light and dark, less motion, the folder panel, the names of fonts | nothing of ours |
 | `windows_desktop` | The calls to Win32 for the window: light and dark, less motion, the folder dialog, the names of fonts, notices, and waking the window when a socket has something | nothing of ours |
 | `renewal` | Noticing that the running program was replaced on disk, and executing it again in its place | `machine` |

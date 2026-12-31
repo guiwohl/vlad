@@ -325,7 +325,7 @@ the clipboard is read and four times a second while a notification stays open. N
 
 ### On macOS
 
-Everything above has a second form, chosen when compiling: `Desktop.Mac` in `desktop_on_mac.blood`, `FolderPicker.Panel` and
+Everything above has a second form, chosen when compiling: `DesktopOnMac` in `packages/window/desktop_on_mac.blood`, `FolderPicker.Panel` and
 `DesktopMotion.Workspace`. They call AppKit through the package `mac_desktop`.
 
 | What | On Linux | On macOS |
