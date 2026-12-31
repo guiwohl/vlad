@@ -5,7 +5,7 @@ pub const VERSION: str = contract.PRODUCT_VERSION
 pub fn main() -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.ProcSys } {
     let asked = asked(std.os.args())
     if hook_call(asked.words) is .Some(call) {
-        provide { machine.Kernel } { answer_hook(call) }
+        provide { machine.Kernel, Destination.Fixed(.Usual) } { answer_hook(call) }
         return 0
     }
     let parsed = try cli.parse_versioned<cli.Grammar>("vlad", VERSION, asked.words)
@@ -17,16 +17,36 @@ pub fn main() -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Random, std.sy
             provide { std.tasks.PoolTasks, core.MachineHost, std.sys.TlsRoots.Live, std.sys.Dns.Live, releases.Publisher.GitHub(VERSION) } { serve_core() }
         }
         .Ok(.Tui) => {
-            provide { machine.Kernel, tui.Terminal } { finish(try open_terminal_interface(), asked.format) }
+            provide { machine.Kernel, tui.Terminal } { open_terminal_interface_as(asked) }
         }
         .Ok(command) => {
-            provide { machine.Kernel } { obey(command, asked.format) }
+            provide { machine.Kernel } { obey(command, asked) }
         }
         .Err(usage) => cli.report(usage.clone())
     }
 }
 
-fn obey(command: cli.Grammar, format: Format) -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Process, machine.Kernel } {
+fn obey(command: cli.Grammar, asked: Asked) -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Process, machine.Kernel } {
+    match (try whereabouts_for(command, asked)) {
+        .Ok(whereabouts) => provide { Destination.Fixed(whereabouts) } { obey_there(command, asked.format) }
+        .Err(failure) => complain(failure, asked.format)
+    }
+}
+
+priv fn open_terminal_interface_as(asked: Asked) -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Process, machine.Kernel, tui.Terminal } {
+    match (try whereabouts_for(.Tui, asked)) {
+        .Ok(whereabouts) => provide { Destination.Fixed(whereabouts) } { finish(try open_terminal_interface(), asked.format) }
+        .Err(failure) => complain(failure, asked.format)
+    }
+}
+
+priv fn whereabouts_for(command: cli.Grammar, asked: Asked) -> Whereabouts
+    needs { core.edges.Host, std.sys.Env, std.sys.Process, machine.Kernel } fails { Failure } {
+    if asked.machine is .Some(_) && refusal_of_another_machine(command) is .Some(refused) { fail refused }
+    provide { Destination.Fixed(.Usual) } { whereabouts_of(asked.machine)? }
+}
+
+priv fn obey_there(command: cli.Grammar, format: Format) -> u8 needs { core.edges.Host, std.sys.Env, std.sys.Process, machine.Kernel, Destination } {
     match command {
         .Agent(.Report { .. }) => {
             answer_hook(.Misused(REPORT_USAGE))
@@ -57,7 +77,7 @@ priv fn exit_of(findings: [Finding]) -> u8 {
     0
 }
 
-priv fn perform(command: cli.Grammar) -> Answer needs { Reach, std.sys.Fs, std.sys.Process } fails { Failure } {
+priv fn perform(command: cli.Grammar) -> Answer needs { Reach, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
     match command {
         .Open(path) => window_opened(path)?
         .Core(action) => match action {
@@ -71,6 +91,7 @@ priv fn perform(command: cli.Grammar) -> Answer needs { Reach, std.sys.Fs, std.s
         }
         .Space(action) => run_space(action)?
         .Tab(action) => run_tab(action)?
+        .Machine(action) => run_machine(action)?
         .Config(action) => run_config(action)?
         .Update => brought_up_to_date()?
         .Docs(.Settings(file)) => settings_reference_written(file)?

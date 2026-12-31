@@ -1,0 +1,67 @@
+namespace cli
+
+@derive(Eq, Show) pub enum Whereabouts {
+    Usual
+    Here
+    Listed { name: str, address: contract.machines.Address }
+}
+
+pub shareable service Destination { fn asked() -> Whereabouts from {}; }
+
+layer Destination.Fixed(whereabouts: Whereabouts): Destination { fn asked() -> Whereabouts { whereabouts.clone() } }
+
+pub fn host_of_core() -> Option<str> needs { std.sys.Env, Destination } fails { Failure } {
+    match Destination.asked() {
+        .Here => .None
+        .Listed { name, .. } => .Some(name)
+        .Usual => {
+            let named = client.named_host() catch { problem => fail wrong_usage(problem.explanation()) }
+            let .Some(host) = named else { return .None }
+            .Some(host.name().to_owned())
+        }
+    }
+}
+
+fn place_of_core() -> client.CorePlace needs { std.sys.Env, Destination } fails { Failure } {
+    match Destination.asked() {
+        .Here => .ThisMachine(local_socket()?)
+        .Listed { address, .. } => client.place_at(address)
+        .Usual => client.core_place() catch {
+            client.NoCorePlace.NoSocket { problem } => fail unreachable(problem.explanation())
+            client.NoCorePlace.NoHost { problem } => fail wrong_usage(problem.explanation())
+        }
+    }
+}
+
+fn line_to_core() -> client.Connection needs { Destination } {
+    if Destination.asked() is .Listed { .. } { client.Connection.sparing_older_cores() } else { client.Connection.new() }
+}
+
+fn command_there(host: str, command: str) -> str needs { Destination } {
+    let .Listed { address, .. } = Destination.asked() else { return "ssh $host $command" }
+    let port = if address.port is .Some(number) { "-p $number " } else { "" }
+    "ssh $port${address.host} $command"
+}
+
+fn in_words_of_the_list(move explanation: str) -> str needs { Destination } {
+    let .Listed { name, address } = Destination.asked() else { return explanation }
+    client.trouble_in_words(name, address, explanation)
+}
+
+fn whereabouts_of(asked: Option<str>) -> Whereabouts needs { Reach } fails { Failure } {
+    let .Some(name) = asked else { return .Usual }
+    if name.trim().is_empty() { fail wrong_usage("Name a machine after --on. See them with: vlad machine list") }
+    let known = list_of_machines()?
+    if known.this_machine == name { return .Here }
+    let listed = machine_named(known, name)?
+    if listed.attendance == .Paused { fail unreachable("${listed.name} is paused. Speak to it again with: vlad machine connect ${client.as_one_word(listed.name)}") }
+    .Listed { name: listed.name.clone(), address: listed.address.clone() }
+}
+
+fn refusal_of_another_machine(command: cli.Grammar) -> Option<Failure> {
+    match command {
+        .Space(_) | .Tab(_) | .Config(_) | .Tui | .Update | .Core(.Start | .Status | .Stop { .. }) => .None
+        .Open(_) => .Some(wrong_usage("The window does not take --on. To see one machine alone, use: vlad --on NAME tui"))
+        _ => .Some(wrong_usage("--on goes with commands that ask a core: space, tab, config, core, tui and update."))
+    }
+}
