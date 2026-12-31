@@ -52,6 +52,17 @@ function Measure-Typing([string] $state) {
     if ($waits[$Letters / 2] -gt 4000) { throw "nothing typed was seen with $state" }
 }
 
+function Wait-Rest {
+    $window = Get-Process -Id (Get-Keeper window.sock)
+    foreach ($attempt in 1..15) {
+        $before = $window.TotalProcessorTime
+        Start-Sleep -Seconds 3
+        $window.Refresh()
+        if (($window.TotalProcessorTime - $before).TotalMilliseconds -lt 100) { return }
+    }
+    throw 'the window with several machines never came to rest'
+}
+
 function Wait-Standing([string] $machine, [string] $words) {
     foreach ($attempt in 1..60) {
         $list = & $Program machine list 2>&1 | Out-String
@@ -95,7 +106,7 @@ try {
     Invoke-Vlad machine, connect, elm
     Wait-Standing elm 'Connected'
     Invoke-Vlad config, set, sidebar.sections, 'usage,spaces,files'
-    Start-Sleep -Seconds 5
+    Wait-Rest
     $window = Get-Process -Id (Get-Keeper window.sock)
     $before = $window.TotalProcessorTime.TotalMilliseconds
     $changes = [EchoMeter]::Changes(0, 0, 1024, 712, 10)

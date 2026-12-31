@@ -2,6 +2,7 @@ function Get-FarProcess([string] $service) { [int](Get-CimInstance Win32_Service
 
 function Stop-Far([string] $service) {
     taskkill /T /F /PID (Get-FarProcess $service) | Out-Host
+    $global:LASTEXITCODE = 0
     (Get-Service $service).WaitForStatus('Stopped', '00:00:20')
 }
 
