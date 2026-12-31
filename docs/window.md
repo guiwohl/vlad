@@ -89,8 +89,10 @@ The switcher tells how many agents wait outside.
 machine is a `client.OnMachine`; what was shown is let go and forgotten by `take_up`. The figures, terminals and files of
 another machine are followed only while shown. Settings, updates of this program and the list belong to this machine.
 
-A machine that is away keeps its last known spaces, quiet. Closing waits only for machines that can be reached and names the
-one that holds text. The product version of another machine is not known, so its contract is told. A new space starts in the
+A machine that is away keeps its last known spaces, quiet. What is typed or asked of it is refused at once by a card; only
+edits of an open file are kept for its return. Closing waits only for machines that can be reached, and asks at once, naming
+machine and file, when one out of reach has unsaved changes. Becoming new and taking a machine off the list ask the same.
+An answer that comes after the person typed elsewhere moves nothing. A new space starts in the
 home of that machine, or in the folder of its first space while the home is unknown. The aliases offered come from `Host`
 lines of `~/.ssh/config`; an `Include` is not followed.
 

@@ -20,7 +20,7 @@ hold one `Connection` per machine and show them together. Cores never speak to e
 | Standing | A person reads | Offered |
 |---|---|---|
 | Connecting | Connecting | |
-| Connected | its version and round trip | |
+| Connected | how far away it is | |
 | Unknown key | the fingerprint, asked once | Trust, Cancel |
 | Key changed | that it is not the one ssh knows, and where ssh has it | Try again |
 | Key refused | what ssh said, and the ssh-copy-id line | Copy, Try again |
@@ -36,7 +36,17 @@ Only the fingerprint a person said yes to is trusted: `ssh` itself is asked to a
 fingerprint, so another key shown in between is refused. A key that changed is never offered.
 
 A machine that goes away keeps its last known spaces on screen, quiet and marked with its standing. Nothing typed is
-sent to another machine or replayed blindly.
+sent to another machine.
+
+While another machine is not connected, every command to it is refused at once and nothing waits for it. A command that was
+unanswered when the line dropped ends as unknown and is never sent again. Only edits of an open document, with undo and
+save, are kept and go on when it returns. The core of this machine keeps what is asked during its short restart.
+
+A line that held for less than 5 s does not count as success: the next attempt waits longer.
+
+The distance is the time from sending a command that changes nothing to its answer, the shortest of three, first measured
+2 s after the start and then at most once a minute, only when the program is awake anyway. No core tells its product
+version, so none is shown.
 
 ## Installing there
 

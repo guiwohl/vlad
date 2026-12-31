@@ -52,7 +52,8 @@ only to the terminal shown, and what waits for another machine is asked when tha
 | Enter on a heading | Its menu: trust the key, install, try again, connect, rename, pause, update, take off the list |
 
 The letter of a session on another machine begins with the number of that machine, such as `2a`. A machine that is away
-keeps its last known spaces, without colours of work, and Vlad does not wait for it when leaving.
+keeps its last known spaces, without colours of work. What is typed or asked of it is refused at once, never sent later.
+Leaving does not wait for it, but asks first when a file there has unsaved changes.
 
 ## Mouse and clipboard
 
