@@ -1,0 +1,135 @@
+namespace cli
+
+priv const STANDS_WITHIN_NS: u64 = 15_000_000_000
+
+priv const INSTALLED_WITHIN_NS: u64 = 1_800_000_000_000
+
+priv const LOOKED_EVERY_NS: u64 = 2_000_000
+
+@derive(Copy, Eq, Show) enum Consent { Given, Asked }
+
+fn everyone_looked_at() -> Vec<client.KnownMachine> needs { Reach } fails { Failure } {
+    let deadline = std.sys.Clock.now() + STANDS_WITHIN_NS
+    provide { client.Lines.Live, client.Errands.Live } {
+        let fleet = client.Fleet.new(place_of_core()?)
+        while !(knows_the_list(fleet) && fleet.machines().all({ known => is_decided(known.standing) })) && std.sys.Clock.now() < deadline { let _ = moved_on(mut fleet)? }
+        if !knows_the_list(fleet) { fail unreachable("The core did not answer in time.") }
+        fleet.machines()
+    }
+}
+
+fn standing_of(listed: contract.machines.Listed) -> client.Standing needs { Reach } fails { Failure } {
+    provide { client.Lines.Live, client.Errands.Live } {
+        let fleet = client.Fleet.new(place_of_core()?)
+        settled_standing(mut fleet, listed)?
+    }
+}
+
+fn standing_after_asking_for_trust(listed: contract.machines.Listed, trusted: Option<str>) -> client.Standing needs { Reach, std.sys.Stdio } fails { Failure } {
+    provide { client.Lines.Live, client.Errands.Live } {
+        let fleet = client.Fleet.new(place_of_core()?)
+        let standing = settled_standing(mut fleet, listed)?
+        let .UnknownKey(key) = standing else { return standing }
+        if !is_trusted(listed, key, trusted)? { return standing }
+        fleet.trust(.Another(listed.machine), key)
+        settled_standing(mut fleet, listed)?
+    }
+}
+
+fn installed_on(listed: contract.machines.Listed, consent: Consent) -> str needs { Reach, std.sys.Stdio } fails { Failure } {
+    provide { client.Lines.Live, client.Errands.Live } {
+        let fleet = client.Fleet.new(place_of_core()?)
+        let offer = match settled_standing(mut fleet, listed)? {
+            .WithoutVlad(offer) | .OlderVlad(offer) => offer
+            .Connected { .. } => return "Vlad already answers on ${listed.name}. Bring it up to date with: vlad machine update ${client.as_one_word(listed.name)}"
+            standing => fail not_done(words_for_standing(listed, standing))
+        }
+        if consent == .Asked { ask_before_installing(listed, offer)? }
+        fleet.install(.Another(listed.machine), offer)
+        let version = followed_installation(mut fleet, listed)?
+        let standing = settled_standing(mut fleet, listed)?
+        if standing is .Connected { .. } { return "Vlad $version is on ${listed.name} and answers." }
+        fail not_done("Vlad $version is on ${listed.name}, but does not answer yet. ${words_for_standing(listed, standing)}")
+    }
+}
+
+priv fn is_trusted(listed: contract.machines.Listed, key: client.HostKey, trusted: Option<str>) -> bool needs { std.sys.Stdio } fails { Failure } {
+    if trusted is .Some(fingerprint) {
+        if fingerprint == key.fingerprint { return true }
+        fail not_done("${listed.name} shows ${key.fingerprint}, not $fingerprint. It was not trusted.")
+    }
+    if !std.sys.Stdio.is_tty(0) { return false }
+    says_yes("This machine does not know the key of ${listed.name} yet.\n  ${key.kind} ${key.fingerprint}\nCompare it with the one there. Trust it? [y/N] ")
+}
+
+priv fn ask_before_installing(listed: contract.machines.Listed, offer: client.Offer) needs { std.sys.Stdio } fails { Failure } {
+    if !std.sys.Stdio.is_tty(0) { fail not_done("Vlad would be put into ${offer.folder} on ${listed.name}. Say so with --yes.") }
+    if !says_yes("Install Vlad on ${listed.name}, into ${offer.folder}? [y/N] ") { fail not_done("Nothing was installed.") }
+}
+
+priv fn says_yes(question: str) -> bool needs { std.sys.Stdio } {
+    let written = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(question))
+    if written is .Err(_) { return false }
+    let heard = std.bytes.Bytes.new()
+    let read = try std.sys.Stdio.read_in(mut heard)
+    if read is .Err(_) { return false }
+    let answer = std.text.ascii_lower_str(std.text.from_utf8_lossy(heard.view_of()).trim())
+    answer == "y" || answer == "yes"
+}
+
+priv fn followed_installation(mut fleet: client.Fleet, listed: contract.machines.Listed) -> str
+    needs { client.Lines, client.Errands, Reach, std.sys.Stdio } fails { Failure } {
+    let deadline = std.sys.Clock.now() + INSTALLED_WITHIN_NS
+    let shown: Option<client.Stage> = .None
+    while std.sys.Clock.now() < deadline {
+        for change in moved_on(mut fleet)? {
+            match change {
+                .Installed { version, .. } => return version.clone()
+                .InstallationFailed { stage, explanation, .. } => fail not_done("${stage_word(stage)} failed: $explanation ${listed.name} is as it was.")
+                _ => {}
+            }
+        }
+        if fleet.standing(.Another(listed.machine)) is .Some(.Installing(progress)) && shown != .Some(progress.stage()) {
+            shown = .Some(progress.stage())
+            std.sys.Stdio.eprintln("${stage_word(progress.stage())}...")
+        }
+    }
+    fail not_done("The installation did not end in time.")
+}
+
+priv fn settled_standing(mut fleet: client.Fleet, listed: contract.machines.Listed) -> client.Standing
+    needs { client.Lines, client.Errands, Reach } fails { Failure } {
+    let deadline = std.sys.Clock.now() + STANDS_WITHIN_NS
+    loop {
+        let _ = moved_on(mut fleet)?
+        let standing = fleet.standing(.Another(listed.machine)) ?? .Connecting
+        if is_decided(standing) || std.sys.Clock.now() >= deadline { return standing }
+    }
+}
+
+priv fn moved_on(mut fleet: client.Fleet) -> Vec<client.FleetChange> needs { client.Lines, client.Errands, Reach } fails { Failure } {
+    let told = fleet.step(std.time.Instant { ns: std.sys.Clock.now() }) { => core_started_here() }
+    if fleet.standing(.ThisMachine) is .Some(.Away { explanation, .. }) { fail unreachable(explanation) }
+    if fleet.standing(.ThisMachine) is .Some(.NewerVlad(explanation) | .Unsupported(explanation)) { fail unreachable(explanation) }
+    if told.is_empty() { std.sys.Clock.sleep(std.time.nanos(LOOKED_EVERY_NS)) }
+    told
+}
+
+priv fn core_started_here() -> client.CoreStart needs { Reach } {
+    match (try start_local_core()) {
+        .Ok(_) => .Started
+        .Err(failure) => .Failed(failure.explanation.clone())
+    }
+}
+
+priv fn knows_the_list(fleet: client.Fleet) -> bool {
+    let .Some(here) = fleet.connection(.ThisMachine) else { return false }
+    here.mirror().machines().is_some()
+}
+
+priv fn is_decided(standing: client.Standing) -> bool {
+    match standing {
+        .Connecting | .Installing(_) | .Connected { round_trip: .None, .. } => false
+        _ => true
+    }
+}

@@ -1,0 +1,213 @@
+namespace client
+
+priv const ERRAND_LOOKED_AT_EVERY_NS: u64 = 20_000_000
+
+priv const ERRAND_PATIENCE_NS: u64 = 60_000_000_000
+
+@derive(Copy, Eq, Show) enum Reason { VladIsMissing, VladIsOlder }
+
+@derive(Eq, Show) enum Task {
+    LearnKey
+    Trust { key: HostKey }
+    Probe { reason: Reason }
+}
+
+enum Work {
+    Nothing
+    Due { task: Task }
+    Running { task: Task, deadline: std.time.Instant }
+    Installing { offer: Offer, former: Standing, carriage: Carriage }
+}
+
+struct Member {
+    machine: contract.machines.Machine
+    name: str
+    address: Option<contract.machines.Address>
+    place: CorePlace
+    connection: Connection
+    standing: Standing
+    work: Work
+    connected_at: Option<std.time.Instant>
+}
+
+fn Member.here(place: CorePlace) -> Member {
+    let connection = Connection.new()
+    if place is .ThisMachine(_) { connection.follow(.Machines) }
+    Member {
+        machine: .ThisMachine, name: "This machine", address: .None, place: place.clone(), connection,
+        standing: .Connecting, work: .Nothing, connected_at: .None,
+    }
+}
+
+fn Member.elsewhere(listed: contract.machines.Listed) -> Member {
+    let connection = Connection.sparing_older_cores()
+    connection.follow(.Organisation)
+    Member {
+        machine: .Another(listed.machine), name: listed.name.clone(), address: .Some(listed.address.clone()), place: place_at(listed.address), connection,
+        standing: if listed.attendance == .Paused { .Paused } else { .Connecting }, work: .Nothing, connected_at: .None,
+    }
+}
+
+fn Member.is_spoken_to(member: Member) -> bool {
+    member.work is .Nothing && member.standing is .Connecting | .Connected { .. } | .Away { .. }
+}
+
+fn Member.stand(mut member: Member, move standing: Standing) -> Vec<FleetChange> {
+    if member.standing == standing { return [] }
+    member.standing = standing
+    [.StandingChanged(member.machine)]
+}
+
+fn Member.start_over(mut member: Member) {
+    member.connection.hurry()
+    member.standing = .Connecting
+    member.work = .Nothing
+    member.connected_at = .None
+}
+
+fn Member.wake_at(member: Member, now: std.time.Instant) -> Option<std.time.Instant> {
+    match member.work {
+        .Due(_) => .Some(std.time.Instant { ns: 0 })
+        .Running { .. } | .Installing { .. } => .Some(later(now, ERRAND_LOOKED_AT_EVERY_NS))
+        .Nothing => if member.is_spoken_to() { member.connection.wake_at() } else { .None }
+    }
+}
+
+fn Member.converse(mut member: Member, now: std.time.Instant, start_core: () -> CoreStart) -> Vec<FleetChange> needs { Lines } {
+    let heard = provide { ByteStream.OfMachine(member.machine, member.place.clone()) } { member.connection.step(now, start_core) }
+    let told = member.settle_standing(now, heard)
+    for change in heard { told.push(.Heard { machine: member.machine, change: change.clone() }) }
+    told
+}
+
+priv fn Member.settle_standing(mut member: Member, now: std.time.Instant, heard: [Change]) -> Vec<FleetChange> {
+    match member.connection.status().to_owned() {
+        .NotStarted => []
+        .Greeting(_) => if member.standing is .Connected { .. } { member.stand(.Connecting) } else { [] }
+        .Connected => member.stand_connected(now, heard)
+        .Waiting { retry_at, explanation } => {
+            member.connected_at = .None
+            if member.address is .Some(address) { return member.stand_apart(address, explanation, retry_at) }
+            if member.connection.failures <= FAILURES_WHILE_STARTING { member.stand(.Connecting) } else { member.stand(.Away { explanation: without_prefix(explanation), retry_at }) }
+        }
+        .Refused(explanation) => {
+            if member.connection.is_older_than_core() { return member.stand(.NewerVlad(explanation)) }
+            if member.address.is_none() { return member.stand(.Unsupported(explanation)) }
+            member.work = .Due(.Probe(.VladIsOlder))
+            member.stand(.Connecting)
+        }
+    }
+}
+
+priv const FAILURES_WHILE_STARTING: u64 = 6
+
+priv fn Member.stand_connected(mut member: Member, now: std.time.Instant, heard: [Change]) -> Vec<FleetChange> {
+    let core = member.connection.core_version()
+    if member.connected_at is .None { member.connected_at = .Some(now) }
+    if member.standing is .Connected { round_trip: .Some(_), .. } { return [] }
+    let has_answered = heard.any { change => change is .Loaded(_) }
+    let .Some(since) = member.connected_at else { return [] }
+    let round_trip: Option<std.time.Duration> = if has_answered { .Some(std.time.nanos(now.ns - since.ns)) } else { .None }
+    member.stand(.Connected { core, round_trip })
+}
+
+priv fn Member.stand_apart(
+    mut member: Member, address: contract.machines.Address, explanation: str, retry_at: std.time.Instant,
+) -> Vec<FleetChange> {
+    match what_ssh_says(explanation) {
+        .VladIsNotThere => {
+            member.work = .Due(.Probe(.VladIsMissing))
+            member.stand(.Connecting)
+        }
+        .KeyIsUnknown => {
+            member.work = .Due(.LearnKey)
+            member.stand(.Connecting)
+        }
+        .KeyChanged(said) => member.stand(.KeyChanged(said))
+        .KeyRefused => member.stand(.KeyRefused { explanation: without_prefix(explanation), remedy: copying_the_key(address) })
+        .Nothing(said) => member.stand(.Away { explanation: said, retry_at })
+    }
+}
+
+fn Member.go_on_with(mut member: Member, now: std.time.Instant) -> Vec<FleetChange> needs { Errands } {
+    let .Some(address) = member.address.clone() else { return [] }
+    match std.mem.replace(mut member.work, .Nothing) {
+        .Due(task) => {
+            try {
+                Errands.begin(member.machine, task.command(address))?
+                if task is .Probe(_) { feed_whole(member.machine, LOOK_AROUND)? }
+            } catch {
+                Broken { explanation } => return member.give_up(explanation, now)
+                problem => return member.give_up(problem.explanation(), now)
+            }
+            Errands.finish_feeding(member.machine)
+            member.work = .Running { task, deadline: later(now, ERRAND_PATIENCE_NS) }
+            []
+        }
+        .Running { task, deadline } => {
+            if Errands.ended(member.machine) is .Some(ended) { return member.conclude(task, ended, now) }
+            if now >= deadline {
+                Errands.abandon(member.machine)
+                return member.give_up("ssh did not answer in time.", now)
+            }
+            member.work = .Running { task, deadline }
+            []
+        }
+        other => {
+            member.work = move other
+            []
+        }
+    }
+}
+
+fn Unreachable.explanation(problem: Unreachable) -> str {
+    match problem {
+        .NobodyListens => "Nobody listens there."
+        .Failed(explanation) => explanation.clone()
+    }
+}
+
+priv fn feed_whole(machine: contract.machines.Machine, text: str) needs { Errands } fails { Broken } {
+    let _ = Errands.feed(machine, std.bytes.Bytes.from_vec(std.bytes.of_str(text)), 0)?
+}
+
+priv fn Task.command(task: Task, address: contract.machines.Address) -> BridgeCommand {
+    match task {
+        .LearnKey => asking_for_key(address)
+        .Trust(key) => trusting(address, key)
+        .Probe(_) => script_at(address)
+    }
+}
+
+priv fn Member.conclude(mut member: Member, task: Task, ended: Ended, now: std.time.Instant) -> Vec<FleetChange> {
+    match task {
+        .LearnKey => {
+            if ended.code == 0 {
+                member.start_over()
+                return []
+            }
+            if what_ssh_says(ended.complained) is .KeyIsUnknown && key_shown_in(ended.complained) is .Some(key) { return member.stand(.UnknownKey(key)) }
+            member.give_up("The key of that machine could not be read.", now)
+        }
+        .Trust(_) => {
+            member.start_over()
+            [.StandingChanged(member.machine)]
+        }
+        .Probe(reason) => {
+            let .Some(there) = surroundings_in(ended.said) else {
+                let said = ended.complained.trim()
+                return member.give_up(if said.is_empty() { "That machine did not say what it is." } else { said }, now)
+            }
+            match there.weigh() {
+                .DoesNotSuit(explanation) => member.stand(.Unsupported(explanation))
+                .Suits(offer) => member.stand(if reason == .VladIsMissing { .WithoutVlad(offer) } else { .OlderVlad(offer) })
+            }
+        }
+    }
+}
+
+priv fn Member.give_up(mut member: Member, explanation: str, now: std.time.Instant) -> Vec<FleetChange> {
+    member.connection.wait_again(now, explanation)
+    let retry_at = member.connection.wake_at() ?? now
+    member.stand(.Away { explanation: explanation.clone(), retry_at })
+}

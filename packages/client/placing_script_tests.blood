@@ -1,0 +1,101 @@
+namespace client
+
+priv const PACK: str = r#"set -eu
+mkdir -p "$1/pack/bin" "$1/pack/share/applications" "$1/pack/share/icons/hicolor/scalable/apps"
+printf '#!/bin/sh
+%s
+' "$2" >"$1/pack/bin/vlad"
+printf '#!/bin/sh
+' >"$1/pack/bin/vlad-window"
+chmod 755 "$1/pack/bin/vlad" "$1/pack/bin/vlad-window"
+printf 'Exec=vlad
+' >"$1/pack/share/applications/vlad.desktop"
+printf 'drawing' >"$1/pack/share/icons/hicolor/scalable/apps/vlad.svg"
+tar -czf "$1/archive" -C "$1/pack" bin share
+sha256sum "$1/archive" | cut -d ' ' -f 1
+"#
+
+priv fn packed(folder: str, program: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(std.sys.Command { args: ["-c", PACK.clone(), "sh", folder.clone(), program.clone()], ..std.sys.command("sh") })?.stdout.trim()
+}
+
+priv const PACK_FOR_SERVERS: str = r#"set -eu
+mkdir -p "$1/server/bin"
+printf '#!/bin/sh
+echo vlad 0.3.0
+' >"$1/server/bin/vlad"
+chmod 755 "$1/server/bin/vlad"
+tar -czf "$1/archive" -C "$1/server" bin
+sha256sum "$1/archive" | cut -d ' ' -f 1
+"#
+
+priv fn packed_for_servers(folder: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(std.sys.Command { args: ["-c", PACK_FOR_SERVERS.clone(), "sh", folder.clone()], ..std.sys.command("sh") })?.stdout.trim()
+}
+
+priv fn placed(folder: str, sum: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$folder/script", placing_script())?
+    let environment: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=$folder/home", "XDG_RUNTIME_DIR=/nowhere"]
+    let command = "mkdir -p $$HOME; cat $folder/script $folder/archive | ${receiving_and_placing(sum)}"
+    std.sys.Process.run_status(std.sys.Command { args: ["-c", command], env: .Some(environment), ..std.sys.command("sh") })?
+}
+
+@target(os: "linux")
+@tag("processes")
+test "a version is put in place whole, and one that fails leaves the former in place" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let temporary = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let folder = temporary.path().clone()
+        let program = "$folder/home/.local/bin/vlad"
+
+        let first = placed(folder, packed(folder, "echo vlad 0.1.0")?)?
+        assert version_placed(first.stdout) == .Some("0.1.0")
+        let former = std.sys.Fs.read_text(program)?
+
+        let damaged = placed(folder, "0000")?
+        assert damaged.status != .Code(0) && damaged.stderr.contains("damaged")
+        let mute = placed(folder, packed(folder, "echo no library >&2; exit 1")?)?
+        assert mute.status != .Code(0) && mute.stderr.contains("no library")
+        assert std.sys.Fs.read_text(program)? == former
+
+        let next = packed(folder, "echo vlad 0.2.0")?
+        std.sys.Fs.rename("$folder/home/.local/share/applications", "$folder/aside")?
+        std.sys.write_text("$folder/home/.local/share/applications", "in the way")?
+        assert placed(folder, next)?.status != .Code(0)
+        assert std.sys.Fs.read_text(program)? == former
+        assert std.sys.Fs.read_text("$folder/home/.local/state/vlad/installed")?.contains("version 0.1.0")
+        std.sys.Fs.remove("$folder/home/.local/share/applications")?
+        std.sys.Fs.rename("$folder/aside", "$folder/home/.local/share/applications")?
+        assert version_placed(placed(folder, next)?.stdout) == .Some("0.2.0")
+
+        std.sys.write_text(program, "somebody else's")?
+        let foreign = placed(folder, next)?
+        assert foreign.status != .Code(0) && foreign.stderr.contains("was not put there by the installer")
+        assert std.sys.Fs.read_text(program)? == "somebody else's"
+    }
+}
+
+@target(os: "linux")
+@tag("processes")
+test "the program for servers is put in place alone, and nothing of a window stays beside it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let temporary = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let folder = temporary.path().clone()
+        let home = "$folder/home"
+        let whole = placed(folder, packed(folder, "echo vlad 0.2.0")?)?
+        assert version_placed(whole.stdout) == .Some("0.2.0") && std.sys.Fs.exists("$home/.local/bin/vlad-window")?
+
+        let alone = placed(folder, packed_for_servers(folder)?)?
+        assert version_placed(alone.stdout) == .Some("0.3.0")
+        for gone in [".local/bin/vlad-window", ".local/share/applications/vlad.desktop", ".local/share/icons/hicolor/scalable/apps/vlad.svg"] {
+            assert !std.sys.Fs.exists("$home/$gone")?
+        }
+        let programs = [line.clone() for line in std.sys.Fs.read_text("$home/.local/state/vlad/installed")?.lines() if line.starts_with("program ")]
+        assert programs.len() == 1 && programs[0].ends_with(" $home/.local/bin/vlad")
+
+        let whole_again = placed(folder, packed(folder, "echo vlad 0.4.0")?)?
+        assert version_placed(whole_again.stdout) == .Some("0.4.0") && std.sys.Fs.exists("$home/.local/bin/vlad-window")?
+    }
+}

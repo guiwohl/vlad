@@ -1,0 +1,105 @@
+namespace client
+
+priv const NOT_HERE: str = "vlad was not found here"
+
+priv const REACH: [str; 9] = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+
+const NAME_PRIVATE_FOLDER: str = r#"if [ -z "$XDG_RUNTIME_DIR" ] && [ "$(uname -s)" != Darwin ]; then XDG_RUNTIME_DIR=/run/user/$(id -u); [ -d "$XDG_RUNTIME_DIR" ] || { XDG_RUNTIME_DIR=$HOME/.local/state/vlad/run; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"; }; export XDG_RUNTIME_DIR; fi"#
+
+priv const FIND_AND_BRIDGE: str = r#"for vlad in "$(command -v vlad)" "$HOME/.local/bin/vlad"; do [ -x "$vlad" ] && exec "$vlad" bridge; done; echo vlad was not found here >&2; exit 127"#
+
+priv const TRUST_ONE_KEY: str = r#"
+folder=$(mktemp -d) || exit 1
+trap 'rm -rf "$folder"' EXIT
+cat >"$folder/answer" <<'ANSWER'
+#!/bin/sh
+case $1 in *yes/no/*) echo "$VLAD_TRUSTED" ;; *) echo no ;; esac
+ANSWER
+chmod 700 "$folder/answer"
+export VLAD_TRUSTED="$1" SSH_ASKPASS="$folder/answer" SSH_ASKPASS_REQUIRE=force
+shift
+ssh "$@" </dev/null
+"#
+
+@derive(Eq, Show) enum Saying {
+    VladIsNotThere
+    KeyIsUnknown
+    KeyChanged { explanation: str }
+    KeyRefused
+    Nothing { explanation: str }
+}
+
+pub fn place_at(address: contract.machines.Address) -> CorePlace {
+    .Elsewhere(BridgeCommand { program: "ssh", arguments: reaching(address, [], "sh -c '$NAME_PRIVATE_FOLDER; $FIND_AND_BRIDGE'") })
+}
+
+fn script_at(address: contract.machines.Address) -> BridgeCommand {
+    BridgeCommand { program: "ssh", arguments: reaching(address, [], "sh -s") }
+}
+
+fn command_at(address: contract.machines.Address, command: str) -> BridgeCommand {
+    BridgeCommand { program: "ssh", arguments: reaching(address, [], command) }
+}
+
+fn asking_for_key(address: contract.machines.Address) -> BridgeCommand {
+    BridgeCommand { program: "ssh", arguments: reaching(address, ["-v"], "true") }
+}
+
+fn trusting(address: contract.machines.Address, key: HostKey) -> BridgeCommand {
+    let arguments: Vec<str> = ["-c", TRUST_ONE_KEY.clone(), "sh", key.fingerprint.clone(), "-T"]
+    for option in ["StrictHostKeyChecking=ask", "BatchMode=no", "PreferredAuthentications=none", "ConnectTimeout=8"] {
+        arguments.push("-o")
+        arguments.push(option.clone())
+    }
+    arguments.append_move(destination(address))
+    arguments.push("true")
+    BridgeCommand { program: "sh", arguments }
+}
+
+priv fn reaching(address: contract.machines.Address, extra: [str], command: str) -> Vec<str> {
+    let arguments = REACH.to_vec()
+    for option in extra { arguments.push(option.clone()) }
+    arguments.append_move(destination(address))
+    arguments.push(command.clone())
+    arguments
+}
+
+priv fn destination(address: contract.machines.Address) -> Vec<str> {
+    let words: Vec<str> = if address.port is .Some(port) { ["-p", "$port"] } else { [] }
+    words.push("--")
+    words.push(address.host.clone())
+    words
+}
+
+fn copying_the_key(address: contract.machines.Address) -> str {
+    let port = if address.port is .Some(number) { "-p $number " } else { "" }
+    "ssh-copy-id $port${address.host}"
+}
+
+fn what_ssh_says(text: str) -> Saying {
+    if text.contains(NOT_HERE) { return .VladIsNotThere }
+    if text.contains("HOST IDENTIFICATION HAS CHANGED") { return .KeyChanged(about_the_changed_key(text)) }
+    if text.contains("Host key verification failed") { return .KeyIsUnknown }
+    if text.contains("Permission denied (") || text.contains("Too many authentication failures") { return .KeyRefused }
+    .Nothing(without_prefix(text))
+}
+
+fn without_prefix(text: str) -> str { (text.strip_prefix("ssh ended: ") ?? text).trim() }
+
+fn key_shown_in(text: str) -> Option<HostKey> {
+    let found: Option<HostKey> = .None
+    for line in text.lines() {
+        let words = line.trim().split(" ")
+        if words.len() == 6 && line.contains("Server host key: ") && words[5].starts_with("SHA256:") {
+            found = .Some(HostKey { kind: words[4].clone(), fingerprint: words[5].clone() })
+        }
+    }
+    found
+}
+
+priv fn about_the_changed_key(text: str) -> str {
+    let kept = [line.trim() for line in text.lines() if line.contains("Offending")]
+    let explanation = "The key of this machine is not the one ssh knows. It was set up anew, or somebody stands in between."
+    if kept.is_empty() { return explanation }
+    "$explanation ssh says: ${std.text.join(kept, " ")}"
+}

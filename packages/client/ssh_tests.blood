@@ -1,0 +1,60 @@
+namespace client
+
+priv const FAR: contract.machines.Address = contract.machines.Address { host: "ana@faraway", port: .Some(2222) }
+
+test "a machine of the list is reached by ssh without questions and its address is never an option" {
+    let .Elsewhere(bridge) = place_at(FAR) else { assert false }
+    assert bridge.program == "ssh" && bridge.arguments.contains("BatchMode=yes")
+    let marker = bridge.arguments.find_index { word => word == "--" } ?? 0
+    assert bridge.arguments.view_of()[marker - 2..marker + 2].to_vec() == ["-p", "2222", "--", "ana@faraway"]
+    for command in [bridge, trusting(FAR, HostKey { kind: "ssh-ed25519", fingerprint: "SHA256:abc" }), asking_for_key(FAR), script_at(FAR)] {
+        assert !command.arguments.any { word => word.contains("StrictHostKeyChecking=no") || word.contains("accept-new") }
+    }
+}
+
+test "what ssh says decides what a person is offered" {
+    assert what_ssh_says("ssh ended: vlad was not found here") == .VladIsNotThere
+    assert what_ssh_says("ssh ended: No ED25519 host key is known for faraway.\nHost key verification failed.") == .KeyIsUnknown
+    assert what_ssh_says("ssh ended: ana@faraway: Permission denied (publickey).") == .KeyRefused
+    assert what_ssh_says("ssh ended: ssh: connect to host faraway port 22: Connection refused") == .Nothing("ssh: connect to host faraway port 22: Connection refused")
+}
+
+test "a key that changed is never taken for one that is only unknown" {
+    let said = "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nOffending ED25519 key in /home/ana/.ssh/known_hosts:3\nHost key verification failed."
+    let .KeyChanged(explanation) = what_ssh_says(said) else { assert false }
+    assert explanation.contains("known_hosts:3")
+}
+
+test "the fingerprint shown is the one of the machine ssh stopped at" {
+    let said = "debug1: Server host key: ssh-ed25519 SHA256:jump\r\ndebug1: Server host key: ssh-ed25519 SHA256:last\r\nHost key verification failed.\r\n"
+    assert key_shown_in(said) == .Some(HostKey { kind: "ssh-ed25519", fingerprint: "SHA256:last" })
+    assert key_shown_in("Host key verification failed.") == .None
+}
+
+test "the line that copies a key names the port only when there is one" {
+    assert copying_the_key(FAR) == "ssh-copy-id -p 2222 ana@faraway"
+    assert copying_the_key(contract.machines.Address { host: "faraway", port: .None }) == "ssh-copy-id faraway"
+}
+
+@tag("processes")
+test "a machine that names no private folder for sockets is given one in its home" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let home = folder.path().clone()
+        std.sys.Fs.make_dir_all("$home/.local/bin")?
+        std.sys.write_text("$home/.local/bin/vlad", "#!/bin/sh\necho \"$$1 $$XDG_RUNTIME_DIR\"\n")?
+        std.sys.write_text("$home/id", "#!/bin/sh\necho nobody-here\n")?
+        assert heard_from_bridge(home, [])? == "bridge $home/.local/state/vlad/run"
+        assert std.sys.Fs.stat("$home/.local/state/vlad/run")?.mode.to_u32() & 511 == 448
+        assert heard_from_bridge(home, ["XDG_RUNTIME_DIR=/kept"])? == "bridge /kept"
+    }
+}
+
+priv fn heard_from_bridge(home: str, extra: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Elsewhere(bridge) = place_at(FAR) else { return "" }
+    let command = "chmod 700 $$HOME/id $$HOME/.local/bin/vlad; ${bridge.arguments[bridge.arguments.len() - 1]}"
+    let environment: Vec<str> = ["PATH=$home:/usr/bin:/bin", "HOME=$home"]
+    environment.append_move(extra.clone())
+    std.sys.Process.run_status(std.sys.Command { args: ["-c", command], env: .Some(environment), ..std.sys.command("sh") })?.stdout.trim()
+}

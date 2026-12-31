@@ -156,7 +156,9 @@ flowchart LR
     bridge <-->|"local socket"| core["core<br/>(other machine)"]
 ```
 
-With `VLAD_HOST=user@host`, a client runs `vlad bridge` there through `ssh`. The bridge copies bytes between the two
+A client keeps one such line for each machine of [the list](commands.md), and each line fails and returns by itself. Cores
+never speak to each other. `vlad machine install` fetches and checks the program here and sends it through `ssh`.
+Outside the list, with `VLAD_HOST=user@host`, a client runs `vlad bridge` there through `ssh`. The bridge copies bytes between the two
 and understands none of them. No port is opened. The limits are listed in [Remote](specs/01-architecture.md#remote).
 
 ## How the code is divided

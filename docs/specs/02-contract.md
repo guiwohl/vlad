@@ -11,7 +11,7 @@ colours or layout. One exception: a window tells how its terminals look, because
 - **Snapshot**: the full state of one subject at a revision. Sent on subscribe and after a gap.
 
 Subjects: `organisation` (spaces and tabs), `terminal`, `glimpse`, `document`, `tree`, `git`, `settings`,
-`meters`, `usage`, `jumping`, `editor folders`, and `folder tree` and `folder git` for each of those. A client subscribes to what it shows and pays for nothing else.
+`meters`, `usage`, `jumping`, `editor folders`, `machines`, and `folder tree` and `folder git` for each of those. A client subscribes to what it shows and pays for nothing else.
 
 ## Rules
 
@@ -47,6 +47,10 @@ starts anew. A client knows with it that a session has ended before it has seen 
 
 `Updates` came with 2.6: where the core stands with a new version, sent whole at once and again whenever it changes. A client
 asks to look, to put the ready version in place, to keep it, or to bring the former one back and why.
+
+`Machines` came with 2.7: the list of other machines, sent whole at once, then each change alone. Clients read it from the
+core of this machine only. The same subject hands out the published program for another system, fetched and checked by
+the core: `ObtainProgram` is asked again while it answers `ProgramArriving`, then `ReadProgram` gives it in pieces.
 
 ## Documents
 
