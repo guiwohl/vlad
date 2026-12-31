@@ -29,7 +29,17 @@ function Click-At([int] $x, [int] $y) {
     Start-Sleep -Milliseconds 300
 }
 
+function Assert-InFront {
+    $window = Get-Keeper $(if ($env:VLAD_HOST) { "window-$env:VLAD_HOST.sock" } else { 'window.sock' })
+    foreach ($attempt in 1..50) {
+        if ([ConsoleWatch]::InFront() -eq $window) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "the window of Vlad, process $window, is not in front; in front is $([ConsoleWatch]::DescribeInFront())"
+}
+
 function Send-Keys([string] $keys) {
+    Assert-InFront
     [System.Windows.Forms.SendKeys]::SendWait($keys)
     Start-Sleep -Milliseconds 300
 }

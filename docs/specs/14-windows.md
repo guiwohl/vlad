@@ -139,4 +139,8 @@ of the programs come from their `package.blood`; the version there follows `PROD
 | `scripts/windows/unanswered-trial.ps1` | A new core that ends at once, one that hangs before it listens, one that listens and never answers, and one that hangs while a client keeps asking for a core: each is ended, the former version answers again and a terminal lives through all; one that takes 15 seconds to begin is waited for |
 | `scripts/windows/broken-install-trial.ps1` | An installer whose second move or receipt fails changes nothing, not even files of others in its places; a program that cannot be put back is kept; and one stopped at work is finished by the next or taken out whole |
 
+The `sshd` of the trials runs as a service, as on a real computer: outside one, it opens a console window on the desktop for each session.
+Each trial watches the desktop from its beginning, tells which programs Vlad started, and fails when a console window appears, with the
+processes it comes from. Nothing is typed while the window of Vlad is not in front.
+
 They change the theme of the account, move the pointer, and the last ones change `ssh` and the `Path`. They belong on a throwaway machine.

@@ -51,6 +51,7 @@ try {
         Wait-Process -Id $process -Timeout 20 -ErrorAction SilentlyContinue
         if (Get-Process -Id $process -ErrorAction SilentlyContinue) { throw "process $process stayed after the core was stopped" }
     }
+    Assert-NoConsole
     'NOTHING STAYED BEHIND'
 } catch {
     Show-Evidence

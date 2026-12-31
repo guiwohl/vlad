@@ -87,6 +87,7 @@ try {
     if (-not (Get-Process -Id $renewed -ErrorAction SilentlyContinue)) { throw 'the new window is not there' }
     if (-not (Get-Process -Id $shell -ErrorAction SilentlyContinue)) { throw 'the session ended with the window' }
     "the window became process $renewed and the terminal is still process $shell"
+    Assert-NoConsole
     'WINDOW PROVEN'
 } catch {
     Save-Picture 'failure'
