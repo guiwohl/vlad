@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include <windows.h>
+#include "program_lines.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,8 +18,6 @@ enum {
     NUMBER_OF_HANGUP = 1,
     NUMBER_OF_KILL = 9,
     NUMBER_OF_TERMINATE = 15,
-    LONGEST_LINE = 32767,
-    LONGEST_PATH = 32768,
     PIECE_BYTES = 1 << 16,
 };
 
@@ -39,10 +38,6 @@ typedef struct Terminal {
 
 static SRWLOCK guard = SRWLOCK_INIT;
 static Terminal *terminals = NULL;
-
-wchar_t *vlad_machine_wide(const char *text, size_t bytes);
-
-bool vlad_machine_push_word(wchar_t *line, const wchar_t *word);
 
 static int32_t error_of(DWORD reason) {
     switch (reason) {
@@ -135,75 +130,6 @@ static bool begin(LPTHREAD_START_ROUTINE work, Terminal *terminal) {
     return false;
 }
 
-static wchar_t *full_place(const uint8_t *place, uint64_t bytes) {
-    wchar_t *given = vlad_machine_wide((const char *)place, bytes > 0 ? (size_t)bytes - 1 : 0);
-    wchar_t *full = calloc(LONGEST_PATH, sizeof *full);
-    bool is_told = given && full && *given && GetFullPathNameW(given, LONGEST_PATH - 1, full, NULL) > 0;
-    free(given);
-    if (is_told) return full;
-    free(full);
-    return NULL;
-}
-
-static const wchar_t *value_in(const wchar_t *environment, const wchar_t *name) {
-    size_t length = wcslen(name);
-    for (const wchar_t *entry = environment; entry && *entry; entry += wcslen(entry) + 1) {
-        if (_wcsnicmp(entry, name, length) == 0 && entry[length] == L'=') return entry + length + 1;
-    }
-    return NULL;
-}
-
-static bool find_program(const wchar_t *name, const wchar_t *folder, const wchar_t *path, wchar_t *into) {
-    static const wchar_t *const ENDINGS[] = {L".exe", L".com", L".cmd", L".bat"};
-    bool has_place = wcspbrk(name, L"/\\:") != NULL;
-    const wchar_t *looked_in = has_place ? folder : path;
-    for (size_t at = 0; at < sizeof ENDINGS / sizeof *ENDINGS; at++) {
-        if (SearchPathW(looked_in, name, ENDINGS[at], LONGEST_PATH, into, NULL) > 0) {
-            const wchar_t *ending = wcsrchr(into, L'.');
-            for (size_t known = 0; ending && known < sizeof ENDINGS / sizeof *ENDINGS; known++) {
-                if (_wcsicmp(ending, ENDINGS[known]) == 0) return true;
-            }
-        }
-    }
-    return false;
-}
-
-static bool is_script(const wchar_t *program) {
-    const wchar_t *ending = wcsrchr(program, L'.');
-    return ending && (_wcsicmp(ending, L".cmd") == 0 || _wcsicmp(ending, L".bat") == 0);
-}
-
-static bool push_words(wchar_t *line, const uint8_t *words, uint64_t bytes, bool are_for_script) {
-    uint64_t from = strnlen((const char *)words, (size_t)bytes) + 1;
-    while (from < bytes) {
-        size_t length = strnlen((const char *)words + from, (size_t)(bytes - from));
-        wchar_t *word = vlad_machine_wide((const char *)words + from, length);
-        bool is_pushed = word && !(are_for_script && wcspbrk(word, L"\"%\r\n")) && vlad_machine_push_word(line, word);
-        free(word);
-        if (!is_pushed) return false;
-        from += length + 1;
-    }
-    return true;
-}
-
-static wchar_t *line_for(const wchar_t *program, const uint8_t *words, uint64_t bytes) {
-    wchar_t *line = calloc(LONGEST_LINE + 1, sizeof *line);
-    if (!line) return NULL;
-    bool are_for_script = is_script(program);
-    wchar_t *inner = calloc(LONGEST_LINE + 1, sizeof *inner);
-    bool fits = inner && vlad_machine_push_word(inner, program) && push_words(inner, words, bytes, are_for_script)
-        && wcslen(line) + wcslen(inner) + 16 < LONGEST_LINE;
-    if (fits && are_for_script) {
-        wcscpy(line, L"cmd.exe /d /s /c \"");
-        wcscat(line, inner);
-        wcscat(line, L"\"");
-    } else if (fits) wcscpy(line, inner);
-    free(inner);
-    if (fits) return line;
-    free(line);
-    return NULL;
-}
-
 static LPPROC_THREAD_ATTRIBUTE_LIST attributes_for(HPCON console) {
     SIZE_T bytes = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &bytes);
@@ -239,7 +165,7 @@ static DWORD start_in_console(Terminal *terminal, const wchar_t *program, wchar_
     PROCESS_INFORMATION started = {0};
     how.lpAttributeList = attributes_for(terminal->console);
     if (!how.lpAttributeList) return ERROR_NOT_ENOUGH_MEMORY;
-    if (is_script(program)) {
+    if (vlad_holder_is_script(program)) {
         GetSystemDirectoryW(interpreter, MAX_PATH - 16);
         wcscat(interpreter, L"\\cmd.exe");
         program = interpreter;
@@ -282,14 +208,14 @@ int32_t vlad_holder_spawn(const uint8_t *words, uint64_t words_bytes, const uint
     terminal->holders = 1;
     terminal->job = CreateJobObjectW(NULL, NULL);
     terminal->drained = CreateEventW(NULL, TRUE, FALSE, NULL);
-    wchar_t *place = full_place(folder, folder_bytes);
+    wchar_t *place = vlad_holder_full_place(folder, folder_bytes);
     wchar_t *surroundings = vlad_machine_wide((const char *)environment, (size_t)environment_bytes);
     wchar_t *name = vlad_machine_wide((const char *)words, strnlen((const char *)words, (size_t)words_bytes));
     wchar_t *program = calloc(LONGEST_PATH, sizeof *program);
     DWORD reason = ERROR_NOT_ENOUGH_MEMORY;
     if (terminal->job && terminal->drained && surroundings && name && program) {
-        reason = find_program(name, place, value_in(surroundings, L"PATH"), program) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
-        wchar_t *said = reason == ERROR_SUCCESS ? line_for(program, words, words_bytes) : NULL;
+        reason = vlad_holder_find_program(name, place, vlad_holder_value_in(surroundings, L"PATH"), program) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        wchar_t *said = reason == ERROR_SUCCESS ? vlad_holder_line_for(program, words, words_bytes) : NULL;
         if (reason == ERROR_SUCCESS && !said) reason = ERROR_INVALID_PARAMETER;
         if (reason == ERROR_SUCCESS) reason = open_console(terminal, cells);
         if (reason == ERROR_SUCCESS) reason = start_in_console(terminal, program, said, place, surroundings);

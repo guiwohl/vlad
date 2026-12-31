@@ -48,7 +48,8 @@ try {
     Save-Picture 'dark'
 
     Send-Keys '"typed $PID" > typed.txt; Get-ChildItem~'
-    "what was typed in the window arrived in the terminal: $(Wait-Text "$TrialHome\typed.txt")"
+    $shell = (Wait-Text "$TrialHome\typed.txt") -replace '\D'
+    "what was typed in the window arrived in the terminal, process $shell"
     Save-Picture 'typed'
 
     Send-Keys '"a{ç}{ã}o" | Set-Content -Encoding utf8 accents.txt~'
@@ -102,6 +103,14 @@ try {
     Start-Sleep -Seconds 12
     Save-Picture 'update'
     if (-not (Get-Process -Id $window -ErrorAction SilentlyContinue)) { throw 'the window ended' }
+    Click-At 954 560
+    Start-Sleep -Seconds 6
+    Save-Picture 'renewed'
+    $renewed = Get-Keeper window.sock
+    if ($renewed -eq $window -or (Get-Process -Id $window -ErrorAction SilentlyContinue)) { throw 'the window did not become new' }
+    if (-not (Get-Process -Id $renewed -ErrorAction SilentlyContinue)) { throw 'the new window is not there' }
+    if (-not (Get-Process -Id $shell -ErrorAction SilentlyContinue)) { throw 'the session ended with the window' }
+    "the window became process $renewed and the terminal is still process $shell"
     'WINDOW PROVEN'
 } catch {
     Save-Picture 'failure'
