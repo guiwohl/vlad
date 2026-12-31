@@ -6,12 +6,12 @@
 </p>
 
 <p align="center">
-  Vlad is an agents manager and code editor for Linux and macOS<br>
+  Vlad is an agents manager and code editor for Linux, macOS and Windows<br>
   Written in <a href="https://github.com/anomalyco/blood">blood</a>
 </p>
 
 <p align="center">
-  <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> beta &nbsp;·&nbsp; <b>Windows</b> coming soon
+  <b>Linux</b> ready &nbsp;·&nbsp; <b>macOS</b> beta &nbsp;·&nbsp; <b>Windows</b> beta
 </p>
 
 https://github.com/user-attachments/assets/23aca22a-cf94-47b1-bef5-0de93913879a
@@ -22,6 +22,7 @@ https://github.com/user-attachments/assets/23aca22a-cf94-47b1-bef5-0de93913879a
 - **You see who needs you.** A mark in the sidebar and a notification, the moment an agent stops to ask.
 - **Every session on one wall.** `Ctrl+Shift+A` opens the Crypt, where they all run side by side.
 - **Any session is two keys away.** Press `Ctrl+B`, then its letter.
+- **All your machines in one window.** Add one by its SSH name and Vlad installs itself there. Show them all, or only one.
 - **It works in a terminal too.** `vlad tui` shows the same sessions, over SSH as well.
 - **Markdown is edited on the finished page.** Or beside its source, with Vim keys if you like.
 - **Your limits stay in sight.** So do the tokens each project spent.
@@ -57,10 +58,17 @@ measured. [How we measured, and the sources](docs/comparison.md).
 curl -fsSL https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.sh | sh
 ```
 
-It asks nothing and needs no root. New versions are offered in the window and installed with one click.
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.ps1 | iex
+```
+
+It asks nothing and needs no root or administrator. New versions are offered in the window and installed with one click.
 [What it needs, and how to build it yourself](docs/install.md).
 
-On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet.
+On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet. On Windows it carries no signature
+Microsoft knows, and so far it was tried only on test machines.
 
 ## Use
 
@@ -68,6 +76,7 @@ On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have trie
 vlad agent hooks install              # agents tell Vlad when they need you
 vlad space add notes ~/notes          # a space keeps sessions together
 vlad tab open notes --agent claude    # or codex, opencode
+vlad machine add my-server            # a machine you reach with ssh
 vlad                                  # open the window
 ```
 
@@ -82,7 +91,7 @@ vlad                                  # open the window
 
 ## Before you try it
 
-This is version 0.1. Linux is ready, macOS is a beta and Windows comes after them.
+This is version 0.2. Linux is ready, macOS and Windows are betas.
 There are no plugins, on purpose. If you want panes you can split any way you like, tmux is still the better choice.
 
 ## Learn more
