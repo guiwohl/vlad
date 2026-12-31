@@ -33,8 +33,8 @@ window started from inside a terminal outlives it, with the terminals of its own
 of its own (`setsid`). A job would hold them all, and closing one tab would end every terminal of the other core.
 
 A pseudo console belongs to the process that made it and cannot be handed over. So **a holder never becomes a new program while
-it holds terminals**. It says so in its standing file, goes on as it was, and leaves after its last terminal ends; the next one
-is of the new version. The core and the window do become new: they start the new program and end themselves, so their process
+it holds terminals**. It says so in its standing file, goes on as it was, and leaves after its last terminal ends, whether or not a core came back to it
+in between; the next one is of the new version. The core and the window do become new: they start the new program and end themselves, so their process
 number changes. The new one first waits for the former to be gone, or it would find its door still taken and leave.
 
 ## A core on another machine
