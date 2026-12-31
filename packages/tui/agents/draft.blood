@@ -8,19 +8,21 @@ enum DraftSubject {
     ItemName { item: contract.organisation.Item }
     TabName { tab: contract.TabId }
     TabCode { tab: contract.TabId }
+    NewMachine
+    MachineName { machine: contract.machines.Machine }
 }
 
 @derive(Copy, Eq, Show)
-enum FieldKind { Name, Directory, Letter }
+enum FieldKind { Name, Directory, Letter, Address }
 
 @derive(Eq, Show)
 struct Field { kind: FieldKind, entry: tui.typing.Entry }
 
 @derive(Copy, Eq, Show)
-enum DraftProblem { LetterMissing, NameMissing, DirectoryMissing, DirectoryNotAbsolute }
+enum DraftProblem { LetterMissing, NameMissing, DirectoryMissing, DirectoryNotAbsolute, HomeUnknown, AddressMissing }
 
 @derive(Eq, Show)
-struct Draft { subject: DraftSubject, fields: Vec<Field>, current: u64, refused: Option<DraftProblem> }
+struct Draft { subject: DraftSubject, fields: Vec<Field>, current: u64, refused: Option<DraftProblem>, offered: Vec<str> }
 
 fn Draft.new_folder(place: contract.organisation.ItemPlace) -> Draft { drafting(.NewFolder(place), [field(.Name, "")]) }
 
@@ -34,7 +36,13 @@ fn Draft.tab_name(tab: contract.organisation.Tab) -> Draft { drafting(.TabName(t
 
 fn Draft.tab_code(tab: contract.TabId, code: str) -> Draft { drafting(.TabCode(tab), [field(.Letter, code)]) }
 
-priv fn drafting(subject: DraftSubject, move fields: Vec<Field>) -> Draft { Draft { subject, fields, current: 0, refused: .None } }
+fn Draft.new_machine() -> Draft { drafting(.NewMachine, [field(.Address, "")]) }
+
+fn Draft.machine_name(machine: contract.machines.Machine, name: str) -> Draft { drafting(.MachineName(machine), [field(.Name, name)]) }
+
+fn Draft.offer(mut draft: Draft, addresses: [str]) { draft.offered = addresses.to_vec() }
+
+priv fn drafting(subject: DraftSubject, move fields: Vec<Field>) -> Draft { Draft { subject, fields, current: 0, refused: .None, offered: [] } }
 
 priv fn field(kind: FieldKind, text: str) -> Field { Field { kind, entry: tui.typing.Entry.of(text) } }
 
@@ -45,6 +53,8 @@ fn Draft.title(draft: Draft) -> str {
         .Directory(_) => "Change directory"
         .ItemName(_) | .TabName(_) => "Rename"
         .TabCode(_) => "Letter to jump by"
+        .NewMachine => "Add machine"
+        .MachineName(_) => "Rename"
     }
 }
 
@@ -55,6 +65,8 @@ fn Draft.act(draft: Draft) -> str {
         .Directory(_) => "Change directory"
         .ItemName(_) | .TabName(_) => "Rename"
         .TabCode(_) => "Use this letter"
+        .NewMachine => "Add machine"
+        .MachineName(_) => "Rename"
     }
 }
 
@@ -63,6 +75,7 @@ fn FieldKind.label(kind: FieldKind) -> str {
         .Name => "Name"
         .Directory => "Directory"
         .Letter => "Letter"
+        .Address => "Address"
     }
 }
 
@@ -72,6 +85,8 @@ fn DraftProblem.explanation(problem: DraftProblem) -> str {
         .NameMissing => "Give it a name."
         .DirectoryMissing => "Say in which directory its terminals start."
         .DirectoryNotAbsolute => "Write the whole path, starting with / or ~."
+        .HomeUnknown => "Write the whole path, starting with /."
+        .AddressMissing => "Write how ssh reaches it, such as ada@forge."
     }
 }
 
@@ -79,26 +94,36 @@ fn Draft.press(mut draft: Draft, press: tui.keys.Press) {
     draft.refused = .None
     let count = draft.fields.len()
     match press.chord() {
+        "Down" if !draft.offered.is_empty() => draft.take_offered(1)
+        "Up" if !draft.offered.is_empty() => draft.take_offered(draft.offered.len() - 1)
         "Tab" | "Down" => draft.current = (draft.current + 1) % count
         "Shift+Tab" | "Up" => draft.current = (draft.current + count - 1) % count
         _ => { let _ = draft.fields[draft.current].entry.press(press) }
     }
 }
 
+priv fn Draft.take_offered(mut draft: Draft, steps: u64) {
+    let written = draft.fields[0].entry.text.clone()
+    let next = if draft.offered.find_index({ address => address == written }) is .Some(at) { (at + steps) % draft.offered.len() } else if steps == 1 { 0 } else { draft.offered.len() - 1 }
+    draft.fields[0].entry = tui.typing.Entry.of(draft.offered[next])
+}
+
 fn Draft.insert(mut draft: Draft, text: str) { draft.fields[draft.current].entry.insert(text) }
 
-fn Draft.problem(draft: Draft) -> Option<(u64, DraftProblem)> {
+fn Draft.problem(draft: Draft, home: str) -> Option<(u64, DraftProblem)> {
     for index in 0..draft.fields.len() {
-        if field_problem(draft.fields[index]) is .Some(problem) { return .Some((index, problem)) }
+        if field_problem(draft.fields[index], home) is .Some(problem) { return .Some((index, problem)) }
     }
     .None
 }
 
-priv fn field_problem(field: Field) -> Option<DraftProblem> {
+priv fn field_problem(field: Field, home: str) -> Option<DraftProblem> {
     let text = field.entry.text.trim()
     if field.kind == .Name { return if text.is_empty() { .Some(.NameMissing) } else { .None } }
     if field.kind == .Letter { return if text.is_empty() { .Some(.LetterMissing) } else { .None } }
+    if field.kind == .Address { return if text.is_empty() { .Some(.AddressMissing) } else { .None } }
     if text.is_empty() { return .Some(.DirectoryMissing) }
+    if text.starts_with("~") && home.is_empty() { return .Some(.HomeUnknown) }
     if text.starts_with("/") || text == "~" || text.starts_with("~/") { .None } else { .Some(.DirectoryNotAbsolute) }
 }
 
@@ -107,15 +132,17 @@ fn Draft.refuse(mut draft: Draft, at: u64, problem: DraftProblem) {
     draft.refused = .Some(problem)
 }
 
-fn Draft.command(draft: Draft, home: str) -> contract.organisation.Command {
+fn Draft.command(draft: Draft, home: str, starting_folder: str) -> contract.Command {
     let first = draft.fields[0].entry.text.trim().clone()
     match draft.subject {
-        .NewFolder(place) => .CreateFolder { name: first, place }
-        .NewSpace(place) => .CreateSpace { name: first, directory: contract.Path { text: home.clone() }, place }
-        .Directory(space) => .SetDirectory { space, directory: whole_path(first, home) }
-        .ItemName(item) => .Rename { item, name: first }
-        .TabName(tab) => .RenameTab { tab, name: first }
-        .TabCode(tab) => .ChooseCode { tab, code: first }
+        .NewFolder(place) => .Organisation(.CreateFolder { name: first, place })
+        .NewSpace(place) => .Organisation(.CreateSpace { name: first, directory: contract.Path { text: starting_folder.clone() }, place })
+        .Directory(space) => .Organisation(.SetDirectory { space, directory: whole_path(first, home) })
+        .ItemName(item) => .Organisation(.Rename { item, name: first })
+        .TabName(tab) => .Organisation(.RenameTab { tab, name: first })
+        .TabCode(tab) => .Organisation(.ChooseCode { tab, code: first })
+        .NewMachine => .Machines(.Add { address: first, name: .None })
+        .MachineName(machine) => .Machines(.Rename { machine, name: first })
     }
 }
 

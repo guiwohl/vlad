@@ -1,0 +1,138 @@
+namespace tui
+
+priv const AN_HOUR: u64 = 3_600_000
+
+priv fn Stage.loses_forge(mut stage: Stage) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    client.MemoryMachines.cut(FORGE)
+    stage.exchange()?
+}
+
+priv fn Stage.forge_returns_after(mut stage: Stage, milliseconds: u64, identity: u64) needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.clock += milliseconds
+    client.MemoryMachines.listen(FORGE)
+    stage.exchange()?
+    stage.forge_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: identity } })?
+}
+
+priv fn last_request_in(messages: [contract.ClientMessage]) -> contract.RequestId {
+    let last: Option<contract.RequestId> = .None
+    for message in messages { if message is .Command { request, .. } { last = .Some(request) } }
+    let .Some(request) = last else { assert false }
+    request
+}
+
+priv fn Stage.says(stage: Stage, words: str) -> bool { stage.state.notice is .Some(notice) && notice.text.contains(words) }
+
+test "typing at a machine that is away is refused with a word and never delivered" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.goes_to_forge()?
+        let _ = stage.told_on_forge()?
+        stage.loses_forge()?
+        assert !stage.says("Forge is away.")
+        stage.press(["y"])?
+        assert stage.says("Forge is away.")
+        stage.send(.Pasted("rm -r build"))?
+        stage.forge_returns_after(AN_HOUR, 77)?
+        assert !commands_in(stage.told_on_forge()?).any { command => command is .Terminal { command: .Input(_) | .Paste(_), .. } }
+    }
+}
+
+test "what is typed before the terminal of a machine that is away arrives does not wait for it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.state.select_tab(there(tab_id(20)))
+        stage.send(.TimePassed)?
+        stage.press(["y"])?
+        assert stage.state.early_typing.len() == 1
+        stage.loses_forge()?
+        stage.send(.Pasted("z"))?
+        assert stage.says("Forge is away.") && stage.state.early_typing.is_empty()
+    }
+}
+
+test "deleting on a machine that is away is refused and never carried out" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        stage.goes_to_forge()?
+        stage.loses_forge()?
+        stage.state.end_tab(tab_id(20), .End)
+        assert stage.says("Forge is away.")
+        stage.forge_returns_after(AN_HOUR, 9)?
+        assert !commands_in(stage.told_on_forge()?).any { command => command is .Organisation(.CloseTab { .. }) }
+    }
+}
+
+priv fn Stage.with_text_left_there() -> Stage needs { Core } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_two_machines(120, 30)?
+    stage.goes_to_forge()?
+    stage.state.place = .Editor
+    stage.state.focus = .Main
+    stage.state.document = .Some(NOTES)
+    stage.send(.TimePassed)?
+    stage.forge_holds(.Document { document: NOTES, snapshot: document_holding("theirs\n", .Saved) })?
+    stage.state.act(.ChangeView)
+    stage.loses_forge()?
+    stage.press(["x"])?
+    assert stage.text() == "xtheirs\n"
+    stage.answer_everything()?
+    stage.effects.clear()
+    stage
+}
+
+test "leaving asks at once about text a machine that is away has not received" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_text_left_there()?
+        stage.press(["Ctrl+Space", "D"])?
+        assert !stage.effects.contains(.Leave)
+        assert stage.screen().contains("Close with unsaved changes?") && stage.screen().contains("Forge is away and")
+        stage.clock += 1_000
+        stage.press(["Down", "Enter"])?
+        assert !stage.effects.contains(.Leave) && stage.state.panel == .Closed
+        stage.press(["Ctrl+Space", "D"])?
+        stage.clock += 1_000
+        stage.press(["Enter"])?
+        assert stage.effects.contains(.Leave)
+    }
+}
+
+test "taking a machine off the list names the text it has not received" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_text_left_there()?
+        stage.state.act_on_machine(FORGE, .Remove)
+        let .Asking(dialog) = stage.state.panel else { assert false }
+        assert dialog.text.contains("has unsaved changes. Taking it off the list may lose them.")
+        assert dialog.answers[0].consequence == .ForgetMachine(contract.MachineId { number: 4 })
+    }
+}
+
+test "a file that opens late does not take the keyboard once something else was typed" {
+    provide { client.Lines.Memory } {
+        for has_typed in [false, true] {
+            let stage = Stage.with_two_machines(120, 30)?
+            stage.goes_to_forge()?
+            stage.state.open_file(contract.Path { text: "/site/read.md" })
+            let request = last_request_in(stage.told_on_forge()?)
+            stage.clock += 10
+            if has_typed { stage.press(["a"])? }
+            stage.forge_says(.Reply { request, outcome: .Done(.DocumentOpened(NOTES)) })?
+            assert (stage.state.document == .Some(NOTES)) == !has_typed
+        }
+    }
+}
+
+test "an update there is judged only by what is told after it was asked for" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(120, 30)?
+        let _ = stage.told_on_forge()?
+        stage.state.act_on_machine(FORGE, .Update)
+        let looking = stage.told_on_forge()?
+        assert commands_in(looking) == [contract.Command.Updates(.Look)]
+        assert !stage.state.fleet.at(FORGE).mirror().subjects().contains(.Updates)
+        stage.forge_says(.Reply { request: last_request_in(looking), outcome: .Done(.Nothing) })?
+        stage.forge_holds(.Updates(.Looking))?
+        assert stage.state.updating_there == [FORGE]
+        stage.forge_says(.Snapshot { revision: contract.Revision { number: 2 }, state: .Updates(.Ready(contract.updates.News { version: "9.0.0", changes: [] })) })?
+        assert commands_in(stage.told_on_forge()?) == [contract.Command.Updates(.Place)]
+    }
+}

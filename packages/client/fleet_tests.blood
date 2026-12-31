@@ -2,31 +2,31 @@ namespace client
 
 priv const DAWN: std.time.Instant = std.time.Instant { ns: 1_000_000_000_000 }
 
-priv const HERE: contract.machines.Machine = .ThisMachine
+const HERE: contract.machines.Machine = .ThisMachine
 
-priv const ONE: contract.machines.Machine = .Another(contract.MachineId { number: 1 })
+const ONE: contract.machines.Machine = .Another(contract.MachineId { number: 1 })
 
-priv const TWO: contract.machines.Machine = .Another(contract.MachineId { number: 2 })
+const TWO: contract.machines.Machine = .Another(contract.MachineId { number: 2 })
 
-priv bundle Memory = { Lines, Errands, MemoryMachines }
+bundle Memory = { Lines, Errands, MemoryMachines }
 
-priv fn at_ms(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: DAWN.ns + milliseconds * 1_000_000 } }
+fn at_ms(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: DAWN.ns + milliseconds * 1_000_000 } }
 
 priv fn on_the_list(number: u64, name: str, attendance: contract.machines.Attendance) -> contract.machines.Listed {
     .{ machine: .{ number }, name: name.clone(), address: .{ host: name.clone(), port: .None }, attendance }
 }
 
-priv fn stepped(mut fleet: Fleet, now: std.time.Instant) -> Vec<FleetChange> needs { Memory } { fleet.step(now) { => CoreStart.Started } }
+fn stepped(mut fleet: Fleet, now: std.time.Instant) -> Vec<FleetChange> needs { Memory } { fleet.step(now) { => CoreStart.Started } }
 
-priv fn core_tells(machine: contract.machines.Machine, message: contract.CoreMessage) needs { MemoryMachines } fails { contract.FrameTooLarge } {
+fn core_tells(machine: contract.machines.Machine, message: contract.CoreMessage) needs { MemoryMachines } fails { contract.FrameTooLarge } {
     MemoryMachines.deliver(machine, contract.frame(message.encode())?)
 }
 
-priv fn greets(machine: contract.machines.Machine, version: contract.Version) needs { MemoryMachines } fails { contract.FrameTooLarge } {
+fn greets(machine: contract.machines.Machine, version: contract.Version) needs { MemoryMachines } fails { contract.FrameTooLarge } {
     core_tells(machine, .Greeting { version, client: contract.ClientId { number: 7 } })?
 }
 
-priv fn heard_by(machine: contract.machines.Machine) -> Vec<contract.ClientMessage> needs { MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+fn heard_by(machine: contract.machines.Machine) -> Vec<contract.ClientMessage> needs { MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
     let frames = contract.FrameReader.new()
     frames.receive(MemoryMachines.take_received(machine))
     let messages: Vec<contract.ClientMessage> = []
@@ -46,7 +46,7 @@ priv fn listing(move others: Vec<contract.machines.Listed>) -> contract.CoreMess
     .Snapshot { revision: contract.Revision { number: 1 }, state: .Machines(contract.machines.Snapshot { this_machine: "Desk", others }) }
 }
 
-priv fn begun(move others: Vec<contract.machines.Listed>) -> Fleet needs { Memory } fails { contract.FrameTooLarge } {
+fn begun(move others: Vec<contract.machines.Listed>) -> Fleet needs { Memory } fails { contract.FrameTooLarge } {
     for machine in [HERE, ONE, TWO] { MemoryMachines.listen(machine) }
     let fleet = Fleet.new(.ThisMachine("/nowhere"))
     let _ = stepped(mut fleet, DAWN)
@@ -56,7 +56,7 @@ priv fn begun(move others: Vec<contract.machines.Listed>) -> Fleet needs { Memor
     fleet
 }
 
-priv fn both() -> Vec<contract.machines.Listed> { [on_the_list(1, "one", .Kept), on_the_list(2, "two", .Kept)] }
+fn both() -> Vec<contract.machines.Listed> { [on_the_list(1, "one", .Kept), on_the_list(2, "two", .Kept)] }
 
 priv fn spaces_at(fleet: Fleet, machine: contract.machines.Machine) -> Vec<str> {
     let .Some(connection) = fleet.connection(machine) else { return [] }
@@ -224,12 +224,15 @@ test "an installation sends the script and the whole program, then speaks to the
         assert fleet.standing(ONE) == .Some(.Installing(.Placing))
         MemoryMachines.end_errand(ONE, Ended { code: 0, said: "placed 0.2.0\n", complained: "" })
         let told = stepped(mut fleet, at_ms(12))
-        assert told.contains(.Installed { machine: ONE, version: "0.2.0" })
+        assert told.contains(.Installed { machine: ONE, version: "0.2.0" }) && fleet.standing(ONE) == .Some(.Installing(.Starting))
         assert MemoryMachines.openings(ONE) == 2
+        greets(ONE, contract.CURRENT)?
+        let _ = stepped(mut fleet, at_ms(13))
+        assert fleet.standing(ONE) is .Some(.Connected { .. })
     }
 }
 
-test "an installation that fails says at which stage and offers the same again" {
+test "an installation that fails stays told until it is tried again or set aside" {
     provide { Lines.Memory } {
         let fleet = found_without_vlad()?
         fleet.install(ONE, OFFER)
@@ -237,7 +240,29 @@ test "an installation that fails says at which stage and offers the same again" 
         core_tells(HERE, .Reply { request: contract.RequestId { number: 1 }, outcome: .Refused(contract.Refusal { kind: .Failed, explanation: "no network" }) })?
         let told = stepped(mut fleet, at_ms(6))
         assert told.contains(.InstallationFailed { machine: ONE, stage: .Fetching, explanation: "no network" })
+        let failed = Standing.InstallationFailed { offer: OFFER, stage: .Fetching, explanation: "no network" }
+        for at in 7..2_000 { if at % 400 == 0 { let _ = stepped(mut fleet, at_ms(at)) } }
+        assert fleet.standing(ONE) == .Some(failed.clone())
+        fleet.install(ONE, OFFER)
+        assert fleet.standing(ONE) is .Some(.Installing(_))
+        let _ = stepped(mut fleet, at_ms(2_001))
+        core_tells(HERE, .Reply { request: contract.RequestId { number: 2 }, outcome: .Refused(contract.Refusal { kind: .Failed, explanation: "no network" }) })?
+        let _ = stepped(mut fleet, at_ms(2_002))
+        assert fleet.standing(ONE) == .Some(failed)
+        fleet.set_failure_aside(ONE)
         assert fleet.standing(ONE) == .Some(.WithoutVlad(OFFER))
+    }
+}
+
+test "an older Vlad is told with the contract it speaks" {
+    provide { Lines.Memory } {
+        let fleet = begun(both())?
+        greets(ONE, contract.Version { major: 1, minor: 9 })?
+        for at in 1..4 { let _ = stepped(mut fleet, at_ms(at)) }
+        MemoryMachines.end_errand(ONE, Ended { code: 0, said: PROBED, complained: "" })
+        let _ = stepped(mut fleet, at_ms(5))
+        assert fleet.standing(ONE) == .Some(.OlderVlad { offer: OFFER, core: contract.Version { major: 1, minor: 9 } })
+        assert fleet.home(ONE) == .Some("/home/ana") && fleet.home(TWO) is .None
     }
 }
 

@@ -28,6 +28,9 @@ struct Member {
     standing: Standing
     work: Work
     connected_at: Option<std.time.Instant>
+    sounding: Sounding = .Silent
+    before_failure: Option<Standing> = .None
+    home: Option<str> = .None
 }
 
 fn Member.here(place: CorePlace) -> Member {
@@ -40,7 +43,7 @@ fn Member.here(place: CorePlace) -> Member {
 }
 
 fn Member.elsewhere(listed: contract.machines.Listed) -> Member {
-    let connection = Connection.sparing_older_cores()
+    let connection = Connection.to_another_machine()
     connection.follow(.Organisation)
     Member {
         machine: .Another(listed.machine), name: listed.name.clone(), address: .Some(listed.address.clone()), place: place_at(listed.address), connection,
@@ -49,7 +52,7 @@ fn Member.elsewhere(listed: contract.machines.Listed) -> Member {
 }
 
 fn Member.is_spoken_to(member: Member) -> bool {
-    member.work is .Nothing && member.standing is .Connecting | .Connected { .. } | .Away { .. }
+    member.work is .Nothing && member.standing is .Connecting | .Connected { .. } | .Away { .. } | .Installing(.Starting)
 }
 
 fn Member.stand(mut member: Member, move standing: Standing) -> Vec<FleetChange> {
@@ -69,13 +72,15 @@ fn Member.wake_at(member: Member, now: std.time.Instant) -> Option<std.time.Inst
     match member.work {
         .Due(_) => .Some(std.time.Instant { ns: 0 })
         .Running { .. } | .Installing { .. } => .Some(later(now, ERRAND_LOOKED_AT_EVERY_NS))
-        .Nothing => if member.is_spoken_to() { member.connection.wake_at() } else { .None }
+        .Nothing => if member.is_spoken_to() { earliest(member.connection.wake_at(), member.sounding.wakes_at()) } else { .None }
     }
 }
 
 fn Member.converse(mut member: Member, now: std.time.Instant, start_core: () -> CoreStart) -> Vec<FleetChange> needs { Lines } {
+    member.sound(now)
     let heard = provide { ByteStream.OfMachine(member.machine, member.place.clone()) } { member.connection.step(now, start_core) }
     let told = member.settle_standing(now, heard)
+    told.append_move(member.hear_sounding(now))
     for change in heard { told.push(.Heard { machine: member.machine, change: change.clone() }) }
     told
 }
@@ -108,6 +113,7 @@ priv fn Member.stand_connected(mut member: Member, now: std.time.Instant, heard:
     let has_answered = heard.any { change => change is .Loaded(_) }
     let .Some(since) = member.connected_at else { return [] }
     let round_trip: Option<std.time.Duration> = if has_answered { .Some(std.time.nanos(now.ns - since.ns)) } else { .None }
+    if has_answered && member.address is .Some(_) { member.sounding = first_sounding_after(now) }
     member.stand(.Connected { core, round_trip })
 }
 
@@ -199,9 +205,10 @@ priv fn Member.conclude(mut member: Member, task: Task, ended: Ended, now: std.t
                 let said = ended.complained.trim()
                 return member.give_up(if said.is_empty() { "That machine did not say what it is." } else { said }, now)
             }
+            member.home = .Some(there.home.clone())
             match there.weigh() {
                 .DoesNotSuit(explanation) => member.stand(.Unsupported(explanation))
-                .Suits(offer) => member.stand(if reason == .VladIsMissing { .WithoutVlad(offer) } else { .OlderVlad(offer) })
+                .Suits(offer) => member.stand(if reason == .VladIsMissing { .WithoutVlad(offer) } else { .OlderVlad { offer, core: member.connection.core_version() } })
             }
         }
     }

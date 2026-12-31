@@ -6,22 +6,22 @@ fn State.follow_document(mut state: State) {
     let wanted = state.document
     if wanted == state.watched_document { return }
     if state.watched_document is .Some(old) { state.leave_document(old) }
-    if wanted is .Some(document) { state.connection.follow(.Document(document)) }
+    if wanted is .Some(document) { state.follow(.Document(document)) }
     state.watched_document = wanted
 }
 
-priv fn State.leave_document(mut state: State, document: contract.DocumentId) {
+fn State.leave_document(mut state: State, document: contract.DocumentId) {
     if state.editor.page is .Some(page) {
         let line = page.surface.first_visible_line()
         state.editor.first_lines.insert(document, line)
-        page.end_insertion(mut state.connection)
+        state.change_connection { mut connection => page.end_insertion(mut connection) }
         state.editor.remember_keys_of(page)
     }
     state.editor.page = .None
     state.forget_page_waits()
     state.release_picture()
     state.release_page_pictures()
-    state.connection.unfollow(.Document(document))
+    state.unfollow(.Document(document))
 }
 
 priv fn State.release_picture(mut state: State) {
@@ -31,13 +31,13 @@ priv fn State.release_picture(mut state: State) {
 
 fn State.load_document(mut state: State, document: contract.DocumentId) {
     if state.watched_document != .Some(document) { return }
-    if gui.app.editor.written(state.connection, document) is .Some(_) {
+    if gui.app.editor.written(state.connection(), document) is .Some(_) {
         state.return_to_caret(document)
         state.open_page(document)
         return
     }
-    let is_picture = state.connection.mirror().document(document) is .Some(held) && held.body() is .Image(_)
-    if is_picture { state.effects.push(.LoadPicture(document)) }
+    let is_picture = state.connection().mirror().document(document) is .Some(held) && held.body() is .Image(_)
+    if is_picture { state.effects.push(.LoadPicture(state.on_hand(document))) }
 }
 
 fn State.open_page(mut state: State, document: contract.DocumentId) {
@@ -50,7 +50,7 @@ fn State.open_page(mut state: State, document: contract.DocumentId) {
         size: state.editor.reading_area, cell: state.editor.cell, first_line, theme: state.theme, view: state.view_of(document),
     }
     state.forget_page_waits()
-    state.editor.page = gui.app.editor.Page.open(mut state.connection, document, state.preferences.editing, sheet, state.editor.recollection)
+    state.editor.page = state.open_sheet(document, sheet)
     if before is .Some(page) { state.carry_keys_over(page) }
     state.return_to_page_byte(document)
     state.editor.paper = .Whole
@@ -60,10 +60,16 @@ fn State.open_page(mut state: State, document: contract.DocumentId) {
     state.go_to_line_wanted()
 }
 
+priv fn State.open_sheet(mut state: State, document: contract.DocumentId, sheet: gui.app.editor.Sheet) -> Option<gui.app.editor.Page> {
+    let preferences = state.preferences.editing.clone()
+    let recollection = state.editor.recollection.clone()
+    state.change_connection { mut connection => gui.app.editor.Page.open(mut connection, document, preferences, sheet, recollection) }
+}
+
 priv fn State.carry_keys_over(mut state: State, before: gui.app.editor.Page) {
     let .Some(held) = std.mem.take(mut state.editor.page) else { return }
     let page = held
-    page.take_keys_of(mut state.connection, before)
+    state.change_connection { mut connection => page.take_keys_of(mut connection, before) }
     state.editor.page = .Some(page)
 }
 
@@ -75,19 +81,19 @@ fn State.edit_as_preferred(mut state: State) {
 
 fn State.focus_text(mut state: State) { state.effects.push(.FocusOn(state.writing_id())) }
 
-fn State.take_picture(mut state: State, document: contract.DocumentId, picture: Option<gui.code.Picture>) {
-    if state.watched_document != .Some(document) {
+fn State.take_picture(mut state: State, document: client.OnMachine<contract.DocumentId>, picture: Option<gui.code.Picture>) {
+    if !state.watches(document) {
         if picture is .Some(unwanted) { state.effects.push(.ReleasePicture(unwanted.image)) }
         return
     }
     state.release_picture()
-    state.editor.picture = .Some(ShownPicture { document, picture })
+    state.editor.picture = .Some(ShownPicture { document: document.id, picture })
 }
 
 fn State.follow_text(mut state: State, document: contract.DocumentId, replacements: [contract.document.Replacement]) {
     let .Some(held) = std.mem.take(mut state.editor.page) else { return }
     let page = held
-    if page.document == document { page.follow(state.connection, replacements) }
+    if page.document == document { page.follow(state.connection(), replacements) }
     state.editor.page = .Some(page)
 }
 
@@ -102,7 +108,7 @@ fn State.use_text(mut state: State, message: gui.text.Message) {
 fn State.with_page(mut state: State, use: (mut gui.app.editor.Page, mut client.Connection) -> Vec<gui.app.editor.Wish>) {
     let .Some(held) = std.mem.take(mut state.editor.page) else { return }
     let page = held
-    let wishes = use(mut page, mut state.connection)
+    let wishes = state.change_connection { mut connection => use(mut page, mut connection) }
     state.editor.page = .Some(page)
     state.grant(wishes)
 }
@@ -121,7 +127,7 @@ fn State.offer_clipboard(mut state: State, text: str) {
 fn State.catch_up_text(mut state: State) {
     let .Some(held) = std.mem.take(mut state.editor.page) else { return }
     let page = held
-    page.work(state.connection)
+    page.work(state.connection())
     state.editor.page = .Some(page)
 }
 
@@ -137,7 +143,10 @@ fn State.grant(mut state: State, wishes: [gui.app.editor.Wish]) {
             .FocusLineNumber => state.effects.push(.FocusOn(gui.text.bar_id(state.surface_id(), .GoToLine)))
             .FocusText => state.focus_text()
             .OpenNamed(path) => state.open_path(state.path_in_project(path))
-            .Say(words) => if state.watched_document is .Some(document) { state.refuse(.OnDocument(document), words) }
+            .Say(words) => if state.watched_document is .Some(document) {
+                let machine = state.at_hand
+                state.refuse(machine, .OnDocument(document), words)
+            }
             .Follow(address) => state.follow_link(address)
             .PastePicture => state.ask_for_page_picture()
             .LoadPicture(address) => state.want_page_picture(address)
@@ -152,7 +161,7 @@ fn State.grant(mut state: State, wishes: [gui.app.editor.Wish]) {
 fn State.mark_matches(mut state: State) {
     if std.mem.take(mut state.editor.page) is .Some(held) {
         let page = held
-        page.mark_matches(state.connection)
+        page.mark_matches(state.connection())
         state.editor.page = .Some(page)
     }
 }
@@ -166,7 +175,7 @@ fn State.place_reading(mut state: State, area: ui.Size) {
     state.editor.reading_area = area
     if std.mem.take(mut state.editor.page) is .Some(held) {
         let page = held
-        page.resize(state.connection, area, state.editor.cell)
+        page.resize(state.connection(), area, state.editor.cell)
         state.editor.page = .Some(page)
     }
     state.resize_comparison()
@@ -179,8 +188,8 @@ fn State.measure_text(mut state: State, cell: gui.text.Cell) {
     state.place_reading(area)
 }
 
-fn State.hear_acted(mut state: State, document: contract.DocumentId, action: contract.document.Action, fate: client.Fate) {
-    if action == .Undo || action == .Redo { state.continue_vim(document) }
+fn State.hear_acted(mut state: State, document: client.OnMachine<contract.DocumentId>, action: contract.document.Action, fate: client.Fate) {
+    if action == .Undo || action == .Redo { if state.is_at_hand(document) { state.continue_vim(document.id) } }
     match fate {
         .Answered(.Done(_)) => ()
         .Answered(.Refused(refusal)) if action == .Save && refusal.kind != .UnsavedText => state.tell_unsaved(document, refusal.explanation)
@@ -190,25 +199,25 @@ fn State.hear_acted(mut state: State, document: contract.DocumentId, action: con
     }
 }
 
-fn State.tell_unsaved(mut state: State, document: contract.DocumentId, explanation: str) {
-    state.tell_of_document(.SaveFailed, "${state.file_name(document)} was not saved", explanation, document)
+fn State.tell_unsaved(mut state: State, document: client.OnMachine<contract.DocumentId>, explanation: str) {
+    state.tell_of_document(.SaveFailed, "${state.file_name(document)}${state.said_of(document.machine)} was not saved", explanation, document)
 }
 
-fn State.file_name(state: State, document: contract.DocumentId) -> str {
+fn State.file_name(state: State, document: client.OnMachine<contract.DocumentId>) -> str {
     if state.document_path(document) is .Some(path) { gui.code.name_of(path.text) } else { "A file" }
 }
 
 priv fn State.continue_vim(mut state: State, document: contract.DocumentId) {
     let .Some(held) = std.mem.take(mut state.editor.page) else { return }
     let page = held
-    let wishes: Vec<gui.app.editor.Wish> = if page.document == document { page.history_moved(mut state.connection) } else { [] }
+    let wishes: Vec<gui.app.editor.Wish> = if page.document == document { state.change_connection { mut connection => page.history_moved(mut connection) } } else { [] }
     state.editor.page = .Some(page)
     state.grant(wishes)
 }
 
-fn State.take_document_refusal(mut state: State, document: contract.DocumentId, refusal: contract.Refusal) {
+fn State.take_document_refusal(mut state: State, document: client.OnMachine<contract.DocumentId>, refusal: contract.Refusal) {
     if refusal.kind != .UnsavedText {
-        state.refuse(.OnDocument(document), refusal.explanation)
+        state.refuse(document.machine, .OnDocument(document.id), refusal.explanation)
         return
     }
     state.panel = .Discarding(document)

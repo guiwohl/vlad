@@ -1,0 +1,64 @@
+namespace gui.app
+
+fn State.keeps_a_list_of_machines(state: State) -> bool { state.core_place == .ThisMachine }
+
+fn State.show_machines(mut state: State, place: gui.settings_page.MachinePlace) {
+    if !state.keeps_a_list_of_machines() { return }
+    if state.page != .Some(.Settings) { state.turn_page(.Settings) }
+    state.tell_machines_page()
+    state.use_settings(.MachinesPicked)
+    state.reach_on_machines_page(place)
+}
+
+fn State.show_machine(mut state: State, machine: contract.machines.Machine) {
+    let key = standings.key_of(machine)
+    let has_offers = state.fleet.standing(machine) is .Some(standing) && !standings.told_standing(standing, state.now).offers().is_empty()
+    state.show_machines(if has_offers { .FirstOffer(key) } else { .More(key) })
+}
+
+priv fn State.reach_on_machines_page(mut state: State, place: gui.settings_page.MachinePlace) {
+    state.effects.push(.FocusOn(place.id(state.settings_page, page_contents_id(.Settings))))
+}
+
+fn State.tell_machines_page(mut state: State) {
+    if state.page != .Some(.Settings) || !state.keeps_a_list_of_machines() { return }
+    let listing = state.listing()
+    for request in state.settings_page.follow_machines(listing) { state.grant_settings(request) }
+}
+
+fn State.grant_on_machines_page(mut state: State, request: gui.settings_page.MachineRequest) {
+    match request {
+        .Add(address) => state.ask_here(.Machines(.Add { address: address.clone(), name: .None }), .AddingMachine(address.clone()))
+        .Answer { machine, offer } => {
+            state.answer_offer(standings.machine_with(machine), offer)
+            state.reach_on_machines_page(.More(machine))
+        }
+        .Rename { machine, name } => state.ask_here(.Machines(.Rename { machine: standings.machine_with(machine), name: name.clone() }), .Request(.ShowSettings))
+        .Pause(machine) => state.change_attendance(standings.machine_with(machine), .Paused)
+        .Remove(machine) => state.part(.Removing(machine))
+        .UpdateEvery => state.update_every_machine()
+        .Focus(place) => state.reach_on_machines_page(place)
+    }
+}
+
+priv fn State.change_attendance(mut state: State, machine: contract.machines.Machine, attendance: contract.machines.Attendance) {
+    let .Another(other) = machine else { return }
+    state.ask_here(.Machines(if attendance == .Paused { .Pause(other) } else { .Connect(other) }), .Request(.ShowSettings))
+}
+
+fn State.answer_offer(mut state: State, machine: contract.machines.Machine, offer: presenting.machines.Offer) {
+    let .Some(standing) = state.fleet.standing(machine) else { return }
+    match offer {
+        .Trust => if standing is .UnknownKey(key) { state.fleet.trust(machine, key) }
+        .Install | .Update => state.install_on(machine, standing)
+        .TryAgain => if standing is .InstallationFailed { .. } { state.install_on(machine, standing) } else { state.fleet.try_now(machine) }
+        .Cancel => if standing is .InstallationFailed { .. } { state.fleet.set_failure_aside(machine) } else { state.change_attendance(machine, .Paused) }
+        .Copy => if standing is .KeyRefused { remedy, .. } { state.effects.push(.WriteClipboard(remedy.clone())) }
+        .TryNow => state.fleet.try_now(machine)
+        .Connect => state.change_attendance(machine, .Kept)
+    }
+}
+
+priv fn State.install_on(mut state: State, machine: contract.machines.Machine, standing: client.Standing) {
+    if standing.offer() is .Some(offer) { state.fleet.install(machine, offer) }
+}

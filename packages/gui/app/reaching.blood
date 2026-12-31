@@ -1,0 +1,67 @@
+namespace gui.app
+
+fn follow_this_machine(mut fleet: client.Fleet) {
+    for subject in [contract.Subject.Settings, .Endings, .Updates, .Organisation, .Jumping, .EditorFolders] {
+        fleet.follow(.ThisMachine, subject) catch { client.NotListed { .. } => return }
+    }
+}
+
+fn State.follow_every_machine(mut state: State) {
+    for known in state.fleet.machines() {
+        let is_followed = state.connection_of(known.machine) is .Some(held) && held.mirror().subjects().contains(.Jumping)
+        if known.machine != .ThisMachine && !is_followed { state.fleet.follow(known.machine, .Jumping) catch { client.NotListed { .. } => continue } }
+    }
+}
+
+pub fn State.connection_of(state: State, machine: contract.machines.Machine) -> Option<view client.Connection> { state.fleet.connection(machine) }
+
+pub fn State.connection(state: State) -> view client.Connection { state.fleet.at(state.at_hand) }
+
+fn State.here(state: State) -> view client.Connection { state.fleet.at(.ThisMachine) }
+
+fn State.on_hand<Id>(state: State, move id: Id) -> client.OnMachine<Id> { client.OnMachine { machine: state.at_hand, id } }
+
+fn State.is_at_hand<Id>(state: State, named: client.OnMachine<Id>) -> bool { named.machine == state.at_hand }
+
+fn State.tab_on_screen(state: State) -> Option<client.OnMachine<contract.TabId>> { if state.current_tab_id() is .Some(tab) { .Some(state.on_hand(tab)) } else { .None } }
+
+fn State.terminal_on_screen(state: State) -> Option<client.OnMachine<contract.TerminalId>> { if state.watched_terminal is .Some(terminal) { .Some(state.on_hand(terminal)) } else { .None } }
+
+fn State.is_before_the_person(state: State) -> bool { state.at_hand == .ThisMachine && state.core_place == .ThisMachine }
+
+fn State.change_connection<Answer>(mut state: State, change: (mut client.Connection) -> Answer) -> Answer {
+    state.fleet.change_connection(state.at_hand, change) catch { client.NotListed { .. } => assert false }
+}
+
+fn State.follow(mut state: State, subject: contract.Subject) { state.change_connection { mut connection => connection.follow(subject) } }
+
+fn State.unfollow(mut state: State, subject: contract.Subject) { state.change_connection { mut connection => connection.unfollow(subject) } }
+
+fn State.ask(mut state: State, command: contract.Command, move asked: Asked) {
+    let machine = state.at_hand
+    state.ask_of(machine, command, asked)
+}
+
+fn State.ask_here(mut state: State, command: contract.Command, move asked: Asked) { state.ask_of(.ThisMachine, command, asked) }
+
+fn State.ask_of(mut state: State, machine: contract.machines.Machine, command: contract.Command, move asked: Asked) {
+    let request = state.fleet.request(machine, command) catch {
+        client.NotListed { .. } => return
+        client.Away {} => return state.refuse_while_away(machine, asked)
+        contract.FrameTooLarge { .. } => return state.refuse(machine, asked, "That is too large to send at once.")
+    }
+    let _ = state.asked.insert(request, asked)
+}
+
+pub fn State.organisation_of(state: State, machine: contract.machines.Machine) -> Option<view contract.organisation.Snapshot> {
+    let .Some(held) = state.fleet.connection(machine) else { return .None }
+    held.mirror().organisation()
+}
+
+fn State.has_unsent_bytes(state: State) -> bool {
+    state.fleet.machines().any { known => known.standing is .Connected { .. } && state.connection_of(known.machine) is .Some(held) && held.has_unsent_bytes() }
+}
+
+fn State.tell_every_machine_of_lost_focus(mut state: State) {
+    for known in state.fleet.machines() { if known.standing is .Connected { .. } { state.ask_of(known.machine, .WindowLostFocus, .Housekeeping) } }
+}

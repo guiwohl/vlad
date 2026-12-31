@@ -1,0 +1,151 @@
+namespace gui.settings_page
+
+@derive(Eq, Show)
+enum DetailPiece {
+    Note { rows: Vec<str> },
+    Quoted { text: str, offer: Option<presenting.machines.Offer> },
+    Progress { installation: presenting.machines.Installation },
+    Steps { lines: Vec<presenting.machines.StepLine>, amount: Option<str> },
+    Offers { offers: Vec<presenting.machines.Offer> },
+    Removal,
+}
+
+struct MachineDetail { key: str, pieces: Vec<DetailPiece> }
+
+priv const QUOTE_PAD: f32 = gui.tokens.SPACE_SMALL
+
+priv const PROGRESS_THICKNESS: f32 = 4.0
+
+fn DetailPiece.height(piece: DetailPiece, measure: gui.tokens.Measure) -> f32 {
+    match piece {
+        .Note { rows } => rows.len().to_f32() * measure.line(.Caption),
+        .Quoted { .. } | .Offers { .. } | .Removal => measure.control(),
+        .Progress { .. } => PROGRESS_THICKNESS,
+        .Steps { .. } => measure.line(.Caption),
+    }
+}
+
+fn MachineDetail.height(detail: MachineDetail, measure: gui.tokens.Measure) -> f32 {
+    if detail.pieces.is_empty() { return 0.0 }
+    let height = gui.tokens.SPACE_LARGE
+    for at in 0..detail.pieces.len() { height += detail.pieces[at].height(measure) + if at > 0 { gui.tokens.SPACE_MEDIUM } else { 0.0 } }
+    height
+}
+
+fn detail_of(standing: presenting.machines.Standing, rows: Vec<str>, room: f32) -> MachineDetail {
+    let pieces: Vec<DetailPiece> = []
+    if standing is .Installing(installation) { pieces.push(.Progress { installation }) }
+    let lines = steps_in(standing, room)
+    if !lines.is_empty() { pieces.push(.Steps { lines, amount: if standing is .Installing(installation) { installation.amount() } else { .None } }) }
+    if !rows.is_empty() { pieces.push(.Note { rows: rows.clone() }) }
+    let offers = standing.offers()
+    if standing.quoted() is .Some(text) { pieces.push(.Quoted { text: text.clone(), offer: offers.find({ offer => offer == .Copy }) }) }
+    if standing.tone() == .Asking { pieces.push(.Offers { offers: pressed_offers(standing) }) }
+    MachineDetail { key: detail_key(standing), pieces }
+}
+
+fn steps_in(standing: presenting.machines.Standing, room: f32) -> Vec<presenting.machines.StepLine> {
+    let lines = standing.steps()
+    if room >= ROOM_FOR_ALL_STEPS { return lines }
+    [line for line in lines if line.state == .Current && line.words() != standing.glance()]
+}
+
+fn detail_key(standing: presenting.machines.Standing) -> str { if standing.tone() == .Passing { "passing" } else { standing.glance() } }
+
+fn pressed_offers(standing: presenting.machines.Standing) -> Vec<presenting.machines.Offer> { [offer for offer in standing.offers() if offer != .Copy] }
+
+fn machine_detail(mut v: ui.View<MachineEvent>, machine: presenting.machines.Machine, detail: MachineDetail, room: f32, look: gui.parts.Look) {
+    let wanted = detail.height(look.theme.measure)
+    let height = if look.motion == .Reduced { wanted } else { gui.motion.travel(mut v, "detail height", wanted, .Move) }
+    if height <= 0.0 { return }
+    v.col("detail", ui.Box { h: .Fixed(height), style: v.style(ui.Style { clip_children: height != wanted }) }) { mut v =>
+        if detail.pieces.is_empty() { return }
+        v.col(detail.key, ui.Box { h: .Fixed(wanted), gap: gui.tokens.SPACE_MEDIUM, style: v.style(ui.Style { transition: .Curve(gui.motion.Gesture.Touch.spring()), fade_enter: true, animate: false }) }) { mut v =>
+            v.describe_live_polite()
+            for piece in detail.pieces { detail_piece(mut v, machine, piece, room, look) }
+        }
+    }
+}
+
+priv fn detail_piece(mut v: ui.View<MachineEvent>, machine: presenting.machines.Machine, piece: DetailPiece, room: f32, look: gui.parts.Look) {
+    match piece {
+        .Note { rows } => v.col("note", ui.Box {}) { mut v =>
+            for at in 0..rows.len() { v.row_ix(at, ui.Box {}) { mut v => gui.parts.words(mut v, "words", rows[at], .Caption, look.theme.quiet_text, look.theme.measure) } }
+        },
+        .Quoted { text, offer } => quoted(mut v, machine.key, text, offer, room, look),
+        .Progress { installation } => progress(mut v, installation, room, look),
+        .Steps { lines, amount } => steps(mut v, lines, amount, room, look),
+        .Offers { offers } => v.row("offers", ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            for at in 0..offers.len() { offer_button(mut v, machine.key, offers[at], look) }
+        },
+        .Removal => v.row("answers", ui.Box { gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            gui.parts.button(mut v, "remove", "Remove", .Destructive, look, .RemovalConfirmed)
+            gui.parts.button(mut v, "keep", "Keep", .Quiet, look, .Dismissed)
+        },
+    }
+}
+
+priv fn role_of(offer: presenting.machines.Offer) -> gui.parts.ButtonRole {
+    match offer {
+        .Trust | .Install | .Update => .Primary,
+        .Cancel => .Quiet,
+        .TryAgain | .TryNow | .Connect | .Copy => .Secondary,
+    }
+}
+
+fn offer_button(mut v: ui.View<MachineEvent>, machine: presenting.machines.Key, offer: presenting.machines.Offer, look: gui.parts.Look) {
+    gui.parts.button(mut v, offer.words(), offer.words(), role_of(offer), look, .Answered { machine, offer })
+}
+
+priv fn quoted(mut v: ui.View<MachineEvent>, machine: presenting.machines.Key, text: str, offer: Option<presenting.machines.Offer>, room: f32, look: gui.parts.Look) {
+    let measure = look.theme.measure
+    let copying = if offer.is_some() { measure.control() } else { 0.0 }
+    let ground = ui.Style { bg: .Some(look.theme.well_ink()), radius: gui.tokens.RADIUS_SMALL }
+    v.row("quoted", ui.Box { w: .Fixed(room), h: .Fixed(measure.control()), align: .Center, pad: ui.Insets { left: QUOTE_PAD }, style: v.style(ground) }) { mut v =>
+        gui.parts.words_in(mut v, "text", text, .Code, look.theme.text, room - copying - 2.0 * QUOTE_PAD, measure)
+        v.space()
+        if offer is .Some(copy) { gui.parts.icon_button(mut v, "copy", copy.words(), .Action(.Copy), .End, look, .Answered { machine, offer: copy }) }
+    }
+}
+
+priv fn progress(mut v: ui.View<MachineEvent>, installation: presenting.machines.Installation, room: f32, look: gui.parts.Look) {
+    let share = installation.share()
+    let shown = ui.clamp01(if look.motion == .Reduced { share } else { gui.motion.travel(mut v, "installed", share, .Tell) })
+    v.row("progress", ui.Box { w: .Fixed(room), h: .Fixed(PROGRESS_THICKNESS), style: v.style(ui.Style { corners: .Capsule, bg: .Some(look.theme.track_ink()), clip_children: true }) }) { mut v =>
+        v.describe(0, installation.glance())
+        v.rect("done", ui.Box { w: .Fixed(room * shown), h: .Fill, style: v.style(ui.Style { corners: .Capsule, bg: .Some(look.theme.accent.ink()) }) })
+    }
+}
+
+priv const ROOM_FOR_ALL_STEPS: f32 = 440.0
+
+priv fn steps(mut v: ui.View<MachineEvent>, lines: Vec<presenting.machines.StepLine>, amount: Option<str>, room: f32, look: gui.parts.Look) {
+    v.row("steps", ui.Box { w: .Fixed(room), gap: gui.tokens.SPACE_LARGE, align: .Center }) { mut v =>
+        for line in lines { step(mut v, line, look) }
+        v.space()
+        if amount is .Some(words) { gui.parts.words(mut v, "amount", words, .Caption, look.theme.quiet_text, look.theme.measure) }
+    }
+}
+
+priv fn step(mut v: ui.View<MachineEvent>, line: presenting.machines.StepLine, look: gui.parts.Look) {
+    let theme = look.theme
+    let (mark, tint, ink): (Option<icons.Name>, gui.theme.Rgb, gui.theme.Rgb) = match line.state {
+        .Done => (.Some(.Action(.Confirm)), theme.quiet_text, theme.quiet_text),
+        .Current => (.None, theme.text, theme.text),
+        .Ahead => (.None, theme.quiet_text, theme.quiet_text),
+        .Failed => (.Some(.Action(.Failure)), theme.danger, theme.text),
+    }
+    v.row(line.step.key(), ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_TIGHT, style: v.style(ui.Style { opacity: if line.state == .Ahead { gui.theme.DISABLED_OPACITY } else { 1.0 } }) }) { mut v =>
+        if mark is .Some(icon) { icons.show(mut v, "mark", icon, gui.tokens.ICON_SMALL, icons.Brush { ink: tint.ink() }) }
+        gui.parts.words(mut v, "words", line.words(), .Caption, ink, theme.measure)
+    }
+}
+
+priv fn presenting.machines.InstallStep.key(step: presenting.machines.InstallStep) -> str {
+    match step {
+        .Fetch => "fetch",
+        .Send => "send",
+        .Place => "place",
+        .Start => "start",
+    }
+}

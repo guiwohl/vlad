@@ -1,76 +1,122 @@
 namespace gui.app
 
-fn State.learn(mut state: State, change: client.Change) {
+fn State.learn(mut state: State, change: client.FleetChange) {
+    match change {
+        .Heard { machine, change: heard } => {
+            state.hear_of_an_update(machine, heard)
+            state.learn_from(machine, heard)
+        }
+        .MachinesChanged => state.learn_machines()
+        .StandingChanged(_) | .Installed { .. } | .InstallationFailed { .. } => ()
+    }
+}
+
+priv fn State.learn_machines(mut state: State) {
+    state.elsewhere.retain { left => state.fleet.connection(left.machine) is .Some(_) }
+    if state.panel.machine() is .Some(asked) && state.connection_of(asked) is .None { state.panel = .Closed }
+    state.updating_there.retain { machine => state.fleet.connection(machine) is .Some(_) }
+    state.follow_every_machine()
+    state.return_to_machine()
+    state.settle_focus()
+}
+
+priv fn State.learn_from(mut state: State, machine: contract.machines.Machine, change: client.Change) {
+    if machine == .ThisMachine { state.learn_of_this_program(change) }
+    match change {
+        .Happened(.Organisation(event)) => state.hear_organisation(machine, event)
+        .Happened(.Glimpse { terminal, event }) => state.hear_glimpse(client.OnMachine { machine, id: terminal }, event)
+        .GlimpseReplayed { terminal, replay } => state.replay_glimpse(client.OnMachine { machine, id: terminal }, replay)
+        .CommandEnded { request, fate } => state.end_request(client.OnMachine { machine, id: request }, fate)
+        .DocumentActed { document, action, fate } => state.hear_acted(client.OnMachine { machine, id: document }, action, fate)
+        .Noticed(notice) => if state.concerns(machine, notice) { state.tell(state.card_for(machine, notice)) }
+        .Absent(.Document(document)) => state.forget_document(client.OnMachine { machine, id: document })
+        .DocumentRenumbered { before, now } => state.renumber_document(machine, before, now)
+        .DocumentUnreachable { document, refusal } => state.tell_unreachable(client.OnMachine { machine, id: document }, refusal)
+        _ => if machine == state.at_hand { state.learn_at_hand(change) }
+    }
+}
+
+priv fn State.learn_of_this_program(mut state: State, change: client.Change) {
+    match change {
+        .StatusChanged => if state.here().status() == .Connected {
+            state.start_failure = .None
+            if std.mem.take(mut state.wanted_path) is .Some(path) { state.open_path_from_here(path) }
+        }
+        .Loaded(.Settings) | .Happened(.Settings(_)) => state.reread_preferences()
+        .Loaded(.Updates) => state.learn_new_version()
+        _ => ()
+    }
+}
+
+priv fn State.learn_at_hand(mut state: State, change: client.Change) {
     match change {
         .StatusChanged => state.learn_status()
         .Loaded(subject) => state.learn_loaded(subject)
         .TerminalReplayed { terminal, replay } => state.replay_terminal(terminal, replay)
-        .GlimpseReplayed { terminal, replay } => state.replay_glimpse(terminal, replay)
         .Happened(event) => state.hear(event)
-        .CommandEnded { request, fate } => state.end_request(request, fate)
         .TextChanged { document, replacements } => state.follow_text(document, replacements)
-        .DocumentActed { document, action, fate } => state.hear_acted(document, action, fate)
-        .Noticed(notice) => if state.concerns(notice) { state.tell(state.card_for(notice)) }
         .Absent(subject) => state.learn_absence(subject)
-        .DocumentRenumbered { before, now } => state.renumber_document(before, now)
-        .DocumentUnreachable { document, refusal } => state.tell_unreachable(document, refusal)
         .TooLarge(subject) => {
             if subject == .UsageDetail { state.dashboard.go_unanswered() }
-            if too_large_card(subject) is .Some(card) { state.tell(card) }
+            if too_large_card(state.at_hand, subject) is .Some(card) { state.tell(card) }
         }
+        .GlimpseReplayed { .. } | .CommandEnded { .. } | .DocumentActed { .. } | .Noticed(_) | .DocumentRenumbered { .. } | .DocumentUnreachable { .. } => ()
     }
 }
 
-priv fn too_large_card(subject: contract.Subject) -> Option<gui.notifications.Card> {
+priv fn too_large_card(machine: contract.machines.Machine, subject: contract.Subject) -> Option<gui.notifications.Card> {
     let (what, click) = match subject {
-        .Document(document) => ("This file is", gui.notifications.Click.ShowDocument(document))
+        .Document(document) => ("This file is", gui.notifications.Click.ShowDocument(client.OnMachine { machine, id: document }))
         .Terminal(_) => ("What this terminal holds is", gui.notifications.Click.ShowSpaces)
-        .Tree(_) | .FolderTree(_) => ("The list of files is", gui.notifications.Click.ShowFiles)
-        .Git(_) | .FolderGit(_) => ("The list of changes is", gui.notifications.Click.ShowChanges)
+        .Tree(_) | .FolderTree(_) => ("The list of files is", gui.notifications.Click.ShowFiles(machine))
+        .Git(_) | .FolderGit(_) => ("The list of changes is", gui.notifications.Click.ShowChanges(machine))
         .Organisation => ("The list of spaces is", gui.notifications.Click.ShowSpaces)
-        .EditorFolders => ("The list of folders is", gui.notifications.Click.ShowFiles)
+        .EditorFolders => ("The list of folders is", gui.notifications.Click.ShowFiles(machine))
         .Settings => ("The settings file is", gui.notifications.Click.ShowSettings)
         .Glimpse(_) | .Endings | .Updates | .Machines | .Usage | .UsageDetail | .Meters | .Jumping => return .None
     }
     .Some(gui.notifications.Card { kind: .Refused, title: "Too large to show", detail: "$what larger than one message of the core.", click })
 }
 
-priv fn State.concerns(state: State, notice: contract.Notice) -> bool {
-    if notice is .InputDropped(terminal) { state.shown_terminal() == .Some(terminal) } else { true }
+priv fn State.concerns(state: State, machine: contract.machines.Machine, notice: contract.Notice) -> bool {
+    match notice {
+        .InputDropped(terminal) => machine == state.at_hand && state.shown_terminal() == .Some(terminal)
+        .SettingsUnreadable(_) => machine == .ThisMachine
+        .HolderLost | .OlderHolderServing | .SavingFailed { .. } => true
+    }
 }
 
-priv fn State.card_for(state: State, notice: contract.Notice) -> gui.notifications.Card {
+priv fn State.card_for(state: State, machine: contract.machines.Machine, notice: contract.Notice) -> gui.notifications.Card {
     match notice {
         .InputDropped(_) => gui.notifications.Card {
             kind: .TypingLost, title: "Some typing was lost", detail: "The program is not reading its input.", click: state.tab_in_use(),
         }
         .HolderLost => gui.notifications.Card {
-            kind: .TerminalsLost, title: "The terminals stopped", detail: "This was not expected. Vlad starts them again.", click: .ShowSpaces,
+            kind: .TerminalsLost, title: "The terminals${state.said_of(machine)} stopped", detail: "This was not expected. Vlad starts them again.", click: .ShowSpaces,
         }
         .OlderHolderServing => gui.notifications.Card {
-            kind: .OlderVersion, title: "Terminals of the version before", detail: "They still run there. End them to finish the update.", click: .ShowSpaces,
+            kind: .OlderVersion, title: "Terminals${state.said_of(machine)} of the version before", detail: "They still run there. End them to finish the update.", click: .ShowSpaces,
         }
         .SettingsUnreadable(explanation) => gui.notifications.Card {
             kind: .SettingsUnreadable, title: "The settings cannot be read", detail: "The previous ones stay. $explanation", click: .ShowSettings,
         }
-        .SavingFailed { document, explanation } => gui.notifications.Card {
-            kind: .SaveFailed, title: "${state.file_name(document)} was not saved", detail: explanation.clone(), click: .ShowDocument(document),
+        .SavingFailed { document, explanation } => {
+            let held = client.OnMachine { machine, id: document }
+            gui.notifications.Card { kind: .SaveFailed, title: "${state.file_name(held)}${state.said_of(machine)} was not saved", detail: explanation.clone(), click: .ShowDocument(held) }
         }
     }
 }
 
 priv fn State.learn_absence(mut state: State, subject: contract.Subject) {
     match subject {
-        .Document(document) => state.forget_document(document)
         .FolderTree(_) | .FolderGit(_) => state.settle_side()
         .Usage | .UsageDetail => state.dashboard.go_unanswered()
-        .Organisation | .Terminal(_) | .Glimpse(_) | .Endings | .Updates | .Machines | .Meters | .Settings | .Jumping | .Tree(_) | .Git(_) | .EditorFolders => ()
+        .Document(_) | .Organisation | .Terminal(_) | .Glimpse(_) | .Endings | .Updates | .Machines | .Meters | .Settings | .Jumping | .Tree(_) | .Git(_) | .EditorFolders => ()
     }
 }
 
 fn State.learn_loaded(mut state: State, subject: contract.Subject) {
     match subject {
-        .Settings => state.reread_preferences()
         .Document(document) => state.load_document(document)
         .EditorFolders => state.settle_folders()
         .FolderTree(_) => {
@@ -80,24 +126,21 @@ fn State.learn_loaded(mut state: State, subject: contract.Subject) {
         .FolderGit(_) => state.settle_side()
         .Usage | .UsageDetail => state.tell_dashboard()
         .Meters => state.take_readings()
-        .Updates => state.learn_new_version()
-        .Organisation | .Terminal(_) | .Glimpse(_) | .Endings | .Machines | .Jumping | .Tree(_) | .Git(_) => ()
+        .Settings | .Updates | .Organisation | .Terminal(_) | .Glimpse(_) | .Endings | .Machines | .Jumping | .Tree(_) | .Git(_) => ()
     }
 }
 
 fn State.learn_status(mut state: State) {
-    if state.connection.status() != .Connected {
+    if state.connection().status() != .Connected {
         state.alone_since = .Some(state.alone_since ?? state.now)
         return
     }
     state.alone_since = .None
-    state.start_failure = .None
-    if std.mem.take(mut state.wanted_path) is .Some(path) { state.open_whatever_is_at(path, .None) }
     state.attach()
 }
 
 fn State.reread_preferences(mut state: State) {
-    let chosen: Vec<contract.settings.Setting> = if state.connection.mirror().settings() is .Some(snapshot) { snapshot.settings.clone() } else { [] }
+    let chosen: Vec<contract.settings.Setting> = if state.here().mirror().settings() is .Some(snapshot) { snapshot.settings.clone() } else { [] }
     let next = Preferences.on_desktop(chosen, state.desktop_motion)
     if next == state.preferences { return }
     let edits_differently = next.editing != state.preferences.editing
@@ -110,10 +153,7 @@ fn State.reread_preferences(mut state: State) {
 
 fn State.hear(mut state: State, event: contract.Event) {
     match event {
-        .Organisation(happened) => state.hear_organisation(happened)
         .Terminal { terminal, event: happened } => state.hear_terminal(terminal, happened)
-        .Glimpse { terminal, event: happened } => state.hear_glimpse(terminal, happened)
-        .Settings(_) => state.reread_preferences()
         .EditorFolders(_) => state.settle_folders()
         .FolderTree { .. } => state.settle_side()
         .FolderGit { event: happened, .. } => {
@@ -122,173 +162,35 @@ fn State.hear(mut state: State, event: contract.Event) {
         }
         .Usage(_) | .UsageDetail(_) => state.tell_dashboard()
         .Document { document, event: .ConflictFound(_) } => if !state.shows_document() || state.document != .Some(document) {
-            state.tell_of_document(.Conflict, "${state.file_name(document)} changed on disk", "Your text and the file differ. Choose which one stays.", document)
+            let held = state.on_hand(document)
+            state.tell_of_document(.Conflict, "${state.file_name(held)} changed on disk", "Your text and the file differ. Choose which one stays.", held)
         }
         .Meters(_) => state.take_readings()
-        .Document { .. } | .Machines(_) | .Jumping(_) | .Tree { .. } | .Git { .. } => ()
+        .Organisation(_) | .Glimpse { .. } | .Settings(_) | .Document { .. } | .Machines(_) | .Jumping(_) | .Tree { .. } | .Git { .. } => ()
     }
 }
 
-fn State.hear_organisation(mut state: State, event: contract.organisation.Event) {
-    state.stride = state.stride.settled()
+fn State.hear_organisation(mut state: State, machine: contract.machines.Machine, event: contract.organisation.Event) {
+    if machine == state.at_hand { state.stride = state.stride.settled() }
     match event {
-        .TabStatusChanged { tab, status } => state.announce(tab, status)
-        .TabNotified { tab, text } => state.pass_to_desktop(tab, text)
-        .TabClosed(tab) => {
+        .TabStatusChanged { tab, status } => state.announce(client.OnMachine { machine, id: tab }, status)
+        .TabNotified { tab, text } => state.pass_to_desktop(client.OnMachine { machine, id: tab }, text)
+        .TabClosed(closed) => {
+            let tab = client.OnMachine { machine, id: closed }
             state.withdraw_news_of(tab)
             if state.panel == .Closing(tab) { state.panel = .Closed }
         }
-        .DocumentClosed(document) => state.forget_document(document)
+        .DocumentClosed(document) => state.forget_document(client.OnMachine { machine, id: document })
         _ => ()
     }
 }
 
 fn State.want_path(mut state: State, path: contract.Path) {
-    if state.connection.status() == .Connected { state.open_whatever_is_at(path, .None) } else { state.wanted_path = .Some(path.clone()) }
+    if state.here().status() == .Connected { state.open_path_from_here(path) } else { state.wanted_path = .Some(path.clone()) }
 }
 
-fn State.announce(mut state: State, tab: contract.TabId, status: contract.agent.Status) {
-    state.withdraw_news_of(tab)
-    let (wanted, words) = match status {
-        .Waiting => (state.preferences.when_waiting, "is waiting for you")
-        .Finished => (state.preferences.when_finished, "has finished")
-        .Working | .Idle => (Announcement.Silent, "")
-    }
-    if wanted == .Silent || state.is_on_screen(tab) { return }
-    let .Some(organisation) = state.organisation() else { return }
-    let .Some(held) = presenting.spaces.tab_of(organisation, tab) else { return }
-    let title = "${held.name} $words"
-    let space = space_name(organisation, held.place.space)
-    if state.focus == .Elsewhere {
-        state.effects.push(.AnnounceNews(AgentNews { tab, title, text: space, sound: state.preferences.announcement_sound }))
-        return
-    }
-    if state.preferences.announcement_sound == .Notify { state.effects.push(.RingBell) }
-    if state.crypt.is_on() { return }
-    let agent: contract.agent.Kind = if held.program is .Agent(kind) { kind.clone() } else { .Other(held.name.clone()) }
-    let kind: gui.notifications.Kind = if status == .Waiting { .AgentWaiting(agent) } else { .AgentFinished(agent) }
-    state.tell(gui.notifications.Card { kind, title, detail: space, click: .ShowTab(tab) })
-}
-
-priv fn State.pass_to_desktop(mut state: State, tab: contract.TabId, text: str) {
-    if state.preferences.when_notified == .Silent || state.focus == .Focused { return }
-    let .Some(organisation) = state.organisation() else { return }
-    let .Some(held) = presenting.spaces.tab_of(organisation, tab) else { return }
-    state.effects.push(.AnnounceNews(AgentNews { tab, title: held.name.clone(), text: text.clone(), sound: .Silent }))
-}
-
-fn State.open_news(mut state: State, tab: contract.TabId) {
-    let .Some(organisation) = state.organisation() else { return }
-    if presenting.spaces.tab_of(organisation, tab) is .None { return }
-    state.panel = .Closed
-    state.keyboard = .Work
-    state.select_tab(tab)
-    state.effects.push(.RaiseWindow)
-}
-
-fn space_name(organisation: contract.organisation.Snapshot, space: contract.SpaceId) -> str {
-    for held in organisation.spaces {
-        if held.space == space { return held.name.clone() }
-    }
-    ""
-}
-
-fn State.is_on_screen(state: State, tab: contract.TabId) -> bool {
-    let .Some(current) = state.current_tab() else { return false }
-    !state.crypt.is_on() && state.focus == .Focused && state.view == .Agents && state.page is .None && current.tab == tab
-}
-
-fn State.notice_seeing(mut state: State) {
-    if state.current_tab_id() is .Some(tab) && state.is_on_screen(tab) { state.withdraw_news_of(tab) }
-    let finished: Option<contract.TabId> = if state.current_tab() is .Some(tab) && tab.status == .Finished { .Some(tab.tab) } else { .None }
-    let .Some(tab) = finished else {
-        state.seeing = .None
-        return
-    }
-    if !state.is_on_screen(tab) || state.preferences.seen == .WhenTyped {
-        state.seeing = .None
-    } else if state.seeing is .None {
-        state.seeing = .Some(Seeing { tab, since: state.now })
-    }
-}
-
-fn State.see_finished_tab(mut state: State) {
-    if state.seen_at() is .Some(moment) && state.now >= moment { state.mark_seen() }
-}
-
-fn State.mark_seen(mut state: State) {
-    let .Some(tab) = state.current_tab() else { return }
-    if tab.status == .Finished { state.ask(.Organisation(.MarkTabSeen(tab.tab)), .Other) }
-}
-
-fn State.end_request(mut state: State, request: contract.RequestId, fate: client.Fate) {
-    let .Some(asked) = state.asked.remove(request) else { return }
-    match fate {
-        .Answered(.Done(answer)) => state.take_answer(asked, answer)
-        .Answered(.Refused(refusal)) => state.take_refusal(asked, refusal)
-        .CoreIsOlder => match asked {
-            .LinkLookedAt(target) => state.screen.settle_link(target, .There)
-            .ConnectingClaude => state.dashboard.settle_connecting(.ByHand)
-            .Other => ()
-            _ => if !state.refused_in_the_form(asked, client.CORE_IS_OLDER) { state.tell_older_core() }
-        }
-        .Unknown => match asked {
-            .PagePicture { document, address } => state.take_page_picture(document, address, .None)
-            .Typing => state.tell(gui.notifications.Card {
-                kind: .CoreReturned, title: "The core restarted", detail: "What was typed just before may not have reached the program.", click: state.tab_in_use(),
-            })
-            .Other => ()
-            .LinkLookedAt(target) => state.screen.settle_link(target, .Missing)
-            .ConnectingClaude => {
-                state.dashboard.settle_connecting(.Unasked)
-                state.tell_broken_connection(asked)
-            }
-            _ => state.tell_broken_connection(asked)
-        }
-    }
-}
-
-fn State.take_answer(mut state: State, asked: Asked, answer: contract.Answer) {
-    match (asked, answer) {
-        (.NewTab, .TabCreated { tab, .. }) => state.select_tab(tab)
-        (.NewSpace, .SpaceCreated(space)) => state.show_made_space(space)
-        (.ChangingFolder, _) => state.use_sidebar(.DraftAccepted)
-        (.OpenFile, .DocumentOpened(document)) => state.show_document(document)
-        (.OpenPath { line }, .DocumentOpened(document)) => state.show_document_at(document, line)
-        (.OpenPath { .. }, .EditorFolderOpened(folder)) => state.show_folder(folder)
-        (.AddingFolder, .EditorFolderOpened(folder)) => state.use_folder(folder)
-        (.LinkLookedAt(target), .Nothing) => state.screen.settle_link(target, .There)
-        (.ConnectingClaude, .Nothing) => state.dashboard.settle_connecting(.Connected)
-        (.FileToOpen { path, line }, .Nothing) => state.open_at_line(path, line)
-        (.FilesFor(query), .FilesFound(paths)) => state.editor.palette.answer(query, paths.clone())
-        (.Difference { path, area }, .Difference(difference)) => state.show_difference(path, area, difference)
-        (.SavedPicture(document), .ImageSaved(path)) => state.write_saved_picture(document, path)
-        (.PagePicture { document, address }, .ImageRead(bytes)) => state.effects.push(.ShowPagePicture { document, address: address.clone(), bytes: bytes.clone() })
-        (.Commit { folder, message }, _) => {
-            state.editor.committed(folder, message)
-            state.tell(gui.notifications.Card { kind: .Committed, title: "Committed", detail: message.split("\n")[0].clone(), click: .ShowChanges })
-        }
-        _ => ()
-    }
-}
-
-fn State.take_refusal(mut state: State, asked: Asked, refusal: contract.Refusal) {
-    match asked {
-        .Closing(tab) => if refusal.kind == .Occupied { state.ask_to_close(tab) } else { state.refuse(asked, refusal.explanation) }
-        .LinkLookedAt(target) => state.screen.settle_link(target, .Missing)
-        .Other | .Typing => if refusal.kind != .Missing && refusal.kind != .Stale { state.refuse(asked, refusal.explanation) }
-        .OnDocument(document) => state.take_document_refusal(document, refusal)
-        .ConnectingClaude => {
-            state.dashboard.settle_connecting(.Unasked)
-            state.refuse(asked, refusal.explanation)
-        }
-        .Setting(key) => state.settings_page.take_refusal(key, refusal.explanation)
-        .Difference { .. } => {
-            state.editor.comparison = .None
-            state.refuse(asked, refusal.explanation)
-        }
-        .PagePicture { document, address } => state.take_page_picture(document, address, .None)
-        .SavedPicture(_) | .NewTab | .NewSpace | .ChangingFolder | .AddingFolder | .OpenFile | .OpenPath { .. } | .FileToOpen { .. } | .FilesFor(_) | .Commit { .. } | .Request(_) => state.refuse(asked, refusal.explanation)
-        .RefreshingUsage => ()
-    }
+priv fn State.open_path_from_here(mut state: State, path: contract.Path) {
+    if state.returning is .Some(returning) && returning.place.machine != .ThisMachine { state.stay_here() }
+    state.take_up(.ThisMachine)
+    state.open_whatever_is_at(path, .None, state.now)
 }

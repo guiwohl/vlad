@@ -1,0 +1,156 @@
+namespace gui.app
+
+priv fn same_names() -> Vec<contract.organisation.Tab> { [tab(1, 0, .Agent(.Claude), .Idle), tab(2, 1, .Shell, .Idle)] }
+
+priv fn is_typing(command: contract.Command) -> bool { command is .Terminal { command: .Input(_), .. } }
+
+priv fn writing(letter: str) -> Message { .Typed(.Commit { text: letter.clone(), composed: false }) }
+
+test "with equal numbers on two machines, what is typed reaches only the one that is shown" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        stage.replays(1, "ready")?
+        stage.send(writing("a"))?
+        assert commands_in(stage.told).any(is_typing) && !commands_in(stage.told_on_forge()?).any(is_typing)
+        stage.told.clear()
+        stage.send(.NewsOpened(there(id(1))))?
+        let size = stage.state.screen.size_for_area()
+        stage.forge_says(terminal_showing(1, "there", size))?
+        assert stage.shows("there") && stage.state.at_hand == FORGE
+        stage.told.clear()
+        stage.send(writing("b"))?
+        assert commands_in(stage.told_on_forge()?).any(is_typing) && !commands_in(stage.told).any(is_typing)
+        stage.send(.NewsOpened(here(id(1))))?
+        stage.told.clear()
+        let _ = stage.told_on_forge()?
+        stage.replays(1, "ready")?
+        stage.send(writing("c"))?
+        assert commands_in(stage.told).any(is_typing) && !commands_in(stage.told_on_forge()?).any(is_typing)
+    }
+}
+
+test "an answer is taken by the question of its own machine, though both have the same number" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        stage.state.asked = Map.new()
+        let request = contract.RequestId { number: 900 }
+        let _ = stage.state.asked.insert(here(request), Asked.Typing)
+        let _ = stage.state.asked.insert(there(request), Asked.Commit { folder: WORK_FOLDER, message: "Tidy" })
+        stage.state.end_request(there(request), .Answered(.Done(.Nothing)))
+        assert stage.state.asked.get_cloned(here(request)) == .Some(Asked.Typing) && stage.state.asked.get_cloned(there(request)) is .None
+        let .Some(card) = stage.state.cards.newest() else { assert false }
+        assert card.title == "Committed on Forge" && card.click == .ShowChanges(FORGE)
+    }
+}
+
+test "news of another machine is about its own session and says where it is" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        stage.forge_says(.Event { revision: contract.Revision { number: 2 }, event: .Organisation(.TabStatusChanged { tab: id(1), status: .Waiting }) })?
+        let .Some(card) = stage.state.cards.newest() else { assert false }
+        assert card.detail == "vlad · Forge" && card.click == .ShowTab(there(id(1)))
+        assert stage.state.held_tab(here(id(1))) is .Some(held) && held.status == .Idle
+        stage.happens(.TabClosed(id(1)))?
+        assert stage.state.cards.newest() is .Some(_)
+    }
+}
+
+test "a picture found late is pasted on the machine that asked, not on the one now shown" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        stage.send(.NewsOpened(there(id(1))))?
+        let size = stage.state.screen.size_for_area()
+        stage.forge_says(terminal_showing(1, "there", size))?
+        stage.send(.ClipboardHoldsNoText)?
+        assert stage.effects.contains(.ReadPicture(.Terminal(there(terminal_of(1)))))
+        stage.send(.NewsOpened(here(id(1))))?
+        stage.told.clear()
+        let _ = stage.told_on_forge()?
+        stage.send(.PictureFound { target: .Terminal(there(terminal_of(1))), finding: .Picture { bytes: [1, 2], format: .Png } })?
+        let paste: contract.Command = .Terminal { terminal: terminal_of(1), command: .PasteImage { bytes: [1, 2], format: .Png } }
+        assert commands_in(stage.told_on_forge()?).contains(paste) && !stage.asked(paste)
+    }
+}
+
+test "a machine keeps its open file, and an edit goes to the file of the machine in front" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_files([])?
+        stage.holds(NOTES, "ours", .Saved)?
+        client.MemoryMachines.listen(FORGE)
+        stage.lists([forge_kept(.Kept)])?
+        stage.forge_says(.Greeting { version: contract.CURRENT, client: contract.ClientId { number: 9 } })?
+        let forge = contract.organisation.Snapshot { documents: [contract.organisation.OpenDocument { document: NOTES, path: path("/srv/notes.txt") }], ..organisation_with(same_names()) }
+        stage.forge_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Organisation(forge) })?
+        stage.send(.DocumentChosen(there(NOTES)))?
+        let content: contract.document.Content = .Text(contract.document.EditableText { text: "theirs", standing: .Saved, selections: [] })
+        stage.forge_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Document { document: NOTES, snapshot: contract.document.Snapshot { path: path("/srv/notes.txt"), content } } })?
+        assert stage.text() == "theirs"
+        let placed = last_request_in(stage.told_on_forge()?)
+        stage.forge_says(.Reply { request: placed, outcome: .Done(.Nothing) })?
+        stage.told.clear()
+        stage.send(.TextUsed(.Typed("x")))?
+        assert commands_in(stage.told).is_empty()
+        assert stage.text() == "xtheirs"
+        stage.send(.DocumentChosen(here(NOTES)))?
+        stage.holds(NOTES, "ours", .Saved)?
+        assert stage.text() == "ours"
+    }
+}
+
+test "a machine that goes away leaves its spaces and never stops typing in another" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        stage.replays(1, "ready")?
+        client.MemoryMachines.break_line(FORGE, "ssh ended: Connection reset by peer")
+        stage.exchange()?
+        assert stage.state.held_tab(there(id(2))) is .Some(_)
+        stage.told.clear()
+        stage.send(writing("a"))?
+        assert commands_in(stage.told).any(is_typing) && stage.state.terminal_is_open()
+    }
+}
+
+test "a machine taken off the list while it is shown gives the window back to this one, and none of its numbers with it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        stage.send(.NewsOpened(there(id(2))))?
+        assert stage.state.at_hand == FORGE && stage.state.current_tab_id() == .Some(id(2))
+        stage.state.panel = .Closing(there(id(2)))
+        stage.told.clear()
+        stage.lists([])?
+        assert stage.state.at_hand == .ThisMachine && stage.state.current_tab_id() == .Some(id(1)) && stage.state.panel == .Closed
+        for command in commands_in(stage.told) { assert !(command is .Terminal { terminal, .. } && terminal == terminal_of(2)) }
+    }
+}
+
+test "a tab made late on a machine left meanwhile is chosen there and does not take the keyboard" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        stage.send(.NewsOpened(there(id(1))))?
+        let _ = stage.told_on_forge()?
+        stage.send(.NewTabAsked(.Shell))?
+        let request = last_request_in(stage.told_on_forge()?)
+        stage.send(.NewsOpened(here(id(1))))?
+        stage.clock += 10
+        stage.state.typed_at = .Some(after_ms(stage.clock))
+        stage.forge_says(.Event { revision: contract.Revision { number: 2 }, event: .Organisation(.TabCreated(tab(3, 2, .Shell, .Idle))) })?
+        stage.forge_says(.Reply { request, outcome: .Done(.TabCreated { tab: id(3), terminal: terminal_of(3) }) })?
+        assert stage.state.at_hand == .ThisMachine
+        stage.send(.DocumentChosen(there(NOTES)))?
+        assert stage.state.current_tab_id() == .Some(id(3))
+    }
+}
+
+priv fn followed(state: State, machine: contract.machines.Machine) -> Vec<contract.Subject> { if state.connection_of(machine) is .Some(held) { held.mirror().subjects() } else { [] } }
+
+test "only what is shown is asked of another machine" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_two_machines(same_names(), same_names())?
+        assert !followed(stage.state, FORGE).any({ subject => subject is .Terminal(_) | .Meters | .Usage })
+        stage.send(.NewsOpened(there(id(1))))?
+        assert followed(stage.state, FORGE).contains(.Terminal(terminal_of(1))) && followed(stage.state, FORGE).contains(.Meters)
+        assert !followed(stage.state, .ThisMachine).any({ subject => subject is .Terminal(_) | .Meters | .Usage })
+        stage.send(.NewsOpened(here(id(1))))?
+        assert !followed(stage.state, FORGE).any({ subject => subject is .Terminal(_) | .Meters | .Usage })
+    }
+}

@@ -1,22 +1,28 @@
 #include <windows.h>
 #include <shellapi.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "wake.h"
 #include "words.h"
 
-enum { TELL = WM_APP + 1, HEARD_FROM_NOTICE = WM_APP + 2, NOTICE = 1, PROGRAM_ICON = 1 };
+enum { TELL = WM_APP + 1, HEARD_FROM_NOTICE = WM_APP + 2, NOTICE = 1, PROGRAM_ICON = 1, LONGEST_SUBJECT = 64 };
+
+typedef struct {
+    uint8_t bytes[LONGEST_SUBJECT];
+    uint64_t length;
+} Subject;
 
 typedef struct {
     wchar_t *title;
     wchar_t *text;
-    uint64_t subject;
+    Subject subject;
 } News;
 
-static atomic_ullong opened_subject;
+static SRWLOCK opened_guard = SRWLOCK_INIT;
+static Subject opened;
 static HWND teller;
 
 static NOTIFYICONDATAW notice_of(HWND window) {
@@ -48,8 +54,14 @@ static void show(HWND window, const News *news) {
     Shell_NotifyIconW(NIM_ADD, &notice);
 }
 
+static void keep_opened(const Subject *subject) {
+    AcquireSRWLockExclusive(&opened_guard);
+    opened = *subject;
+    ReleaseSRWLockExclusive(&opened_guard);
+}
+
 static LRESULT CALLBACK tell(HWND window, UINT message, WPARAM first, LPARAM second) {
-    static uint64_t subject;
+    static Subject subject;
     if (message == TELL) {
         News *news = (News *)second;
         subject = news->subject;
@@ -61,7 +73,7 @@ static LRESULT CALLBACK tell(HWND window, UINT message, WPARAM first, LPARAM sec
         NOTIFYICONDATAW notice = notice_of(window);
         Shell_NotifyIconW(NIM_DELETE, &notice);
         if (second == NIN_BALLOONUSERCLICK) {
-            atomic_store(&opened_subject, subject);
+            keep_opened(&subject);
             blood_win_wake_ui();
         }
         return 0;
@@ -91,17 +103,26 @@ static BOOL CALLBACK begin_telling(PINIT_ONCE once, void *given, void **kept) {
     return TRUE;
 }
 
-uint32_t vlad_windows_tell_news(const uint8_t *title, uint64_t title_length, const uint8_t *text, uint64_t text_length, uint64_t subject) {
+uint32_t vlad_windows_tell_news(const uint8_t *title, uint64_t title_length, const uint8_t *text, uint64_t text_length, const uint8_t *subject, uint64_t subject_length) {
+    if (subject_length > LONGEST_SUBJECT) return 0;
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, begin_telling, NULL, NULL);
     News *news = teller ? calloc(1, sizeof *news) : NULL;
     if (!news) return 0;
     news->title = wide_words(title, title_length);
     news->text = wide_words(text, text_length);
-    news->subject = subject;
+    memcpy(news->subject.bytes, subject, subject_length);
+    news->subject.length = subject_length;
     if (PostMessageW(teller, TELL, 0, (LPARAM)news)) return 1;
     forget(news);
     return 0;
 }
 
-uint64_t vlad_windows_opened_news(void) { return atomic_exchange(&opened_subject, 0); }
+uint64_t vlad_windows_copy_opened_news(uint8_t *into, uint64_t capacity) {
+    AcquireSRWLockExclusive(&opened_guard);
+    uint64_t length = opened.length <= capacity ? opened.length : 0;
+    if (length) memcpy(into, opened.bytes, length);
+    opened.length = 0;
+    ReleaseSRWLockExclusive(&opened_guard);
+    return length;
+}

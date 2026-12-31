@@ -12,8 +12,10 @@ pub fn Unusable.explanation(problem: Unusable) -> str {
 
 pub bundle Terminal = { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
 
-pub fn run(home_directory: str, start_core: || -> client.CoreStart from { start_core })
-    needs { Terminal, std.sys.Env, std.sys.Clock, client.ByteStream } fails { Unusable }
+pub bundle Machines = { client.Lines, client.Errands, std.sys.Fs }
+
+pub fn run(home_directory: str, core_place: client.CorePlace, start_core: || -> client.CoreStart from { start_core })
+    needs { Terminal, std.sys.Env, std.sys.Clock, Machines } fails { Unusable }
 {
     let host = terminal.Host.open()
     if !host.is_tty() || host.status() != 0 {
@@ -24,7 +26,7 @@ pub fn run(home_directory: str, start_core: || -> client.CoreStart from { start_
     let size = host.size()
     let session = Session {
         screen: terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row),
-        state: State.starting(home_directory, size.ws_col.to_u64(), size.ws_row.to_u64(), now()),
+        state: State.starting(settings.this_platform(), home_directory, core_place, size.ws_col.to_u64(), size.ws_row.to_u64(), now()),
         haste: .Now,
         drawn_at: .None,
         drawings: 0,
@@ -72,9 +74,9 @@ priv fn now() -> Moment needs { std.sys.Clock } {
 }
 
 priv fn Session.take_turn(mut session: Session, mut host: terminal.Host, alarm: terminal.WakeChannel, start_core: || -> client.CoreStart from { start_core })
-    needs { Terminal, std.sys.Env, std.sys.Clock, client.ByteStream }
+    needs { Terminal, std.sys.Env, std.sys.Clock, Machines }
 {
-    let found = alarm.wait_host(mut host, client.ByteStream.descriptor() ?? -1, session.patience(now().instant))
+    let found = wait_for_news(mut host, alarm, session.state.fleet.descriptors(), session.patience(now().instant))
     if found < 0 || host.status() != 0 {
         session.ending = .Some(.Lost)
         return
@@ -98,7 +100,7 @@ priv fn Session.patience(session: Session, now: std.time.Instant) -> i64 {
     if session.haste == .Now { return 0 }
     let wake = session.state.wakes_at()
     if session.haste == .WhenPaced { wake = earliest(wake, .Some(after(session.drawn_at ?? now, FRAME_TIME))) }
-    if session.state.connection.has_unsent_bytes() { wake = earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
+    if session.state.has_unsent_bytes() { wake = earliest(wake, .Some(after(now, UNSENT_PAUSE))) }
     if session.screen.esc_due != 0 { wake = earliest(wake, .Some(std.time.Instant { ns: session.screen.esc_due })) }
     let .Some(moment) = wake else { return -1 }
     moment.ns.saturating_sub(now.ns).to_i64()
@@ -106,13 +108,13 @@ priv fn Session.patience(session: Session, now: std.time.Instant) -> i64 {
 
 priv fn after(moment: std.time.Instant, nanoseconds: u64) -> std.time.Instant { std.time.Instant { ns: moment.ns + nanoseconds } }
 
-priv fn Session.fit(mut session: Session, host: terminal.Host) needs { Terminal, std.sys.Clock } {
+priv fn Session.fit(mut session: Session, host: terminal.Host) needs { Terminal, std.sys.Clock, std.sys.Fs } {
     let size = host.size()
     session.screen.fit(size.ws_col, size.ws_row)
     session.tell(.Resized { columns: size.ws_col.to_u64(), rows: size.ws_row.to_u64() })
 }
 
-priv fn Session.read_input(mut session: Session, mut host: terminal.Host) needs { Terminal, std.sys.Clock } {
+priv fn Session.read_input(mut session: Session, mut host: terminal.Host) needs { Terminal, std.sys.Clock, std.sys.Fs } {
     let buffer = std.buf.filled<u8>(INPUT_AT_ONCE, 0)
     let room = std.buf.slice_mut<u8>(mut buffer, 0, INPUT_AT_ONCE)
     let count = host.read(now().instant.ns, mut room)
@@ -124,7 +126,7 @@ priv fn Session.read_input(mut session: Session, mut host: terminal.Host) needs 
     session.take_arrivals(std.buf.slice<u8>(buffer, 0, count.to_u64()))
 }
 
-priv fn Session.take_arrivals(mut session: Session, received: [u8]) needs { Terminal, std.sys.Clock } {
+priv fn Session.take_arrivals(mut session: Session, received: [u8]) needs { Terminal, std.sys.Clock, std.sys.Fs } {
     loop {
         let event = session.screen.read_event_at(received, now().instant.ns)
         if event is .None { return }
@@ -140,10 +142,10 @@ priv fn Session.hears_of_pictures(session: Session, span: std.bytes.Span) -> boo
 }
 
 priv fn Session.hear_core(mut session: Session, start_core: || -> client.CoreStart from { start_core })
-    needs { Terminal, std.sys.Clock, client.ByteStream }
+    needs { Terminal, std.sys.Clock, Machines }
 {
     let failure: Option<str> = .None
-    let changes = session.state.connection.step(now().instant) { =>
+    let changes = session.state.fleet.step(now().instant) { =>
         let start = start_core()
         if start is .Failed(explanation) { failure = .Some(explanation.clone()) }
         start
@@ -152,19 +154,20 @@ priv fn Session.hear_core(mut session: Session, start_core: || -> client.CoreSta
     for change in changes { session.tell(.CoreChanged(change.clone())) }
 }
 
-priv fn Session.tell(mut session: Session, message: Message) needs { std.sys.Clock } {
+priv fn Session.tell(mut session: Session, message: Message) needs { std.sys.Clock, std.sys.Fs } {
     let effects = session.state.update(message, now())
-    session.haste = if message is .CoreChanged(.Happened { .. }) && session.haste != .Now { .WhenPaced } else { .Now }
+    session.haste = if message is .CoreChanged(.Heard { change: .Happened(_), .. }) && session.haste != .Now { .WhenPaced } else { .Now }
     for effect in effects { session.perform(effect) }
 }
 
-priv fn Session.perform(mut session: Session, effect: Effect) {
+priv fn Session.perform(mut session: Session, effect: Effect) needs { std.sys.Clock, std.sys.Fs } {
     match effect {
         .WriteClipboard(text) => {
             session.spoken.push(terminal.clip_seq(text))
             if session.screen.caps.mux != .None { session.spoken.push(terminal.clip_seq_for(text, session.screen.caps.mux)) }
         }
         .RingBell => session.spoken.push("\u{7}")
+        .ReadKnownAddresses => session.tell(.KnownAddressesRead(client.ssh_aliases(session.state.home_directory)))
         .Leave => session.ending = .Some(.Left)
     }
 }

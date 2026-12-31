@@ -1,0 +1,121 @@
+namespace gui.settings_page
+
+fn sample_machine(number: u64, address: str, standing: presenting.machines.Standing) -> presenting.machines.Machine {
+    presenting.machines.Machine { key: machine_number(number), place: .Elsewhere { address: address.clone(), standing: standing.clone() } }
+}
+
+fn machine_number(number: u64) -> presenting.machines.Key { presenting.machines.Key { number } }
+
+fn listing_with(standing: presenting.machines.Standing) -> presenting.machines.Listing {
+    presenting.machines.Listing { machines: [presenting.machines.Machine { key: machine_number(1), place: .Here }, sample_machine(2, "forge", standing)], known_addresses: ["attic", "forge", "mill"] }
+}
+
+priv fn desk() -> MachineDesk { MachineDesk.of(listing_with(.Connected { round_trip_milliseconds: 9 })) }
+
+test "typing an address and Enter adds it once and empties the field" {
+    let desk = desk()
+    let _ = desk.receive(.AddressTyped(" ada@pier "))
+    assert desk.receive(.AddAsked) == [MachineRequest.Add("ada@pier")]
+    assert desk.address.is_empty()
+    assert desk.receive(.AddAsked).is_empty()
+}
+
+test "the arrows reach the known addresses and Enter takes the one reached" {
+    let desk = desk()
+    assert desk.offered() == ["attic", "mill"]
+    for _ in 0..3 { let _ = desk.receive(.AddressStepped(.Down)) }
+    assert desk.receive(.AddAsked) == [MachineRequest.Add("mill")]
+}
+
+test "stepping up from the first known address returns to the field" {
+    let desk = desk()
+    let _ = desk.receive(.AddressStepped(.Down))
+    let _ = desk.receive(.AddressStepped(.Up))
+    assert desk.reached.is_none()
+    assert desk.receive(.AddAsked).is_empty()
+}
+
+test "an address already in the list is refused where it was typed" {
+    let desk = desk()
+    let _ = desk.receive(.AddressTyped("forge"))
+    assert desk.receive(.AddAsked).is_empty()
+    assert desk.refused == .Some("forge is already in the list.")
+    assert desk.address == "forge"
+    let _ = desk.receive(.AddressTyped("forg"))
+    assert desk.refused.is_none()
+}
+
+test "each question of the machine just added takes the keyboard, and none of another machine does" {
+    let desk = desk()
+    let _ = desk.receive(.AddressPicked("mill"))
+    let listing = listing_with(.Paused)
+    listing.machines.push(sample_machine(3, "mill", .Connecting))
+    assert desk.follow(listing).is_empty()
+    listing.machines[2] = sample_machine(3, "mill", .UnknownKey("SHA256:abc"))
+    assert desk.follow(listing) == [MachineRequest.Focus(.FirstOffer(machine_number(3)))]
+    assert desk.follow(listing).is_empty()
+    listing.machines[2] = sample_machine(3, "mill", .WithoutVlad("~/.local/bin"))
+    assert desk.follow(listing) == [MachineRequest.Focus(.FirstOffer(machine_number(3)))]
+    listing.machines[2] = sample_machine(3, "mill", .Connected { round_trip_milliseconds: 9 })
+    assert desk.follow(listing).is_empty()
+    listing.machines[2] = sample_machine(3, "mill", .UnknownKey("SHA256:def"))
+    assert desk.follow(listing).is_empty()
+}
+
+test "a question never takes the keyboard from an address being typed" {
+    let desk = desk()
+    let _ = desk.receive(.AddressPicked("mill"))
+    let _ = desk.receive(.AddressTyped("att"))
+    let listing = listing_with(.Paused)
+    listing.machines.push(sample_machine(3, "mill", .UnknownKey("SHA256:abc")))
+    assert desk.follow(listing).is_empty()
+}
+
+test "a refusal gives the address back to be corrected" {
+    let desk = desk()
+    let _ = desk.receive(.AddressPicked("mill"))
+    desk.refuse("mill", "The disk is full.")
+    assert desk.address == "mill"
+    assert desk.refused == .Some("The disk is full.")
+}
+
+priv fn choose(mut desk: MachineDesk, row: u64) -> Vec<MachineRequest> {
+    let _ = desk.receive(.MoreOpened { machine: machine_number(2), at: ui.canvas.Pt.new(0.0, 0.0) })
+    desk.receive(.More(.Pick(row)))
+}
+
+test "a machine is renamed in place, and an empty or equal name changes nothing" {
+    let desk = desk()
+    assert choose(mut desk, 0) == [MachineRequest.Focus(.NameField(machine_number(2)))]
+    let _ = desk.receive(.NameTyped(" anvil "))
+    assert desk.receive(.NameFinished) == [MachineRequest.Rename { machine: machine_number(2), name: "anvil" }, .Focus(.More(machine_number(2)))]
+    let _ = choose(mut desk, 0)
+    let _ = desk.receive(.NameTyped("  "))
+    assert desk.receive(.NameFinished) == [MachineRequest.Focus(.More(machine_number(2)))]
+}
+
+test "a machine is only removed after its question is answered" {
+    let desk = desk()
+    assert choose(mut desk, 2) == [MachineRequest.Focus(.Removal(machine_number(2)))]
+    assert desk.receive(.Dismissed) == [MachineRequest.Focus(.More(machine_number(2)))]
+    assert desk.receive(.RemovalConfirmed).is_empty()
+    let _ = choose(mut desk, 2)
+    assert desk.receive(.RemovalConfirmed) == [MachineRequest.Remove(machine_number(2)), .Focus(.AddressField)]
+}
+
+test "this machine can be renamed and nothing else, and a paused one connected" {
+    assert choices_for(presenting.machines.Machine { key: machine_number(1), place: .Here }) == [MachineChoice.Rename]
+    assert choices_for(sample_machine(2, "forge", .Paused)).contains(.Connect)
+    assert !choices_for(sample_machine(2, "forge", .Paused)).contains(.Pause)
+}
+
+test "Escape closes what is open first, then empties the field, then belongs to the page" {
+    let desk = desk()
+    let _ = desk.receive(.AddressTyped("att"))
+    let _ = desk.receive(.MoreOpened { machine: machine_number(2), at: ui.canvas.Pt.new(0.0, 0.0) })
+    assert desk.meaning_of_escape() == .Some(.Dismissed)
+    let _ = desk.receive(.Dismissed)
+    assert desk.meaning_of_escape() == .Some(.AddressTyped(""))
+    let _ = desk.receive(.AddressTyped(""))
+    assert desk.meaning_of_escape().is_none()
+}

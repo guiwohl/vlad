@@ -10,11 +10,21 @@ pub enum Shown { Visible, Hidden }
 pub enum Panel {
     Closed
     LastFile
-    Closing { tab: contract.TabId }
-    Discarding { document: contract.DocumentId }
+    Closing { tab: client.OnMachine<contract.TabId> }
+    Discarding { document: client.OnMachine<contract.DocumentId> }
     FindingFile
     Seeking
     Leaving
+    LeavingTextBehind { parting: presenting.machines.Parting }
+}
+
+fn Panel.machine(panel: Panel) -> Option<contract.machines.Machine> {
+    match panel {
+        .Closing(tab) => .Some(tab.machine)
+        .Discarding(document) => .Some(document.machine)
+        .LeavingTextBehind(.Removing(machine)) => .Some(standings.machine_with(machine))
+        .Closed | .LastFile | .FindingFile | .Seeking | .Leaving | .LeavingTextBehind(_) => .None
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -22,15 +32,16 @@ pub enum CorePlace { ThisMachine, AnotherMachine }
 
 @derive(Eq, Show)
 priv enum Asked {
-    NewTab
-    NewSpace
+    NewTab { asked_at: std.time.Instant }
+    NewSpace { asked_at: std.time.Instant }
     ChangingFolder
     AddingFolder
+    AddingMachine { address: str }
     Closing { tab: contract.TabId }
-    OpenFile
-    OpenPath { line: Option<u64> }
+    OpenFile { asked_at: std.time.Instant }
+    OpenPath { line: Option<u64>, asked_at: std.time.Instant }
     LinkLookedAt { target: ui.terminal.LinkTarget }
-    FileToOpen { path: str, line: Option<u64> }
+    FileToOpen { path: str, line: Option<u64>, asked_at: std.time.Instant }
     OnDocument { document: contract.DocumentId }
     SavedPicture { document: contract.DocumentId }
     PagePicture { document: contract.DocumentId, address: str }
@@ -42,6 +53,8 @@ priv enum Asked {
     Request { home: gui.notifications.Click }
     RefreshingUsage
     Typing
+    LookingThere
+    Housekeeping
     Other
 }
 
@@ -54,10 +67,12 @@ priv struct Seeing { tab: contract.TabId, since: std.time.Instant }
 @derive(Eq, Show)
 pub struct JumpReply { pub text: str, pub until: std.time.Instant }
 
-pub struct Start { pub home_directory: str, pub cell: ui.terminal.CellMetrics, pub code_cell: gui.text.Cell }
+pub struct Start { pub home_directory: str, pub core_place: client.CorePlace, pub cell: ui.terminal.CellMetrics, pub code_cell: gui.text.Cell }
 
 pub struct State {
-    pub connection: client.Connection
+    pub fleet: client.Fleet
+    pub at_hand: contract.machines.Machine
+    priv elsewhere: Vec<Workplace>
     pub preferences: Preferences
     pub theme: gui.theme.Theme
     pub view: View
@@ -66,7 +81,10 @@ pub struct State {
     pub keyboard: Keyboard
     priv keyboard_before_sidebar: Keyboard
     pub sidebar_shown: Shown
-    pub sidebar: gui.sidebar.State
+    pub sidebar: gui.sidebar.MachinesState
+    pub in_focus: presenting.machines.Focus
+    known_addresses: Vec<str>
+    updating_there: Vec<contract.machines.Machine>
     pub dashboard: gui.dashboard.State
     pub settings_page: gui.settings_page.State
     pub desk: presenting.spaces.Desk
@@ -88,8 +106,8 @@ pub struct State {
     pub editor: Editor
     pub waiting: presenting.jumping.Waiting
     pub jump_hints_seen: Vec<presenting.jumping.Hint>
-    pub visits: presenting.jumping.Visits
-    pub needs: presenting.jumping.Needs
+    pub visits: presenting.jumping.Visits<client.OnMachine<contract.TabId>>
+    pub needs: presenting.jumping.Needs<client.OnMachine<contract.TabId>>
     pub seeking: gui.agents.Seeking
     pub focus: WindowFocus
     stride: gui.motion.Stride
@@ -107,15 +125,15 @@ pub struct State {
     priv desktop_motion: gui.tokens.MotionChoice
     priv watched_terminal: Option<contract.TerminalId>
     priv watched_document: Option<contract.DocumentId>
-    priv asked: Map<contract.RequestId, Asked>
+    priv asked: Map<client.OnMachine<contract.RequestId>, Asked>
     priv seeing: Option<Seeing>
-    priv leaves_by: Option<std.time.Instant>
-    priv returning: Option<SavedPlace>
+    priv leaves_by: Option<Patience>
+    priv returning: Option<Returning>
     priv first_view: FirstView
     priv lines_wanted: Option<LinesWanted>
     priv renewal_problem: Option<str>
     priv installed: InstalledProgram
-    priv updates_by: Option<std.time.Instant>
+    priv updates_by: Option<Patience>
     pub own_version: str
     priv new_version: contract.updates.Standing
     priv is_taking_new_version: bool
@@ -124,18 +142,15 @@ pub struct State {
 }
 
 pub fn State.starting(start: Start, now: std.time.Instant) -> State {
-    let connection = client.Connection.new()
-    connection.follow(.Settings)
-    connection.follow(.Endings)
-    connection.follow(.Updates)
-    connection.follow(.Organisation)
-    connection.follow(.Jumping)
-    connection.follow(.EditorFolders)
+    let fleet = client.Fleet.new(start.core_place)
+    follow_this_machine(mut fleet)
     let preferences = Preferences.standard()
     let theme = theme_for(preferences, .None)
     let look = gui.terminal.Look { theme, choices: preferences.terminal, cell: start.cell }
     State {
-        connection,
+        fleet,
+        at_hand: .ThisMachine,
+        elsewhere: [],
         theme,
         preferences,
         view: .Agents,
@@ -144,7 +159,10 @@ pub fn State.starting(start: Start, now: std.time.Instant) -> State {
         keyboard: .Work,
         keyboard_before_sidebar: .Work,
         sidebar_shown: .Visible,
-        sidebar: gui.sidebar.State.new(),
+        sidebar: gui.sidebar.MachinesState.new(),
+        in_focus: .Everything,
+        known_addresses: [],
+        updating_there: [],
         dashboard: gui.dashboard.State.new(),
         settings_page: gui.settings_page.State.new(),
         desk: presenting.spaces.Desk.new(),
@@ -161,7 +179,7 @@ pub fn State.starting(start: Start, now: std.time.Instant) -> State {
         jump_reply: .None,
         start_failure: .None,
         wanted_path: .None,
-        core_place: .ThisMachine,
+        core_place: if start.core_place is .ThisMachine(_) { .ThisMachine } else { .AnotherMachine },
         document: .None,
         editor: Editor.new(start.code_cell),
         waiting: presenting.jumping.Waiting.beside_a_wall(),
@@ -203,7 +221,7 @@ pub fn State.starting(start: Start, now: std.time.Instant) -> State {
 }
 
 pub fn State.organisation(state: State) -> Option<view contract.organisation.Snapshot> {
-    state.connection.mirror().organisation()
+    state.connection().mirror().organisation()
 }
 
 pub fn State.current_tab(state: State) -> Option<contract.organisation.Tab> {
@@ -223,7 +241,7 @@ pub fn State.tabs(state: State) -> Vec<contract.organisation.Tab> {
 
 pub fn State.ending(state: State) -> Option<contract.terminal.Ending> {
     let .Some(terminal) = state.watched_terminal else { return .None }
-    let .Some(held) = state.connection.mirror().terminal(terminal) else { return .None }
+    let .Some(held) = state.connection().mirror().terminal(terminal) else { return .None }
     if held.life is .Ended(ending) { .Some(ending) } else { .None }
 }
 
@@ -236,7 +254,7 @@ pub fn State.keyboard_reach(state: State) -> Reach {
 
 pub fn State.terminal_is_open(state: State) -> bool {
     !state.crypt.is_on() && state.view == .Agents && state.page is .None && state.panel == .Closed && state.trail.open is .None && state.more is .None && !state.sidebar.stands_over_the_window()
-        && !state.screen.is_empty() && !state.screen.is_late(state.now) && !(state.connection.status() is .Refused(_))
+        && !state.screen.is_empty() && !state.screen.is_late(state.now) && !(state.connection().status() is .Refused(_))
 }
 
 pub fn State.breaks_line(state: State, chord: str) -> bool {
@@ -251,8 +269,9 @@ pub fn State.look(state: State) -> gui.terminal.Look {
 pub fn State.wakes_at(state: State) -> Option<std.time.Instant> {
     let screen = gui.terminal.earliest(state.screen.wakes_at(state.now), state.glimpses_wake_at())
     let reply: Option<std.time.Instant> = if state.jump_reply is .Some(reply) { .Some(reply.until) } else { .None }
-    let connection = gui.terminal.earliest(state.connection.wake_at(), gui.terminal.earliest(reply, state.cards.wakes_at()))
+    let connection = gui.terminal.earliest(state.fleet.wake_at(state.now), gui.terminal.earliest(reply, state.cards.wakes_at()))
     let connection = gui.terminal.earliest(connection, state.tells_of_reconnecting_at())
+    let connection = gui.terminal.earliest(connection, state.counts_down_at())
     let marks = gui.terminal.earliest(state.beams.next_at, gui.terminal.earliest(gui.terminal.earliest(state.flash_until, state.waiting.hints_due()), state.seen_at()))
     let reading: Option<std.time.Instant> = if state.editor.page is .Some(page) && page.progress == .Behind { .Some(state.now) } else { .None }
     let page = gui.terminal.earliest(state.editor.reads_on_at, state.editor.rested_at)

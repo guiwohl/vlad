@@ -40,7 +40,13 @@ enum Action {
     QuickOpen
     CloseFile
     ChangeView
+    StepMachine { direction: presenting.machines.Direction }
+    FocusMachine { position: u64 }
+    AddMachine
 }
+
+@derive(Copy, Eq, Show)
+enum Company { OneMachine, SeveralMachines }
 
 @derive(Copy, Eq, Show)
 enum Place { Agents, Editor, Settings, Usage }
@@ -52,7 +58,7 @@ enum Scope { Terminal, Text, Markdown, Page }
 struct Shortcut { action: Action, title: str, chord: Option<str>, after_prefix: str }
 
 @derive(Eq, Show)
-struct Shortcuts { prefix: str, everywhere: Vec<Shortcut>, terminal: Vec<Shortcut>, text: Vec<Shortcut>, markdown: Vec<Shortcut> }
+struct Shortcuts { prefix: str, everywhere: Vec<Shortcut>, terminal: Vec<Shortcut>, text: Vec<Shortcut>, markdown: Vec<Shortcut>, machines: Vec<Shortcut> }
 
 priv const EVERYWHERE: [(str, Action); 20] = [
     ("keys.switch_view", .SwitchView),
@@ -77,7 +83,7 @@ priv const EVERYWHERE: [(str, Action); 20] = [
     ("keys.go_to_tab_9", .GoToTab(9)),
 ]
 
-priv const OWN: [(str, str, Action); 1] = [("D", "Leave", .Leave)]
+priv const OWN: [(str, str, Action); 2] = [("D", "Leave", .Leave), ("N", "Add machine", .AddMachine)]
 
 priv const IN_TERMINALS: [(str, Action); 4] = [
     ("keys.terminal_copy", .CopySelection),
@@ -117,6 +123,21 @@ priv const IN_MARKDOWN: [(str, Action); 6] = [
     ("keys.toggle_task", .ToggleTask),
 ]
 
+priv const AMONG_MACHINES: [(str, Action); 12] = [
+    ("keys.next_machine", .StepMachine(.Next)),
+    ("keys.previous_machine", .StepMachine(.Former)),
+    ("keys.all_machines", .FocusMachine(0)),
+    ("keys.focus_machine_1", .FocusMachine(1)),
+    ("keys.focus_machine_2", .FocusMachine(2)),
+    ("keys.focus_machine_3", .FocusMachine(3)),
+    ("keys.focus_machine_4", .FocusMachine(4)),
+    ("keys.focus_machine_5", .FocusMachine(5)),
+    ("keys.focus_machine_6", .FocusMachine(6)),
+    ("keys.focus_machine_7", .FocusMachine(7)),
+    ("keys.focus_machine_8", .FocusMachine(8)),
+    ("keys.focus_machine_9", .FocusMachine(9)),
+]
+
 priv const USUAL_PREFIX: str = "Ctrl+Space"
 
 fn Shortcuts.read(values: Values) -> Shortcuts {
@@ -132,15 +153,17 @@ fn Shortcuts.read(values: Values) -> Shortcuts {
     let terminal = bound(values, IN_TERMINALS, mut taken_in_terminals)
     let text = bound(values, IN_TEXT, mut taken)
     let markdown = bound(values, IN_MARKDOWN, mut taken)
+    taken.append_move(taken_in_terminals)
+    let machines = bound(values, AMONG_MACHINES, mut taken)
     let prefix = values.chord("keys.prefix").map { move chord => chord.text() }
-    Shortcuts { prefix: prefix ?? USUAL_PREFIX, everywhere, terminal, text, markdown }
+    Shortcuts { prefix: prefix ?? USUAL_PREFIX, everywhere, terminal, text, markdown, machines }
 }
 
 priv fn bound(values: Values, actions: [(str, Action)], mut taken: Vec<str>) -> Vec<Shortcut> {
     let shortcuts: Vec<Shortcut> = []
     for (setting, action) in actions {
         let .Some(wanted) = values.chord(setting) else { continue }
-        let chord = as_a_terminal_tells(settings.this_platform(), wanted)
+        let chord = as_a_terminal_tells(values.platform, wanted)
         let short = free_key(chord, taken)
         taken.push(short.clone())
         shortcuts.push(Shortcut { action, title: title_of(setting), chord: .Some(chord.text()), after_prefix: short })
@@ -155,7 +178,9 @@ fn as_a_terminal_tells(platform: settings.Platform, chord: settings.Chord) -> se
 
 priv fn free_key(chord: settings.Chord, taken: [str]) -> str {
     let plain = chord.key()
-    for candidate in [plain.clone(), "Shift+$plain", "Alt+$plain"] {
+    let is_a_digit = plain.len() == 1 && "0123456789".contains(plain)
+    let candidates: Vec<str> = if is_a_digit { [plain.clone(), "Alt+$plain"] } else { [plain.clone(), "Shift+$plain", "Alt+$plain"] }
+    for candidate in candidates {
         if !taken.any({ held => held == candidate }) { return candidate.clone() }
     }
     chord.text()
@@ -166,7 +191,7 @@ priv fn title_of(key: str) -> str {
     setting.title.clone()
 }
 
-fn Shortcuts.offered_in(shortcuts: Shortcuts, scope: Scope) -> Vec<Shortcut> {
+fn Shortcuts.offered_in(shortcuts: Shortcuts, scope: Scope, company: Company) -> Vec<Shortcut> {
     let offered: Vec<Shortcut> = match scope {
         .Terminal => shortcuts.terminal.clone()
         .Text | .Markdown => shortcuts.text.clone()
@@ -174,20 +199,21 @@ fn Shortcuts.offered_in(shortcuts: Shortcuts, scope: Scope) -> Vec<Shortcut> {
     }
     if scope == .Markdown { offered.append_move(shortcuts.markdown.clone()) }
     offered.append_move(shortcuts.everywhere.clone())
+    if company == .SeveralMachines { offered.append_move(shortcuts.machines.clone()) }
     offered
 }
 
-fn Shortcuts.direct(shortcuts: Shortcuts, chord: str, scope: Scope) -> Option<Action> {
-    for shortcut in shortcuts.offered_in(scope) {
+fn Shortcuts.direct(shortcuts: Shortcuts, chord: str, scope: Scope, company: Company) -> Option<Action> {
+    for shortcut in shortcuts.offered_in(scope, company) {
         if shortcut.chord is .Some(bound) && bound == chord { return .Some(shortcut.action) }
     }
     .None
 }
 
-fn Shortcuts.after_prefix(shortcuts: Shortcuts, chord: str, scope: Scope) -> Option<Action> {
-    for shortcut in shortcuts.offered_in(scope) {
+fn Shortcuts.after_prefix(shortcuts: Shortcuts, chord: str, scope: Scope, company: Company) -> Option<Action> {
+    for shortcut in shortcuts.offered_in(scope, company) {
         if shortcut.after_prefix == chord { return .Some(shortcut.action) }
     }
-    if chord.starts_with("Shift+") && chord.len() == 7 { return shortcuts.after_prefix(chord[6..], scope) }
-    shortcuts.direct(chord, scope)
+    if chord.starts_with("Shift+") && chord.len() == 7 { return shortcuts.after_prefix(chord[6..], scope, company) }
+    shortcuts.direct(chord, scope, company)
 }

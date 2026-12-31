@@ -14,6 +14,14 @@ enum Carriage {
 
 @derive(Eq, Show) struct Reply { request: contract.RequestId, fate: Fate }
 
+fn Carriage.stage(carriage: Carriage) -> Stage {
+    match carriage {
+        .Obtaining { .. } => .Fetching
+        .Sending { .. } => .Sending
+        .Placing(_) => .Placing
+    }
+}
+
 fn Carriage.progress(carriage: Carriage) -> Progress {
     match carriage {
         .Obtaining { received, size, .. } => .Fetching { received, size }
@@ -22,11 +30,12 @@ fn Carriage.progress(carriage: Carriage) -> Progress {
     }
 }
 
-pub fn Progress.stage(progress: Progress) -> Stage {
+pub fn Progress.stage(progress: Progress) -> Option<Stage> {
     match progress {
-        .Fetching { .. } => .Fetching
-        .Sending { .. } => .Sending
-        .Placing => .Placing
+        .Fetching { .. } => .Some(.Fetching)
+        .Sending { .. } => .Some(.Sending)
+        .Placing => .Some(.Placing)
+        .Starting => .None
     }
 }
 
@@ -39,7 +48,7 @@ fn Carriage.awaits(carriage: Carriage, request: contract.RequestId) -> bool {
 
 fn Member.install(mut member: Member, now: std.time.Instant, mut here: Connection, replies: [Reply]) -> Vec<FleetChange> needs { Errands } {
     let .Installing { offer, former, carriage } = std.mem.replace(mut member.work, .Nothing) else { return [] }
-    let stage = carriage.progress().stage()
+    let stage = carriage.stage()
     let advanced = try member.carry(move carriage, offer, now, mut here, replies)
     match advanced {
         .Ok(.Going(next)) => {
@@ -49,12 +58,14 @@ fn Member.install(mut member: Member, now: std.time.Instant, mut here: Connectio
         }
         .Ok(.Done(version)) => {
             member.start_over()
+            member.standing = .Installing(.Starting)
             [.Installed { machine: member.machine, version }, .StandingChanged(member.machine)]
         }
         .Err(broken) => {
             Errands.abandon(member.machine)
             let told: Vec<FleetChange> = [.InstallationFailed { machine: member.machine, stage, explanation: broken.explanation.clone() }]
-            told.append_move(member.stand(former))
+            member.before_failure = .Some(former)
+            told.append_move(member.stand(.InstallationFailed { offer, stage, explanation: broken.explanation.clone() }))
             told
         }
     }

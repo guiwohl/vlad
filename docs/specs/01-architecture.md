@@ -101,8 +101,8 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `tui` | The terminal interface | `client`, `contract`, `settings`, `documents`, `vim`, `markdown`, `presenting` |
 | `cli` | The entry point of `vlad`: commands, core, holder and terminal interface | all of the above except `gui` |
 | `opening` | Opening the window: what it shows first, starting the core, noticing and becoming a new version | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `machine`, `renewal` |
-| `window` | The entry point of `vlad-window` on Linux and macOS | `contract`, `desktop_motion`, `folder_picker`, `gui`, `mac_desktop`, `machine`, `opening`, `session_bus` |
-| `windows_window` | The entry point of `vlad-window` on Windows | `contract`, `desktop_motion`, `folder_picker`, `gui`, `machine`, `opening`, `windows_desktop` |
+| `window` | The entry point of `vlad-window` on Linux and macOS | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `mac_desktop`, `machine`, `opening`, `session_bus` |
+| `windows_window` | The entry point of `vlad-window` on Windows | `client`, `contract`, `desktop_motion`, `folder_picker`, `gui`, `machine`, `opening`, `windows_desktop` |
 | `workbench` | Programs only this repository runs: the comparison of pictures, the core alone, a program that is renewed, the speed of the holder | `contract`, `core`, `gui`, `holder`, `machine`, `releases`, `renewal` |
 | `guard` | The repository's own rules, as a program | nothing of ours |
 

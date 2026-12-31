@@ -1,0 +1,198 @@
+namespace tui
+
+@derive(Copy, Eq, Show)
+enum MachineAct {
+    Answer { offer: presenting.machines.Offer }
+    ShowAlone
+    ShowAll
+    Rename
+    Pause
+    Update
+    UpdateEvery
+    Remove
+}
+
+@derive(Copy, Eq, Show)
+struct MachineMenu { machine: contract.machines.Machine, chosen: MachineAct }
+
+fn State.open_machine_menu(mut state: State, machine: contract.machines.Machine) {
+    let .Some(shown) = state.machine_shown(machine) else { return }
+    state.panel = .Machine(MachineMenu { machine, chosen: state.acts_on(shown)[0] })
+    state.held_since_asked = state.struck.clone()
+}
+
+fn State.acts_on(state: State, machine: presenting.machines.Machine) -> Vec<MachineAct> {
+    let acts: Vec<MachineAct> = []
+    if machine.place is .Elsewhere { standing, .. } { for offer in standing.offers() { acts.push(.Answer(offer)) } }
+    acts.push(if state.in_focus == .On(machine.key) { .ShowAll } else { .ShowAlone })
+    acts.push(.Rename)
+    match machine.place {
+        .Here => acts.push(.UpdateEvery)
+        .Elsewhere { standing, .. } => {
+            if standing is .Connected { .. } { acts.push(.Update) }
+            if standing != .Paused { acts.push(.Pause) }
+            acts.push(.Remove)
+        }
+    }
+    acts
+}
+
+fn MachineAct.label(act: MachineAct) -> str {
+    match act {
+        .Answer(offer) => offer.words()
+        .ShowAlone => "Show only this machine"
+        .ShowAll => presenting.machines.EVERY_MACHINE
+        .Rename => "Rename"
+        .Pause => "Pause"
+        .Update => "Update Vlad there"
+        .UpdateEvery => "Update every machine"
+        .Remove => "Take off the list…"
+    }
+}
+
+fn State.press_machine_menu(mut state: State, menu: MachineMenu, chord: str) {
+    if chord == "Escape" {
+        state.panel = .Closed
+        return
+    }
+    let .Some(shown) = state.machine_shown(menu.machine) else {
+        state.panel = .Closed
+        return
+    }
+    let acts = state.acts_on(shown)
+    let at = acts.find_index({ act => act == menu.chosen })
+    match chord {
+        "Up" => state.panel = .Machine(MachineMenu { chosen: acts[((at ?? 0) + acts.len() - 1) % acts.len()], ..menu })
+        "Down" => state.panel = .Machine(MachineMenu { chosen: if at is .Some(index) { acts[(index + 1) % acts.len()] } else { acts[0] }, ..menu })
+        "Enter" => if at is .Some(_) {
+            state.panel = .Closed
+            state.act_on_machine(menu.machine, menu.chosen)
+        } else { state.panel = .Machine(MachineMenu { chosen: acts[0], ..menu }) }
+        _ => ()
+    }
+}
+
+fn State.act_on_machine(mut state: State, machine: contract.machines.Machine, act: MachineAct) {
+    match act {
+        .Answer(offer) => {
+            state.answer_offer(machine, offer)
+            if offer == .Trust || offer == .Install || offer == .Update { state.open_machine_menu(machine) }
+        }
+        .ShowAlone => state.look_at(.On(standings.key_of(machine)))
+        .ShowAll => state.look_at(.Everything)
+        .Rename => state.panel = .Drafting(tui.agents.Draft.machine_name(machine, state.name_of_machine(machine)))
+        .Pause => state.change_attendance(machine, .Paused)
+        .Update => state.update_machine(machine)
+        .UpdateEvery => for known in state.fleet.machines() { state.update_machine(known.machine) }
+        .Remove => if machine is .Another(other) && !state.asks_about_text(.Removing(standings.key_of(machine)), .ForgetMachine(other)) {
+            let question = presenting.Question { title: "Take ${state.name_of_machine(machine)} off the list?", consequence: "Its sessions go on running there.", act: "Take it off", keep: "Keep it" }
+            state.ask_person(Dialog.of(question, .ForgetMachine(other)))
+        }
+    }
+}
+
+fn State.answer_offer(mut state: State, machine: contract.machines.Machine, offer: presenting.machines.Offer) {
+    let .Some(standing) = state.fleet.standing(machine) else { return }
+    match offer {
+        .Trust => if standing is .UnknownKey(key) { state.fleet.trust(machine, key) }
+        .Install | .Update => state.install_on(machine, standing)
+        .TryAgain => if standing is .InstallationFailed { .. } { state.install_on(machine, standing) } else { state.fleet.try_now(machine) }
+        .Cancel => if standing is .InstallationFailed { .. } { state.fleet.set_failure_aside(machine) } else { state.change_attendance(machine, .Paused) }
+        .Copy => if standing is .KeyRefused { remedy, .. } {
+            state.put_on_clipboard(remedy)
+            state.tell("Copied. Run it in a terminal of this machine.")
+        }
+        .TryNow => state.fleet.try_now(machine)
+        .Connect => state.change_attendance(machine, .Kept)
+    }
+}
+
+priv fn State.install_on(mut state: State, machine: contract.machines.Machine, standing: client.Standing) {
+    if standing.offer() is .Some(offer) { state.fleet.install(machine, offer) }
+}
+
+priv fn State.change_attendance(mut state: State, machine: contract.machines.Machine, attendance: contract.machines.Attendance) {
+    let .Another(other) = machine else { return }
+    state.ask_here(.Machines(if attendance == .Paused { .Pause(other) } else { .Connect(other) }), .Request)
+}
+
+priv fn State.update_machine(mut state: State, machine: contract.machines.Machine) {
+    if machine == .ThisMachine { return }
+    let .Some(standing) = state.fleet.standing(machine) else { return }
+    if standing is .OlderVlad { offer, .. } { state.fleet.install(machine, offer) }
+    if !(standing is .Connected { .. }) || state.updating_there.contains(machine) { return }
+    state.updating_there.push(machine)
+    state.ask_of(machine, .Updates(.Look), .LookingThere)
+}
+
+fn State.follow_updates_there(mut state: State, machine: contract.machines.Machine) {
+    state.fleet.follow(machine, .Updates) catch { client.NotListed { .. } => return }
+}
+
+fn State.hear_of_an_update(mut state: State, machine: contract.machines.Machine) {
+    if !state.updating_there.contains(machine) { return }
+    let .Some(connection) = state.fleet.connection(machine) else { return }
+    let .Some(told) = connection.mirror().updates() else { return }
+    match told.to_owned() {
+        .Unknown => state.end_updating_there(machine, "Vlad cannot update itself there. Update it the way it was installed.")
+        .Looking | .Fetching { .. } | .Placing(_) => ()
+        .Ready(_) => state.ask_of(machine, .Updates(.Place), .Request)
+        .Current => state.end_updating_there(machine, "Vlad is up to date.")
+        .Placed(_) => state.end_updating_there(machine, "Vlad was updated.")
+        .Out(news) => state.end_updating_there(machine, "Vlad ${news.version} is out. Update it there the way it was installed.")
+        .Failed(explanation) => state.end_updating_there(machine, "Vlad was not updated. $explanation")
+    }
+}
+
+priv fn State.end_updating_there(mut state: State, machine: contract.machines.Machine, words: str) {
+    state.stop_updating_there(machine)
+    state.tell_of(machine, words)
+}
+
+fn State.stop_updating_there(mut state: State, machine: contract.machines.Machine) {
+    state.updating_there.retain { updating => updating != machine }
+    state.fleet.unfollow(machine, .Updates) catch { client.NotListed { .. } => return }
+}
+
+fn State.draw_machine_menu(state: State, mut grid: terminal.Grid, area: tui.drawing.Area, menu: MachineMenu) {
+    let .Some(shown) = state.machine_shown(menu.machine) else { return }
+    let width = std.num.min(PANEL_WIDTH, area.width)
+    let told = told_lines(shown, width.saturating_sub(4))
+    let acts = state.acts_on(shown)
+    let inside = tui.drawing.frame(mut grid, area.centred(width, told.len() + acts.len() + 3), shown.name())
+    for index in 0..told.len() { let _ = tui.drawing.write(mut grid, inside.line(index), told[index].words, told[index].ink) }
+    let choices = inside.below(told.len() + 1)
+    for index in 0..acts.len() {
+        draw_choice(mut grid, choices.line(index), choices.line(index), acts[index].label(), if acts[index] == .Remove { .Danger } else { .Plain }, if acts[index] == menu.chosen { .Chosen } else { .Other })
+    }
+}
+
+priv struct ToldLine { words: str, ink: tui.drawing.Ink }
+
+priv fn told_lines(machine: presenting.machines.Machine, width: u64) -> Vec<ToldLine> {
+    let .Elsewhere { address, standing } = machine.place else { return [ToldLine { words: machine.caption(), ink: .Quiet }] }
+    let lines: Vec<ToldLine> = [ToldLine { words: address.clone(), ink: .Quiet }]
+    for words in tui.drawing.wrapped(standing.explanation(machine.name()), width) { lines.push(ToldLine { words: words.clone(), ink: .Plain }) }
+    if standing.quoted() is .Some(quoted) { for words in tui.drawing.wrapped(quoted, width) { lines.push(ToldLine { words: words.clone(), ink: .Strong }) } }
+    for step in standing.steps() { lines.push(ToldLine { words: "${step_mark(step.state)} ${step.words()}", ink: step_ink(step.state) }) }
+    if standing is .Installing(installation) && installation.amount() is .Some(amount) { lines.push(ToldLine { words: amount.clone(), ink: .Quiet }) }
+    lines
+}
+
+priv fn step_mark(state: presenting.machines.StepState) -> str {
+    match state {
+        .Done => "✓"
+        .Current => "●"
+        .Ahead => "·"
+        .Failed => "×"
+    }
+}
+
+priv fn step_ink(state: presenting.machines.StepState) -> tui.drawing.Ink {
+    match state {
+        .Done => .Finished
+        .Current => .Working
+        .Ahead => .Quiet
+        .Failed => .Danger
+    }
+}

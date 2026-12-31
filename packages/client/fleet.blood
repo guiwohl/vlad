@@ -77,12 +77,15 @@ priv fn Member.follow_the_list(mut member: Member, listed: contract.machines.Lis
 
 pub fn Fleet.wake_at(fleet: Fleet, now: std.time.Instant) -> Option<std.time.Instant> {
     if !fleet.told.is_empty() { return .Some(std.time.Instant { ns: 0 }) }
-    let earliest = fleet.here.wake_at(now)
-    for member in fleet.others {
-        let .Some(wanted) = member.wake_at(now) else { continue }
-        if earliest is .None || earliest is .Some(known) && wanted.ns < known.ns { earliest = .Some(wanted) }
-    }
-    earliest
+    let soonest = fleet.here.wake_at(now)
+    for member in fleet.others { soonest = earliest(soonest, member.wake_at(now)) }
+    soonest
+}
+
+fn earliest(one: Option<std.time.Instant>, other: Option<std.time.Instant>) -> Option<std.time.Instant> {
+    let .Some(first) = one else { return other }
+    let .Some(second) = other else { return one }
+    .Some(if second.ns < first.ns { second } else { first })
 }
 
 pub fn Fleet.descriptors(fleet: Fleet) -> Vec<i32> needs { Lines } {
@@ -114,6 +117,11 @@ pub fn Fleet.connection(fleet: Fleet, machine: contract.machines.Machine) -> Opt
     .Some(fleet.others[at].connection)
 }
 
+pub fn Fleet.at(fleet: Fleet, listed: contract.machines.Machine) -> view Connection {
+    let .Some(connection) = fleet.connection(listed) else { assert false }
+    connection
+}
+
 pub fn Fleet.change_connection<R>(
     mut fleet: Fleet, machine: contract.machines.Machine, change: (mut Connection) -> R,
 ) -> R fails { NotListed } {
@@ -124,7 +132,8 @@ pub fn Fleet.change_connection<R>(
 
 pub fn Fleet.request(
     mut fleet: Fleet, machine: contract.machines.Machine, command: contract.Command,
-) -> OnMachine<contract.RequestId> fails { NotListed, contract.FrameTooLarge } {
+) -> OnMachine<contract.RequestId> fails { NotListed, Away, contract.FrameTooLarge } {
+    if fleet.connection(machine) is .Some(connection) && connection.is_away() { fail Away {} }
     let asked = fleet.change_connection(machine) { mut connection => try connection.request(command) }?
     OnMachine { machine, id: asked? }
 }
@@ -153,10 +162,23 @@ pub fn Fleet.trust(mut fleet: Fleet, machine: contract.machines.Machine, key: Ho
 pub fn Fleet.install(mut fleet: Fleet, machine: contract.machines.Machine, offer: Offer) {
     for member in mut fleet.others {
         if member.machine != machine || !(member.work is .Nothing) { continue }
-        if member.standing == .WithoutVlad(offer.clone()) || member.standing == .OlderVlad(offer.clone()) {
-            member.work = .Installing { offer: offer.clone(), former: member.standing.clone(), carriage: .Obtaining { asked: .None, received: 0, size: 0 } }
+        if member.standing.offer() == .Some(offer.clone()) {
+            let former = std.mem.take(mut member.before_failure) ?? member.standing.clone()
+            member.work = .Installing { offer: offer.clone(), former, carriage: .Obtaining { asked: .None, received: 0, size: 0 } }
             fleet.told.append_move(member.stand(.Installing(.Fetching { received: 0, size: 0 })))
         }
+    }
+}
+
+pub fn Fleet.home(fleet: Fleet, machine: contract.machines.Machine) -> Option<str> {
+    for member in fleet.others { if member.machine == machine { return member.home.clone() } }
+    .None
+}
+
+pub fn Fleet.set_failure_aside(mut fleet: Fleet, machine: contract.machines.Machine) {
+    for member in mut fleet.others {
+        if member.machine != machine || !(member.standing is .InstallationFailed { .. }) { continue }
+        if std.mem.take(mut member.before_failure) is .Some(former) { fleet.told.append_move(member.stand(former)) }
     }
 }
 

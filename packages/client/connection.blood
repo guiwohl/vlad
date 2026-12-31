@@ -2,6 +2,10 @@ namespace client
 
 @derive(Copy, Eq, Show) pub struct NotLoaded { pub document: contract.DocumentId }
 
+@derive(Copy, Eq, Show) pub struct Away {}
+
+@derive(Copy, Eq, Show) priv enum Whereabouts { OnThisMachine, OnAnotherMachine }
+
 @derive(Eq, Show) pub enum Status {
     NotStarted
     Greeting { deadline: std.time.Instant }
@@ -26,6 +30,8 @@ pub struct Connection {
     priv postponed: Vec<Postponed>
     priv departing: Vec<contract.DocumentId>
     priv older_core: OlderCore
+    priv whereabouts: Whereabouts
+    priv held_since: Option<std.time.Instant>
     priv replacements: u64
     priv speaks: contract.Version
     priv has_renewed_core: bool
@@ -46,11 +52,21 @@ pub fn Connection.new() -> Connection {
         postponed: [],
         departing: [],
         older_core: .Replaced,
+        whereabouts: .OnThisMachine,
+        held_since: .None,
         replacements: 0,
         speaks: contract.CURRENT,
         has_renewed_core: false,
     }
 }
+
+pub fn Connection.to_another_machine() -> Connection {
+    let connection = Connection.sparing_older_cores()
+    connection.whereabouts = .OnAnotherMachine
+    connection
+}
+
+pub fn Connection.is_away(connection: Connection) -> bool { connection.whereabouts == .OnAnotherMachine && connection.status != .Connected }
 
 pub fn Connection.status(connection: Connection) -> view Status { connection.status }
 
@@ -62,7 +78,11 @@ pub fn Connection.has_unsent_bytes(connection: Connection) -> bool { !connection
 
 pub fn Connection.is_settled(connection: Connection) -> bool {
     !connection.requests.unanswered().any({ unanswered => unanswered.sender == .Caller })
-        && connection.mirror.documents().all({ document => is_safe_with_the_core(connection.mirror, document) })
+        && connection.documents_at_risk().is_empty()
+}
+
+pub fn Connection.documents_at_risk(connection: Connection) -> Vec<contract.DocumentId> {
+    [document for document in connection.mirror.documents() if !is_safe_with_the_core(connection.mirror, document)]
 }
 
 priv fn is_safe_with_the_core(mirror: Mirror, document: contract.DocumentId) -> bool {
@@ -126,7 +146,8 @@ pub fn Connection.select(
 
 pub fn Connection.act(
     mut connection: Connection, document: contract.DocumentId, action: contract.document.Action,
-) fails { NotLoaded } {
+) fails { NotLoaded, Away } {
+    if connection.is_away() && !is_kept_while_away(action) { fail Away {} }
     if connection.mirror.document(document) is .Some(held) && held.choice != .Unneeded {
         connection.postponed.push(.Answer { document, action: action.clone() })
         return
@@ -135,6 +156,13 @@ pub fn Connection.act(
     let .Some(changes) = changed else { fail NotLoaded { document } }
     connection.changes.append_move(changes)
     dispatch(mut connection, document)
+}
+
+priv fn is_kept_while_away(action: contract.document.Action) -> bool {
+    match action {
+        .Edit { .. } | .MoveSelections { .. } | .BeginUndoStep | .FinishUndoStep | .Undo | .Redo | .Save => true
+        .Close(_) | .ResolveConflict(_) | .PasteImage { .. } | .ReadImage(_) => false
+    }
 }
 
 priv fn dispatch(mut connection: Connection, document: contract.DocumentId) {
