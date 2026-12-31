@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "command_line.h"
+#include "own_program.h"
 
 wchar_t *vlad_machine_wide(const char *text, size_t bytes) {
     if (bytes > INT32_MAX / 2) return NULL;
@@ -73,6 +74,7 @@ static void tell_the_next_one(void) {
 }
 
 int32_t vlad_machine_let_former_end(void) {
+    vlad_machine_remember_own_program();
     wchar_t number[LONGEST_NUMBER];
     DWORD length = GetEnvironmentVariableW(FORMER, number, LONGEST_NUMBER);
     SetEnvironmentVariableW(FORMER, NULL);

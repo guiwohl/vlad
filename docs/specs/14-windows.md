@@ -75,8 +75,12 @@ person is kept in letters no shell reads (`--chain-encoded`) and runs in the she
 
 ## Installing and updating
 
-A running `.exe` can be renamed, not replaced or deleted. So the program in use steps aside as `.vlad.still-used-1.exe`, the new
-one takes its name, and what stepped aside is deleted once nobody runs it: a holder may need it for days.
+A running `.exe` can be renamed, not deleted. It can be replaced once its file has a second name. So the program in use gets the
+name of the former one as well, `.vlad.former.exe`, and one rename puts the new one over the used name: whenever the power goes out,
+there is a whole `vlad.exe` to start, and the core that starts settles the rest. What is still run steps aside as
+`.vlad.still-used-1.exe` at the next change and is deleted once nobody runs it: a holder may need it for days.
+The system goes on calling the running program by the name it was started with, which now belongs to the new file. So each program
+opens its own file when it starts and compares that one, and the holder writes which file it is beside its door.
 The new core is another process, so the program that minds it gives it ten seconds to listen before it brings the former one back.
 `vlad update` says when open terminals stay with the version before; here that is no failure.
 The rest is [as elsewhere](11-updates-and-return.md#a-new-version), with `vlad-windows-x86_64.zip`.
