@@ -1,0 +1,73 @@
+namespace core.machines
+
+priv const ANYONE: core.Asker = core.Asker { client: contract.ClientId { number: 1 }, request: contract.RequestId { number: 1 } }
+
+priv const PLACE: str = "/state/machines.json"
+
+priv fn asked(mut state: State, command: contract.machines.Command) -> contract.Outcome { state.obey(command, ANYONE, 0).replies[0].outcome.clone() }
+
+priv fn adding(address: str) -> contract.machines.Command { .Add { address: address.clone(), name: .None } }
+
+priv fn numbered(number: u64) -> contract.MachineId { contract.MachineId { number } }
+
+priv fn restored(text: str) -> Restored needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/state")?
+    std.sys.write_text(PLACE, text)?
+    restore(PLACE)?
+}
+
+test "an address is a host or a user at a host, with an optional port, and never an option" {
+    assert address_in("ana@faraway:2222") == .Some(contract.machines.Address { host: "ana@faraway", port: .Some(2222) })
+    assert address_in("build-box") == .Some(contract.machines.Address { host: "build-box", port: .None })
+    for text in ["", "-oProxyCommand=x", "ana@-x", "a b", "a;b", "a@b@c", "host:", "host:0", "host:65536", "host:1:2"] { assert address_in(text) == .None }
+}
+
+test "a machine is called after its host until somebody names it" {
+    let state = State.empty()
+    assert asked(mut state, adding("ana@faraway")) == .Done(.MachineAdded(numbered(1)))
+    assert asked(mut state, adding("bob@faraway")) == .Done(.MachineAdded(numbered(2)))
+    assert [listed.name.clone() for listed in state.snapshot().others] == ["faraway", "faraway 2"]
+    assert state.snapshot().this_machine == "This machine"
+}
+
+test "two machines never share a name nor an address" {
+    let state = State.empty()
+    let _ = asked(mut state, adding("ana@faraway"))
+    assert asked(mut state, adding("ana@faraway")) is .Refused(contract.Refusal { kind: .Occupied, .. })
+    assert asked(mut state, .Add { address: "other", name: .Some("faraway") }) is .Refused(contract.Refusal { kind: .Occupied, .. })
+    assert asked(mut state, .Rename { machine: .ThisMachine, name: "faraway" }) is .Refused(contract.Refusal { kind: .Occupied, .. })
+    assert asked(mut state, .Rename { machine: .Another(numbered(1)), name: "  " }) is .Refused(contract.Refusal { kind: .Invalid, .. })
+}
+
+test "a change is told once and one that changes nothing is not told" {
+    let state = State.empty()
+    let _ = asked(mut state, adding("faraway"))
+    let paused = state.obey(.Pause(numbered(1)), ANYONE, 0)
+    assert paused.events == [.Machines(.AttendanceChanged { machine: numbered(1), attendance: .Paused })]
+    assert state.obey(.Pause(numbered(1)), ANYONE, 0).events.is_empty()
+    assert state.obey(.Rename { machine: .ThisMachine, name: "Desk" }, ANYONE, 0).events == [.Machines(.Renamed { machine: .ThisMachine, name: "Desk" })]
+    assert asked(mut state, .Pause(numbered(9))) is .Refused(contract.Refusal { kind: .Missing, .. })
+}
+
+test "a saved list of machines comes back whole and a number is never given twice" {
+    provide { std.sys.MemFs } {
+        let state = State.empty()
+        for address in ["ana@one:2222", "two"] { let _ = asked(mut state, adding(address)) }
+        let _ = asked(mut state, .Pause(numbered(1)))
+        let _ = asked(mut state, .Rename { machine: .ThisMachine, name: "Desk" })
+        let _ = asked(mut state, .Remove(numbered(2)))
+        let .Some(text) = state.unsaved() else { assert false }
+        let .Found(found) = restored(text)? else { assert false }
+        let returned = found
+        assert returned.snapshot() == state.snapshot() && returned.unsaved() is .None
+        assert asked(mut returned, adding("three")) == .Done(.MachineAdded(numbered(3)))
+    }
+}
+
+test "a saved address that ssh could read as an option is left out" {
+    provide { std.sys.MemFs } {
+        let text = r#"{"last_number":1,"this_machine":"Desk","others":[{"number":1,"name":"x","address":"-oProxyCommand=x","is_paused":false}]}"#
+        assert restored(text)? is .Found(state) && state.snapshot().others.is_empty()
+        assert restored("{")? is .SetAside { .. }
+    }
+}

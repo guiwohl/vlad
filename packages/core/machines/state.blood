@@ -1,0 +1,125 @@
+namespace core.machines
+
+pub const FIRST_NAME: str = "This machine"
+
+priv const LONGEST_NAME: u64 = 64
+
+pub struct State {
+    priv last_number: u64
+    priv this_machine: str
+    priv others: Vec<contract.machines.Listed>
+    priv saving: core.Saving
+}
+
+pub fn State.empty() -> State { State { last_number: 0, this_machine: FIRST_NAME.clone(), others: [], saving: .Settled } }
+
+pub fn State.snapshot(state: State) -> contract.machines.Snapshot {
+    contract.machines.Snapshot { this_machine: state.this_machine.clone(), others: state.others.clone() }
+}
+
+pub fn State.obey(mut state: State, command: contract.machines.Command, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    match command {
+        .Add { address, name } => state.add(address, name, asker, now_ms)
+        .Remove(machine) => state.remove(machine, asker, now_ms)
+        .Rename { machine, name } => state.rename(machine, name.trim(), asker, now_ms)
+        .Pause(machine) => state.attend(machine, .Paused, asker, now_ms)
+        .Connect(machine) => state.attend(machine, .Kept, asker, now_ms)
+        .ObtainProgram(target) => core.Reaction.asking(.Errand(.Machines(.Obtain { asker, target: target.clone() })))
+        .ReadProgram { target, sha256, from } => core.Reaction.asking(.Errand(.Machines(.Read { asker, target: target.clone(), sha256: sha256.clone(), from })))
+    }
+}
+
+priv fn State.add(mut state: State, address: str, wanted: Option<str>, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    let .Some(place) = address_in(address.trim()) else {
+        return refused(asker, .Invalid, "\"$address\" is not an address of ssh. Use a host, user@host or an alias, with :port when it needs one.")
+    }
+    for listed in state.others {
+        if listed.address == place { return refused(asker, .Occupied, "${place.text()} is already in the list as ${listed.name}.") }
+    }
+    let name = if wanted is .Some(chosen) { chosen.trim() } else { state.free_name(usual_name(place)) }
+    if state.objection_to(name) is .Some(refusal) { return core.Reaction.refusing(asker, refusal) }
+    state.last_number += 1
+    let added = contract.machines.Listed {
+        machine: contract.MachineId { number: state.last_number }, name, address: place, attendance: .Kept,
+    }
+    state.others.push(added.clone())
+    state.changed(.Added(added.clone()), asker, .MachineAdded(added.machine), now_ms)
+}
+
+priv fn State.remove(mut state: State, machine: contract.MachineId, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    if state.place_of(machine).is_none() { return missing(asker) }
+    state.others.retain { listed => listed.machine != machine }
+    state.changed(.Removed(machine), asker, .Nothing, now_ms)
+}
+
+priv fn State.rename(mut state: State, machine: contract.machines.Machine, name: str, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    let at: Option<u64> = if machine is .Another(another) { state.place_of(another) } else { .None }
+    if machine != .ThisMachine && at.is_none() { return missing(asker) }
+    let former = if at is .Some(place) { state.others[place].name.clone() } else { state.this_machine.clone() }
+    if former == name { return core.Reaction.answering(asker, .Nothing) }
+    if state.objection_to(name) is .Some(refusal) { return core.Reaction.refusing(asker, refusal) }
+    if at is .Some(place) { state.others[place].name = name.clone() } else { state.this_machine = name.clone() }
+    state.changed(.Renamed { machine, name: name.clone() }, asker, .Nothing, now_ms)
+}
+
+priv fn State.attend(
+    mut state: State, machine: contract.MachineId, attendance: contract.machines.Attendance, asker: core.Asker, now_ms: u64,
+) -> core.Reaction {
+    let .Some(at) = state.place_of(machine) else { return missing(asker) }
+    if state.others[at].attendance == attendance { return core.Reaction.answering(asker, .Nothing) }
+    state.others[at].attendance = attendance
+    state.changed(.AttendanceChanged { machine, attendance }, asker, .Nothing, now_ms)
+}
+
+priv fn State.changed(mut state: State, move event: contract.machines.Event, asker: core.Asker, move answer: contract.Answer, now_ms: u64) -> core.Reaction {
+    state.saving = state.saving.after_change(now_ms)
+    let reaction = core.Reaction.answering(asker, answer)
+    reaction.events.push(.Machines(event))
+    reaction
+}
+
+fn State.place_of(state: State, machine: contract.MachineId) -> Option<u64> {
+    state.others.find_index { listed => listed.machine == machine }
+}
+
+fn State.objection_to(state: State, name: str) -> Option<contract.Refusal> {
+    if name.is_empty() || name.len() > LONGEST_NAME || has_control(name) {
+        return .Some(core.refusal(.Invalid, "A machine needs a name of at most $LONGEST_NAME letters."))
+    }
+    if state.is_taken(name) { .Some(core.refusal(.Occupied, "Another machine is already called $name.")) } else { .None }
+}
+
+priv fn State.is_taken(state: State, name: str) -> bool { state.this_machine == name || state.others.any { listed => listed.name == name } }
+
+priv fn State.free_name(state: State, usual: str) -> str {
+    let wished = usual[..std.num.min(usual.len(), LONGEST_NAME - 4)].clone()
+    if !state.is_taken(wished) { return wished }
+    let number: u64 = 2
+    while state.is_taken("$wished $number") { number += 1 }
+    "$wished $number"
+}
+
+priv fn has_control(name: str) -> bool {
+    for at in 0..name.len() { if name.byte(at) < 32 || name.byte(at) == 127 { return true } }
+    false
+}
+
+priv fn missing(asker: core.Asker) -> core.Reaction { refused(asker, .Missing, "That machine is not in the list.") }
+
+priv fn refused(asker: core.Asker, kind: contract.RefusalKind, explanation: str) -> core.Reaction {
+    core.Reaction.refusing(asker, core.refusal(kind, explanation.clone()))
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> { state.saving.deadline() }
+
+pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
+    if !state.saving.is_due(now_ms) { return core.Reaction.none() }
+    state.saving = .Writing
+    core.Reaction.asking(.Errand(.Store { record: .Machines, text: saved_text(state) }))
+}
+
+pub fn State.stored(mut state: State, now_ms: u64) { state.saving = state.saving.after_write(now_ms) }
+
+pub fn State.storing_failed(mut state: State, now_ms: u64) { state.saving = core.Saving.after_failure(now_ms) }
+
+pub fn State.unsaved(state: State) -> Option<str> { if state.saving == .Settled { .None } else { .Some(saved_text(state)) } }

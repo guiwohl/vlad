@@ -1,0 +1,62 @@
+namespace core.machines
+
+pub const PIECE_BYTES: u64 = 1_048_576
+
+@derive(Eq, Show) pub enum Errand {
+    Obtain { asker: core.Asker, target: str }
+    Read { asker: core.Asker, target: str, sha256: str, from: u64 }
+}
+
+pub fn Errand.asker(errand: Errand) -> core.Asker {
+    match errand { .Obtain { asker, .. } | .Read { asker, .. } => asker }
+}
+
+pub fn run(errand: Errand, state_folder: str) -> contract.Outcome needs { releases.Publisher, std.sys.Fs } {
+    try {
+        .Done(match errand {
+            .Obtain { target, .. } => obtained(house_for(target, state_folder)?, target)?
+            .Read { target, sha256, from, .. } => .ProgramRead(house_for(target, state_folder)?.piece_kept(sha256, from, PIECE_BYTES)?)
+        })
+    } catch {
+        releases.Unreachable { explanation } => failed("The place where versions are published could not be reached: $explanation.")
+        releases.Trouble { explanation } => failed(explanation)
+        distrust => failed(distrust.explanation())
+    }
+}
+
+priv fn failed(explanation: str) -> contract.Outcome { .Refused(core.refusal(.Failed, explanation.clone())) }
+
+priv fn house_for(target: str, state_folder: str) -> releases.Storehouse fails { releases.Trouble } {
+    if !releases.is_plain_name(target) { fail nothing_for(target) }
+    releases.Storehouse { state_folder: "$state_folder/machines/$target" }
+}
+
+priv fn nothing_for(target: str) -> releases.Trouble { releases.Trouble { explanation: "No version of Vlad is published for $target." } }
+
+priv fn obtained(house: releases.Storehouse, target: str) -> contract.Answer
+    needs { releases.Publisher, std.sys.Fs } fails { releases.Unreachable, releases.Trouble, releases.Distrust } {
+    let release = release_to_send(house, target)?
+    let .Some(package) = release.package_for(target) else { fail nothing_for(target) }
+    house.keep_only(package)
+    let received = house.received(package)
+    if received < package.bytes {
+        let piece = releases.Publisher.piece(release.version, package.file, received, std.num.min(core.updates.PIECE_BYTES, package.bytes - received))?
+        if piece.is_empty() { fail releases.Unreachable { explanation: "nothing more came" } }
+        received = house.add(package, piece)?
+    }
+    if received < package.bytes { return .ProgramArriving { received, size: package.bytes } }
+    let _ = house.whole_archive(package)?
+    .ProgramObtained(contract.machines.Program { version: release.version.clone(), sha256: package.sha256.clone(), bytes: package.bytes })
+}
+
+priv fn release_to_send(house: releases.Storehouse, target: str) -> releases.Release
+    needs { releases.Publisher, std.sys.Fs } fails { releases.Unreachable, releases.Trouble, releases.Distrust } {
+    if house.recall(releases.Publisher.keys()) is .Some(known) && known.package_for(target) is .Some(package) {
+        let received = house.received(package)
+        if received > 0 && received < package.bytes { return known.clone() }
+    }
+    let .Some(newest) = releases.Publisher.newest()? else { fail nothing_for(target) }
+    let release = releases.read_release(newest.bulletin, newest.signature, releases.Publisher.keys())?
+    house.remember(newest.bulletin, newest.signature)?
+    release
+}
