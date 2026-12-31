@@ -8,6 +8,17 @@ function Wait-Left([int] $process, [string] $who) {
     "$who, process $process, left" | Out-Host
 }
 
+function Get-InnerCore { [int] ((Get-Content -Raw "$TrialHome\Local\vlad\inner\core.sock" -ErrorAction SilentlyContinue) -split '\s+')[1] }
+
+function Wait-Renewed([int] $former, [scriptblock] $keeper) {
+    foreach ($attempt in 1..300) {
+        $now = & $keeper
+        if ($now -and $now -ne $former) { return $now }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'a core did not go on as the new program'
+}
+
 $inner = 0
 try {
     Invoke-Vlad core, start
@@ -15,8 +26,8 @@ try {
     Invoke-Vlad tab, open, web
     Invoke-Vlad tab, send, 2, ('$env:VLAD_INSTANCE = ''inner''; & ''' + $Program + ''' core start; "$PID" > ''' + "$TrialHome\inner.txt'")
     $shell = Wait-Text "$TrialHome\inner.txt"
-    $innerDoor = "$TrialHome\Local\vlad\inner\core.sock"
-    $inner = [int] ((Get-Content -Raw $innerDoor).Trim().Split(' ')[1])
+    $inner = Get-InnerCore
+    $core = Get-Keeper core.sock
     $holder = Get-Keeper holder-1.sock
 
     if ((Get-Content -Raw "$Doors\holder-1.standing" -ErrorAction SilentlyContinue) -match 'older one goes on') { throw 'a holder of the program in place says it is outdated' }
@@ -24,13 +35,8 @@ try {
     Move-Item $Program "$Program.older-$PID"
     Copy-Item "$Program.older-$PID" $Program
     (Get-Item $Program).LastWriteTime = Get-Date
-    $core = Get-Keeper core.sock
-    foreach ($attempt in 1..300) {
-        $renewed = Get-Keeper core.sock
-        if ($renewed -ne $core) { break }
-        Start-Sleep -Milliseconds 100
-    }
-    if ($renewed -eq $core) { throw 'the core did not go on as the new program' }
+    $renewed = Wait-Renewed $core { Get-Keeper core.sock }
+    $inner = Wait-Renewed $inner { Get-InnerCore }
     foreach ($attempt in 1..100) {
         if ((Get-Content -Raw "$Doors\holder-1.standing" -ErrorAction SilentlyContinue) -match 'older one goes on') { break }
         Start-Sleep -Milliseconds 100
