@@ -10,7 +10,7 @@ What is new in each version, in the words a person sees when it is ready. One li
 - Everything in `vlad tui` can be clicked.
 - On a phone over SSH, `vlad tui` shows one thing at a time and opens on the list of sessions.
 - The prefix of `vlad tui` may be a single character, and its look and keys have a section of their own in Settings.
-- A core that hangs is told within four seconds, in the window and in `vlad tui`. What you type waits for it.
+- A core that hangs is told within four seconds of typing, in the window and in `vlad tui`. What you type waits for it.
 
 ## 0.2.0 - 2026-12-31
 
