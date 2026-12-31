@@ -77,6 +77,7 @@ flowchart LR
 | The new core cannot be executed | The former one goes on and its programs come back |
 | The new core ends at once, or does not answer | The former program that minds it brings the former version back and starts it |
 | The new core ends three times before it answers | The fourth start brings the former one back. Only a start that holds the claim of the core counts, so asking for a core while one hangs uses up nothing |
+| A start still waits for the claim while the new core is given up | It finds its own version refused once it holds the claim, and hands over to the program in place |
 | The new window cannot draw | The core brings the former programs back |
 
 A version that was refused is not offered again. The former programs are kept until the new window has opened, or for a day.
