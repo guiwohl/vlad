@@ -1,0 +1,55 @@
+param([Parameter(Mandatory)][string] $Program)
+
+. "$PSScriptRoot/shelf.ps1" -Program $Program
+
+$Failing = [ordered]@{ '0.4.0' = 'ends at once'; '0.5.0' = 'hangs before it listens'; '0.6.0' = 'listens and never answers' }
+
+function Get-Cores { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*$Programs*core*run*" }) }
+
+try {
+    Open-Shelf
+    Publish-Version 0.1.0 own
+    if (-not (Invoke-Installer '')) { throw 'the installer failed' }
+    $Program = "$Programs\vlad.exe"
+    Invoke-Vlad core, start
+    Invoke-Vlad space, add, web, $TrialHome
+    Invoke-Vlad tab, open, web
+    Invoke-Vlad tab, send, $Tab, '$kept = 41 + 1'
+    $before = Read-Session 'before'
+    $holder = Get-Keeper holder-1.sock
+
+    foreach ($version in $Failing.Keys) {
+        Publish-Version $version own
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $said = & $Program update 2>&1 | Out-String
+        "a version that $($Failing[$version]): $LASTEXITCODE $($said.Trim())"
+        $isBack = $false
+        while (-not $isBack -and $clock.Elapsed.TotalSeconds -lt 60) {
+            Start-Sleep -Milliseconds 250
+            $told = & $Program core status 2>&1 | Out-String
+            $isBack = $LASTEXITCODE -eq 0 -and (& $Program --version) -eq '0.1.0'
+        }
+        "after $([int] $clock.Elapsed.TotalSeconds) s: $($told.Trim())"
+        Get-Content "$TrialHome\Local\vlad\core.log" -Tail 3 -ErrorAction SilentlyContinue
+        if (-not $isBack) { throw "the former version did not answer after one that $($Failing[$version])" }
+        Assert-Version 0.1.0 "after a version that $($Failing[$version])"
+        if ((Read-Session "after $version") -ne $before) { throw 'the session did not survive' }
+        if ((Get-Keeper holder-1.sock) -ne $holder) { throw 'the holder did not stay' }
+        $cores = Get-Cores
+        if ($cores.Count -ne 1) { throw "there are $($cores.Count) cores: $($cores.CommandLine)" }
+        "ENDED AND BACK: $($Failing[$version])"
+    }
+
+    Publish-Version 0.7.0 own
+    Invoke-Vlad update
+    Assert-Version 0.7.0 'after a version that is well'
+    if ((Read-Session 'after 0.7.0') -ne $before) { throw 'the session did not survive a good version' }
+    Invoke-Vlad core, status
+    'A VERSION THAT DOES NOT ANSWER ALWAYS GIVES WAY'
+} catch {
+    Show-Evidence
+    throw
+} finally {
+    Stop-Trial
+    Close-Shelf
+}
