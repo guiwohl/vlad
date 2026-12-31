@@ -36,6 +36,9 @@ each machine. The first time a machine is met, `ssh` asks `vlad.exe` itself whet
 `vlad tui` waits for its console and for every line at once: each line rings the same event, because the wait of Blood takes none
 here. A notice carries the machine beside its tab, as on a Mac.
 
+A console of Windows asks for keys as presses and releases. The terminal interface learns only of presses, so it adds the release
+itself; without it the console takes the second of two equal letters for a key held down and doubles it.
+
 Windows as the machine that is reached is not supported: `vlad bridge` says so.
 
 ## Places
