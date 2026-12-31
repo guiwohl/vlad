@@ -35,3 +35,26 @@ test "the line that copies a key names the port only when there is one" {
     assert copying_the_key(FAR) == "ssh-copy-id -p 2222 ana@faraway"
     assert copying_the_key(contract.machines.Address { host: "faraway", port: .None }) == "ssh-copy-id faraway"
 }
+
+@tag("processes")
+test "a machine that names no private folder for sockets is given one in its home" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_far")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let home = folder.path().clone()
+        std.sys.Fs.make_dir_all("$home/.local/bin")?
+        std.sys.write_text("$home/.local/bin/vlad", "#!/bin/sh\necho \"$$1 $$XDG_RUNTIME_DIR\"\n")?
+        std.sys.write_text("$home/id", "#!/bin/sh\necho nobody-here\n")?
+        assert heard_from_bridge(home, [])? == "bridge $home/.local/state/vlad/run"
+        assert std.sys.Fs.stat("$home/.local/state/vlad/run")?.mode.to_u32() & 511 == 448
+        assert heard_from_bridge(home, ["XDG_RUNTIME_DIR=/kept"])? == "bridge /kept"
+    }
+}
+
+priv fn heard_from_bridge(home: str, extra: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Elsewhere(bridge) = place_at(FAR) else { return "" }
+    let command = "chmod 700 $$HOME/id $$HOME/.local/bin/vlad; ${bridge.arguments[bridge.arguments.len() - 1]}"
+    let environment: Vec<str> = ["PATH=$home:/usr/bin:/bin", "HOME=$home"]
+    environment.append_move(extra.clone())
+    std.sys.Process.run_status(std.sys.Command { args: ["-c", command], env: .Some(environment), ..std.sys.command("sh") })?.stdout.trim()
+}
