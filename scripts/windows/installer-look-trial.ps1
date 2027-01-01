@@ -33,12 +33,14 @@ function Open-Console([string] $line, [int] $columns, [hashtable] $surroundings)
     Use-Surroundings (@{ PSModulePath = $null; TMP = $Temporary; TEMP = $Temporary } + $surroundings) { [PseudoConsole]::new($line, $columns, 40) }
 }
 
+function Get-Plain([string] $said) { $said -replace '\x1b(\[[0-9;?]*[A-Za-z]|\][^\a]*\a)', ' ' }
+
 function Wait-Bar([PseudoConsole] $console) {
     foreach ($attempt in 1..600) {
         if ($console.Said -match '[1-9][0-9]%') { return }
         Start-Sleep -Milliseconds 50
     }
-    throw "no bar appeared: $($console.Said)"
+    throw "no bar appeared: $(Get-Plain $console.Said)"
 }
 
 function Visit([string] $shell, [string] $name, [int] $columns = 100, [string] $road = 'releases', [string] $signs = 'every', [hashtable] $surroundings = @{}, [switch] $IsInterrupted) {
@@ -115,7 +117,7 @@ try {
 
     $console = Open-Console "powershell -NoProfile -ExecutionPolicy Bypass -File `"$Root\scripts\install.ps1`"" 100 @{ VLAD_RELEASES = "$Distant/releases" }
     try { $hasEnded = $console.EndsWithin(120000) } finally { $console.Dispose() }
-    if (-not $hasEnded -or -not $console.Said.Contains($Face.Trim())) { throw "run as a file it shows: $($console.Said)" }
+    if (-not $hasEnded -or -not $console.Said.Contains($Face.Trim())) { throw "run as a file it shows: $(Get-Plain $console.Said)" }
     'IT LOOKS THE SAME IN BOTH SHELLS, FROM A LINE AND FROM A FILE'
 
     $heavy = [IO.File]::Create("$TrialHome\shelf\heavy")

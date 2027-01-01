@@ -13,7 +13,10 @@ finally {
     $rows.Add("trouble $($trouble -replace '\s+', ' ')")
     for ($row = 0; $row -lt $cells.GetLength(0); $row++) {
         $text = [Text.StringBuilder]::new()
-        for ($column = 0; $column -lt $cells.GetLength(1); $column++) { $null = $text.Append($cells[$row, $column].Character) }
+        for ($column = 0; $column -lt $cells.GetLength(1); $column++) {
+            $cell = $cells[$row, $column]
+            $null = $text.Append($cell.Character)
+        }
         $rows.Add($text.ToString().TrimEnd())
     }
     [IO.File]::WriteAllLines($Told, $rows)
