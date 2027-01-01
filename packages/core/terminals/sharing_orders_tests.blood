@@ -1,0 +1,134 @@
+namespace core
+
+@derive(Copy, Eq) priv enum Seat { Away, Here }
+
+@derive(Copy, Eq) priv enum Basis { WholeStream, Replay, ReflowedReplay }
+
+priv struct Person { connection: u64, asked: u64, seat: Seat, basis: Basis, size: contract.terminal.Size, shown: vt.Terminal }
+
+priv struct Shared { process: Core, people: Vec<Person>, connections: u64, written: u64, told: contract.terminal.Size, user: Option<u64> }
+
+priv const PIECES: [str; 14] = [
+    "one line that is long enough to be wrapped on a phone and on most of the other screens as well\r\n",
+    "short\r\n", "\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\r", "\x1b[38Gt1s", "\x1b[3;70H12s\x1b[10;1H", "\x1b[J", "\x1b[H", "\x1b[5;9r\x1b[9;1H\n\x1b[r",
+    "\x1b[1mbold and ", "\x1b[0m\r\n\r\n", "\x1b[2A", "\x1b[?1049h\x1b[2J\x1b[Hfull screen", "\x1b[?1049l", "ends here 漢字 and goes on",
+]
+
+priv fn drawn_size(mut t: std.Tape) -> contract.terminal.Size {
+    let columns: [u16; 5] = [30, 44, 50, 90, 132]
+    let rows: [u16; 4] = [8, 11, 20, 40]
+    contract.terminal.Size { columns: contract.terminal.CellCount(columns[t.pick(5)]), rows: contract.terminal.CellCount(rows[t.pick(4)]) }
+}
+
+priv fn grid(size: contract.terminal.Size, bytes: [u8]) -> vt.Terminal {
+    let screen = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64()), scrollback: .Lines(1_000), color_scheme: .Dark })
+    screen.feed(bytes)
+    screen
+}
+
+priv fn seen_in(screen: vt.Terminal) -> str {
+    let cursor = screen.cursor()
+    "${screen.cols()} by ${screen.rows()} at ${cursor.row} ${cursor.col}\n${std.text.join([screen.row_text(row) for row in 0..screen.rows()], "\n")}"
+}
+
+priv fn Shared.at(shared: Shared, person: u64) -> core.hub.ConnectionId { core.hub.ConnectionId { number: shared.people[person].connection } }
+
+priv fn Shared.replays_are_reflowed(mut shared: Shared) {
+    for person in mut shared.people { if person.basis == .Replay { person.basis = .ReflowedReplay } }
+}
+
+priv fn Shared.hear_wishes(mut shared: Shared, requests: Vec<Request>) {
+    for request in requests {
+        if request is .Terminal(asked) && asked.action is .Resize { size, .. } {
+            if size.columns != shared.told.columns { shared.replays_are_reflowed() }
+            shared.told = size
+        }
+    }
+}
+
+priv fn Shared.asks(mut shared: Shared, person: u64, command: contract.terminal.Command) {
+    shared.people[person].asked += 1
+    let requests = ask(mut shared.process, shared.at(person), shared.people[person].asked, at_terminal(command), 0)
+    shared.hear_wishes(requests)
+}
+
+priv fn Shared.catches_up(mut shared: Shared, person: u64) {
+    for message in heard(mut shared.process, shared.at(person)) {
+        match message {
+            .Snapshot { state: .Terminal { snapshot, .. }, .. } => {
+                shared.people[person].basis = if shared.written == 0 { .WholeStream } else { .Replay }
+                shared.people[person].shown = grid(snapshot.size, snapshot.replay)
+            }
+            .Event { event: .Terminal { event: .OutputProduced { bytes, .. }, .. }, .. } => shared.people[person].shown.feed(bytes)
+            .Event { event: .Terminal { event: .Resized(size), .. }, .. } => shared.people[person].shown.resize(size.rows.to_u64(), size.columns.to_u64())
+            _ => ()
+        }
+    }
+}
+
+priv fn Shared.comes(mut shared: Shared, person: u64, size: contract.terminal.Size) {
+    shared.connections += 1
+    shared.people[person].connection = shared.connections
+    let _ = greet(mut shared.process, shared.at(person), .None)
+    let _ = say(mut shared.process, shared.at(person), .Subscribe(.Terminal(terminal(2))), 0)
+    shared.people[person].seat = .Here
+    shared.people[person].size = size
+    shared.asks(person, .Attach(size))
+    shared.user = .Some(person)
+}
+
+priv fn Shared.goes(mut shared: Shared, person: u64) {
+    let requests = shared.process.disconnect(shared.at(person), 0)
+    shared.hear_wishes(requests)
+    shared.people[person].seat = .Away
+    if shared.user == .Some(person) { shared.user = .None }
+}
+
+priv fn Shared.prints(mut shared: Shared, text: str) {
+    let requests = prints(mut shared.process, shared.written, text, 0)
+    shared.written += text.len()
+    shared.hear_wishes(requests)
+}
+
+priv fn Shared.goes_on(mut shared: Shared, mut t: std.Tape) {
+    let person = t.pick(3)
+    if shared.people[person].seat == .Away { return shared.comes(person, drawn_size(mut t)) }
+    match t.pick(12) {
+        0 => shared.goes(person)
+        1 | 2 => {
+            shared.people[person].size = drawn_size(mut t)
+            shared.asks(person, .Resize(shared.people[person].size))
+        }
+        3 => {
+            shared.asks(person, .Input([97]))
+            shared.user = .Some(person)
+        }
+        4 => shared.asks(person, .Input(std.bytes.of_str("\x1b[O")))
+        5 => shared.catches_up(person)
+        _ => shared.prints(PIECES[t.pick(PIECES.len())])
+    }
+}
+
+test "in whatever order people come, go, turn their screens and type, who was there from the start sees what the core holds and the program has the size of who uses it" (seed: u64, mut t: std.Tape) {
+    let blank = grid(WIDE, [])
+    let shared = Shared {
+        process: space_with_a_tab(), people: [Person { connection: 0, asked: 0, seat: .Away, basis: .WholeStream, size: WIDE, shown: blank.clone() } for _ in 0..3],
+        connections: 10, written: 0, told: WIDE, user: .None,
+    }
+    shared.comes(0, WIDE)
+    shared.catches_up(0)
+    for _ in 0..40 {
+        shared.goes_on(mut t)
+        let held = terminal_seen(mut shared.process)?
+        if shared.user is .Some(user) { assert shared.told == shared.people[user].size }
+        assert held.size == shared.told
+    }
+    let held = terminal_seen(mut shared.process)?
+    for person in 0..3 {
+        if shared.people[person].seat == .Away || shared.people[person].basis == .ReflowedReplay { continue }
+        shared.catches_up(person)
+        let .Some(truth) = shared.process.subjects.terminals.emulator_of(terminal(2)) else { assert false }
+        assert seen_in(grid(held.size, held.replay)) == seen_in(truth)
+        assert seen_in(shared.people[person].shown) == seen_in(truth)
+    }
+}

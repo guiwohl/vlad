@@ -14,6 +14,8 @@ pub struct Screen {
     pub pane: ui.terminal.PaneState
     pub wheel: Wheel
     pub area: Option<ui.Size>
+    priv asked: Option<contract.terminal.Size>
+    priv unasked_since: Option<std.time.Instant>
     priv stage: Stage
     priv press: Press
     priv pointed: Option<PointedLink>
@@ -30,6 +32,10 @@ pub struct Screen {
 
 priv const PATIENCE: u64 = 150_000_000
 
+priv const ROOM_SETTLES_WITHIN: u64 = 50_000_000
+
+priv const PANE_WAITS_WITH_A_SIZE: u64 = 50_000_000
+
 const FIRST_GRID: vt.GridSize = vt.GridSize { rows: 24, cols: 80 }
 
 pub fn Screen.empty(look: Look) -> Screen {
@@ -37,6 +43,8 @@ pub fn Screen.empty(look: Look) -> Screen {
         pane: empty_pane(FIRST_GRID, look),
         wheel: Wheel.still(),
         area: .None,
+        asked: .None,
+        unasked_since: .None,
         stage: .Empty,
         press: .Ordinary,
         pointed: .None,
@@ -78,7 +86,7 @@ pub fn Screen.replay(
     screen.feed(replay, now, mut echoes)
     screen.pane.flush_snapshot()
     screen.stage = .Live
-    screen.fit(now)
+    if screen.area is .Some(_) { screen.stand_at(size, now) }
     let actions: Vec<ui.terminal.PaneAction> = []
     for input in std.mem.take(mut screen.early_input) { screen.pass_on(input, now, mut actions) }
     actions
@@ -114,19 +122,48 @@ priv fn Screen.pass_on(mut screen: Screen, input: ui.terminal.PaneInput, now: st
 
 pub fn Screen.place(mut screen: Screen, area: ui.Size, now: std.time.Instant) {
     screen.area = .Some(area)
-    screen.fit(now)
+    screen.rest_on_row()
+    let size = screen.size_for_area()
+    if screen.stage == .Empty || screen.size() == size { screen.stand_at(size, now) }
+    screen.notice_room(now)
 }
 
-pub fn Screen.fit(mut screen: Screen, now: std.time.Instant) {
-    if screen.area is .Some(area) { screen.stretch(area, now) }
+priv fn Screen.notice_room(mut screen: Screen, now: std.time.Instant) {
+    screen.unasked_since = if screen.asked is .Some(asked) && asked != screen.size_for_area() { .Some(now) } else { .None }
 }
+
+pub fn Screen.size_to_ask(mut screen: Screen) -> contract.terminal.Size {
+    let size = screen.size_for_area()
+    screen.asked = .Some(size)
+    screen.unasked_since = .None
+    size
+}
+
+pub fn Screen.size_to_ask_by(mut screen: Screen, now: std.time.Instant) -> Option<contract.terminal.Size> {
+    if screen.asks_at() is .Some(moment) && now >= moment { .Some(screen.size_to_ask()) } else { .None }
+}
+
+priv fn Screen.asks_at(screen: Screen) -> Option<std.time.Instant> { later_by(screen.unasked_since?, ROOM_SETTLES_WITHIN) }
+
+pub fn Screen.has_another_size(screen: Screen) -> bool { screen.stage == .Live && screen.size() != screen.size_for_area() }
 
 pub fn Screen.adopt(mut screen: Screen, size: contract.terminal.Size, now: std.time.Instant) {
-    if screen.size() == size { return }
+    if screen.size() != size { screen.stand_at(size, now) }
+}
+
+priv fn Screen.stand_at(mut screen: Screen, size: contract.terminal.Size, now: std.time.Instant) {
+    let room = screen.room_for(size)
+    let asked_before = now.ns.saturating_sub(PANE_WAITS_WITH_A_SIZE)
+    let answers_of_the_core: Vec<ui.terminal.PaneAction> = []
+    screen.rest_on_row()
+    screen.pane.handle_input(.Resize { width_pt: room.w, height_pt: room.h }, asked_before, mut answers_of_the_core)
+    screen.pane.tick(now.ns, mut answers_of_the_core)
+}
+
+priv fn Screen.room_for(screen: Screen, size: contract.terminal.Size) -> ui.Size {
+    if screen.area is .Some(area) && screen.size_for_area() == size { return area }
     let cell = screen.pane.metrics
-    let width = (size.columns.to_f32() + 0.5) * cell.cell_w + 2.0 * cell.pad_x
-    let height = (size.rows.to_f32() + 0.5) * cell.cell_h + 2.0 * cell.pad_y
-    screen.stretch(ui.Size { w: width, h: height }, now)
+    ui.Size { w: (size.columns.to_f32() + 0.5) * cell.cell_w + 2.0 * cell.pad_x, h: (size.rows.to_f32() + 0.5) * cell.cell_h + 2.0 * cell.pad_y }
 }
 
 pub fn Screen.size(screen: Screen) -> contract.terminal.Size { contract_size(screen.pane.term.size()) }
@@ -152,7 +189,10 @@ pub fn Screen.dress(mut screen: Screen, look: Look, now: std.time.Instant) {
         if !screen.cursor_request.is_standing() { screen.show_chosen_cursor(now) }
     }
     screen.between = .None
-    screen.fit(now)
+    if screen.area is .None { return }
+    let size = screen.size()
+    screen.stand_at(size, now)
+    screen.notice_room(now)
 }
 
 pub fn Screen.recolour(mut screen: Screen, theme: gui.theme.Theme) {
@@ -190,7 +230,7 @@ pub fn Screen.pass_time(mut screen: Screen, now: std.time.Instant) -> Vec<ui.ter
 pub fn Screen.wakes_at(screen: Screen, now: std.time.Instant) -> Option<std.time.Instant> {
     let pane = nanoseconds_to_instant(screen.pane.next_tick_deadline_ns(now.ns))
     let patience: Option<std.time.Instant> = if screen.stage is .Awaiting(since) && !screen.is_late(now) { later_by(since, PATIENCE) } else { .None }
-    earliest(pane, patience)
+    earliest(earliest(pane, patience), screen.asks_at())
 }
 
 pub fn Screen.can_scroll(screen: Screen, direction: PageDirection) -> bool {
@@ -239,12 +279,6 @@ priv fn Screen.replace_pane(mut screen: Screen, move pane: ui.terminal.PaneState
     screen.between = .None
     pane.focused = screen.pane.focused
     screen.retired.push(std.mem.replace(mut screen.pane, move pane))
-}
-
-priv fn Screen.stretch(mut screen: Screen, area: ui.Size, now: std.time.Instant) {
-    let actions: Vec<ui.terminal.PaneAction> = []
-    screen.rest_on_row()
-    screen.pane.handle_input(.Resize { width_pt: area.w, height_pt: area.h }, now.ns, mut actions)
 }
 
 fn empty_pane(grid: vt.GridSize, look: Look) -> ui.terminal.PaneState {

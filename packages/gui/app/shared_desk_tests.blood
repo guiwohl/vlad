@@ -1,0 +1,143 @@
+namespace gui.app
+
+bundle SharedHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, pty.PtySys, std.os.Libc }
+
+bundle Sharing = { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, pty.PtySys, std.os.Libc, client.Lines, client.Errands }
+
+priv const PATIENCE_NS: u64 = 15_000_000_000
+
+priv const AGENT: str = r#"
+folder=$1
+turn=0
+shown=0
+text="is being read line by line, and what is written here is long enough to fill any of the screens it is shown on, to the very edge of it and beyond"
+measure() { set -- $(stty size); rows=$1; columns=$2; echo "$columns $rows" > "$folder/told"; }
+draw() {
+    left=$shown
+    while [ $left -gt 0 ]; do printf '\033[2K\033[1A'; left=$((left-1)); done
+    printf '\033[2K\r'
+    if [ $((turn % 9)) = 8 ]; then printf 'finished part %s\r\n' $turn; fi
+    for name in first second third; do printf '%.*s\r\n' $((columns-9)) "the $name file at $turn $text"; done
+    printf '\033[%sG%ss\r\n' $((columns-5)) $turn
+    shown=4
+}
+trap 'measure; draw' WINCH
+measure
+while [ ! -e "$folder/hush" ]; do turn=$((turn+1)); draw; sleep 0.02; done
+while :; do sleep 0.05; done
+"#
+
+struct SharedTrial { folder: str, program: str }
+
+fn shared_trial_in(folder: str) -> SharedTrial needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let program = built_program(folder)?
+    std.sys.write_text("$folder/agent", AGENT)?
+    SharedTrial { folder: folder.clone(), program }
+}
+
+fn SharedTrial.vlad(trial: SharedTrial, words: Vec<str>) -> bool needs { std.sys.Process } { run_vlad(trial.program, surroundings(trial.folder), words) }
+
+fn SharedTrial.stops(trial: SharedTrial) needs { SharedHost } {
+    let _ = trial.vlad(["core", "stop", "--stop-working-agents"])
+    end_holder(trial.folder)
+}
+
+fn SharedTrial.told(trial: SharedTrial) -> str needs { std.sys.Fs } { ((try std.sys.Fs.read_text("${trial.folder}/told")).ok() ?? "").trim() }
+
+fn SharedTrial.door(trial: SharedTrial) -> str { "${trial.folder}/vlad/window/core.sock" }
+
+linear struct Phone { line: pty.Pty, screen: vt.Terminal }
+
+fn phone_at(trial: SharedTrial) -> Phone needs { Sharing } fails { std.sys.IoError } {
+    let words: Vec<str> = ["-i"]
+    words.append_move(surroundings(trial.folder))
+    words.append_move([trial.program.clone(), "tui"])
+    let options = pty.SpawnOptions { cwd: trial.folder.clone(), ..pty.SpawnOptions.new(pty.WinSize.new(20, 50)) }
+    Phone { line: pty.Pty.spawn("/usr/bin/env", words, options)?, screen: vt.Terminal.new(20, 50) }
+}
+
+fn Phone.look(mut phone: Phone) needs { Sharing } {
+    let heard = std.bytes.Bytes.new()
+    let _ = try phone.line.read_within(mut heard, std.time.millis(1))
+    phone.screen.feed(heard.view_of())
+}
+
+fn Phone.freezes(phone: Phone) needs { Sharing } fails { std.os.Errno } {
+    std.sys.Process.kill(phone.line.process_id().raw().to_u64(), if std.os.linux() { 19 } else { 17 })?
+}
+
+fn Phone.types(mut phone: Phone, text: str) needs { Sharing } fails { std.sys.IoError } { phone.line.write_all(std.bytes.of_str(text))? }
+
+fn Phone.turns_to(mut phone: Phone, rows: u16) needs { Sharing } fails { std.sys.IoError } {
+    phone.line.resize(pty.WinSize.new(rows, 50))?
+    phone.screen.resize(rows.to_u64(), 50)
+}
+
+fn Phone.shown(phone: Phone) -> str { std.text.join([phone.screen.row_text(row) for row in 0..phone.screen.rows()], "\n") }
+
+fn Phone.goes(move phone: Phone) needs { Sharing } {
+    let Phone { line, .. } = move phone
+    let _ = pty.Pty.kill_and_close(move line)
+}
+
+struct Desk { state: State, truth: vt.Terminal }
+
+fn desk_at(trial: SharedTrial) -> Desk needs { Sharing } {
+    let cell = ui.terminal.CellMetrics { cell_w: 8.0, cell_h: 18.0, ascent: 14.0, descent: 4.0, pad_x: 8.0, pad_y: 8.0 }
+    let start = Start { home_directory: trial.folder.clone(), core_place: .ThisMachine(trial.door()), cell, code_cell: gui.text.Cell { width: 8.0, height: 20.0 } }
+    let desk = Desk { state: State.starting(start, present()), truth: vt.Terminal.new(24, 80) }
+    let _ = desk.state.update(.TerminalPlaced(AREA), present())
+    desk
+}
+
+priv fn present() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+fn Desk.turn(mut desk: Desk) needs { Sharing } {
+    let changes = desk.state.fleet.step(present()) { => client.CoreStart.Started }
+    for change in changes {
+        if change is .Heard { change: heard, .. } { desk.follow(heard) }
+        let _ = desk.state.update(.CoreChanged(change.clone()), present())
+    }
+    if desk.state.wakes_at() is .Some(moment) && present() >= moment { let _ = desk.state.update(.TimePassed, present()) }
+}
+
+priv fn Desk.follow(mut desk: Desk, change: client.Change) {
+    match change {
+        .TerminalReplayed { terminal, replay } => {
+            let .Some(held) = desk.state.connection().mirror().terminal(terminal) else { return }
+            desk.truth = replayed(held.size, replay)
+        }
+        .Happened(.Terminal { event: .OutputProduced { bytes, .. }, .. }) => desk.truth.feed(bytes)
+        .Happened(.Terminal { event: .Resized(size), .. }) => desk.truth.resize(size.rows.to_u64(), size.columns.to_u64())
+        _ => ()
+    }
+}
+
+fn replayed(size: contract.terminal.Size, replay: [u8]) -> vt.Terminal {
+    let grid = vt.GridSize.new(size.rows.to_u64(), size.columns.to_u64())
+    let screen = vt.Terminal.with_config(vt.Config { size: grid, scrollback: .Lines(1_000) })
+    screen.feed(replay)
+    screen
+}
+
+fn grid_of(screen: vt.Terminal) -> str {
+    let cursor = screen.cursor()
+    let rows = std.text.join([screen.row_text(row) for row in 0..screen.rows()], "\n")
+    "${screen.cols()} by ${screen.rows()}, cursor ${cursor.col} ${cursor.row}\n$rows"
+}
+
+fn grid_of_the_core(trial: SharedTrial, terminal: contract.TerminalId) -> str needs { std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    provide { client.ByteStream.UnixSocket(trial.door()) } {
+        let connection = client.Connection.new()
+        connection.follow(.Terminal(terminal))
+        let deadline = std.sys.Clock.now() + PATIENCE_NS
+        while std.sys.Clock.now() < deadline {
+            let changes = connection.step(present()) { => client.CoreStart.Started }
+            for change in changes {
+                if change is .TerminalReplayed { replay, .. } && connection.mirror().terminal(terminal) is .Some(held) { return grid_of(replayed(held.size, replay)) }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        "the core showed nothing"
+    }
+}

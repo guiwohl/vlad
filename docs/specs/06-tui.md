@@ -18,7 +18,7 @@ again ([how](02-contract.md#a-core-that-stops-answering)).
 
 At rest it writes nothing. Only a working agent moves, and only while it is in sight.
 
-GUI and TUI may be open together. Content is the same in both; each chooses its own tab. A terminal shown by both has the size of the one that came to it or typed last; when that one
+GUI and TUI may be open together. Content is the same in both; each chooses its own tab. A terminal shown by both has the size of the one that came to it, typed or clicked in it last; when that one
 leaves, the other gives its own.
 
 `vlad tui` does not open inside a terminal of Vlad (`VLAD_TERMINAL` is set there), unless it shows another machine.
