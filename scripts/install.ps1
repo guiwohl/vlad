@@ -174,7 +174,16 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         }
     }
 
-    function Write-Command([string] $command, [string] $purpose) { Write-Row "  $($look.Red)$($command.PadRight(12))$($look.Plain)$($look.Soft)$purpose$($look.Plain)" }
+    function Write-Command([string] $command, [string] $purpose) {
+        if (14 + $purpose.Length -ge $look.Columns) { $purpose = '' }
+        Write-Row "  $($look.Red)$($command.PadRight(12))$($look.Plain)$($look.Soft)$purpose$($look.Plain)"
+    }
+
+    function Expand-Quietly([string] $archive, [string] $into) {
+        $before = $global:ProgressPreference
+        $global:ProgressPreference = 'SilentlyContinue'
+        try { Expand-Archive -LiteralPath $archive -DestinationPath $into } finally { $global:ProgressPreference = $before }
+    }
 
     function Write-Installed([string] $version) {
         if ($look.IsQuiet) { return "Vlad $version is installed. Open it from the Start menu, or with: vlad" }
@@ -344,7 +353,7 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         if (-not $look.IsQuiet) { Write-Greeting $announced }
         Get-DownloadInSight "$releases/latest/download/$archive" "$downloads\$archive"
         if ((Get-Sum "$downloads\$archive") -cne $wanted[0].Substring(0, 64)) { throw 'what arrived is damaged. Nothing was changed. Try again.' }
-        Expand-Archive -LiteralPath "$downloads\$archive" -DestinationPath "$downloads\unpacked"
+        Expand-Quietly "$downloads\$archive" "$downloads\unpacked"
         $arrived = "$downloads\unpacked\bin"
         $version = Get-Version "$arrived\vlad.exe"
         $null = Get-Version "$arrived\vlad-window.exe"

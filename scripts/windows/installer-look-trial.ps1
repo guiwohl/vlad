@@ -65,14 +65,31 @@ function Assert-Lacks($seen, [string[]] $unwanted) { foreach ($text in $unwanted
 
 function Assert-NotInstalled($seen) { if ((Test-Path $Programs) -or (Test-Path "$TrialHome\Local\vlad\installed")) { throw "$($seen.Name) installed something" } }
 
+function Assert-RedFace([string] $name) {
+    $picture = [System.Drawing.Bitmap]::new("$Pictures\$name.png")
+    $own = $other = 0
+    for ($y = 0; $y -lt $picture.Height; $y += 4) {
+        for ($x = 0; $x -lt $picture.Width; $x += 4) {
+            $dot = $picture.GetPixel($x, $y)
+            if ($dot.R -eq 0xE5 -and $dot.G -eq 0x38 -and $dot.B -eq 0x3B) { $own++ }
+            elseif ($dot.R -eq 0xE7 -and $dot.G -eq 0x48 -and $dot.B -eq 0x56) { $other++ }
+        }
+    }
+    $picture.Dispose()
+    "picture $name holds $own points in the red of Vlad and $other in the red of the console"
+    if ($own -lt 300 -or $other -gt 100) { throw "something drew over the face in $name" }
+}
+
 function Save-InstallerPictures {
     $words = 'powershell', '-NoProfile', '-NoExit', '-Command', "`"irm $Installer | iex`""
     $window = Use-Surroundings @{ PSModulePath = $null; VLAD_RELEASES = "$Distant/slow" } { Start-Process -PassThru conhost.exe -ArgumentList $words }
     try {
         Start-Sleep -Seconds 8
         Save-Picture 'installer-at-work'
+        Assert-RedFace 'installer-at-work'
         foreach ($attempt in 1..240) { if (Test-Path "$TrialHome\Local\vlad\installed") { break }; Start-Sleep -Milliseconds 500 }
         Save-Picture 'installer-done'
+        Assert-RedFace 'installer-done'
     } finally { Get-CimInstance Win32_Process -Filter "ParentProcessId = $($window.Id)" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Stop-Process -Id $window.Id -Force -ErrorAction SilentlyContinue }
 }
 
@@ -111,7 +128,8 @@ try {
         Assert-Lacks $seen ([string] [char] 0x2588), $Square
 
         $seen = Visit $shell 'narrow' 32
-        Assert-Shows $seen '100%', 'Vlad 9.8.7 is installed.'
+        Assert-Shows $seen '100%', 'Vlad 9.8.7 is installed.', 'vlad tui'
+        Assert-Lacks $seen 'opens it in'
         if (@($seen.Screen -split "`n" | Where-Object { $_.Contains('%') }).Count -ne 1) { throw 'the bar does not stay on its line' }
     }
 

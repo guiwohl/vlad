@@ -341,8 +341,12 @@ install() {
 tell_installed() { printf '  %sVlad %s is installed.%s\n\n' "$strong" "$version" "$plain"; }
 
 tell_command() {
-    called=$(called_by_name)
-    printf '  %s%s%s%*s%s%s%s\n' "$red" "$called$1" "$plain" "$((12 - ${#1}))" "" "$soft" "$2" "$plain"
+    called=$(called_by_name)$1
+    if [ "$((${#called} + 14 - ${#1} + ${#2}))" -ge "$columns" ]; then
+        printf '  %s%s%s\n' "$red" "$called" "$plain"
+        return 0
+    fi
+    printf '  %s%s%s%*s%s%s%s\n' "$red" "$called" "$plain" "$((12 - ${#1}))" "" "$soft" "$2" "$plain"
 }
 
 called_by_name() {

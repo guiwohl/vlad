@@ -78,6 +78,7 @@ lacks ascii '■'
 
 visit narrow 32
 holds narrow '100%'
+lacks narrow 'opens it in'
 python3 -I - "$room/narrow.screen" <<'WIDTH' || fail "a line is wider than the screen"
 import re, sys
 shown = re.sub(r"\x1b\[[?0-9;]*[A-Za-z]", "", open(sys.argv[1], encoding="utf-8", newline="").read())
