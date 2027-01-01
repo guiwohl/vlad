@@ -46,7 +46,7 @@ fn State.leave_terminal(mut state: State, terminal: contract.TerminalId) {
 fn State.attach(mut state: State) {
     let .Some(terminal) = state.watched_terminal else { return }
     state.describe_look()
-    state.ask(.Terminal { terminal, command: .Attach(state.screen.size_for_area()) }, .Housekeeping)
+    state.ask(.Terminal { terminal, command: .Attach(state.screen.size_to_ask()) }, .Housekeeping)
 }
 
 fn State.describe_look(mut state: State) {
@@ -79,6 +79,7 @@ fn State.type_into_terminal(mut state: State, input: ui.terminal.PaneInput) {
     let actions = state.screen.take_input(input, state.now)
     state.look_at_link()
     if input is .Key(_) | .Commit { .. } | .Paste(_) { state.claim_terminal() }
+    if input is .PointerDown { .. } | .Focus(true) { state.take_the_lead() }
     for action in actions { if action is .CopyText(text) { state.effects.push(.CopyForPerson { text: text.clone(), from: state.tab_in_use() }) } }
     actions.retain { action => !(action is .CopyText(_)) }
     state.carry_out(move actions)
@@ -87,8 +88,10 @@ fn State.type_into_terminal(mut state: State, input: ui.terminal.PaneInput) {
 fn State.claim_terminal(mut state: State) {
     state.keep_input_clear()
     if state.preferences.seen == .WhenTyped { state.mark_seen() }
-    if state.screen.is_live() && state.screen.size() != state.screen.size_for_area() { state.screen.fit(state.now) }
+    state.take_the_lead()
 }
+
+priv fn State.take_the_lead(mut state: State) { if state.screen.has_another_size() { state.attach() } }
 
 fn State.send_input(mut state: State, bytes: [u8]) {
     let .Some(terminal) = state.watched_terminal else { return }
@@ -100,12 +103,11 @@ fn State.carry_out(mut state: State, move actions: Vec<ui.terminal.PaneAction>) 
     for action in actions {
         match action {
             .SendBytes(bytes) => state.send_input(bytes.view_of())
-            .ResizePty { .. } => state.report_size()
             .CopyText(text) => state.effects.push(.WriteClipboard(text.clone()))
             .OpenLink(target) => state.open_link(target)
             .RequestPaste => state.effects.push(.ReadClipboard)
             .Bell => state.ring()
-            .TitleChanged(_) | .CwdChanged(_) | .OscExt(_) | .TmuxControl(_) => ()
+            .ResizePty { .. } | .TitleChanged(_) | .CwdChanged(_) | .OscExt(_) | .TmuxControl(_) => ()
         }
     }
 }
@@ -120,10 +122,9 @@ priv fn State.program_may_copy(state: State) -> bool {
     state.preferences.program_copying == .Allowed && state.current_tab_id() is .Some(tab) && state.is_on_screen(state.on_hand(tab))
 }
 
-fn State.report_size(mut state: State) {
+priv fn State.ask_for_room(mut state: State) {
     let .Some(terminal) = state.watched_terminal else { return }
-    let size = state.screen.size()
-    if state.connection().mirror().terminal(terminal) is .Some(held) && held.size == size { return }
+    let .Some(size) = state.screen.size_to_ask_by(state.now) else { return }
     state.ask(.Terminal { terminal, command: .Resize(size) }, .Housekeeping)
 }
 
@@ -176,6 +177,7 @@ fn State.scroll_page(mut state: State, direction: Direction) {
 }
 
 fn State.pass_terminal_time(mut state: State) {
+    state.ask_for_room()
     let actions = state.screen.pass_time(state.now)
     state.carry_out(move actions)
 }

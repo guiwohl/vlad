@@ -1,0 +1,129 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+priv enum Parting { Never, ByPrefix, ByClosedApp, ByDeadLineThenTyping, ByDeadLineThenFocus }
+
+priv const SETTLED_WITHIN_NS: u64 = 6_000_000_000
+
+priv fn both_for(mut desk: Desk, mut phone: Phone, nanoseconds: u64) needs { Sharing } {
+    let until = std.sys.Clock.now() + nanoseconds
+    while std.sys.Clock.now() < until {
+        desk.turn()
+        phone.look()
+    }
+}
+
+priv fn both_until(mut desk: Desk, mut phone: Phone, trial: SharedTrial, told: str) needs { Sharing } {
+    let until = std.sys.Clock.now() + SETTLED_WITHIN_NS
+    while std.sys.Clock.now() < until && trial.told() != told {
+        desk.turn()
+        phone.look()
+    }
+}
+
+priv fn Desk.works(mut desk: Desk, trial: SharedTrial) -> contract.TerminalId needs { Sharing } {
+    let until = std.sys.Clock.now() + SETTLED_WITHIN_NS
+    while std.sys.Clock.now() < until && trial.told() != "100 24" { desk.turn() }
+    let .Some(terminal) = desk.state.watched_terminal else { assert false }
+    terminal
+}
+
+priv fn outcome_of(parting: Parting) -> str needs { SharedHost } fails { std.sys.IoError, std.os.Errno } {
+    let folder = std.r#test.TempDir.new_in("/tmp", "vlad_shared")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let trial = shared_trial_in(folder.path())?
+    defer trial.stops()
+    if !trial.begins() { return "the trial did not begin" }
+    provide { client.ByteStream.UnixSocket(trial.door()), client.Lines.ByOneStream } { shares(trial, parting)? }
+}
+
+priv fn SharedTrial.begins(trial: SharedTrial) -> bool needs { std.sys.Process } {
+    trial.vlad(["core", "start"]) && trial.vlad(["space", "add", "web", trial.folder.clone()]) && trial.vlad(["tab", "open", "web"])
+        && trial.vlad(["tab", "send", "2", "exec /bin/bash ${trial.folder}/agent ${trial.folder}"])
+}
+
+priv fn shares(trial: SharedTrial, parting: Parting) -> str needs { SharedHost, client.Lines, client.Errands } fails { std.sys.IoError, std.os.Errno } {
+    let desk = desk_at(trial)
+    let terminal = desk.works(trial)
+    let phone = phone_at(trial)?
+    defer Phone.goes(move phone)
+    both_for(mut desk, mut phone, 1_500_000_000)
+    phone.types("\r")?
+    both_until(mut desk, mut phone, trial, "50 19")
+    for rows in [11u16, 20, 11, 20] {
+        phone.turns_to(rows)?
+        both_for(mut desk, mut phone, 30_000_000)
+    }
+    both_until(mut desk, mut phone, trial, "50 19")
+    both_for(mut desk, mut phone, 300_000_000)
+    let beside = compared(trial, desk, terminal, "50 19")
+    if beside != "" { std.sys.Stdio.eprintln("$parting, the phone still there: $beside") }
+    match parting {
+        .Never => {
+            std.sys.write_text("${trial.folder}/hush", "")?
+            both_for(mut desk, mut phone, 500_000_000)
+            let missing = [row.clone() for row in lines_of(desk.truth) if !phone.shown().contains(row)]
+            let apart = if missing.is_empty() { compared(trial, desk, terminal, "50 19") } else { "the phone lacks:\n${std.text.join(missing, "\n")}\n--- the phone\n${phone.shown()}" }
+            if apart != "" { std.sys.Stdio.eprintln("$parting: $apart") }
+            return "$beside$apart"
+        }
+        .ByPrefix => phone.types("\u{2}d")?
+        .ByClosedApp => phone.line.signal(.Hangup)?
+        .ByDeadLineThenTyping => {
+            phone.freezes()?
+            let _ = desk.state.update(.Typed(.Commit { text: "x", composed: false }), present())
+        }
+        .ByDeadLineThenFocus => {
+            phone.freezes()?
+            let _ = desk.state.update(.FocusMoved(.Focused), present())
+        }
+    }
+    both_until(mut desk, mut phone, trial, "100 24")
+    both_for(mut desk, mut phone, 300_000_000)
+    std.sys.write_text("${trial.folder}/hush", "")?
+    both_for(mut desk, mut phone, 500_000_000)
+    let after = compared(trial, desk, terminal, "100 24")
+    if after != "" { std.sys.Stdio.eprintln("$parting, the phone gone: $after") }
+    "$beside$after"
+}
+
+priv fn lines_of(screen: vt.Terminal) -> Vec<str> { [screen.row_text(row).trim() for row in 0..screen.rows()] }
+
+priv fn compared(trial: SharedTrial, desk: Desk, terminal: contract.TerminalId, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let (window, truth) = (grid_of(desk.state.screen.pane.term), grid_of(desk.truth))
+    let told = trial.told()
+    if told != wanted { return "the program was told $told and not $wanted\n--- the window\n$window\n--- a fresh terminal\n$truth\n" }
+    if window != truth { return "the window is not what a fresh terminal shows\n--- the window\n$window\n--- a fresh terminal\n$truth\n" }
+    let core = if std.sys.Fs.exists("${trial.folder}/hush") catch { std.sys.IoError { .. } => false } { grid_of_the_core(trial, terminal) } else { truth }
+    if window != core { "the core holds another picture\n--- the window\n$window\n--- the core\n$core\n" } else { "" }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a phone and a window at one terminal show the same" {
+    provide { SharedHost } { assert outcome_of(.Never)? == "" }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a phone that leaves by the prefix gives the window its size back" {
+    provide { SharedHost } { assert outcome_of(.ByPrefix)? == "" }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a phone whose app is closed gives the window its size back" {
+    provide { SharedHost } { assert outcome_of(.ByClosedApp)? == "" }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "typing in the window takes the size back from a phone whose line is dead" {
+    provide { SharedHost } { assert outcome_of(.ByDeadLineThenTyping)? == "" }
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "coming to the window takes the size back from a phone whose line is dead" {
+    provide { SharedHost } { assert outcome_of(.ByDeadLineThenFocus)? == "" }
+}

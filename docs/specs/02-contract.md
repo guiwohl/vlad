@@ -37,6 +37,16 @@ terminal understands, and each client draws it natively. Attaching sends a repla
 screen and history, then the bytes after it. The size is the one of the client that last used the
 terminal.
 
+One terminal may be shown in several places, and it has one size at a time:
+
+- A client asks for a size (`Attach`, `Resize`) and never changes its own grid because of that. Its grid changes only
+  by `Resized`, at the place this event has among the output, so every client holds the same rows as the core.
+- `Attach`, typing and pasting take the lead. Losing the focus does not. `Resize` of a client without the lead is only
+  kept until it leads.
+- When the client that leads goes away, by `Detach` or by a closed connection, the one of the others that
+  attached last leads, and the program is told its size at once.
+- The core alone answers a program that asks for reports of its size. Such reports from a client are not passed on.
+
 `Glimpse` is the light way to watch many terminals: the snapshot is the screen as it is now, without
 history, and then the same events as `Terminal`. It needs no `Attach`, so watching never resizes a program,
 never takes its lead and never marks it as seen. It came with 2.5. Under an older core it is not asked for,

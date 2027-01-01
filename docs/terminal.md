@@ -78,8 +78,8 @@ Below 64 columns (`terminal_app.phone_view`) one thing has the whole screen: the
   `terminal_app.place_line` hides it.
 - Nothing needs Alt. What sits on a sign also has a letter or an arrow.
 
-A terminal shown in two places has the size of the place that came to it or typed in it last. When a phone leaves it, the
-other gets its own size back.
+A terminal shown in two places has the size of the place that came to it, typed or clicked in it last. Going back to a
+window takes its size back too. When a phone leaves, or its app is closed, the other gets its own size at once.
 
 ## Going to a session
 
