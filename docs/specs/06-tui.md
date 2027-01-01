@@ -13,6 +13,9 @@
 - Markdown is rendered for reading and edited as source. Pictures appear where the terminal supports them.
 - It degrades on purpose: 256 colours, 16 colours, no colour, plain characters instead of icons, no mouse and 80 columns stay usable.
 
+A core that hangs is told within four seconds of typing, at the top right, and what was typed arrives when it answers
+again ([how](02-contract.md#a-core-that-stops-answering)).
+
 At rest it writes nothing. Only a working agent moves, and only while it is in sight.
 
 GUI and TUI may be open together. Content is the same in both; each chooses its own tab. A terminal shown by both has the size of the one that came to it or typed last; when that one

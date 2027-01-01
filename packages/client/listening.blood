@@ -1,0 +1,84 @@
+namespace client
+
+priv const ASKED_AFTER_NS: u64 = 1_000_000_000
+
+priv const ANSWERS_WITHIN_NS: u64 = 2_500_000_000
+
+priv const ASKED_EVERY_NS: u64 = 30_000_000_000
+
+priv const LATE_BY_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show) priv enum Voice { Heard, Silent }
+
+@derive(Copy, Eq, Show)
+struct Listening {
+    vouched: u64 = 0
+    word: Voice = .Silent
+    voice: Voice = .Heard
+    quiet_since: Option<std.time.Instant> = .None
+    judged_at: Option<std.time.Instant> = .None
+    asked_next: Option<std.time.Instant> = .None
+}
+
+pub fn Connection.is_silent(connection: Connection) -> bool { connection.listening.voice == .Silent }
+
+fn Connection.hear_a_word(mut connection: Connection) { connection.listening.word = .Heard }
+
+fn Connection.vouch(mut connection: Connection, request: contract.RequestId) { connection.listening.vouched = std.num.max(connection.listening.vouched, request.number) }
+
+fn Connection.stop_listening(mut connection: Connection) { connection.listening = Listening { vouched: connection.listening.vouched } }
+
+fn Connection.listens_until(connection: Connection) -> Option<std.time.Instant> {
+    if connection.is_silent() { return .None }
+    if connection.has_asked() { return connection.listening.judged_at }
+    if connection.awaits_an_answer() { return connection.listening.quiet_since.map({ move since => later(since, ASKED_AFTER_NS) }) }
+    if connection.whereabouts == .OnThisMachine { connection.listening.asked_next } else { .None }
+}
+
+fn Connection.listen(mut connection: Connection, now: std.time.Instant) {
+    if connection.status != .Connected { return }
+    let word = std.mem.replace(mut connection.listening.word, Voice.Silent)
+    if word == .Heard || connection.listening.asked_next is .None { connection.start_the_wait_anew(now) }
+    if connection.is_silent() { return }
+    if connection.has_asked() { return connection.judge(now) }
+    if connection.awaits_an_answer() {
+        let since = connection.listening.quiet_since ?? now
+        connection.listening.quiet_since = .Some(since)
+        if now >= later(since, ASKED_AFTER_NS) { connection.ask_for_a_word(now) }
+        return
+    }
+    connection.listening.quiet_since = .None
+    if connection.listening.asked_next is .Some(due) && now >= due && connection.whereabouts == .OnThisMachine { connection.ask_for_a_word(now) }
+}
+
+priv fn Connection.start_the_wait_anew(mut connection: Connection, now: std.time.Instant) {
+    if connection.is_silent() { connection.turn(.Heard) }
+    connection.listening.quiet_since = .Some(now)
+    connection.listening.judged_at = .Some(later(now, ANSWERS_WITHIN_NS))
+    connection.listening.asked_next = .Some(later(now, ASKED_EVERY_NS))
+}
+
+priv fn Connection.judge(mut connection: Connection, now: std.time.Instant) {
+    let .Some(due) = connection.listening.judged_at else { return }
+    if now < due { return }
+    if now >= later(due, LATE_BY_NS) {
+        connection.listening.judged_at = .Some(later(now, ANSWERS_WITHIN_NS))
+        return
+    }
+    connection.turn(.Silent)
+}
+
+priv fn Connection.turn(mut connection: Connection, voice: Voice) {
+    connection.listening.voice = voice
+    connection.changes.push(.AnsweringChanged)
+}
+
+priv fn Connection.ask_for_a_word(mut connection: Connection, now: std.time.Instant) {
+    let request = connection.requests.issue(.Listening, SOUNDING_COMMAND) catch { contract.FrameTooLarge { .. } => return }
+    enqueue_request(mut connection, request)
+    connection.listening.judged_at = .Some(later(now, ANSWERS_WITHIN_NS))
+}
+
+priv fn Connection.has_asked(connection: Connection) -> bool { connection.requests.unanswered().any({ unanswered => unanswered.sender == .Listening }) }
+
+priv fn Connection.awaits_an_answer(connection: Connection) -> bool { connection.requests.unanswered().any({ unanswered => unanswered.request.number > connection.listening.vouched }) }
