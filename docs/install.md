@@ -39,7 +39,8 @@ irm https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.ps1 | ie
 ```
 
 It puts `vlad.exe` and `vlad-window.exe` in `%LOCALAPPDATA%\Programs\Vlad`, adds that folder to your own `Path` and Vlad to the
-Start menu. It checks the published sum of what arrived, and that it starts, before it changes anything.
+Start menu. It checks the published sum of what arrived, and that it starts, before it changes anything. In a console it shows
+how far the download is, as on Linux and macOS, and `NO_COLOR` is respected there too.
 
 The programs carry no signature that Microsoft knows, so Windows cannot name who made them:
 

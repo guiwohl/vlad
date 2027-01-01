@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-installer=$(cd "$(dirname "$0")/.." && pwd)/install.sh
+scripts=$(cd "$(dirname "$0")/.." && pwd)
+installer=$scripts/install.sh
 room=$(mktemp -d)
 server=
 trap '[ -z "$server" ] || kill "$server" 2>/dev/null || true; rm -rf "$room"' EXIT
@@ -13,7 +14,7 @@ fail() {
 }
 
 make_shelf() {
-    shelf=$room/shelf/releases/download/v9.8.7
+    shelf=$room/shelf
     made=$room/made
     mkdir -p "$shelf" "$made/bin" "$made/share/applications" "$made/share/icons/hicolor/scalable/apps"
     for name in vlad vlad-window; do
@@ -30,36 +31,7 @@ make_shelf() {
 }
 
 serve() {
-    cat >"$room/serve.py" <<'SERVER'
-import http.server, os, sys, time
-shelf, told = sys.argv[1:]
-class Shelf(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *_): pass
-    def do_GET(self):
-        if "/latest/download/" in self.path:
-            self.send_response(302)
-            self.send_header("Location", self.path.replace("/latest/download/", "/download/v9.8.7/"))
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        broken = self.path.startswith("/broken/")
-        with open(shelf + self.path.replace("/broken/", "/releases/", 1), "rb") as held: body = held.read()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        try:
-            for at in range(0, len(body), 250000):
-                if broken and at > 1000000: return
-                self.wfile.write(body[at:at + 250000])
-                self.wfile.flush()
-                time.sleep(0.05)
-        except OSError: pass
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Shelf)
-with open(told + ".new", "w") as port: port.write(str(server.server_address[1]))
-os.rename(told + ".new", told)
-server.serve_forever()
-SERVER
-    python3 -I "$room/serve.py" "$room/shelf" "$room/port" &
+    python3 -I "$scripts/release/distant-shelf.py" "$shelf" 9.8.7 "$room/port" &
     server=$!
     for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f "$room/port" ] && break; sleep 0.3; done
     address=http://127.0.0.1:$(cat "$room/port")
@@ -117,6 +89,47 @@ if visit broken 100 VLAD_RELEASES="$address/broken"; then fail "a broken downloa
 holds broken 'could not be fetched. Nothing was changed.'
 holds broken "$escape[?25h"
 [ ! -e "$room/broken/.local/bin/vlad" ] || fail "a broken download was installed"
+
+mkdir -p "$room/interrupted/temporary"
+python3 -I - "$installer" "$room/interrupted" "$address/slow" "$room/interrupted.screen" <<'INTERRUPT' || fail "Ctrl+C in the middle of the bar leaves something behind"
+import os, pathlib, pty, re, select, sys, time
+installer, home, releases, screen = sys.argv[1:]
+surroundings = {"PATH": os.environ["PATH"], "HOME": home, "TMPDIR": home + "/temporary", "TERM": "xterm-256color", "LANG": "C.UTF-8", "VLAD_RELEASES": releases}
+
+def at_work(person):
+    found = []
+    for place in pathlib.Path("/proc").glob("[0-9]*"):
+        if place.name == str(person): continue
+        try:
+            if f"HOME={home}".encode() in (place / "environ").read_bytes().split(b"\0"): found.append((place / "cmdline").read_bytes().replace(b"\0", b" ").decode())
+        except OSError: pass
+    return found
+
+person, line = pty.fork()
+if person == 0: os.execve("/bin/sh", ["sh", "-c", f"trap : INT; cat '{installer}' | sh; echo ended with $?; read rest"], surroundings)
+seen, is_interrupted, ending, until = b"", False, None, time.monotonic() + 30
+while time.monotonic() < until:
+    if not select.select([line], [], [], 0.1)[0]: continue
+    try: heard = os.read(line, 65536)
+    except OSError: break
+    if not heard: break
+    seen += heard
+    if not is_interrupted and re.search(rb" [1-9][0-9]%", seen):
+        os.write(line, b"\x03")
+        is_interrupted = True
+    ending = re.search(rb"ended with (\d+)", seen)
+    if ending: break
+time.sleep(0.3)
+ended = int(ending[1]) if ending else 0
+pathlib.Path(screen).write_bytes(seen)
+left = {"programs at work": at_work(person), "temporary files": os.listdir(home + "/temporary"), "installed": os.path.exists(home + "/.local")}
+print("interrupted:", is_interrupted, "ended with", ended, left, file=sys.stderr)
+os.close(line)
+os.waitpid(person, 0)
+sys.exit(not is_interrupted or ended == 0 or any(left.values()))
+INTERRUPT
+holds interrupted "$escape[?25h"
+lacks interrupted '100%'
 
 mkdir "$room/quiet"
 env -i PATH="$PATH" HOME="$room/quiet" TERM=xterm-256color LANG=C.UTF-8 VLAD_RELEASES="$address/releases" sh "$installer" >"$room/quiet.screen" 2>&1 </dev/null

@@ -13,7 +13,7 @@ try {
     if ((Invoke-Installer '') -or $Said -notmatch 'damaged' -or (Test-Path $Programs)) { throw 'a damaged archive was installed' }
     [IO.File]::WriteAllText("$Shelf\SHA256SUMS", $sums)
 
-    foreach ($shell in 'powershell', 'pwsh') { if (-not (Invoke-Installer '' $shell)) { throw 'the installer failed' } }
+    foreach ($shell in 'powershell', 'pwsh') { if (-not (Invoke-Installer '' $shell)) { throw 'the installer failed' }; if ($Said.Trim() -cne 'Vlad 0.1.0 is installed. Open it from the Start menu, or with: vlad') { throw "without a console it does not say one line: $Said" } }
     $Program = "$Programs\vlad.exe"
     Assert-Version 0.1.0 'after the installer'
     if (@((Get-UserPath) -split ';' | Where-Object { $_ -eq $Programs }).Count -ne 1) { throw 'the programs are not once on the PATH' }

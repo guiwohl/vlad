@@ -50,9 +50,139 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
 
     function Clear-Neighbours { Get-Neighbours | Remove-Item -Force -ErrorAction SilentlyContinue }
 
-    function Get-Download([string] $address, [string] $path) {
-        try { Invoke-WebRequest -UseBasicParsing -UserAgent vlad -Uri $address -OutFile $path }
-        catch { throw "$address could not be fetched. Nothing was changed. $($_.Exception.Message)" }
+    function New-Caller {
+        Add-Type -AssemblyName System.Net.Http
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $handler.SslProtocols = [Security.Authentication.SslProtocols]::Tls12
+        $caller = [Net.Http.HttpClient]::new($handler)
+        $caller.DefaultRequestHeaders.UserAgent.ParseAdd('vlad')
+        $caller
+    }
+
+    function Wait-Task([Threading.Tasks.Task] $task, [scriptblock] $meanwhile = {}) {
+        while ([Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]] @($task), 100) -lt 0) { & $meanwhile }
+        $task.GetAwaiter().GetResult()
+    }
+
+    function Get-Answer($caller, [Uri] $address) {
+        $version = ''
+        foreach ($hop in 1..10) {
+            $answer = Wait-Task ($caller.GetAsync($address, [Net.Http.HttpCompletionOption]::ResponseHeadersRead))
+            $further = $answer.Headers.Location
+            if ([int] $answer.StatusCode -notin 301, 302, 303, 307, 308 -or -not $further) { return @{ Response = $answer; Version = $version } }
+            $answer.Dispose()
+            $next = [Uri]::new($address, $further)
+            if ($address.Scheme -eq 'https' -and $next.Scheme -ne 'https') { throw 'It leads to an address without encryption.' }
+            if ($next.AbsolutePath -match '/download/v([0-9][0-9.]*)/') { $version = $Matches[1] }
+            $address = $next
+        }
+        throw 'It leads from one address to the next without end.'
+    }
+
+    function Get-Download([string] $address, [string] $path, [scriptblock] $watch = {}) {
+        $caller = $answer = $file = $copying = $null
+        $givingUp = [Threading.CancellationTokenSource]::new()
+        try {
+            $caller = New-Caller
+            $found = Get-Answer $caller $address
+            $answer = $found.Response
+            $null = $answer.EnsureSuccessStatusCode()
+            $size = $answer.Content.Headers.ContentLength
+            $arriving = Wait-Task ($answer.Content.ReadAsStreamAsync())
+            $file = [IO.File]::Create($path)
+            $copying = $arriving.CopyToAsync($file, 1MB, $givingUp.Token)
+            $null = Wait-Task $copying { & $watch $file.Position $size }
+            if ($null -ne $size -and $file.Position -ne $size) { throw 'The connection ended too early.' }
+            & $watch $file.Position $size
+            $found.Version
+        } catch { throw "$address could not be fetched. Nothing was changed. $($_.Exception.GetBaseException().Message)" }
+        finally {
+            $givingUp.Cancel()
+            if ($copying) { $null = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]] @($copying), 5000) }
+            foreach ($held in $file, $answer, $caller, $givingUp) { if ($held) { $held.Dispose() } }
+        }
+    }
+
+    function Test-Shown([string] $signs) {
+        $encoding = [Console]::OutputEncoding
+        $encoding.GetString($encoding.GetBytes($signs)) -ceq $signs
+    }
+
+    function Get-Look {
+        $look = @{ IsQuiet = $true; IsDrawn = $false; Columns = 80; Red = ''; Soft = ''; Strong = ''; Plain = ''; Full = '#'; Empty = '-' }
+        if ($Host.Name -cne 'ConsoleHost' -or [Console]::IsOutputRedirected) { return $look }
+        $look.IsQuiet = $false
+        $look.Columns = [Console]::WindowWidth
+        $square = [string] [char] 0x25A0
+        $dot = [string] [char] 0x00B7
+        if (Test-Shown "$square$dot$([char] 0x2588)$([char] 0x2584)$([char] 0x2580)") {
+            $look.IsDrawn = $true
+            $look.Full = $square
+            $look.Empty = $dot
+        }
+        if ($env:NO_COLOR -or -not $Host.UI.SupportsVirtualTerminal) { return $look }
+        $escape = [char] 27
+        $look.Red = "$escape[38;2;229;56;59m"
+        $look.Soft = "$escape[2m"
+        $look.Strong = "$escape[1m"
+        $look.Plain = "$escape[0m"
+        $look
+    }
+
+    function Write-Row([string] $text = '') { [Console]::Out.Write("$text`r`n") }
+
+    function Write-Greeting([string] $version) {
+        Write-Row
+        if ($look.IsDrawn -and $look.Columns -ge 32) {
+            $beside = @{ 2 = "    $($look.Strong)Vlad$($look.Plain)"; 3 = "    $($look.Soft)Installer$($look.Plain)" }
+            $face = '     u######u', '   u##########u', '  ##############', '  ##nn#nnnn#nn##', '  ##  n    n  ##', '   n#u      u#n', '     n######n'
+            foreach ($at in 0..($face.Count - 1)) {
+                $drawn = $face[$at].Replace('#', [char] 0x2588).Replace('u', [char] 0x2584).Replace('n', [char] 0x2580)
+                Write-Row "$($look.Red)$drawn$($look.Plain)$($beside[$at])"
+            }
+            Write-Row
+        }
+        Write-Row "  Installing $($look.Strong)Vlad$(if ($version) { " $version" })$($look.Plain)"
+        Write-Row
+    }
+
+    function Get-Megabytes([long] $bytes) { ([Math]::Floor($bytes / 100000) / 10).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) }
+
+    function Write-Bar([long] $arrived, $size) {
+        if (-not $size) { return }
+        $length = [int] [Math]::Min(32, [Math]::Max(0, $look.Columns - 32))
+        $reached = [int] [Math]::Floor($length * $arrived / $size)
+        $share = '{0,3}%' -f [Math]::Floor(100 * $arrived / $size)
+        $weight = "  $(Get-Megabytes $arrived) / $(Get-Megabytes $size) MB"
+        if (3 + $length + $share.Length + $weight.Length -ge $look.Columns) { $weight = '' }
+        [Console]::Out.Write("`r  $($look.Red)$($look.Full * $reached)$($look.Plain)$($look.Soft)$($look.Empty * ($length - $reached))$($look.Plain) $share$($look.Soft)$weight$($look.Plain)")
+    }
+
+    function Get-DownloadInSight([string] $address, [string] $path) {
+        if ($look.IsQuiet) {
+            $null = Get-Download $address $path
+            return
+        }
+        try {
+            [Console]::CursorVisible = $false
+            $null = Get-Download $address $path { param($arrived, $size) Write-Bar $arrived $size }
+        } finally {
+            [Console]::CursorVisible = $true
+            Write-Row
+            Write-Row
+        }
+    }
+
+    function Write-Command([string] $command, [string] $purpose) { Write-Row "  $($look.Red)$($command.PadRight(12))$($look.Plain)$($look.Soft)$purpose$($look.Plain)" }
+
+    function Write-Installed([string] $version) {
+        if ($look.IsQuiet) { return "Vlad $version is installed. Open it from the Start menu, or with: vlad" }
+        Write-Row "  $($look.Strong)Vlad $version is installed.$($look.Plain)"
+        Write-Row
+        Write-Command 'vlad' 'opens the window'
+        Write-Command 'vlad tui' 'opens it in the terminal'
+        Write-Row
     }
 
     function Get-Version([string] $program) {
@@ -207,10 +337,12 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
             }
         }
         $archive = 'vlad-windows-x86_64.zip'
-        Get-Download "$releases/latest/download/SHA256SUMS" "$downloads\SHA256SUMS"
+        $announced = Get-Download "$releases/latest/download/SHA256SUMS" "$downloads\SHA256SUMS"
         $wanted = @(Get-Lines "$downloads\SHA256SUMS" | Where-Object { $_ -cmatch "^[0-9a-f]{64} [ *]$([regex]::Escape($archive))$" })
         if ($wanted.Count -ne 1) { throw 'the newest version has nothing for Windows. Nothing was changed.' }
-        Get-Download "$releases/latest/download/$archive" "$downloads\$archive"
+        $look = Get-Look
+        if (-not $look.IsQuiet) { Write-Greeting $announced }
+        Get-DownloadInSight "$releases/latest/download/$archive" "$downloads\$archive"
         if ((Get-Sum "$downloads\$archive") -cne $wanted[0].Substring(0, 64)) { throw 'what arrived is damaged. Nothing was changed. Try again.' }
         Expand-Archive -LiteralPath "$downloads\$archive" -DestinationPath "$downloads\unpacked"
         $arrived = "$downloads\unpacked\bin"
@@ -247,7 +379,7 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
         Remove-Item -Force -LiteralPath $underWay
         Clear-Neighbours
         if (@($env:Path -split ';') -notcontains $programs) { $env:Path = "$env:Path;$programs" }
-        "Vlad $version is installed. Open it from the Start menu, or with: vlad"
+        Write-Installed $version
     }
 
     if ($isLeaving) { return Remove-Vlad }

@@ -33,12 +33,16 @@ sum_of() {
     if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
 }
 
-fetch() {
+become_curl() {
     case $1 in
-        https://*) curl -fsSL --proto '=https' --retry 3 -A vlad -D "$2.headers" -o "$2" "$1" ;;
-        *) curl -fsSL --retry 3 -A vlad -D "$2.headers" -o "$2" "$1" ;;
-    esac || fail "$1 could not be fetched. Nothing was changed."
+        https://*) exec curl -fsSL --proto '=https' --retry 3 -A vlad -D "$2.headers" -o "$2" "$1" ;;
+        *) exec curl -fsSL --retry 3 -A vlad -D "$2.headers" -o "$2" "$1" ;;
+    esac
 }
+
+fetch() { (become_curl "$1" "$2") || fail_to_fetch "$1"; }
+
+fail_to_fetch() { fail "$1 could not be fetched. Nothing was changed."; }
 
 choose_look() {
     look=quiet
@@ -106,7 +110,10 @@ rest_bar() {
 }
 
 leave() {
-    [ -z "$fetching" ] || kill "$fetching" 2>/dev/null || true
+    if [ -n "$fetching" ]; then
+        kill "$fetching" 2>/dev/null || true
+        wait "$fetching" 2>/dev/null || true
+    fi
     rest_bar
     rm -rf "$downloads"
 }
@@ -122,7 +129,7 @@ fetch_in_sight() {
     [ "$look" != quiet ] || { fetch "$1" "$2" && return 0; }
     printf '\033[?25l'
     drawn=yes
-    (drawn=no && fetch "$1" "$2") 2>"$downloads/reason" &
+    become_curl "$1" "$2" 2>"$downloads/reason" &
     fetching=$!
     while kill -0 "$fetching" 2>/dev/null; do
         draw_bar "$(size_of "$2")" "$(promised_size "$2.headers")"
@@ -134,7 +141,7 @@ fetch_in_sight() {
     if [ "$ended" -ne 0 ]; then
         rest_bar
         cat "$downloads/reason" >&2
-        exit 1
+        fail_to_fetch "$1"
     fi
     draw_bar "$(size_of "$2")" "$(size_of "$2")"
     rest_bar
