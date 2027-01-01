@@ -14,6 +14,7 @@ entry=$data/applications/vlad.desktop
 icon=$data/icons/hicolor/scalable/apps/vlad.svg
 
 fail() {
+    rest_bar
     echo "vlad: $*" >&2
     exit 1
 }
@@ -34,10 +35,112 @@ sum_of() {
 
 fetch() {
     case $1 in
-        https://*) curl -fsSL --proto '=https' --retry 3 -A vlad -o "$2" "$1" ;;
-        *) curl -fsSL --retry 3 -A vlad -o "$2" "$1" ;;
+        https://*) curl -fsSL --proto '=https' --retry 3 -A vlad -D "$2.headers" -o "$2" "$1" ;;
+        *) curl -fsSL --retry 3 -A vlad -D "$2.headers" -o "$2" "$1" ;;
     esac || fail "$1 could not be fetched. Nothing was changed."
 }
+
+choose_look() {
+    look=quiet
+    drawn=no
+    columns=80
+    red='' soft='' strong='' plain='' full='#' empty='-'
+    [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] || return 0
+    look=words
+    case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+        *[Uu][Tt][Ff]8* | *[Uu][Tt][Ff]-8*) look=drawn full='■' empty='·' ;;
+    esac
+    room=$(stty size 2>/dev/null </dev/tty) || room=
+    columns=${room##* }
+    [ "${columns:-0}" -gt 0 ] || columns=80
+    [ -z "${NO_COLOR:-}" ] || return 0
+    escape=$(printf '\033')
+    soft="$escape[2m" strong="$escape[1m" plain="$escape[0m"
+    case ${COLORTERM:-}:$TERM in
+        truecolor:* | 24bit:*) red="$escape[38;2;229;56;59m" ;;
+        *256color*) red="$escape[38;5;167m" ;;
+        *) red="$escape[31m" ;;
+    esac
+}
+
+greet() {
+    [ "$look" != quiet ] || return 0
+    echo
+    if [ "$look" = drawn ] && [ "$columns" -ge 32 ]; then
+        cat <<FACE
+$red     ▄██████▄$plain
+$red   ▄██████████▄$plain
+$red  ██████████████$plain    ${strong}Vlad$plain
+$red  ██▀▀█▀▀▀▀█▀▀██$plain    ${soft}Installer$plain
+$red  ██  ▀    ▀  ██$plain
+$red   ▀█▄      ▄█▀$plain
+$red     ▀██████▀$plain
+
+FACE
+    fi
+    printf '  Installing %sVlad%s%s\n\n' "$strong" "${coming:+ $coming}" "$plain"
+}
+
+in_megabytes() { printf '%s.%s' "$(($1 / 1000000))" "$(($1 / 100000 % 10))"; }
+
+draw_bar() {
+    [ "$2" -gt 0 ] && [ "$1" -le "$2" ] || return 0
+    drawn=yes
+    length=$((columns - 32))
+    [ "$length" -le 32 ] || length=32
+    reached=$(($1 * length / $2))
+    before='' after=''
+    at=0
+    while [ "$at" -lt "$length" ]; do
+        if [ "$at" -lt "$reached" ]; then before=$before$full; else after=$after$empty; fi
+        at=$((at + 1))
+    done
+    printf '\r  %s%s%s%s%s %3d%%  %s%s / %s MB%s\033[K' "$red" "$before" "$plain$soft" "$after" "$plain" "$(($1 * 100 / $2))" \
+        "$soft" "$(in_megabytes "$1")" "$(in_megabytes "$2")" "$plain"
+}
+
+rest_bar() {
+    [ "${drawn:-no}" = yes ] || return 0
+    drawn=no
+    printf '\n\n\033[?25h'
+}
+
+leave() {
+    [ -z "$fetching" ] || kill "$fetching" 2>/dev/null || true
+    rest_bar
+    rm -rf "$downloads"
+}
+
+size_of() { if [ -f "$1" ]; then wc -c <"$1" | tr -d ' '; else echo 0; fi; }
+
+promised_size() {
+    promised=$(tr -d '\r' 2>/dev/null <"$1" | sed -n 's/^[Cc]ontent-[Ll]ength: *\([0-9][0-9]*\)$/\1/p' | tail -n 1)
+    echo "${promised:-0}"
+}
+
+fetch_in_sight() {
+    [ "$look" != quiet ] || { fetch "$1" "$2" && return 0; }
+    printf '\033[?25l'
+    drawn=yes
+    (drawn=no && fetch "$1" "$2") 2>"$downloads/reason" &
+    fetching=$!
+    while kill -0 "$fetching" 2>/dev/null; do
+        draw_bar "$(size_of "$2")" "$(promised_size "$2.headers")"
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    ended=0
+    wait "$fetching" || ended=$?
+    fetching=
+    if [ "$ended" -ne 0 ]; then
+        rest_bar
+        cat "$downloads/reason" >&2
+        exit 1
+    fi
+    draw_bar "$(size_of "$2")" "$(size_of "$2")"
+    rest_bar
+}
+
+coming_version() { tr -d '\r' 2>/dev/null <"$1" | sed -n 's|^[Ll]ocation: .*/download/v\([0-9][0-9.]*\)/.*|\1|p' | head -n 1; }
 
 find_target() {
     case $(uname -s) in
@@ -183,12 +286,16 @@ install() {
     command -v curl >/dev/null || fail "curl is needed to fetch Vlad, and it is not here."
     find_target
     refuse_foreign
+    choose_look
+    fetching=
     downloads=$(mktemp -d)
-    trap 'rm -rf "$downloads"' EXIT
+    trap leave EXIT
     trap 'exit 130' INT TERM HUP
     archive=vlad-$target.tar.gz
     fetch "$releases/latest/download/SHA256SUMS" "$downloads/SHA256SUMS"
-    fetch "$releases/latest/download/$archive" "$downloads/$archive"
+    coming=$(coming_version "$downloads/SHA256SUMS.headers")
+    greet
+    fetch_in_sight "$releases/latest/download/$archive" "$downloads/$archive"
     wanted=$(sed -n "s/^\([0-9a-f]\{64\}\)  $archive\$/\1/p" "$downloads/SHA256SUMS")
     [ -n "$wanted" ] || fail "the newest version has nothing for this system. Nothing was changed."
     [ "$(sum_of "$downloads/$archive")" = "$wanted" ] || fail "what arrived is damaged. Nothing was changed. Try again."
@@ -198,16 +305,37 @@ install() {
     case $target in
         *-server)
             install_server
-            echo "Vlad $version is installed without its window, which does not run on this system. Open it with: $(called_by_name)vlad tui"
+            if [ "$look" = quiet ]; then
+                echo "Vlad $version is installed without its window, which does not run on this system. Open it with: $(called_by_name)vlad tui"
+            else
+                tell_installed
+                printf '  Its window does not run on this system.\n\n'
+                tell_command "vlad tui" "opens it in the terminal"
+                echo
+            fi
             return 0
             ;;
         linux-*) install_linux ;;
         macos-*) install_macos ;;
     esac
+    if [ "$look" != quiet ]; then
+        tell_installed
+        tell_command "vlad" "opens the window"
+        tell_command "vlad tui" "opens it in the terminal"
+        echo
+        return 0
+    fi
     case :$PATH: in
         *:"$programs":*) echo "Vlad $version is installed. Open it with: vlad" ;;
         *) echo "Vlad $version is installed. Open it from your applications, or with: $programs/vlad" ;;
     esac
+}
+
+tell_installed() { printf '  %sVlad %s is installed.%s\n\n' "$strong" "$version" "$plain"; }
+
+tell_command() {
+    called=$(called_by_name)
+    printf '  %s%s%s%*s%s%s%s\n' "$red" "$called$1" "$plain" "$((12 - ${#1}))" "" "$soft" "$2" "$plain"
 }
 
 called_by_name() {
