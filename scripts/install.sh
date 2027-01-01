@@ -59,11 +59,11 @@ choose_look() {
     [ "${columns:-0}" -gt 0 ] || columns=80
     [ -z "${NO_COLOR:-}" ] || return 0
     escape=$(printf '\033')
-    soft="$escape[2m" strong="$escape[1m" plain="$escape[0m"
+    soft="${escape}[2m" strong="${escape}[1m" plain="${escape}[0m"
     case ${COLORTERM:-}:$TERM in
-        truecolor:* | 24bit:*) red="$escape[38;2;229;56;59m" ;;
-        *256color*) red="$escape[38;5;167m" ;;
-        *) red="$escape[31m" ;;
+        truecolor:* | 24bit:*) red="${escape}[38;2;229;56;59m" ;;
+        *256color*) red="${escape}[38;5;167m" ;;
+        *) red="${escape}[31m" ;;
     esac
 }
 

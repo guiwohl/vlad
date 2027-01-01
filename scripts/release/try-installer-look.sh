@@ -61,15 +61,15 @@ holds wide 'opens it in the terminal'
 holds wide '100%'
 holds wide ' MB'
 holds wide 'Vlad 9.8.7 is installed'
-holds wide "$escape[38;2;229;56;59m"
-holds wide "$escape[?25h"
+holds wide "${escape}[38;2;229;56;59m"
+holds wide "${escape}[?25h"
 [ "$(tr '\r' '\n' <"$room/wide.screen" | grep -c ' MB')" -ge 4 ] || fail "the bar does not move"
 [ -x "$room/wide/.local/bin/vlad" ] || fail "nothing was installed"
 
 visit colourless 100 NO_COLOR=1
 holds colourless '100%'
-lacks colourless "$escape[38"
-lacks colourless "$escape[31"
+lacks colourless "${escape}[38"
+lacks colourless "${escape}[31"
 
 visit ascii 100 LANG=C
 holds ascii '100%'
@@ -87,7 +87,7 @@ WIDTH
 
 if visit broken 100 VLAD_RELEASES="$address/broken"; then fail "a broken download was taken"; fi
 holds broken 'could not be fetched. Nothing was changed.'
-holds broken "$escape[?25h"
+holds broken "${escape}[?25h"
 [ ! -e "$room/broken/.local/bin/vlad" ] || fail "a broken download was installed"
 
 mkdir -p "$room/interrupted/temporary"
@@ -128,7 +128,7 @@ os.close(line)
 os.waitpid(person, 0)
 sys.exit(not is_interrupted or ended == 0 or any(left.values()))
 INTERRUPT
-holds interrupted "$escape[?25h"
+holds interrupted "${escape}[?25h"
 lacks interrupted '100%'
 
 mkdir "$room/quiet"
