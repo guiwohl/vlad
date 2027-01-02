@@ -1,0 +1,88 @@
+namespace conversation
+
+@derive(Copy, Eq, Show) pub enum Misplaced {
+    SessionIsOver
+    NoTurnYet
+    TurnStillOpen
+    UnknownTurn
+    TurnNotOpen
+    UnknownCall
+    CallAlreadyKnown
+    CallAlreadyEnded
+    RequestAlreadyOpen
+    UnknownRequest
+    UnknownSubagent
+    SubagentAlreadyKnown
+    UnknownTask
+    UnknownWork
+    WorkAlreadyKnown
+}
+
+pub fn Conversation.hear(mut conversation: Conversation, move event: Event) fails { Misplaced } {
+    if conversation.stage == .Over && !(event is .SessionBegan(_)) { fail .SessionIsOver }
+    match move event {
+        .SessionBegan(session) => conversation.begin_session(session),
+        .SessionEnded => conversation.end_session()?,
+        .TurnBegan { turn, prompt } => conversation.begin_turn(move turn, move prompt)?,
+        .TurnEnded { turn, ending } => conversation.end_turn(turn, move ending)?,
+        .RewoundTo(turn) => conversation.rewind_to(turn)?,
+        .Wrote { author, part, voice, text } => {
+            conversation.change(conversation.place_of(author)?, .Write(Writing { id: move part, voice, text: move text }))?
+        },
+        .WroteWhole { author, part, voice, text } => {
+            conversation.change(conversation.place_of(author)?, .Rewrite(Writing { id: move part, voice, text: move text }))?
+        },
+        .CallBegan { author, call, kind } => {
+            if conversation.place_of_call(call).is_some() { fail .CallAlreadyKnown }
+            conversation.change(conversation.place_of(author)?, .Begin { call: move call, kind: move kind })?
+        },
+        .CallPrinted { call, output } => {
+            conversation.change(conversation.place_of_known_call(call)?, .Print { call: move call, output: move output })?
+        },
+        .CallEnded { call, outcome } => {
+            conversation.change(conversation.place_of_known_call(call)?, .End { call: move call, outcome: move outcome })?
+        },
+        .Compacted(summary) => {
+            if conversation.turns.is_empty() { fail .NoTurnYet }
+            conversation.change(.InTurn(conversation.turns.len() - 1), .Compact(move summary))?
+        },
+        .Requested(request) => conversation.ask(move request)?,
+        .RequestSettled(request) => {
+            let .Some(at) = conversation.requests.find_index({ open => open.id == request }) else { fail .UnknownRequest }
+            let _ = conversation.requests.try_remove(at)
+        },
+        .SubagentBegan { subagent, call, description } => {
+            if conversation.subagent_index(subagent).is_some() { fail .SubagentAlreadyKnown }
+            if conversation.place_of_call(call).is_none() { fail .UnknownCall }
+            conversation.subagents.push(Subagent { id: move subagent, call: move call, description: move description, parts: [], state: .Working })
+        },
+        .SubagentReported { subagent, report } => {
+            let .Some(at) = conversation.subagent_index(subagent) else { fail .UnknownSubagent }
+            conversation.close_subagent(at, move report)?
+        },
+        .TaskIs(task) => {
+            match conversation.tasks.find_index({ known => known.id == task.id }) {
+                .Some(at) => conversation.tasks[at] = move task,
+                .None => conversation.tasks.push(move task),
+            }
+        },
+        .TaskDropped(task) => {
+            let .Some(at) = conversation.tasks.find_index({ known => known.id == task }) else { fail .UnknownTask }
+            let _ = conversation.tasks.try_remove(at)
+        },
+        .WorkBegan(work) => {
+            if conversation.works.find_index({ known => known.id == work.id }).is_some() { fail .WorkAlreadyKnown }
+            conversation.works.push(move work)
+        },
+        .WorkEnded(work) => {
+            let .Some(at) = conversation.works.find_index({ known => known.id == work }) else { fail .UnknownWork }
+            let _ = conversation.works.try_remove(at)
+        },
+        .QueueIs(prompts) => conversation.queue = move prompts,
+        .ModeIs(mode) => conversation.mode = .Some(mode),
+        .ModelIs(model) => conversation.model = .Some(move model),
+        .UsageIs(usage) => conversation.usage = .Some(usage),
+        .PanelOpened => conversation.stage = .PanelInTerminal,
+        .PanelClosed => conversation.stage = .Talking,
+    }
+}

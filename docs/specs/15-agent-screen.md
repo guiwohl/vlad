@@ -1,0 +1,65 @@
+# The agent screen
+
+A session of an agent has two views: the terminal it runs in, and a screen of Vlad's own over it. One key turns from
+one to the other at any moment, also in the middle of an answer. This document says what holds for both.
+
+## One program, two views
+
+- The agent's own interactive program runs in its terminal, as always. It is the only process of the session.
+- The screen never starts, ends or resumes an agent in order to be shown. Turning the view changes what is drawn and nothing else.
+- Nothing the person wrote is lost by turning: what stands unsent in the screen stays there, and so does what stands
+  unsent in the terminal.
+- A session whose feed is missing shows its terminal and says why. The screen never guesses.
+
+## Where the conversation comes from
+
+| | Claude Code | Codex |
+|---|---|---|
+| Live text, thinking, tools, subagents | A mod of Vlad, given to this session alone by `--plugin-dir` | The app server the terminal program is connected to |
+| Permissions, questions, plans | The same mod, which waits for the answer while the dialog stays in the terminal | Requests of the app server |
+| Prompts | The mod fills the box, the key Enter sends | `turn/start` and `turn/steer` |
+| Commands, model, effort, compaction | The mod | The app server |
+| Stop, permission mode | The keys Esc and Shift+Tab | The app server |
+| History of a session that returns | Asked of the mod | `thread/resume` |
+| The end of the program | The terminal | The app server and the terminal |
+| Without the feed | Terminal only | Terminal only |
+
+`trials/claude-feed` proves every line for Claude Code, and is run against each new version of it. What it taught:
+
+- Text pasted from four lines on reaches the model as pasted content, not as the words of the person. Hence the box.
+- A prompt the mod submits by itself is told to the model as the word of a plugin. It is never used.
+- A plan is approved only together with its input. Without it the answer is dropped in silence.
+- A mod whose file changes is loaded again at once. Each version of Vlad gives its own folder.
+- No event tells a change of the permission mode. The next hook does, and after Shift+Tab the foot of the terminal.
+- Orders go to the newest session of a tab alone.
+
+No file of the person is changed for this. A status line of their own goes on working.
+
+The core owns the feed, since it is where the agent runs: the same screen works for a machine over SSH. It keeps a
+conversation in Vlad's own words, and clients know nothing of Claude or Codex.
+
+## Everything the terminal can do
+
+Every item of the terminal is in one of three classes, and the list is kept in this repository and checked by a test
+against the commands the installed agent names:
+
+1. **Native.** Vlad has its own drawing for it.
+2. **Set in.** The agent draws it in the terminal alone, such as signing in, trusting a folder or a rare panel. The
+   screen then shows that part of the living terminal in a sheet over the conversation, with the keys going to it, and
+   closes it when the agent is done. Nobody has to turn the view for it.
+3. **Not there.** Empty. An item may not be released in this class.
+
+A command Vlad has never heard of is set in, so a new version of an agent never lacks anything.
+
+## What the screen does better
+
+- The place on the page never jumps. It follows the end only while the person is at the end.
+- A change to a file is shown as a difference before it is allowed.
+- The answer is never folded away. Only the work between is.
+- The permission mode is the one of the session. The screen never chooses a freer one.
+- A request which arrives while the person types waits for a pause, and never takes their keys.
+
+## Words of others
+
+T3 Code is a model for this screen and carries the MIT licence. Parts taken over name it in `NOTICE`. Its name, signs
+and dress are not used.

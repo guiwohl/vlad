@@ -1,0 +1,66 @@
+namespace conversation
+
+fn Conversation.begin_session(mut conversation: Conversation, session: SessionId) {
+    let fresh = Conversation.of(session)
+    fresh.mode = conversation.mode
+    fresh.model = std.mem.replace(mut conversation.model, .None)
+    conversation = move fresh
+}
+
+fn Conversation.end_session(mut conversation: Conversation) fails { Misplaced } {
+    if conversation.open_turn() is .Some(at) { conversation.close_turn(at, .Stopped)? }
+    for at in 0..conversation.subagents.len() {
+        if conversation.subagents[at].state is .Working { conversation.close_subagent(at, .Stopped)? }
+    }
+    conversation.requests = []
+    conversation.works = []
+    conversation.queue = []
+    conversation.stage = .Over
+}
+
+fn Conversation.begin_turn(mut conversation: Conversation, move turn: TurnId, move prompt: Prompt) fails { Misplaced } {
+    if conversation.open_turn().is_some() { fail .TurnStillOpen }
+    conversation.turns.push(Turn { id: move turn, prompt: move prompt, parts: [], state: .Open })
+}
+
+fn Conversation.end_turn(mut conversation: Conversation, turn: TurnId, move ending: TurnEnding) fails { Misplaced } {
+    let .Some(at) = conversation.turn_index(turn) else { fail .UnknownTurn }
+    if !(conversation.turns[at].state is .Open) { fail .TurnNotOpen }
+    conversation.close_turn(at, move ending)?
+}
+
+fn Conversation.close_subagent(mut conversation: Conversation, at: u64, move report: Outcome) fails { Misplaced } {
+    conversation.change(.InSubagent(at), .StopAll)?
+    conversation.subagents[at].state = .Reported(move report)
+    let author = Author.Subagent(conversation.subagents[at].id.clone())
+    conversation.requests.retain({ request => request.author != author })
+}
+
+fn Conversation.rewind_to(mut conversation: Conversation, turn: TurnId) fails { Misplaced } {
+    let .Some(at) = conversation.turn_index(turn) else { fail .UnknownTurn }
+    conversation.turns.truncate(at)
+    let begun = std.mem.take(mut conversation.subagents)
+    for subagent in move begun {
+        if conversation.place_of_call(subagent.call).is_some() { conversation.subagents.push(move subagent) }
+    }
+    let asked = std.mem.take(mut conversation.requests)
+    for request in move asked {
+        if conversation.place_of_call(request.call).is_some() { conversation.requests.push(move request) }
+    }
+}
+
+fn Conversation.ask(mut conversation: Conversation, move request: Request) fails { Misplaced } {
+    if conversation.place_of_call(request.call).is_none() { fail .UnknownCall }
+    if conversation.requests.find_index({ open => open.id == request.id }).is_some() { fail .RequestAlreadyOpen }
+    conversation.requests.push(move request)
+}
+
+priv fn Conversation.turn_index(conversation: Conversation, turn: TurnId) -> Option<u64> {
+    conversation.turns.find_index({ known => known.id == turn })
+}
+
+priv fn Conversation.close_turn(mut conversation: Conversation, at: u64, move ending: TurnEnding) fails { Misplaced } {
+    conversation.change(.InTurn(at), .StopAll)?
+    conversation.turns[at].state = .Over(move ending)
+    conversation.requests.retain({ request => request.author != Author.Main })
+}
