@@ -1,0 +1,100 @@
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+pub enum Pattern { Solid, Dotted, Thick, Hidden }
+
+const STROKE: f32 = 1.25
+
+const THICK_STROKE: f32 = 2.5
+
+const DASH: f32 = 4.0
+
+const CORNER: f32 = 8.0
+
+priv const CORNER_STEPS: u64 = 6
+
+fn Pattern.width(pattern: Pattern) -> f32 { if pattern == .Thick { THICK_STROKE } else { STROKE } }
+
+fn Sketch.path(mut sketch: Sketch, points: [Point], pattern: Pattern, gaps: [Area], tone: Tone) {
+    if pattern == .Hidden || points.len() < 2 { return }
+    let path = rounded(points, CORNER)
+    if pattern == .Dotted { return sketch.dashed(path, gaps, pattern.width(), tone) }
+    for i in 1..path.len() { sketch.cut_line(path[i - 1], path[i], gaps, pattern.width(), tone) }
+}
+
+fn rounded(points: [Point], radius: f32) -> Vec<Point> {
+    let path: Vec<Point> = [points[0]]
+    for i in 1..points.len() - 1 {
+        let corner = points[i]
+        let reach = std.num.min<f32>(radius, std.num.min<f32>(points[i - 1].distance(corner), corner.distance(points[i + 1])) / 2.0)
+        if reach <= 0.0 || is_straight(points[i - 1], corner, points[i + 1]) {
+            path.push(corner)
+            continue
+        }
+        let enter = corner.towards(points[i - 1], reach)
+        let leave = corner.towards(points[i + 1], reach)
+        for step in 0..=CORNER_STEPS {
+            let share = step.to_f32() / CORNER_STEPS.to_f32()
+            path.push(enter.between(corner, share).between(corner.between(leave, share), share))
+        }
+    }
+    path.push(points[points.len() - 1])
+    path
+}
+
+fn is_straight(before: Point, middle: Point, after: Point) -> bool {
+    ((middle.x - before.x) * (after.y - middle.y) - (middle.y - before.y) * (after.x - middle.x)).abs() < 0.01
+}
+
+fn Point.distance(from: Point, to: Point) -> f32 { std.f32.hypot(to.x - from.x, to.y - from.y) }
+
+fn Point.between(from: Point, to: Point, share: f32) -> Point { Point { x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share } }
+
+fn Point.towards(from: Point, to: Point, reach: f32) -> Point {
+    let distance = from.distance(to)
+    if distance <= 0.0 { from } else { from.between(to, reach / distance) }
+}
+
+fn Sketch.cut_line(mut sketch: Sketch, from: Point, to: Point, gaps: [Area], width: f32, tone: Tone) {
+    for i in 0..gaps.len() {
+        let .Some((enters, leaves)) = part_inside(from, to, gaps[i]) else { continue }
+        if enters > 0.0 { sketch.cut_line(from, from.between(to, enters), gaps[i + 1..], width, tone) }
+        if leaves < 1.0 { sketch.cut_line(from.between(to, leaves), to, gaps[i + 1..], width, tone) }
+        return
+    }
+    sketch.line(from, to, width, tone)
+}
+
+
+pub fn part_inside(from: Point, to: Point, area: Area) -> Option<(f32, f32)> {
+    let enters: f32 = 0.0
+    let leaves: f32 = 1.0
+    for (start, change, low, high) in [(from.x, to.x - from.x, area.left, area.right()), (from.y, to.y - from.y, area.top, area.bottom())] {
+        if change == 0.0 {
+            if start <= low || start >= high { return .None }
+            continue
+        }
+        let first = (low - start) / change
+        let second = (high - start) / change
+        enters = std.num.max<f32>(enters, std.num.min<f32>(first, second))
+        leaves = std.num.min<f32>(leaves, std.num.max<f32>(first, second))
+    }
+    if enters < leaves { .Some((enters, leaves)) } else { .None }
+}
+
+fn Sketch.dashed(mut sketch: Sketch, path: [Point], gaps: [Area], width: f32, tone: Tone) {
+    let walked: f32 = 0.0
+    for i in 1..path.len() {
+        let length = path[i - 1].distance(path[i])
+        loop (at: f32 = 0.0) {
+            if at >= length { break }
+            let phase = std.f32.floor((walked + at) / DASH + DASH_EDGE)
+            let end = std.num.min<f32>((phase + 1.0) * DASH - walked, length)
+            if phase % 2.0 == 0.0 { sketch.cut_line(path[i - 1].towards(path[i], at), path[i - 1].towards(path[i], end), gaps, width, tone) }
+            continue(std.num.max<f32>(end, at + DASH * DASH_EDGE))
+        }
+        walked += length
+    }
+}
+
+priv const DASH_EDGE: f32 = 0.001

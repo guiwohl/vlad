@@ -1,0 +1,186 @@
+namespace diagrams.layered
+
+@derive(Copy, Eq, Show)
+priv struct Gap { priv left: u64, priv right: u64, priv least: f32 }
+
+priv const ROUNDS: u64 = 80
+
+fn Weave.low_edge(weave: Weave, band: u64) -> u64 { weave.items.len() + band * 2 }
+
+fn Weave.high_edge(weave: Weave, band: u64) -> u64 { weave.items.len() + band * 2 + 1 }
+
+fn Weave.space(mut weave: Weave) {
+    let gaps = weave.gaps()
+    let count = weave.items.len() + weave.plan.bands.len() * 2
+    let (leftwards, rightwards) = in_order(gaps, count)
+    let places: Vec<f32> = Vec.filled(count, 0.0)
+    push_right(leftwards, mut places)
+    for _ in 0..ROUNDS {
+        weave.draw_towards_neighbours(mut places)
+        let pushed = places.clone()
+        push_right(leftwards, mut pushed)
+        push_left(rightwards, mut places)
+        for i in 0..count { places[i] = (places[i] + pushed[i]) / 2.0 }
+    }
+    push_right(leftwards, mut places)
+    weave.line_up(gaps, mut places)
+    for i in 0..weave.items.len() { weave.items[i].x = places[i] }
+}
+
+priv fn Weave.gaps(weave: Weave) -> Vec<Gap> {
+    let gaps: Vec<Gap> = []
+    for row in weave.rows {
+        for i in 0..row.len() {
+            let item = weave.items[row[i]]
+            if i == 0 { weave.enter(row[i], 0, .None, mut gaps) }
+            if i + 1 == row.len() {
+                weave.leave(row[i], 0, .None, mut gaps)
+                break
+            }
+            let next = weave.items[row[i + 1]]
+            let shared = shared_bands(item.bands, next.bands).len()
+            let space = if item.role is .Cell(_) && next.role is .Cell(_) { NODE_GAP } else { STRAND_GAP }
+            if shared == item.bands.len() && shared == next.bands.len() {
+                gaps.push(Gap { left: row[i], right: row[i + 1], least: item.after + space + next.before })
+                continue
+            }
+            if shared == item.bands.len() {
+                weave.enter(row[i + 1], shared, .Some((row[i], item.after + space)), mut gaps)
+                continue
+            }
+            if shared == next.bands.len() {
+                weave.leave(row[i], shared, .Some((row[i + 1], next.before + space)), mut gaps)
+                continue
+            }
+            weave.leave(row[i], shared, .None, mut gaps)
+            weave.enter(row[i + 1], shared, .Some((weave.high_edge(item.bands[shared]), NODE_GAP)), mut gaps)
+        }
+    }
+    for band in 0..weave.plan.bands.len() { gaps.push(Gap { left: weave.low_edge(band), right: weave.high_edge(band), least: std.num.max<f32>(weave.plan.bands[band].least.across, 1.0) }) }
+    gaps
+}
+
+priv fn Weave.enter(weave: Weave, at: u64, depth: u64, before: Option<(u64, f32)>, mut gaps: Vec<Gap>) {
+    let item = weave.items[at]
+    let (from, room): (Option<u64>, f32) = match before {
+        .Some((from, room)) => (.Some(from), room)
+        .None => (.None, 0.0)
+    }
+    for i in depth..item.bands.len() {
+        let edge = weave.low_edge(item.bands[i])
+        if from is .Some(left) { gaps.push(Gap { left, right: edge, least: room }) }
+        from = .Some(edge)
+        room = weave.plan.bands[item.bands[i]].low
+    }
+    if from is .Some(left) { gaps.push(Gap { left, right: at, least: room + item.before }) }
+}
+
+priv fn Weave.leave(weave: Weave, at: u64, depth: u64, after: Option<(u64, f32)>, mut gaps: Vec<Gap>) {
+    let item = weave.items[at]
+    let (to, room): (Option<u64>, f32) = match after {
+        .Some((to, room)) => (.Some(to), room)
+        .None => (.None, 0.0)
+    }
+    for i in depth..item.bands.len() {
+        let edge = weave.high_edge(item.bands[i])
+        if to is .Some(right) { gaps.push(Gap { left: edge, right, least: room }) }
+        to = .Some(edge)
+        room = weave.plan.bands[item.bands[i]].high
+    }
+    if to is .Some(right) { gaps.push(Gap { left: at, right, least: room + item.after }) }
+}
+
+priv fn in_order(gaps: [Gap], count: u64) -> (Vec<Gap>, Vec<Gap>) {
+    let waiting: Vec<u64> = Vec.filled(count, 0)
+    let after: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for i in 0..gaps.len {
+        waiting[gaps[i].right] += 1
+        after[gaps[i].left].push(i)
+    }
+    let ready: Vec<u64> = [place for place in 0..count if waiting[place] == 0]
+    let ordered: Vec<Gap> = []
+    loop (at: u64 = 0) {
+        if at >= ready.len() { break }
+        for i in after[ready[at]] {
+            ordered.push(gaps[i])
+            waiting[gaps[i].right] -= 1
+            if waiting[gaps[i].right] == 0 { ready.push(gaps[i].right) }
+        }
+        continue(at + 1)
+    }
+    let backwards = ordered.clone()
+    backwards.reverse()
+    (ordered, backwards)
+}
+
+priv fn push_right(gaps: [Gap], mut places: Vec<f32>) {
+    for gap in gaps { places[gap.right] = std.num.max<f32>(places[gap.right], places[gap.left] + gap.least) }
+}
+
+priv fn push_left(gaps: [Gap], mut places: Vec<f32>) {
+    for gap in gaps { places[gap.left] = std.num.min<f32>(places[gap.left], places[gap.right] - gap.least) }
+}
+
+priv fn Weave.draw_towards_neighbours(weave: Weave, mut places: Vec<f32>) {
+    let count = weave.items.len()
+    let sums: Vec<f32> = Vec.filled(count, 0.0)
+    let weights: Vec<f32> = Vec.filled(count, 0.0)
+    for link in weave.links {
+        sums[link.upper] += places[link.lower] * link.weight
+        weights[link.upper] += link.weight
+        sums[link.lower] += places[link.upper] * link.weight
+        weights[link.lower] += link.weight
+    }
+    for i in 0..count { if weights[i] > 0.0 { places[i] = places[i] * (1.0 - PULL) + sums[i] / weights[i] * PULL } }
+    for band in 0..weave.plan.bands.len() {
+        places[weave.low_edge(band)] = std.f32.INFINITY
+        places[weave.high_edge(band)] = 0.0 - std.f32.INFINITY
+    }
+    for i in 0..count {
+        let item = weave.items[i]
+        for back in 0..item.bands.len() {
+            let band = item.bands[item.bands.len() - 1 - back]
+            let (low, high) = (weave.low_edge(band), weave.high_edge(band))
+            places[low] = std.num.min<f32>(places[low], places[i] - item.before - weave.plan.bands[band].low)
+            places[high] = std.num.max<f32>(places[high], places[i] + item.after + weave.plan.bands[band].high)
+        }
+    }
+    for band in 0..weave.plan.bands.len() {
+        if std.f32.is_finite(places[weave.low_edge(band)]) { continue }
+        places[weave.low_edge(band)] = 0.0
+        places[weave.high_edge(band)] = 0.0
+    }
+}
+
+priv const PULL: f32 = 0.7
+
+priv const JOG: f32 = 18.0
+
+priv const LONG_JOG: f32 = 90.0
+
+priv fn Weave.line_up(weave: Weave, gaps: [Gap], mut places: Vec<f32>) {
+    let count = places.len()
+    let before: Vec<Vec<Gap>> = [[] for _ in 0..count]
+    let after: Vec<Vec<Gap>> = [[] for _ in 0..count]
+    for gap in gaps {
+        before[gap.right].push(gap)
+        after[gap.left].push(gap)
+    }
+    let above: Vec<Vec<u64>> = [[] for _ in 0..count]
+    let below: Vec<u64> = Vec.filled(count, 0)
+    for link in weave.links {
+        above[link.lower].push(link.upper)
+        below[link.upper] += 1
+    }
+    for row in weave.rows {
+        for i in row {
+            let most = if above[i].len() == 1 && below[above[i][0]] == 1 { LONG_JOG } else { JOG }
+            let nearest = most
+            for upper in above[i] { if (places[upper] - places[i]).abs() < nearest.abs() { nearest = places[upper] - places[i] } }
+            if nearest.abs() >= most { continue }
+            let wanted = places[i] + nearest
+            if before[i].any({ gap => places[gap.left] + gap.least > wanted }) || after[i].any({ gap => places[gap.right] - gap.least < wanted }) { continue }
+            places[i] = wanted
+        }
+    }
+}

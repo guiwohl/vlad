@@ -1,0 +1,176 @@
+namespace diagrams
+
+fn read_flowchart(source: str) -> Graph fails { Refusal } {
+    let chart = try { mermaid.parse_flowchart(plain_shapes(source), mermaid.Limits {})? } catch { e => fail refusal_of(e) }
+    let graph = graph_of(chart)
+    let at: u64 = 0
+    for node in chart.nodes.values() {
+        if shape_written(source, node.key) is .Some(shape) { graph.nodes[at].shape = shape }
+        at += 1
+    }
+    graph
+}
+
+priv fn shape_written(source: str, key: str) -> Option<Shape> {
+    let (_, rest) = parted(source, "$key@{")?
+    let (written, _) = parted(rest, "}")?
+    match value_of(written, "shape")? {
+        "doc" | "document" | "docs" | "documents" | "lin-doc" | "lined-document" | "tag-doc" => .Some(.Document)
+        "notch-rect" | "card" | "notched-rectangle" => .Some(.Card)
+        "fork" | "join" => .Some(.Bar)
+        "start" | "sm-circ" | "small-circle" | "f-circ" | "junction" => .Some(.Start)
+        "stop" | "fr-circ" | "framed-circle" => .Some(.End)
+        "braces" | "brace" | "brace-r" | "comment" => .Some(.Note)
+        _ => .None
+    }
+}
+
+fn refusal_of(error: mermaid.Error) -> Refusal {
+    match error {
+        .Empty => .Empty
+        .UnsupportedDiagram { header, .. } => .Unknown { kind: header.clone() }
+        .Syntax { line, .. } => .Unreadable { line: line.to_u64() }
+        .LimitExceeded { .. } => .TooLarge
+    }
+}
+
+fn words_in(text: Option<str>) -> str { if text is .Some(words) { words.clone() } else { "" } }
+
+fn direction_of(direction: mermaid.Dir) -> Direction {
+    match direction {
+        .Down => .Down
+        .Up => .Up
+        .Right => .Right
+        .Left => .Left
+    }
+}
+
+fn graph_of(chart: mermaid.Flowchart) -> Graph {
+    let graph = Graph.blank(direction_of(chart.dir))
+    graph.title = words_in(chart.title)
+    for group in chart.subgraphs.values() {
+        graph.groups.push(Group {
+            title: group.title.clone(), parent: if group.parent is .Some(parent) { .Some(parent.index()) } else { .None },
+            direction: if group.dir is .Some(direction) { .Some(direction_of(direction)) } else { .None }, dress: dress_of(chart, group.classes, group.style),
+        })
+    }
+    for node in chart.nodes.values() {
+        graph.nodes.push(Node {
+            shape: shape_of(node.shape), content: .Label(node.label.clone()), group: if node.subgraph is .Some(group) { .Some(group.index()) } else { .None }, dress: dress_of(chart, node.classes, node.style),
+        })
+    }
+    for edge in chart.edges.values() {
+        graph.edges.push(Edge {
+            from: if edge.from_subgraph is .Some(group) { .Group(group.index()) } else { .Node(edge.from.index()) },
+            to: if edge.to_subgraph is .Some(group) { .Group(group.index()) } else { .Node(edge.to.index()) },
+            pattern: match edge.line {
+                .Solid => .Solid
+                .Dotted => .Dotted
+                .Thick => .Thick
+                .Invisible => .Hidden
+            },
+            head_from: head_of(edge.head_from), head_to: head_of(edge.head_to), label: words_in(edge.label), span: edge.minlen.to_u64(),
+        })
+    }
+    graph
+}
+
+priv fn head_of(head: mermaid.ArrowHead) -> Head {
+    match head {
+        .None => .Nothing
+        .Normal => .Arrow
+        .Circle => .Dot
+        .Cross => .Cross
+    }
+}
+
+priv fn shape_of(shape: mermaid.NodeShape) -> Shape {
+    match shape {
+        .Rect => .Box
+        .Rounded => .Rounded
+        .Stadium => .Stadium
+        .Subroutine => .Subroutine
+        .Cylinder => .Cylinder
+        .Circle => .Circle
+        .DoubleCircle => .DoubleCircle
+        .Asymmetric => .Flag
+        .Diamond => .Diamond
+        .Hexagon => .Hexagon
+        .Parallelogram => .LeanRight
+        .ParallelogramAlt => .LeanLeft
+        .Trapezoid => .Trapezoid
+        .TrapezoidAlt => .Inverted
+    }
+}
+
+priv fn dress_of(chart: mermaid.Flowchart, classes: [str], own: mermaid.NodeStyle) -> Dress {
+    let style = mermaid.NodeStyle {}
+    for definition in chart.classes.values() { if definition.name == "default" { style = style.merge(definition.style) } }
+    for class in classes { for definition in chart.classes.values() { if definition.name == class { style = style.merge(definition.style) } } }
+    style = style.merge(own)
+    Dress { ground: if style.fill is .Some(fill) { .Some(paint_of(fill)) } else { .None }, edge: if style.stroke is .Some(stroke) { .Some(paint_of(stroke)) } else { .None } }
+}
+
+priv fn paint_of(given: color.Rgba) -> Paint {
+    let bits = color.to_rgba_u32(given)
+    Paint { red: (bits >> 24 & 255).to_u8(), green: (bits >> 16 & 255).to_u8(), blue: (bits >> 8 & 255).to_u8() }
+}
+
+fn plain_shapes(source: str) -> str {
+    if !source.contains("@{") { return source.clone() }
+    let plain = ""
+    loop (from: u64 = 0) {
+        let start = std.text.find_from(source, "@{", from) ?? source.len()
+        plain.push(source[from..start])
+        if start >= source.len() { break }
+        let end = std.text.find_from(source, "}", start) ?? source.len()
+        if end >= source.len() {
+            plain.push(source[start..])
+            break
+        }
+        let written: view str = source[start + 2..end]
+        let name = last_name(plain)
+        if value_of(written, "shape") is .None && value_of(written, "label") is .None { plain = plain[..plain.len() - name.len()].clone() } else { plain.push(bracketed(value_of(written, "shape") ?? "rect", value_of(written, "label") ?? name)) }
+        continue(end + 1)
+    }
+    plain
+}
+
+priv fn last_name(text: str) -> str {
+    let start = text.len()
+    while start > 0 && is_name_letter(text.byte(start - 1)) { start -= 1 }
+    text[start..].clone()
+}
+
+fn is_name_letter(letter: u8) -> bool { (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') || (letter >= '0' && letter <= '9') || letter == '_' || letter == '-' || letter >= 128 }
+
+priv fn value_of(written: str, name: str) -> Option<str> {
+    let at = (try std.text.find(written, "$name:")).ok()?
+    let rest = written[at + name.len() + 1..].trim()
+    if rest.starts_with("\"") {
+        let end = (try std.text.find_from(rest, "\"", 1)).ok()?
+        return .Some(rest[1..end].clone())
+    }
+    let end = std.text.find(rest, ",") ?? rest.len()
+    .Some(rest[..end].trim())
+}
+
+priv fn bracketed(shape: str, label: str) -> str {
+    let (before, after) = match shape {
+        "rounded" | "event" => ("(", ")")
+        "stadium" | "pill" | "terminal" => ("([", "])")
+        "fr-rect" | "subproc" | "subprocess" | "subroutine" | "framed-rectangle" => ("[[", "]]")
+        "cyl" | "cylinder" | "database" | "db" | "disk" | "lin-cyl" | "das" | "h-cyl" => ("[(", ")]")
+        "circle" | "circ" | "sm-circ" | "start" | "f-circ" | "junction" => ("((", "))")
+        "dbl-circ" | "double-circle" | "fr-circ" | "stop" | "framed-circle" => ("(((", ")))")
+        "diam" | "diamond" | "decision" | "question" => ("{", "}")
+        "hex" | "hexagon" | "prepare" => ("{{", "}}")
+        "lean-r" | "lean-right" | "in-out" => ("[/", "/]")
+        "lean-l" | "lean-left" | "out-in" => ("[\\", "\\]")
+        "trap-b" | "trapezoid" | "priority" | "trapezoid-bottom" => ("[/", "\\]")
+        "trap-t" | "inv-trapezoid" | "manual" | "trapezoid-top" => ("[\\", "/]")
+        "odd" | "flag" | "paper-tape" => (">", "]")
+        _ => ("[", "]")
+    }
+    "$before\"$label\"$after"
+}

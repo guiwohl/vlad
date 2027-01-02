@@ -7,6 +7,7 @@ pub fn Sheet.lay_table(
     rows: [markdown.TableRow], frame: Frame,
 ) -> Option<f32> needs { Ruler } {
     if sheet.caret_on_delimiter(block) { return .Some(sheet.lay_source(document, block.range, frame)) }
+    let alignments = aligned_by_content(document, alignments, rows)
     let grid = sheet.grid_of(document, alignments.len(), header, rows, frame)
     let left = frame.left
     let top = sheet.top
@@ -27,6 +28,32 @@ pub fn Sheet.lay_table(
     .Some(baseline)
 }
 
+priv fn aligned_by_content(document: markdown.Document, alignments: [markdown.Alignment], rows: [markdown.TableRow]) -> Vec<markdown.Alignment> {
+    [if alignments[i] == .Unset && holds_numbers(document, rows, i) { markdown.Alignment.Right } else { alignments[i] } for i in 0..alignments.len()]
+}
+
+priv fn holds_numbers(document: markdown.Document, rows: [markdown.TableRow], column: u64) -> bool {
+    let found = false
+    for row in rows {
+        if column >= row.cells.len() { continue }
+        let range = row.cells[column].range
+        let text = document.source()[range.start..range.end].trim()
+        if text.is_empty() { continue }
+        if !is_number(text) { return false }
+        found = true
+    }
+    found
+}
+
+priv fn is_number(text: str) -> bool {
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let letter = text.byte(i)
+        if letter >= '0' && letter <= '9' { digits += 1 } else if !(letter == '.' || letter == ',' || letter == '-' || letter == '+' || letter == '%' || letter == ' ' || letter == '$') { return false }
+    }
+    digits > 0
+}
+
 priv fn Sheet.caret_on_delimiter(sheet: Sheet, block: markdown.Block) -> bool {
     for mark in block.marks { if sheet.caret_in(mark) { return true } }
     false
@@ -42,6 +69,10 @@ priv fn Sheet.grid_of(
     sheet.room = frame.width
     sheet.widen(document, header, .Strong, size, pad_across, mut narrowest, mut widest)
     for row in rows { sheet.widen(document, row, .Prose, size, pad_across, mut narrowest, mut widest) }
+    for i in 0..columns {
+        if sheet.unfinished == .AsWritten { widest[i] = std.f32.ceil(widest[i] / gui.tokens.TABLE_STEP) * gui.tokens.TABLE_STEP }
+        narrowest[i] = std.num.max<f32>(narrowest[i], std.num.min<f32>(widest[i], size * gui.tokens.TABLE_COLUMN_LEAST))
+    }
     Grid { size, pad_across, pad_down: std.f32.round(size * gui.tokens.TABLE_PAD_DOWN), widths: column_widths(narrowest, widest, frame.width) }
 }
 
@@ -60,14 +91,22 @@ priv fn Sheet.widen(
 pub fn column_widths(narrowest: [f32], widest: [f32], width: f32) -> Vec<f32> {
     if total(widest) <= width { return widest.to_vec() }
     let capped: Vec<f32> = []
-    for i in 0..widest.len() { capped.push(std.f32.ceil(std.num.min(widest[i], std.num.max(width, narrowest[i])))) }
-    let least = total(narrowest)
-    if total(capped) > width || least >= width { return capped }
-    let share = (width - least) / (total(widest) - least)
-    let widths: Vec<f32> = []
-    for i in 0..widest.len() { widths.push(std.f32.floor(narrowest[i] + (widest[i] - narrowest[i]) * share)) }
-    widths
+    for i in 0..widest.len() { capped.push(std.f32.ceil(std.num.min(widest[i], std.num.max(width * WIDEST_COLUMN_SHARE, narrowest[i])))) }
+    if total(narrowest) >= width { return capped }
+    let low: f32 = 0.0
+    let high = width
+    for _ in 0..HALVINGS {
+        let middle = (low + high) / 2.0
+        if total(levelled(narrowest, widest, middle)) > width { high = middle } else { low = middle }
+    }
+    [std.f32.floor(share) for share in levelled(narrowest, widest, low)]
 }
+
+priv const HALVINGS: u64 = 24
+
+priv fn levelled(narrowest: [f32], widest: [f32], level: f32) -> Vec<f32> { [std.num.max<f32>(narrowest[i], std.num.min<f32>(widest[i], level)) for i in 0..widest.len()] }
+
+priv const WIDEST_COLUMN_SHARE: f32 = 0.6
 
 priv fn total(widths: [f32]) -> f32 {
     let sum: f32 = 0.0

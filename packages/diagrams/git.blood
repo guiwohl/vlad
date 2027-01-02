@@ -1,0 +1,141 @@
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+enum CommitKind { Normal, Reverse, Highlight, Merge, Picked }
+
+@derive(Eq, Show)
+struct Commit { name: str, tag: str, kind: CommitKind, branch: u64, parents: Vec<u64> }
+
+@derive(Eq, Show)
+struct Branch { name: str, head: Option<u64> }
+
+@derive(Eq, Show)
+struct History { title: str, commits: Vec<Commit>, branches: Vec<Branch>, current: u64 }
+
+priv const MOST_COMMITS: u64 = 400
+
+priv const MOST_BRANCHES: u64 = 40
+
+fn read_history(script: Script) -> History fails { Refusal } {
+    let history = History { title: script.title.clone(), commits: [], branches: [Branch { name: "main", head: .None }], current: 0 }
+    for line in script.lines {
+        history.read(line)?
+        if history.commits.len() > MOST_COMMITS || history.branches.len() > MOST_BRANCHES { fail Refusal.TooLarge }
+    }
+    if history.commits.is_empty() { fail Refusal.Empty }
+    history
+}
+
+priv fn History.read(mut history: History, line: ScriptLine) fails { Refusal } {
+    let (word, rest) = word_and_rest(line.text)
+    let name = unquoted(word_and_rest(rest).0)
+    match word {
+        "title" => history.title = unquoted(rest)
+        "commit" => history.commit(option_in(rest, "id") ?? option_in(rest, "msg") ?? "", rest, kind_in(rest), .None)
+        "branch" => {
+            if history.find(name) is .Some(_) { fail line.refused() }
+            history.branches.push(Branch { name, head: history.branches[history.current].head })
+            history.current = history.branches.len() - 1
+        }
+        "checkout" | "switch" => history.current = history.find(name) ?? fail line.refused()
+        "merge" => {
+            let from = history.find(name) ?? fail line.refused()
+            history.commit(option_in(rest, "id") ?? "", rest, .Merge, history.branches[from].head)
+        }
+        "cherry-pick" => {
+            let wanted = option_in(rest, "id") ?? ""
+            let picked = history.commits.find_index({ commit => commit.name == wanted })
+            history.commit("", rest, .Picked, picked)
+        }
+        _ => fail line.refused()
+    }
+}
+
+priv fn History.find(history: History, name: str) -> Option<u64> { history.branches.find_index({ branch => branch.name == name }) }
+
+priv fn History.commit(mut history: History, name: str, options: str, kind: CommitKind, other: Option<u64>) {
+    let parents: Vec<u64> = []
+    if history.branches[history.current].head is .Some(head) { parents.push(head) }
+    if other is .Some(from) { if !parents.contains(from) { parents.push(from) } }
+    history.commits.push(Commit { name: name.clone(), tag: option_in(options, "tag") ?? "", kind, branch: history.current, parents })
+    history.branches[history.current].head = .Some(history.commits.len() - 1)
+}
+
+priv fn option_in(text: str, name: str) -> Option<str> {
+    let (_, rest) = parted(text, "$name:")?
+    let (_, after) = parted(rest, "\"")?
+    let (value, _) = parted(after, "\"")?
+    .Some(value)
+}
+
+priv fn kind_in(text: str) -> CommitKind { if text.contains("REVERSE") { .Reverse } else if text.contains("HIGHLIGHT") { .Highlight } else { .Normal } }
+
+priv const LANE: f32 = 58.0
+
+priv const COMMIT_STEP: f32 = 44.0
+
+priv const COMMIT: f32 = 6.5
+
+priv const COMMIT_NAME: f32 = 110.0
+
+fn History.drawn(history: History) -> Sketch needs { Letters } {
+    let sketch = Sketch.blank()
+    let names = [SOFT.wrapped(commit.name, COMMIT_NAME) for commit in history.commits]
+    let rooms = [std.num.max<f32>(SOFT.widest(names[i]), if history.commits[i].tag.is_empty() { 0.0 } else { SOFT.width(history.commits[i].tag) + 14.0 }) + 12.0 for i in 0..names.len()]
+    let places: Vec<Point> = []
+    let x: f32 = 24.0
+    for i in 0..names.len() {
+        if i > 0 { x += std.num.max<f32>(COMMIT_STEP, (rooms[i - 1] + rooms[i]) / 2.0) }
+        places.push(Point { x, y: history.commits[i].branch.to_f32() * LANE })
+    }
+    history.draw_lanes(x + 20.0, mut sketch)
+    for i in 0..names.len() { sketch.write_lines(names[i], Point { x: places[i].x, y: places[i].y + COMMIT + 5.0 + SOFT.height(names[i].len()) / 2.0 }, .Centre, SOFT) }
+    for i in 0..names.len() { sketch.write_tag(history.commits[i].tag, Point { x: places[i].x, y: places[i].y - COMMIT - 13.0 }) }
+    let gaps: Vec<Area> = [words.area().grown(4.0, 2.0) for words in sketch.words]
+    for i in 0..names.len() {
+        for parent in history.commits[i].parents { sketch.draw_descent(places[parent], places[i], history.tone_between(parent, i), gaps) }
+    }
+    for i in 0..names.len() { sketch.draw_commit(history.commits[i].kind, places[i], history.commits[i].branch) }
+    sketch.trimmed().titled(history.title)
+}
+
+priv fn History.tone_between(history: History, parent: u64, child: u64) -> Tone { .Series(if history.commits[child].parents[0] == parent { history.commits[child].branch } else { history.commits[parent].branch }) }
+
+priv fn History.draw_lanes(history: History, right: f32, mut sketch: Sketch) needs { Letters } {
+    for i in 0..history.branches.len() {
+        let y = i.to_f32() * LANE
+        sketch.dashed([Point { x: 0.0, y }, Point { x: right, y }], [], THIN, .GroupBorder)
+        let width = STRONG.width(history.branches[i].name) + 20.0
+        let area = Area { left: -12.0 - width, top: y - 12.0, width, height: 24.0 }
+        sketch.fill(area, 6.0, .Tint(i))
+        sketch.write(history.branches[i].name, area.centre(), .Centre, STRONG)
+    }
+}
+
+priv fn Sketch.write_tag(mut sketch: Sketch, tag: str, centre: Point) needs { Letters } {
+    if tag.is_empty() { return }
+    sketch.framed(Area.around(centre, SOFT.width(tag) + 12.0, 18.0), 4.0, PLAIN)
+    sketch.write(tag, centre, .Centre, SOFT)
+}
+
+priv fn Sketch.draw_descent(mut sketch: Sketch, from: Point, to: Point, tone: Tone, gaps: [Area]) {
+    if from.y == to.y { return sketch.path([from, to], .Thick, [], tone) }
+    let corner = if to.y > from.y { Point { x: from.x, y: to.y } } else { Point { x: to.x, y: from.y } }
+    sketch.path([from, corner, to], .Thick, gaps, tone)
+}
+
+priv fn Sketch.draw_commit(mut sketch: Sketch, kind: CommitKind, centre: Point, branch: u64) {
+    sketch.disc(centre, COMMIT + 2.0, .Surface)
+    match kind {
+        .Normal => sketch.disc(centre, COMMIT, .Series(branch))
+        .Highlight => sketch.fill(Area.around(centre, COMMIT * 2.4, COMMIT * 2.4), 2.0, .Series(branch))
+        .Merge | .Picked => {
+            sketch.disc(centre, COMMIT, .Series(branch))
+            sketch.disc(centre, COMMIT - 3.0, .Surface)
+        }
+        .Reverse => {
+            sketch.disc(centre, COMMIT, .Series(branch))
+            for side in [-3.0f32, 3.0f32] { sketch.line(Point { x: centre.x - 3.0, y: centre.y - side }, Point { x: centre.x + 3.0, y: centre.y + side }, 1.5, .Surface) }
+        }
+    }
+}

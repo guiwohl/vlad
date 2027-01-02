@@ -1,0 +1,130 @@
+namespace diagrams
+
+priv const GANTT_LEAST: f32 = 420.0
+
+priv const GANTT_MOST: f32 = 820.0
+
+priv const TASK_ROW: f32 = 28.0
+
+priv const TASK_HEIGHT: f32 = 20.0
+
+priv const AXIS: f32 = 26.0
+
+priv const SECTION_ROW: f32 = 30.0
+
+priv const TICK_ROOM: f32 = 62.0
+
+@derive(Copy)
+priv struct Span { priv from: i64, priv to: i64, priv width: f32 }
+
+priv fn Span.x(span: Span, moment: i64) -> f32 { ((moment - span.from).to_f64() / (span.to - span.from).to_f64()).to_f32() * span.width }
+
+fn Gantt.drawn(gantt: Gantt, room: f32) -> Sketch needs { Letters } {
+    let (from, to) = gantt.span()
+    let span = Span { from, to, width: std.num.clamp<f32>(room - EDGE * 2.0, GANTT_LEAST, GANTT_MOST) }
+    let sketch = Sketch.blank()
+    let front = Sketch.blank()
+    let y = AXIS
+    let section = ""
+    for task in gantt.tasks {
+        if task.section != section {
+            section = task.section.clone()
+            front.write(section, Point { x: 0.0, y: y + SECTION_ROW / 2.0 + 3.0 }, .Left, HEADING)
+            y += SECTION_ROW
+        }
+        front.draw_task(task, span, y)
+        y += TASK_ROW
+    }
+    let gaps: Vec<Area> = [words.area().grown(4.0, 3.0) for words in front.words]
+    for (moment, name) in span.ticks() {
+        let x = span.x(moment)
+        sketch.cut_line(Point { x, y: AXIS - 4.0 }, Point { x, y: y + 4.0 }, [gap for gap in gaps if gap.left < x && gap.right() > x], THIN, .GroupBorder)
+        sketch.write(name, Point { x, y: 9.0 }, .Centre, SOFT)
+    }
+    sketch.place(move front, Point { x: 0.0, y: 0.0 })
+    gantt.draw_states(y + 20.0, mut sketch)
+    sketch.trimmed().titled(gantt.title)
+}
+
+priv fn Progress.skin(progress: Progress) -> Skin {
+    match progress {
+        .Waiting => Skin { ground: .Tint(0), edge: .Tint(0) }
+        .Active => Skin { ground: .Tint(0), edge: .Series(0) }
+        .Done | .Milestone => Skin { ground: .Node, edge: .Border }
+    }
+}
+
+priv fn Sketch.draw_task(mut sketch: Sketch, task: Task, span: Span, top: f32) needs { Letters } {
+    let start = span.x(task.start)
+    let end = std.num.max<f32>(span.x(task.end), start + 3.0)
+    let middle = top + TASK_ROW / 2.0
+    let width = SOFT.width(task.name)
+    if task.progress == .Milestone {
+        let centre = Point { x: start, y: middle }
+        sketch.filled_polygon([Point { x: start, y: middle - 7.0 }, Point { x: start + 7.0, y: middle }, Point { x: start, y: middle + 7.0 }, Point { x: start - 7.0, y: middle }], if task.urgency == .Critical { .Alarm } else { .Line })
+        return sketch.write_beside(task.name, width, centre.x - 7.0, centre.x + 7.0, middle, span)
+    }
+    let area = Area { left: start, top: middle - TASK_HEIGHT / 2.0, width: end - start, height: TASK_HEIGHT }
+    let skin = task.progress.skin()
+    let radius = std.num.min<f32>(4.0, area.width / 2.0)
+    sketch.framed(area, radius, if task.urgency == .Critical { Skin { edge: .Alarm, ..skin } } else { skin })
+    if width + 14.0 <= area.width { sketch.write(task.name, Point { x: start + 7.0, y: middle }, .Left, SAID_TASK) } else { sketch.write_beside(task.name, width, start, end, middle, span) }
+}
+
+priv const SAID_TASK: Voice = Voice { size: SMALL }
+
+priv fn Sketch.write_beside(mut sketch: Sketch, name: str, width: f32, start: f32, end: f32, middle: f32, span: Span) needs { Letters } {
+    if end + 7.0 + width > span.width && start - 7.0 - width >= 0.0 { sketch.write(name, Point { x: start - 7.0, y: middle }, .Right, SAID_TASK) } else { sketch.write(name, Point { x: end + 7.0, y: middle }, .Left, SAID_TASK) }
+}
+
+priv fn Gantt.draw_states(gantt: Gantt, y: f32, mut sketch: Sketch) needs { Letters } {
+    let x: f32 = 0.0
+    for (progress, name) in [(Progress.Done, "Done"), (Progress.Active, "Active"), (Progress.Waiting, "To do")] {
+        if !gantt.tasks.any({ task => task.progress == progress }) { continue }
+        x = sketch.draw_state(progress.skin(), name, x, y)
+    }
+    if gantt.tasks.any({ task => task.urgency == .Critical }) { let _ = sketch.draw_state(Skin { ground: .Surface, edge: .Alarm }, "Critical", x, y) }
+}
+
+priv fn Sketch.draw_state(mut sketch: Sketch, skin: Skin, name: str, x: f32, y: f32) -> f32 needs { Letters } {
+    sketch.framed(Area { left: x, top: y - 5.0, width: 16.0, height: 10.0 }, 3.0, skin)
+    sketch.write(name, Point { x: x + 22.0, y }, .Left, SOFT)
+    x + 22.0 + SOFT.width(name) + 18.0
+}
+
+priv fn Span.ticks(span: Span) -> Vec<(i64, str)> {
+    let most = std.num.max<f32>(span.width / TICK_ROOM, 1.0)
+    let length = span.to - span.from
+    for step in [1i64, 5i64, 15i64, 30i64, 60i64, 180i64, 360i64, 720i64, DAY, DAY * 2, DAY * 7, DAY * 14] {
+        if length.to_f32() / step.to_f32() <= most { return span.even_ticks(step) }
+    }
+    for months in [1i64, 3i64, 6i64, 12i64, 24i64, 60i64, 120i64, 600i64] { if length.to_f32() / (DAY * 30 * months).to_f32() <= most { return span.month_ticks(months) } }
+    []
+}
+
+priv fn Span.even_ticks(span: Span, step: i64) -> Vec<(i64, str)> {
+    let ticks: Vec<(i64, str)> = []
+    let base = whole_days(span.from) * DAY
+    let moment = base + (span.from - base + step - 1) / step * step
+    while moment <= span.to {
+        let (_, month, day) = date_of(whole_days(moment))
+        let rest = moment - whole_days(moment) * DAY
+        ticks.push((moment, if step >= DAY || rest == 0 { "$day ${month_name(month)}" } else { "${two_digits(rest / 60)}:${two_digits(rest % 60)}" }))
+        moment += step
+    }
+    ticks
+}
+
+priv fn Span.month_ticks(span: Span, months: i64) -> Vec<(i64, str)> {
+    let ticks: Vec<(i64, str)> = []
+    let (year, month, _) = date_of(whole_days(span.from))
+    let at = year * 12 + month - 1
+    at = (at + months - 1) / months * months
+    while ticks.len() < 200 {
+        let moment = day_of(at / 12, at % 12 + 1, 1) * DAY
+        if moment > span.to { break }
+        if moment >= span.from { ticks.push((moment, if months >= 12 { "${at / 12}" } else { "${month_name(at % 12 + 1)} ${at / 12}" })) }
+        at += months
+    }
+    ticks
+}

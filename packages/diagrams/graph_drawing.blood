@@ -1,0 +1,163 @@
+namespace diagrams
+
+pub fn Graph.drawn(move graph: Graph, room: f32) -> Sketch needs { Letters } fails { Refusal } {
+    graph.check_size()?
+    let figures = [node.measured(graph.direction) for node in graph.nodes]
+    let shown = graph.clone()
+    let arranged = graph.arranged(figures, room)?
+    let sketch = Sketch.blank()
+    shown.draw_groups(arranged, mut sketch)
+    shown.draw_edges(arranged, mut sketch)
+    for placed in arranged.nodes { sketch.draw_node(shown.nodes[placed.index], figures[placed.index], placed.area) }
+    sketch.trimmed().titled(shown.title)
+}
+
+fn Sketch.titled(move sketch: Sketch, title: str) -> Sketch needs { Letters } {
+    if title.is_empty() { return sketch }
+    let lines = TITLE.wrapped(title, std.num.max<f32>(sketch.width, 320.0))
+    let height = TITLE.height(lines.len())
+    let width = std.num.max<f32>(sketch.width, TITLE.widest(lines))
+    let whole = Sketch { width, height: sketch.height + height + TITLE_GAP, forms: [], words: [] }
+    whole.write_lines(lines, Point { x: width / 2.0, y: height / 2.0 }, .Centre, TITLE)
+    let left = (width - sketch.width) / 2.0
+    whole.place(move sketch, Point { x: left, y: height + TITLE_GAP })
+    whole
+}
+
+const TITLE_GAP: f32 = 14.0
+
+priv fn Graph.draw_groups(graph: Graph, arranged: Arranged, mut sketch: Sketch) needs { Letters } {
+    let ordered = arranged.groups.clone()
+    ordered.sort_by { a, b => graph.groups_around(.Group(a.index)).len().cmp(graph.groups_around(.Group(b.index)).len()) }
+    for placed in ordered {
+        let group = graph.groups[placed.index]
+        sketch.framed(placed.area, GROUP_RADIUS, group.dress.skin(Skin { ground: .Group, edge: .GroupBorder }))
+        sketch.write(group.title, Point { x: placed.area.left + GROUP_PAD, y: placed.area.top + GROUP_PAD / 2.0 + GROUP_TITLE / 2.0 }, .Left, HEADING)
+    }
+}
+
+priv const GROUP_RADIUS: f32 = 8.0
+
+fn Dress.skin(dress: Dress, plain: Skin) -> Skin {
+    Skin { ground: if dress.ground is .Some(paint) { .AuthorGround(paint) } else { plain.ground }, edge: if dress.edge is .Some(paint) { .AuthorEdge(paint) } else { plain.edge } }
+}
+
+priv fn Graph.draw_edges(graph: Graph, arranged: Arranged, mut sketch: Sketch) needs { Letters } {
+    let gaps: Vec<Area> = [words.area().grown(4.0, 2.0) for words in sketch.words]
+    for routed in arranged.edges {
+        let edge = graph.edges[routed.edge]
+        if edge.label.is_empty() || edge.pattern == .Hidden { continue }
+        let lines = SOFT.wrapped(edge.label, EDGE_LABEL_WIDTH)
+        gaps.push(Area.around(routed.label, SOFT.widest(lines) + 8.0, SOFT.height(lines.len())))
+        sketch.write_lines(lines, routed.label, .Centre, SOFT)
+    }
+    for routed in arranged.edges {
+        let edge = graph.edges[routed.edge]
+        if edge.pattern == .Hidden { continue }
+        let path = routed.path.clone()
+        let last = path.len() - 1
+        path[0] = met_from(path[1], path[0], graph.outline_of(edge.from, arranged))
+        path[last] = met_from(path[last - 1], path[last], graph.outline_of(edge.to, arranged))
+        path[0] = sketch.head(edge.head_from, path[0], path[1])
+        path[last] = sketch.head(edge.head_to, path[last], path[last - 1])
+        sketch.path(path, edge.pattern, gaps, .Line)
+        sketch.write(edge.near_from, routed.near_from, .Centre, SOFT)
+        sketch.write(edge.near_to, routed.near_to, .Centre, SOFT)
+    }
+}
+
+priv fn Graph.outline_of(graph: Graph, end: End, arranged: Arranged) -> Vec<Point> {
+    match end {
+        .Node(node) => if arranged.nodes.find_index({ placed => placed.index == node }) is .Some(at) { graph.nodes[node].shape.corners(arranged.nodes[at].area) } else { [] }
+        .Group(group) => if arranged.groups.find_index({ placed => placed.index == group }) is .Some(at) { Shape.Box.corners(arranged.groups[at].area) } else { [] }
+    }
+}
+
+fn Sketch.draw_node(mut sketch: Sketch, node: Node, figure: Figure, area: Area) needs { Letters } {
+    let skin = node.dress.skin(if node.shape == .Note { Skin { ground: .Tint(3), edge: .GroupBorder } } else { PLAIN })
+    sketch.draw_shape(node.shape, area, skin)
+    match node.content {
+        .Label(_) => if node.shape.speaks() { sketch.write_lines(figure.lines, node.shape.middle_of_words(area), .Centre, SPOKEN) }
+        .Table { note, name, parts } => sketch.draw_table(note, name, parts, figure, area, skin)
+    }
+}
+
+fn Shape.speaks(shape: Shape) -> bool { shape != .Start && shape != .End && shape != .Bar }
+
+priv fn Shape.middle_of_words(shape: Shape, area: Area) -> Point {
+    let middle = area.centre()
+    match shape {
+        .Cylinder => Point { x: middle.x, y: middle.y + CAP / 2.0 }
+        .Document => Point { x: middle.x, y: middle.y - CAP }
+        .Flag => Point { x: middle.x + area.height / 8.0, y: middle.y }
+        _ => middle
+    }
+}
+
+priv const BOX_RADIUS: f32 = 4.0
+
+priv const ROUND_RADIUS: f32 = 10.0
+
+priv fn Sketch.draw_shape(mut sketch: Sketch, shape: Shape, area: Area, skin: Skin) {
+    match shape {
+        .Box | .Note => sketch.framed(area, BOX_RADIUS, skin)
+        .Rounded => sketch.framed(area, std.num.min<f32>(ROUND_RADIUS, area.height / 2.0), skin)
+        .Stadium | .Circle => sketch.framed(area, std.num.min<f32>(area.width, area.height) / 2.0, skin)
+        .DoubleCircle => {
+            sketch.framed(area, area.height / 2.0, skin)
+            sketch.outline(area.grown(-4.0, -4.0), area.height / 2.0 - 4.0, THIN, skin.edge)
+        }
+        .Subroutine => {
+            sketch.framed(area, BOX_RADIUS, skin)
+            for x in [area.left + SUBROUTINE_INSET, area.right() - SUBROUTINE_INSET] { sketch.line(Point { x, y: area.top }, Point { x, y: area.bottom() }, THIN, skin.edge) }
+        }
+        .Cylinder => sketch.draw_cylinder(area, skin)
+        .Start => sketch.disc(area.centre(), area.width / 2.0, .SoftWords)
+        .End => {
+            sketch.outline(area, area.width / 2.0, 1.5, .SoftWords)
+            sketch.disc(area.centre(), area.width / 2.0 - 4.5, .SoftWords)
+        }
+        .Bar => sketch.fill(area, 3.0, .SoftWords)
+        .Diamond | .Hexagon | .Flag | .Card | .LeanRight | .LeanLeft | .Trapezoid | .Inverted | .Document => sketch.polygon(shape.corners(area), skin)
+    }
+}
+
+priv const CAP_STEPS: u64 = 20
+
+priv fn Sketch.draw_cylinder(mut sketch: Sketch, area: Area, skin: Skin) {
+    let corners: Vec<Point> = []
+    for i in 0..=CAP_STEPS { corners.push(on_cap(area, area.top + CAP, i, -1.0)) }
+    for i in 0..=CAP_STEPS { corners.push(on_cap(area, area.bottom() - CAP, CAP_STEPS - i, 1.0)) }
+    sketch.polygon(corners, skin)
+    for i in 1..=CAP_STEPS { sketch.line(on_cap(area, area.top + CAP, i - 1, 1.0), on_cap(area, area.top + CAP, i, 1.0), THIN, skin.edge) }
+}
+
+priv fn on_cap(area: Area, level: f32, step: u64, lean: f32) -> Point {
+    let angle = step.to_f32() / CAP_STEPS.to_f32() * TURN / 2.0
+    Point { x: area.centre().x - std.f32.cos(angle) * area.width / 2.0, y: level + std.f32.sin(angle) * CAP * lean }
+}
+
+priv fn Sketch.draw_table(mut sketch: Sketch, note: str, name: str, parts: [Vec<Vec<str>>], figure: Figure, area: Area, skin: Skin) needs { Letters } {
+    let heading = table_heading(note)
+    let middle = area.centre().x
+    if note.is_empty() { sketch.write(name, Point { x: middle, y: area.top + heading / 2.0 }, .Centre, STRONG) } else {
+        sketch.write(note, Point { x: middle, y: area.top + 14.0 }, .Centre, NOTE)
+        sketch.write(name, Point { x: middle, y: area.top + 30.0 }, .Centre, STRONG)
+    }
+    let top = area.top + heading
+    for part in parts {
+        if part.is_empty() { continue }
+        sketch.line(Point { x: area.left, y: top }, Point { x: area.right(), y: top }, THIN, skin.edge)
+        top += TABLE_PAD
+        for row in part {
+            let left = area.left + CELL_PAD
+            for i in 0..row.len() {
+                let voice = if row.len() > 1 && i != 1 { NOTE } else { ROW_VOICE }
+                sketch.write(row[i], Point { x: left, y: top + ROW_HEIGHT / 2.0 }, .Left, voice)
+                left += figure.columns[i]
+            }
+            top += ROW_HEIGHT
+        }
+        top += TABLE_PAD
+    }
+}

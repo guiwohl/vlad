@@ -1,0 +1,122 @@
+namespace diagrams.layered
+
+@derive(Copy, Eq, Hash, Show)
+enum Edge { Lower, Upper }
+
+@derive(Copy, Eq, Show)
+enum Tip { Tail, Point }
+
+@derive(Copy, Eq, Show)
+struct Port { cell: u64, edge: Edge, tip: Tip, key: u64, pull: f32, uses: u64, room: f32, x: f32 }
+
+@derive(Copy, Eq, Show)
+struct Ends { upper: u64, lower: u64 }
+
+struct Ports { ports: Vec<Port>, ends: Vec<Ends> }
+
+priv const PORT_GAP: f32 = 18.0
+
+priv const BESIDE: f32 = 12.0
+
+priv const CORNER_ROOM: f32 = 8.0
+
+const STRAIGHT: f32 = 12.0
+
+fn Weave.ports(mut weave: Weave) -> Ports {
+    let ports = Ports { ports: [], ends: [] }
+    for i in 0..weave.strands.len() {
+        let items = weave.strands[i].items.clone()
+        let tie = weave.plan.ties[i]
+        let (upper, lower) = (items[0], items[items.len() - 1])
+        let (top_tip, bottom_tip) = if weave.strands[i].course == .Onward { (Tip.Tail, Tip.Point) } else { (Tip.Point, Tip.Tail) }
+        let first = ports.claim(upper, .Lower, top_tip, tie, weave.items[items[1]].x)
+        let last = ports.claim(lower, .Upper, bottom_tip, tie, weave.items[items[items.len() - 2]].x)
+        ports.ends.push(Ends { upper: first, lower: last })
+    }
+    weave.spread(mut ports)
+    weave.straighten(mut ports)
+    ports
+}
+
+priv fn Ports.claim(mut ports: Ports, cell: u64, edge: Edge, tip: Tip, tie: Tie, towards: f32) -> u64 {
+    let (key, near) = if tip == .Tail { (tie.port_from, tie.near_from) } else { (tie.port_to, tie.near_to) }
+    let room = if near.across > 0.0 { near.across + BESIDE } else { 0.0 }
+    let at = ports.ports.find_index({ port => port.cell == cell && port.edge == edge && port.tip == tip && port.key == key })
+    if at is .Some(known) {
+        ports.ports[known].pull += towards
+        ports.ports[known].uses += 1
+        ports.ports[known].room = std.num.max<f32>(ports.ports[known].room, room)
+        return known
+    }
+    ports.ports.push(Port { cell, edge, tip, key, pull: towards, uses: 1, room, x: 0.0 })
+    ports.ports.len() - 1
+}
+
+priv fn Weave.spread(weave: Weave, mut ports: Ports) {
+    let sides: Map<(u64, Edge), Vec<u64>> = Map.new()
+    for i in 0..ports.ports.len() {
+        let side = (ports.ports[i].cell, ports.ports[i].edge)
+        let known = sides.get_cloned(side) ?? []
+        known.push(i)
+        sides.insert(side, known)
+    }
+    for side in sides.keys() {
+        let members = sides.get_cloned(side) ?? []
+        let seen = ports.ports.view_of()
+        members.sort_by { a, b => compared_ports(seen[a], seen[b], a, b) }
+        let item = weave.items[side.0]
+        let wanted: f32 = 0.0
+        for i in 0..members.len() - 1 { wanted += std.num.max<f32>(PORT_GAP, ports.ports[members[i]].room) }
+        let most = std.num.max<f32>(std.num.min<f32>(item.before, item.after) * 2.0 - CORNER_ROOM * 2.0, 1.0)
+        let share = if wanted > most { most / wanted } else { 1.0 }
+        let x = item.x - wanted * share / 2.0
+        for member in members {
+            ports.ports[member].x = x
+            x += std.num.max<f32>(PORT_GAP, ports.ports[member].room) * share
+        }
+    }
+}
+
+priv fn compared_ports(first: Port, second: Port, a: u64, b: u64) -> Ordering {
+    let (left, right) = (first.pull / first.uses.to_f32(), second.pull / second.uses.to_f32())
+    if (left - right).abs() < 0.5 { return if first.key == second.key { a.cmp(b) } else { first.key.cmp(second.key) } }
+    if left < right { .Less } else { .Greater }
+}
+
+priv fn Weave.straighten(mut weave: Weave, mut ports: Ports) {
+    for i in 0..weave.strands.len() {
+        let items = weave.strands[i].items.clone()
+        let Ends { upper, lower } = ports.ends[i]
+        let x = ports.ports[upper].x
+        for item in items[1..items.len() - 1] {
+            if (weave.items[item].x - x).abs() < STRAIGHT && weave.has_room(item, x) { weave.items[item].x = x }
+            x = weave.items[item].x
+        }
+        let port = ports.ports[lower]
+        if port.uses == 1 && (port.x - x).abs() < STRAIGHT && ports.is_free(weave, lower, x) { ports.ports[lower].x = x } else if items.len() == 2 {
+            if ports.ports[upper].uses == 1 && (port.x - x).abs() < STRAIGHT && ports.is_free(weave, upper, port.x) { ports.ports[upper].x = port.x }
+        }
+    }
+}
+
+priv fn Weave.has_room(weave: Weave, item: u64, x: f32) -> bool {
+    let wanted = weave.items[item]
+    for other in weave.rows[wanted.rank] {
+        if other == item { continue }
+        let known = weave.items[other]
+        if x - wanted.before < known.x + known.after + 2.0 && known.x - known.before < x + wanted.after + 2.0 { return false }
+    }
+    true
+}
+
+priv fn Ports.is_free(ports: Ports, weave: Weave, port: u64, x: f32) -> bool {
+    let wanted = ports.ports[port]
+    let item = weave.items[wanted.cell]
+    if x < item.x - item.before + CORNER_ROOM || x > item.x + item.after - CORNER_ROOM { return false }
+    for i in 0..ports.ports.len() {
+        let other = ports.ports[i]
+        if i == port || other.cell != wanted.cell || other.edge != wanted.edge { continue }
+        if (other.x - x).abs() < std.num.max<f32>(PORT_GAP / 2.0, if other.x < x { other.room } else { wanted.room }) { return false }
+    }
+    true
+}
