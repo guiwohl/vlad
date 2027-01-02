@@ -47,6 +47,13 @@ def _timed(step, w, vlad, screen):
     return step(w, vlad, screen), time.monotonic() - began
 
 
+def _made(path):
+    deadline = time.monotonic() + PATIENCE
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return path.exists()
+
+
 def _live(w, vlad, screen):
     screen.shows("feed: Feed.Live", "Codex")
     return "the feed is live before the first prompt"
@@ -78,7 +85,7 @@ def _command(w, vlad, screen):
     waiting = vlad.tabs()[-1]["status"]
     screen("allow")
     screen.shows("tool finished", gone=("Permission",))
-    return f"asked while the tab was {waiting}, allowed, file made: {(w.root / 'escalated-one').exists()}"
+    return f"asked while the tab was {waiting}, allowed, file made: {_made(w.root / 'escalated-one')}"
 
 
 def _change(w, vlad, screen):
@@ -86,7 +93,7 @@ def _change(w, vlad, screen):
     screen.shows("Permission", "first line", "outside.txt")
     screen("allow")
     screen.shows("tool finished", gone=("Permission",))
-    return f"shown with its difference, allowed, file made: {(w.root / 'outside.txt').exists()}"
+    return f"shown with its difference, allowed, file made: {_made(w.root / 'outside.txt')}"
 
 
 def _question(w, vlad, screen):
@@ -101,6 +108,18 @@ def _question(w, vlad, screen):
     return "plan mode set, question answered, mode set back"
 
 
+def _closed(w, vlad, screen):
+    def servers():
+        return [pid for pid, words, _ in w.processes() if b"app-server" in words and any(b"codex-" in word for word in words)]
+
+    before = len(servers())
+    vlad("tab", "close", screen.tab)
+    deadline = time.monotonic() + PATIENCE
+    while servers() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return f"server processes of the tab before: {before > 0}, after closing it: {len(servers())}"
+
+
 STEPS = (
     ("live", _live),
     ("say", _say),
@@ -109,4 +128,5 @@ STEPS = (
     ("a command asking permission", _command),
     ("a change asking permission", _change),
     ("mode and question", _question),
+    ("the tab closed", _closed),
 )
