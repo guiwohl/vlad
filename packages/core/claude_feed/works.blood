@@ -17,6 +17,38 @@ fn subagent_reported(line: std.json.Value) -> Vec<core.conversations.Told> {
     [happened(.SubagentReported { subagent: conversation.SubagentId { text: text_or_nothing(line, "agent") }, report })]
 }
 
+fn subagent_rested(subagent: conversation.SubagentId, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let reason = text_or_nothing(line, "reason")
+    let report: conversation.Outcome = match reason {
+        "answer" => .Succeeded { output: text_or_nothing(line, "answer"), pictures: [] }
+        "aborted" => .Stopped
+        _ => .Failed(reason.clone())
+    }
+    [happened(.SubagentRested { subagent: subagent.clone(), report })]
+}
+
+fn sign_of_subagent(line: std.json.Value) -> Vec<core.conversations.Told> {
+    let .Subagent(subagent) = author_of(line) else { return [] }
+    let kind = text_or_nothing(line, "kind")
+    let sign: conversation.Sign = match kind {
+        "turn-start" | "step-start" | "piece" | "tool-start" | "request" => .AtWork
+        "row" | "step-end" | "tool-end" => .Echo
+        _ => return []
+    }
+    [happened(.SubagentHeard { subagent: subagent.clone(), sign, words: if kind == "turn-start" { first_words_given(text_or_nothing(line, "text")) } else { "" } })]
+}
+
+priv const WORDS_IN_A_NAME: u64 = 8
+
+priv const SENT_WHILE_WORKING: str = "The coordinator sent a message while you were working:"
+
+priv fn first_words_given(text: str) -> str {
+    let lines = [row.trim() for row in text.split("\n") if !row.trim().is_empty() && row.trim() != SENT_WHILE_WORKING]
+    if lines.is_empty() { return "" }
+    let words = lines[0].split(" ")
+    std.text.join(words[..std.num.min(words.len(), WORDS_IN_A_NAME)].to_vec(), " ")
+}
+
 fn Ear.hooked(mut ear: Ear, name: str, told: std.json.Value) -> Vec<core.conversations.Told> {
     match name {
         "UserPromptSubmit" => [.PromptTaken(text_or_nothing(told, "prompt"))]
@@ -42,11 +74,17 @@ fn Ear.work_over(mut ear: Ear, work: str) -> Vec<core.conversations.Told> {
     [happened(.WorkEnded(conversation.WorkId { text: work.clone() }))]
 }
 
+fn Ear.stopped(mut ear: Ear, name: str) -> Vec<core.conversations.Told> {
+    let told = ear.work_over(name)
+    told.push(happened(.SubagentRested { subagent: conversation.SubagentId { text: name.clone() }, report: .Stopped }))
+    told
+}
+
 fn Ear.work_told(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
     let result = input_named(line, "result")
     let input = input_of(line)
     match text_or_nothing(line, "tool") {
-        "TaskStop" => ear.work_over(text_or_nothing(result, "task_id"))
+        "TaskStop" => ear.stopped(text_or_nothing(result, "task_id"))
         "TaskCreate" => task_made(input, result)
         "TaskUpdate" => task_changed(input)
         _ => {

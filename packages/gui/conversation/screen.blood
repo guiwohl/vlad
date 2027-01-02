@@ -10,11 +10,15 @@ pub struct Screen {
     priv openings: Openings
     priv releasing: Option<Releasing>
     priv pending: Option<Pending>
+    priv brought_back: Option<str>
     priv settled: Option<contract.conversation.AskingId>
     priv replying: Replying
     priv whole: Option<Whole>
     priv tasks: Opening
-    priv wanted: Option<Setting>
+    priv helpers: Helpers
+    priv risen: Risen
+    priv changing: Changing
+    priv picked: Option<str>
     priv refusal: Option<Refusal>
     priv asked: Showing
     priv typed: Option<std.time.Instant>
@@ -59,8 +63,8 @@ pub fn Screen.of(talk: contract.conversation.Snapshot, move beside: Beside, look
     let reading = reading_look(look.motion)
     let screen = Screen {
         beside, composer: Composer.empty(), look, flow: gui.flow.Flow.empty(reading, look.theme), card: gui.flow.Flow.empty(reading, look.theme),
-        sheet: gui.markdown.Sheet.blank(reading, look.theme), openings: Openings.none(), releasing: .None, pending: .None, settled: .None,
-        replying: Replying.begun(), whole: .None, tasks: .Closed, wanted: .None, refusal: .None, asked: .Held, typed: .None,
+        sheet: gui.markdown.Sheet.blank(reading, look.theme), openings: Openings.none(), releasing: .None, pending: .None, brought_back: .None, settled: .None,
+        replying: Replying.begun(), whole: .None, tasks: .Closed, helpers: Helpers.unwatched(), risen: .Nothing, changing: Changing.nothing(), picked: .None, refusal: .None, asked: .Held, typed: .None,
         places: Places { size: ui.Size { w: 0.0, h: 0.0 }, column: NO_COLUMN, dock: NO_COLUMN, dock_height: 0.0, card_body: 0.0 },
         wordings: Wordings { reason: gui.markdown.Drawing.empty(), warning: gui.markdown.Drawing.empty(), rules: [], refusal: gui.markdown.Drawing.empty() }, now: std.time.Instant { ns: 0 }, clock,
     }
@@ -102,13 +106,18 @@ pub fn Screen.hear_earlier(mut screen: Screen, talk: contract.conversation.Snaps
 }
 
 pub fn Screen.hear(mut screen: Screen, talk: contract.conversation.Snapshot, event: contract.conversation.Event) -> Option<Request> {
+    screen.helpers.hear(event, screen.now)
     match event {
         .EntryAdded { thread: .Main, entry } => screen.show_added(talk, entry)
         .EntryChanged { thread: .Main, entry } => screen.show_entry(talk, entry.entry)
         .TextAppended { thread: .Main, entry, .. } | .WritingFinished { thread: .Main, entry, .. } | .InputGrew { thread: .Main, entry, .. } | .OutputAppended { thread: .Main, entry, .. } => screen.show_entry(talk, entry)
         .EntryAdded { thread: .Subagent(helper), .. } | .EntryChanged { thread: .Subagent(helper), .. } | .TextAppended { thread: .Subagent(helper), .. } | .SubagentEnded { subagent: helper, .. } => screen.show_helper(talk, helper)
         .SubagentBegan(helper) => screen.show_entry(talk, helper.begun_by)
-        .ActivityChanged(_) => screen.show_tail(talk, .Softly)
+        .ActivityChanged(_) => {
+            screen.leave_return(talk)
+            screen.show_tail(talk, .Softly)
+        }
+        .ModelChanged(_) => screen.model_changed()
         .PanelChanged(.OpenInTerminal) => screen.leave_to_terminal(talk)
         .AskingOpened(_) | .AskingSettled { .. } => {
             screen.show_card(talk)
@@ -258,6 +267,7 @@ pub fn Screen.arrange(mut screen: Screen, talk: contract.conversation.Snapshot, 
     let ticks = screen.clock.unix_milliseconds / MILLISECONDS != clock.unix_milliseconds / MILLISECONDS
     screen.now = now
     screen.clock = clock
+    screen.helpers.pass(now)
     if busy_since(talk.activity).is_some() && (ticks || screen.releasing is .Some(_)) { screen.show_tail(talk, .Softly) }
     if ticks { screen.show_working_helpers(talk) }
     screen.asked = if screen.asking(talk) is .None { .Held } else { may_ask(screen.asked, screen.typed, now) }
@@ -285,7 +295,7 @@ priv const LISTENING_PAUSE: u64 = 100_000_000
 pub fn Screen.wakes_at(screen: Screen, talk: contract.conversation.Snapshot) -> Option<std.time.Instant> {
     if screen.flow.is_moving() || screen.card.is_moving() { return .Some(screen.in_a_while(MOVING_FRAME)) }
     if screen.releasing is .Some(_) || screen.holds_a_request_back(talk) { return .Some(screen.in_a_while(LISTENING_PAUSE)) }
-    if !is_at_work(talk) { return .None }
+    if !is_at_work(talk) { return screen.helpers.changes_at() }
     .Some(screen.in_a_while((MILLISECONDS - screen.clock.unix_milliseconds % MILLISECONDS) * 1_000_000))
 }
 
@@ -294,7 +304,8 @@ priv fn Screen.in_a_while(screen: Screen, nanoseconds: u64) -> std.time.Instant 
 pub fn Screen.scroll_offsets(screen: Screen) -> Vec<f32> {
     let offsets = screen.flow.scroll_places()
     offsets.append_move(screen.card.scroll_places())
-    offsets.push(screen.composer.scroll_offset())
+    offsets.append_move([screen.composer.scroll_offset(), screen.composer.pictures_rolled, screen.composer.waiting_rolled])
+    if screen.risen is .Models(picker) { offsets.push(picker.scrolled) }
     offsets
 }
 

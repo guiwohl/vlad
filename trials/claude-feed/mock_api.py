@@ -34,7 +34,7 @@ class MockApi:
             return [("text", ["All done."], 0)]
         if answered >= len(steps):
             return [("text", ["Finished %s." % name], 0)]
-        return [with_plan_file(step, body) for step in steps[answered]]
+        return [with_plan_file(with_last_agent(step, body), body) for step in steps[answered]]
 
 
 def with_plan_file(step, body):
@@ -42,6 +42,13 @@ def with_plan_file(step, body):
         return step
     named = re.findall(r"/[^\s\"`\\]+/plans/[^\s\"`\\]+\.md", json.dumps(body))
     return (step[0], step[1], {**step[2], "file_path": named[-1]})
+
+
+def with_last_agent(step, body):
+    if step[0] != "tool" or step[2].get("to") != "LASTAGENT":
+        return step
+    named = re.findall(r"agentId: (\w+)", json.dumps(body))
+    return (step[0], step[1], {**step[2], "to": named[-1]})
 
 
 def texts_of(message):
