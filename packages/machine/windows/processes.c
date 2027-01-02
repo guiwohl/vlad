@@ -199,6 +199,18 @@ static bool is_console_of_windows(const wchar_t *name) {
     return _wcsicmp(name, L"conhost.exe") == 0 || _wcsicmp(name, L"OpenConsole.exe") == 0;
 }
 
+int32_t vlad_machine_parent(int32_t number) {
+    HANDLE everyone = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (everyone == INVALID_HANDLE_VALUE) return refused();
+    int32_t parent = 0;
+    PROCESSENTRY32W entry = {.dwSize = sizeof entry};
+    for (BOOL is_there = Process32FirstW(everyone, &entry); is_there && parent == 0; is_there = Process32NextW(everyone, &entry)) {
+        if (entry.th32ProcessID == (DWORD)number) parent = (int32_t)entry.th32ParentProcessID;
+    }
+    CloseHandle(everyone);
+    return parent;
+}
+
 int64_t vlad_machine_children(int32_t number, uint8_t *into, uint64_t room) {
     HANDLE everyone = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (everyone == INVALID_HANDLE_VALUE) return refused();

@@ -8,12 +8,41 @@ priv const RECORD_SUFFIX: str = ".jsonl"
 
 priv const IDENTITY_LENGTH: u64 = 36
 
+priv const WITHOUT_A_SHARED_SERVER: str = "--no-daemon"
+
+priv const SERVER_COMMAND: str = "app-server"
+
+priv const ON_THE_SHARED_SOCKET: str = "unix://"
+
+priv const ANCESTORS_LOOKED_AT: u64 = 32
+
 priv fn conversation_of(agent: agents.Program, process: u64, words: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs, machine.Processes } {
     match agent {
         .Claude => first_known(claude_session(process), named_after(words, ["--resume", "-r", "--session-id"]))
-        .Codex => first_known(codex_record(process), named_after(words, ["resume"]))
+        .Codex => codex_conversation(process, words)
         .OpenCode | .Shell | .Unknown => .None
     }
+}
+
+priv fn codex_conversation(process: u64, words: [str]) -> Option<str> needs { machine.Processes } {
+    if is_shared_server(words) { return .None }
+    if codex_record(process) is .Some(found) { return .Some(found.clone()) }
+    if words.to_vec().contains(WITHOUT_A_SHARED_SERVER) { named_after(words, ["resume"]) } else { .None }
+}
+
+pub fn runs_under_a_shared_server(process: u64) -> bool needs { machine.Processes } {
+    let above = machine.Processes.parent(process)
+    for _ in 0..ANCESTORS_LOOKED_AT {
+        let .Some(ancestor) = above else { return false }
+        if is_shared_server(machine.Processes.words(ancestor)) { return true }
+        above = machine.Processes.parent(ancestor)
+    }
+    false
+}
+
+priv fn is_shared_server(words: [str]) -> bool {
+    let told = words.to_vec()
+    told.contains(SERVER_COMMAND) && told.contains(ON_THE_SHARED_SOCKET)
 }
 
 priv fn first_known(surest: Option<str>, otherwise: Option<str>) -> Option<str> {
@@ -55,6 +84,7 @@ priv fn value_among(surroundings: [str], name: str) -> Option<str> {
 priv fn codex_record(process: u64) -> Option<str> needs { machine.Processes } {
     if record_open_in(process) is .Some(found) { return .Some(found.clone()) }
     for child in machine.Processes.children(process) {
+        if is_shared_server(machine.Processes.words(child)) { continue }
         if record_open_in(child) is .Some(found) { return .Some(found.clone()) }
     }
     .None
