@@ -1,0 +1,147 @@
+namespace gui.flow
+
+@derive(Copy, Eq, Show)
+pub struct At { entry: u64, slot: u64 }
+
+@derive(Copy, Eq, Show)
+struct Anchor { at: At, top: f32 }
+
+@derive(Copy, Eq, Show)
+struct Seen { at: At, top: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum Hold { Following, Free }
+
+@derive(Copy, Eq, Show)
+pub enum Arrival { Softly, AtOnce }
+
+@derive(Copy, Eq, Show)
+pub struct Frame { pub size: ui.Size, pub column: gui.markdown.Column, pub top: f32, pub bottom: f32 }
+
+pub struct Flow {
+    priv entries: Vec<Held>
+    priv sheet: gui.markdown.Sheet
+    priv frame: Frame
+    priv anchor: Anchor
+    priv seen: Vec<Seen>
+    priv hold: Hold
+    priv pinned: Option<Key>
+    priv unmoved: f32
+    priv moved: f32
+    priv rest: f32
+    priv selection: Option<Selection>
+    priv press: Option<Press>
+    priv hovered: Option<Key>
+    priv now: std.time.Instant
+    priv before: std.time.Instant
+}
+
+priv const NOWHERE: Frame = Frame { size: ui.Size { w: 0.0, h: 0.0 }, column: gui.markdown.Column { left: 0.0, width: 1.0 }, top: 0.0, bottom: 0.0 }
+
+pub fn Flow.empty(look: gui.markdown.Look, theme: gui.theme.Theme) -> Flow {
+    Flow {
+        entries: [], sheet: gui.markdown.Sheet.blank(look, theme), frame: NOWHERE, anchor: TOP, seen: [], hold: .Following, pinned: .None,
+        unmoved: 0.0, moved: 0.0, rest: 0.0, selection: .None, press: .None, hovered: .None,
+        now: std.time.Instant { ns: 0 }, before: std.time.Instant { ns: 0 },
+    }
+}
+
+const TOP: Anchor = Anchor { at: At { entry: 0, slot: 0 }, top: 0.0 }
+
+pub fn Flow.wear(mut flow: Flow, look: gui.markdown.Look, theme: gui.theme.Theme) {
+    if flow.sheet.look == look && flow.sheet.theme == theme { return }
+    flow.sheet = gui.markdown.Sheet.blank(look, theme)
+    flow.forget_drawings()
+}
+
+fn Flow.forget_drawings(mut flow: Flow) {
+    for held in mut flow.entries {
+        let certainty = if held.body is .Room(_) { Certainty.Measured } else { Certainty.Guessed }
+        for slot in mut held.slots {
+            slot.drawing = .None
+            slot.certainty = certainty
+        }
+    }
+}
+
+pub fn Flow.show(mut flow: Flow, item: u64, move entries: Vec<Entry>, arrival: Arrival) {
+    let first = flow.first_at_or_after(Key { item })
+    let last = flow.first_at_or_after(Key { item: item + 1 })
+    let anchored = if flow.anchor.at.entry < flow.entries.len() { Option<Key>.Some(flow.entries[flow.anchor.at.entry].key) } else { Option<Key>.None }
+    let arrived: Option<std.time.Instant> = if arrival == .Softly && flow.sheet.look.motion == .Full { .Some(flow.now) } else { .None }
+    let earlier: Vec<Held> = []
+    for _ in first..last { if flow.entries.try_remove(first) is .Some(held) { earlier.push(move held) } }
+    let place = first
+    for entry in move entries {
+        let held = flow.merged(mut earlier, move entry, arrived)
+        flow.entries.push(move held)
+        loop (at: u64 = flow.entries.len() - 1) {
+            if at == place { break }
+            flow.entries.swap(at, at - 1)
+            continue(at - 1)
+        }
+        place += 1
+    }
+    if anchored is .Some(key) { flow.anchor_again(key) }
+    flow.seen.retain { seen => seen.at.entry < flow.entries.len() && seen.at.slot < flow.entries[seen.at.entry].slots.len() }
+}
+
+pub fn Flow.drop_from(mut flow: Flow, item: u64) {
+    let first = flow.first_at_or_after(Key { item })
+    flow.entries.truncate(first)
+    flow.selection = .None
+    flow.hovered = .None
+    if flow.anchor.at.entry < first { return }
+    flow.seen = []
+    flow.anchor = TOP
+    flow.hold = .Following
+}
+
+priv fn Flow.merged(flow: Flow, mut earlier: Vec<Held>, move entry: Entry, arrived: Option<std.time.Instant>) -> Held {
+    let at = earlier.find_index { held => held.key == entry.key } ?? earlier.len()
+    let .Some(held) = earlier.try_remove(at) else { return Held.of(move entry, flow.sheet.look, flow.frame.column, arrived) }
+    if held.take(entry, flow.sheet.look, flow.frame.column, arrived) != .Refused { return held }
+    Held.of(move entry, flow.sheet.look, flow.frame.column, .None)
+}
+
+priv fn Flow.anchor_again(mut flow: Flow, key: Key) {
+    let at = std.num.min<u64>(flow.first_at_or_after(key), std.num.max<u64>(flow.entries.len(), 1) - 1)
+    let slots = if at < flow.entries.len() { flow.entries[at].slots.len() } else { 0 }
+    flow.anchor.at = At { entry: at, slot: std.num.min<u64>(flow.anchor.at.slot, std.num.max<u64>(slots, 1) - 1) }
+}
+
+fn Flow.first_at_or_after(flow: Flow, key: Key) -> u64 {
+    loop (low: u64 = 0, high: u64 = flow.entries.len()) {
+        if low >= high { break low }
+        let middle = (low + high) / 2
+        if flow.entries[middle].key.is_before(key) { continue(middle + 1, high) }
+        continue(low, middle)
+    }
+}
+
+fn Flow.index_of(flow: Flow, key: Key) -> Option<u64> {
+    let at = flow.first_at_or_after(key)
+    if at < flow.entries.len() && flow.entries[at].key == key { .Some(at) } else { .None }
+}
+
+pub fn Flow.pin(mut flow: Flow, key: Key) {
+    flow.pinned = .Some(key)
+    flow.hold = .Following
+}
+
+pub fn Flow.go_to_end(mut flow: Flow) {
+    flow.hold = .Following
+}
+
+pub fn Flow.stand_at_start(mut flow: Flow) {
+    flow.hold = .Free
+    flow.anchor = TOP
+}
+
+pub fn Flow.is_following(flow: Flow) -> bool { flow.hold == .Following }
+
+pub fn Flow.hides_its_end(flow: Flow) -> bool { flow.hold == .Free && flow.rest > NEAR_THE_END }
+
+pub fn Flow.is_near_its_start(flow: Flow) -> bool { !flow.seen.is_empty() && flow.seen[0].at == TOP.at && flow.seen[0].top > 0.0 - flow.frame.size.h }
+
+pub const NEAR_THE_END: f32 = 40.0

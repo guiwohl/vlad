@@ -1,0 +1,178 @@
+namespace gui.flow
+
+priv const AHEAD: f32 = 320.0
+
+priv const LAID_AHEAD_AT_ONCE: u64 = 2
+
+priv const MOST_DRAWINGS: u64 = 160
+
+priv const SETTLE_SECONDS: f32 = 0.07
+
+priv const STILL: f32 = 0.5
+
+pub fn Flow.arrange(mut flow: Flow, frame: Frame, now: std.time.Instant) needs { gui.markdown.Ruler } {
+    flow.fit(frame)
+    flow.before = flow.now
+    flow.now = now
+    let .Some(_) = flow.first() else {
+        flow.seen = []
+        flow.rest = 0.0
+        return
+    }
+    if flow.entries[flow.anchor.at.entry].slots.is_empty() { flow.anchor = Anchor { at: flow.first() ?? flow.anchor.at, top: frame.top } }
+    flow.scroll_while_dragging()
+    let moved = flow.unmoved
+    flow.unmoved = 0.0
+    flow.anchor.top -= moved
+    flow.spread_within_bounds()
+    flow.rest = flow.rest_below()
+    flow.decide_hold(moved)
+    if flow.hold == .Following && flow.rest.abs() > 0.0 { flow.follow() }
+    flow.take_anchor()
+    flow.drag_on()
+    flow.sweep()
+}
+
+priv fn Flow.fit(mut flow: Flow, frame: Frame) {
+    if flow.frame.column != frame.column {
+        flow.forget_drawings()
+        flow.measured_again(frame)
+    }
+    if flow.frame.size.h == 0.0 { flow.anchor.top = frame.top }
+    flow.frame = frame
+}
+
+priv fn Flow.measured_again(mut flow: Flow, frame: Frame) {
+    let share = flow.frame.column.width / std.num.max<f32>(frame.column.width, 1.0)
+    if flow.frame.size.h == 0.0 { return }
+    for held in mut flow.entries {
+        if held.body is .Room(_) { continue }
+        for slot in mut held.slots { slot.height = slot.height * share }
+    }
+    if flow.anchor.top < 0.0 { flow.anchor.top = flow.anchor.top * share }
+}
+
+priv fn Flow.spread_within_bounds(mut flow: Flow) needs { gui.markdown.Ruler } {
+    for _ in 0..3 {
+        flow.spread()
+        let correction = flow.correction()
+        if correction.abs() < 0.01 { return }
+        flow.anchor.top += correction
+    }
+    flow.spread()
+}
+
+priv fn Flow.spread(mut flow: Flow) needs { gui.markdown.Ruler } {
+    flow.seen = []
+    let ahead: u64 = 0
+    loop (at: At = flow.anchor.at, top: f32 = flow.anchor.top) {
+        if top > flow.frame.size.h {
+            if top > flow.frame.size.h + AHEAD || ahead >= LAID_AHEAD_AT_ONCE { break }
+            if flow.slot(at).drawing is .None { ahead += 1 }
+        }
+        if flow.slot(at).certainty == .Guessed || top + flow.slot(at).height > 0.0 { flow.lay(at) }
+        let bottom = top + flow.slot(at).height
+        if bottom > 0.0 { flow.seen.push(Seen { at, top }) }
+        let .Some(next) = flow.after(at) else { break }
+        continue(next, bottom + flow.gap(at, next))
+    }
+    let above: Vec<Seen> = []
+    let earlier: u64 = 0
+    loop (at: At = flow.anchor.at, top: f32 = flow.anchor.top) {
+        let .Some(previous) = flow.before(at) else { break }
+        let bottom = top - flow.gap(previous, at)
+        if bottom < 0.0 {
+            if bottom < 0.0 - AHEAD || earlier >= LAID_AHEAD_AT_ONCE { break }
+            if flow.slot(previous).drawing is .None { earlier += 1 }
+        }
+        flow.lay(previous)
+        let start = bottom - flow.slot(previous).height
+        above.push(Seen { at: previous, top: start })
+        continue(previous, start)
+    }
+    above.reverse()
+    above.append_copy(flow.seen)
+    flow.seen = above
+}
+
+priv fn Flow.correction(flow: Flow) -> f32 {
+    if flow.seen.is_empty() { return if flow.anchor.top < 0.0 { flow.floor() - flow.rest_bottom() } else { flow.frame.top - flow.anchor.top } }
+    let first = flow.seen[0]
+    let over = if flow.before(first.at) is .None { first.top - flow.frame.top } else { 0.0 - std.f32.INFINITY }
+    if over > 0.0 { return 0.0 - over }
+    let missing = flow.floor() - flow.rest_bottom()
+    if missing <= 0.0 { return 0.0 }
+    std.num.min<f32>(missing, 0.0 - over)
+}
+
+priv fn Flow.rest_bottom(flow: Flow) -> f32 { flow.bottom_from(flow.anchor.at, flow.anchor.top) + flow.room_kept() }
+
+priv fn Flow.rest_below(flow: Flow) -> f32 { std.num.max<f32>(flow.rest_bottom() - flow.floor(), 0.0) }
+
+priv fn Flow.decide_hold(mut flow: Flow, moved: f32) {
+    if moved < 0.0 && flow.rest > STILL { flow.hold = .Free }
+    if moved > 0.0 && flow.rest <= NEAR_THE_END { flow.hold = .Following }
+}
+
+priv fn Flow.follow(mut flow: Flow) needs { gui.markdown.Ruler } {
+    if flow.rest > flow.frame.size.h * 2.0 { flow.stand_a_page_above_the_end() }
+    let elapsed = gui.scrolling.seconds(flow.now.ns.saturating_sub(flow.before.ns))
+    let share = if flow.sheet.look.motion == .Reduced { 1.0 } else { 1.0 - std.f32.exp(0.0 - elapsed / SETTLE_SECONDS) }
+    let step = if flow.rest < STILL { flow.rest } else { flow.rest * share }
+    flow.anchor.top -= step
+    flow.spread_within_bounds()
+    flow.rest = flow.rest_below()
+}
+
+priv fn Flow.stand_a_page_above_the_end(mut flow: Flow) {
+    let .Some(last) = flow.last() else { return }
+    let top = flow.floor() - flow.room_kept() - flow.slot(last).height + flow.frame.size.h
+    flow.anchor = Anchor { at: last, top }
+    flow.rest = flow.frame.size.h
+}
+
+priv fn Flow.take_anchor(mut flow: Flow) {
+    for seen in flow.seen {
+        if seen.top + flow.slot(seen.at).height <= flow.frame.top { continue }
+        flow.anchor = Anchor { at: seen.at, top: seen.top }
+        return
+    }
+}
+
+priv fn Flow.sweep(mut flow: Flow) {
+    let drawn: u64 = 0
+    for held in flow.entries { for slot in held.slots { if slot.drawing is .Some(_) { drawn += 1 } } }
+    if drawn <= MOST_DRAWINGS { return }
+    let (first, last) = (flow.seen[0].at, flow.seen[flow.seen.len() - 1].at)
+    for entry in 0..flow.entries.len() {
+        for slot in 0..flow.entries[entry].slots.len() {
+            let at = At { entry, slot }
+            if at.is_before(first) || last.is_before(at) { flow.entries[entry].slots[slot].drawing = .None }
+        }
+    }
+}
+
+fn At.is_before(at: At, other: At) -> bool { at.entry < other.entry || (at.entry == other.entry && at.slot < other.slot) }
+
+pub fn Flow.keep_in_place(mut flow: Flow, key: Key) {
+    for seen in flow.seen {
+        if flow.entries[seen.at.entry].key != key { continue }
+        flow.anchor = Anchor { at: seen.at, top: seen.top }
+        flow.hold = .Free
+        return
+    }
+}
+
+pub fn Flow.is_moving(flow: Flow) -> bool {
+    if flow.unmoved != 0.0 || (flow.hold == .Following && flow.rest > 0.0) || flow.is_dragging_outside() { return true }
+    for seen in flow.seen { if flow.presence(seen.at) < 1.0 { return true } }
+    false
+}
+
+priv const ARRIVING_NANOSECONDS: u64 = 420_000_000
+
+fn Flow.presence(flow: Flow, at: At) -> f32 {
+    let .Some(arrived) = flow.slot(at).arrived else { return 1.0 }
+    let share = std.num.min<f32>(flow.now.ns.saturating_sub(arrived.ns).to_f32() / ARRIVING_NANOSECONDS.to_f32(), 1.0)
+    1.0 - (1.0 - share) * (1.0 - share) * (1.0 - share)
+}

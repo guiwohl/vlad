@@ -1,0 +1,249 @@
+namespace gui.conversation
+
+pub enum Message {
+    Flow(gui.flow.Message)
+    Card(gui.flow.Message)
+    Draft(DraftMessage)
+    Submitted
+    OfferMoved(i64)
+    OfferTaken(u64)
+    OfferLeft
+    ChoiceWanted(Setting)
+    RefusalRead
+    TasksTurned
+    EndWanted
+    Picked(u64)
+    PicksGiven
+    QuestionLeft
+    Decided(contract.conversation.Decision)
+    TakenBack(contract.conversation.QueuedId)
+    Suggested(str)
+    CopyWanted
+    CutWanted
+    AllWanted
+    AgainWanted
+    Asked(Request)
+}
+
+pub fn Screen.update(mut screen: Screen, talk: contract.conversation.Snapshot, move message: Message) -> Option<Request> {
+    match move message {
+        .Flow(event) => return screen.answer_flow(talk, event)
+        .Card(event) => { let _ = screen.card.update(event) }
+        .Draft(event) => return screen.write(talk, event)
+        .Submitted => return screen.submit(talk)
+        .OfferMoved(rows) => if screen.composer.offer is .Some(offer) { screen.move_offer(offer.clone(), rows) }
+        .OfferTaken(at) => return screen.take_offer(at)
+        .OfferLeft => screen.leave_offer()
+        .ChoiceWanted(setting) => return screen.want_choices(talk, setting)
+        .RefusalRead => screen.refusal = .None
+        .TasksTurned => screen.tasks = if screen.tasks == .Open { .Closed } else { .Open }
+        .EndWanted => screen.flow.go_to_end()
+        .Picked(at) => screen.pick(talk, at)
+        .PicksGiven => {
+            screen.replying.settle_picks()
+            return screen.send_replies(talk)
+        }
+        .QuestionLeft => {
+            screen.replying.go_back()
+            screen.fill_card(talk)
+        }
+        .Decided(decision) => return screen.decide(talk, decision)
+        .TakenBack(queued) => return screen.take_back(talk, queued)
+        .Suggested(text) => screen.composer.draft = Draft.of(text)
+        .CopyWanted => {
+            let chosen = screen.composer.draft.chosen()
+            if !chosen.is_empty() { return .Some(.Copy(chosen)) }
+            if screen.card.has_selection() { return .Some(.Copy(screen.card.copied())) }
+            if screen.flow.has_selection() { return .Some(.Copy(screen.flow.copied())) }
+        }
+        .CutWanted => {
+            let chosen = screen.composer.draft.chosen()
+            if chosen.is_empty() { return .None }
+            let _ = screen.write(talk, .Edited(.Delete))
+            return .Some(.Copy(chosen))
+        }
+        .AgainWanted => return screen.say_again(talk)
+        .AllWanted => if screen.composer.draft.is_empty() { screen.flow.select_all() } else { screen.composer.draft.choose_all() }
+        .Asked(request) => return .Some(request)
+    }
+    .None
+}
+
+priv fn Screen.decide(mut screen: Screen, talk: contract.conversation.Snapshot, move decision: contract.conversation.Decision) -> Option<Request> {
+    let asking = screen.asking(talk)?
+    if decision is .Allow(_) | .AllowFromNowOn(_) && !screen.is_whole(asking) { return .None }
+    let name = asking.asking.clone()
+    screen.refusal = .None
+    screen.settled = .Some(name.clone())
+    screen.show_card(talk)
+    screen.show_tail(talk, .Softly)
+    .Some(.Tell(.Answer { asking: name, decision }))
+}
+
+priv fn Screen.take_back(mut screen: Screen, talk: contract.conversation.Snapshot, queued: contract.conversation.QueuedId) -> Option<Request> {
+    for waiting in talk.queue {
+        if waiting.queued == queued && screen.composer.draft.is_empty() { screen.composer.draft = Draft.of(waiting.words) }
+    }
+    .Some(.Tell(.TakeBack(queued)))
+}
+
+priv fn Screen.question(screen: Screen, talk: contract.conversation.Snapshot) -> Option<view contract.conversation.Question> {
+    let asking = screen.asking(talk)?
+    let .Questions(questions) = asking.asked else { return .None }
+    if screen.replying.question < questions.len() { .Some(questions[screen.replying.question]) } else { .None }
+}
+
+priv fn Screen.choice_typed(screen: Screen, talk: contract.conversation.Snapshot, event: DraftMessage) -> Option<u64> {
+    let question = screen.question(talk)?
+    let .Typed(text) = event else { return .None }
+    if screen.asked == .Held || !screen.composer.draft.text().is_empty() || text.len() != 1 || text.byte(0) < '1' { return .None }
+    let at = (text.byte(0) - '1').to_u64()
+    if at < question.choices.len() { .Some(at) } else { .None }
+}
+
+priv fn Screen.pick(mut screen: Screen, talk: contract.conversation.Snapshot, at: u64) {
+    let .Some(question) = screen.question(talk) else { return }
+    screen.replying.pick(at, question.picking)
+}
+
+priv fn Screen.send_replies(mut screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
+    if screen.question(talk).is_some() {
+        screen.fill_card(talk)
+        return .None
+    }
+    screen.decide(talk, .Reply(screen.replying.replies.clone()))
+}
+
+priv fn Screen.write(mut screen: Screen, talk: contract.conversation.Snapshot, event: DraftMessage) -> Option<Request> {
+    if screen.choice_typed(talk, event) is .Some(at) {
+        screen.pick(talk, at)
+        return .None
+    }
+    if event is .Typed(_) | .Edited(_) { screen.typed = .Some(screen.now) }
+    if event is .Climbed { rows, .. } && screen.composer.offer is .Some(offer) {
+        screen.move_offer(offer.clone(), rows)
+        return .None
+    }
+    screen.composer.update(event)
+    if event is .Typed(_) | .Edited(_) | .Undone | .Redone {
+        screen.leave_offer()
+        screen.composer.offer = offer_for(screen.composer.draft, screen.beside)
+        return screen.missing_offer()
+    }
+    if event is .Strode { .. } | .Pressed { .. } { screen.leave_offer() }
+    .None
+}
+
+priv fn Screen.missing_offer(screen: Screen) -> Option<Request> {
+    let named = named_at_the_caret(screen.composer.draft)?
+    match named.kind {
+        .Commands => if screen.beside.commands.is_empty() { .Some(.Tell(.ListCommands)) } else { .None }
+        .Files => .Some(.SeekFiles(named.query))
+        .Setting(_) => .None
+    }
+}
+
+pub fn Screen.take_commands(mut screen: Screen, move commands: Vec<contract.conversation.Offered>) {
+    screen.beside.commands = commands
+    screen.offer_named(.Commands)
+}
+
+pub fn Screen.take_files(mut screen: Screen, query: str, paths: Vec<contract.Path>) {
+    let .Some(named) = named_at_the_caret(screen.composer.draft) else { return }
+    if named.kind != .Files || named.query != query { return }
+    screen.beside.files = [path_from(screen.beside.folder, path) for path in paths]
+    screen.offer_named(.Files)
+}
+
+priv fn Screen.offer_named(mut screen: Screen, kind: OfferKind) {
+    let .Some(named) = named_at_the_caret(screen.composer.draft) else { return }
+    if named.kind == kind && screen.wanted is .None { screen.composer.offer = offer_for(screen.composer.draft, screen.beside) }
+}
+
+priv fn Screen.move_offer(mut screen: Screen, offer: Offer, rows: i64) {
+    let count = offer.rows.len().to_i64()
+    screen.composer.offer = .Some(Offer { chosen: ((offer.chosen.to_i64() + rows + count) % count).to_u64(), ..offer.clone() })
+}
+
+priv fn Screen.take_offer(mut screen: Screen, at: u64) -> Option<Request> {
+    let offer = std.mem.take(mut screen.composer.offer)?
+    if offer.kind is .Setting(setting) { return screen.choose(setting, at) }
+    screen.composer.draft.put(offer.word, Offer { chosen: at, ..offer.clone() }.taken())
+    .None
+}
+
+fn Screen.can_send(screen: Screen, talk: contract.conversation.Snapshot) -> bool { screen.beside.link == .Living && talk.feed is .Live | .Coming }
+
+priv fn Screen.submit(mut screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
+    if screen.composer.offer is .Some(offer) { return screen.take_offer(offer.chosen) }
+    if !screen.can_send(talk) { return .None }
+    if screen.composer.draft.is_empty() && screen.composer.attachments.is_empty() {
+        if screen.asked == .Held || screen.replying.picks.is_empty() { return .None }
+        screen.replying.settle_picks()
+        return screen.send_replies(talk)
+    }
+    screen.refusal = .None
+    let text = screen.composer.draft.text().trim()
+    screen.composer.draft = Draft.empty()
+    if screen.asked == .Shown && screen.asking(talk) is .Some(asking) { return screen.answer_in_words(talk, asking.asked, text) }
+    let attachments = std.mem.replace(mut screen.composer.attachments, [])
+    let pictures = [attachment.picture.clone() for attachment in attachments]
+    let moment: contract.conversation.Moment = if busy_since(talk.activity).is_some() { .AtTheNextStep } else { .AfterThisTurn }
+    if moment == .AfterThisTurn { screen.show_pending(talk, text, attachments) }
+    .Some(.Tell(.Say { words: text, pictures, moment }))
+}
+
+priv fn Screen.say_again(mut screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
+    let entries = talk.newest.entries
+    let said: Option<u64> = .None
+    for at in 0..entries.len() { if entries[at].content is .Prompt { speaker: .Person, .. } { said = .Some(at) } }
+    let .Prompt { words, pictures, .. } = entries[said?].content else { return .None }
+    if !words.is_whole() || !pictures.is_empty() {
+        screen.refusal = .Some(Refusal { title: "It was not sent again", words: "The message is long or carries pictures. Send it again from the terminal, or write it anew." })
+        return .None
+    }
+    screen.refusal = .None
+    screen.show_pending(talk, words.text, [])
+    .Some(.Tell(.Say { words: words.text.clone(), pictures: [], moment: .AfterThisTurn }))
+}
+
+priv fn Screen.answer_in_words(mut screen: Screen, talk: contract.conversation.Snapshot, asked: contract.conversation.Asked, text: str) -> Option<Request> {
+    match asked {
+        .Permission { .. } => screen.decide(talk, .Refuse { words: text.clone(), after: .GoOn })
+        .Plan { .. } => screen.decide(talk, .SendPlanBack(text.clone()))
+        .Questions(_) => {
+            screen.replying.settle(.Worded(text.clone()))
+            screen.send_replies(talk)
+        }
+    }
+}
+
+priv fn Screen.show_pending(mut screen: Screen, talk: contract.conversation.Snapshot, text: str, move pictures: Vec<Attachment>) {
+    let count = pictures.len()
+    screen.flow.show(PENDING, sent_entries(PENDING, text, count, screen.light(talk)), .Softly)
+    screen.pending = .Some(Pending { text: text.clone(), pictures })
+    screen.show_pulse(talk, .Softly)
+    screen.flow.pin(gui.flow.Key { item: PENDING, part: first_part_of(count) })
+}
+
+pub fn Screen.open(mut screen: Screen, talk: contract.conversation.Snapshot, key: gui.flow.Key) {
+    screen.openings.turn(key)
+    if key.item < talk.newest.earlier || key.item >= talk.newest.earlier + talk.newest.entries.len() { return }
+    screen.show_section(talk, section_at(talk.newest.entries, key.item - talk.newest.earlier), .AtOnce)
+}
+
+priv fn Screen.answer_flow(mut screen: Screen, talk: contract.conversation.Snapshot, event: gui.flow.Message) -> Option<Request> {
+    let request = screen.flow.update(event)?
+    match request {
+        .Open(address) => return .Some(.Open(address.clone()))
+        .Press(key) => {
+            screen.turn_in_place(talk, key)
+        }
+    }
+    .None
+}
+
+pub fn Screen.turn_in_place(mut screen: Screen, talk: contract.conversation.Snapshot, key: gui.flow.Key) {
+    screen.flow.keep_in_place(key)
+    screen.open(talk, key)
+}

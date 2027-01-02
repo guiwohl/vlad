@@ -1,0 +1,125 @@
+namespace gui.flow
+
+pub enum Message {
+    Pressed { x: f32, y: f32, clicks: u32, reach: Reach }
+    Moved { x: f32, y: f32 }
+    Released
+    Left
+    Scrolled { down: f32 }
+}
+
+pub fn draw<Host>(flow: Flow, mut v: ui.View<Host>, send: |move Message| -> Host, show_over: |mut ui.View<Host>| -> ()) {
+    let theme = flow.sheet.theme
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.stack("flow", ui.Box { h: .Fill, style: clipped }) { mut v =>
+        paint_entries(flow, mut v, theme)
+        v.stack("letters", ui.Box { h: .Fill }) { mut v => paint_letters(flow, mut v, theme) }
+        show_marks(flow, mut v, theme)
+        show_over(mut v)
+    }
+    v.on_input { move event => answered(event, send) }
+}
+
+@derive(Copy, Eq)
+pub struct ShownRoom { pub key: Key, pub place: ui.Rect }
+
+pub fn Flow.rooms(flow: Flow) -> Vec<ShownRoom> {
+    let rooms: Vec<ShownRoom> = []
+    let column = flow.frame.column
+    for seen in flow.seen {
+        let held = flow.entries[seen.at.entry]
+        if !(held.body is .Room(_)) || flow.is_out_of_sight(seen) { continue }
+        rooms.push(ShownRoom { key: held.key, place: ui.Rect.new(column.left, seen.top, column.width, flow.slot(seen.at).height) })
+    }
+    rooms
+}
+
+priv fn Flow.is_out_of_sight(flow: Flow, seen: Seen) -> bool { seen.top > flow.frame.size.h || seen.top + flow.slot(seen.at).height < 0.0 }
+
+priv const BEYOND: f32 = 24.0
+
+priv fn paint_entries<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    let last: Option<u64> = .None
+    for seen in flow.seen {
+        if last == .Some(seen.at.entry) || flow.is_out_of_sight(seen) { continue }
+        last = .Some(seen.at.entry)
+        paint_ground(flow, mut v, seen.at.entry, theme)
+    }
+    for seen in flow.seen {
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        if flow.is_out_of_sight(seen) { continue }
+        gui.markdown.paint_block(mut v, drawing, flow.offset(seen), flow.frame.size.h, theme)
+    }
+    gui.markdown.paint_boxes(mut v, flow.selection_boxes(), theme.text_selection.ink())
+}
+
+priv fn Flow.offset(flow: Flow, seen: Seen) -> gui.markdown.Offset { gui.markdown.Offset { x: 0.0, y: seen.top, presence: flow.presence(seen.at) } }
+
+priv fn paint_ground<Host>(flow: Flow, mut v: ui.View<Host>, entry: u64, theme: gui.theme.Theme) {
+    let held = flow.entries[entry]
+    let .Some(place) = flow.place_of(held.key) else { return }
+    if held.manner.answer == .Press && flow.hovered == .Some(held.key) {
+        let around = ui.Rect.new(place.x - gui.tokens.SPACE_SMALL, place.y, place.w + gui.tokens.SPACE_SMALL * 2.0, place.h)
+        let _ = v.paint_rect(ui.PaintRect { at: around, fill: gui.markdown.Ink.CodeGround.color(theme), radius: gui.tokens.RADIUS_SMALL })
+    }
+    let .Some(ground) = held.manner.ground else { return }
+    let top = std.num.max<f32>(place.y, 0.0 - BEYOND)
+    let bottom = std.num.min<f32>(place.bottom(), flow.frame.size.h + BEYOND)
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(place.x, top, place.w, bottom - top), fill: ground.ink.color(theme), radius: ground.radius,
+        border_w: gui.tokens.BORDER_WIDTH, border_color: ground.edge.color(theme),
+    })
+}
+
+priv fn paint_letters<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    for seen in flow.seen {
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        if !flow.is_out_of_sight(seen) { gui.markdown.paint_words(mut v, drawing, flow.offset(seen), flow.frame.size.h, theme) }
+    }
+}
+
+priv fn show_marks<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    for seen in flow.seen {
+        let held = flow.entries[seen.at.entry]
+        if seen.at.slot != 0 || flow.is_out_of_sight(seen) { continue }
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        if drawing.rows.is_empty() { continue }
+        let row = drawing.rows[0]
+        let middle = seen.top + row.top + row.height / 2.0
+        if held.manner.mark is .Some(mark) { show_mark(flow, mut v, held.key, "mark", mark, held.reach.left + held.manner.across, middle, theme) }
+        if held.manner.tail is .Some(mark) { show_mark(flow, mut v, held.key, "tail", mark, row.right() + gui.tokens.SPACE_TIGHT, middle, theme) }
+    }
+}
+
+priv fn show_mark<Host>(flow: Flow, mut v: ui.View<Host>, key: Key, name: str, mark: Mark, left: f32, middle: f32, theme: gui.theme.Theme) {
+    let movement = if mark.movement == .Working { gui.tokens.working_movement(flow.sheet.look.motion) } else { icons.Movement.Still }
+    let place = ui.Rect.new(left, std.f32.round(middle - mark.size / 2.0), mark.size, mark.size)
+    v.col("$name ${key.item} ${key.part}", held_at(place)) { mut v => icons.show(mut v, "icon", mark.name, mark.size, icons.Brush { ink: mark.ink.color(theme), movement }) }
+}
+
+pub fn held_at(at: ui.Rect) -> ui.Box {
+    if at.y >= 0.0 { return ui.Box { w: .Hug, pad: ui.Insets { left: at.x, top: at.y } } }
+    ui.Box { w: .Hug, h: .Fixed(std.num.max<f32>(at.bottom(), 1.0)), pad: ui.Insets { left: at.x }, justify: .End }
+}
+
+priv fn answered<Host>(event: ui.InputEvent, send: |move Message| -> Host) -> ui.Reply<Host> {
+    match event.kind {
+        .Down { button: .Left, clicks } => .Send(send(.Pressed { x: event.x, y: event.y, clicks, reach: if event.mods.shift { .Extend } else { .Place } }))
+        .Move => .Send(send(.Moved { x: event.x, y: event.y }))
+        .Up { .. } | .Cancel => .Send(send(.Released))
+        .Leave => .Send(send(.Left))
+        .Wheel { dy, .. } => .Send(send(.Scrolled { down: dy }))
+        _ => .Pass
+    }
+}
+
+pub fn Flow.update(mut flow: Flow, message: Message) -> Option<Request> {
+    match message {
+        .Pressed { x, y, clicks, reach } => flow.press_at(x, y, clicks, reach)
+        .Moved { x, y } => flow.move_to(x, y)
+        .Left => flow.leave()
+        .Scrolled { down } => flow.scroll_by(down)
+        .Released => return flow.release()
+    }
+    .None
+}

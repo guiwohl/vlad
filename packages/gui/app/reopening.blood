@@ -1,0 +1,63 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+pub struct ReopenQuestion { pub terminal: client.OnMachine<contract.TerminalId>, pub when: contract.conversation.WhenToReopen, pub hindered_by: Option<contract.conversation.Obstacle> }
+
+priv const FOLLOWS: str = "This session is reopened when it finishes."
+
+fn State.settle_reopening(mut state: State) {
+    if state.jump_reply is .Some(reply) && reply.text == FOLLOWS && state.hindrance() is .None { state.jump_reply = .None }
+}
+
+fn State.may_reopen(state: State) -> bool {
+    state.talk() is .Some(talk) && talk.feed is .NotOffered { hindrance: .StartedWithoutIt, .. }
+}
+
+fn State.ask_to_reopen(mut state: State) {
+    let .Some(terminal) = state.talking.watched else { return }
+    state.panel = .Reopening(ReopenQuestion { terminal: state.on_hand(terminal), when: .Now, hindered_by: .None })
+}
+
+fn State.answer_reopening(mut state: State, asked: ReopenQuestion, verdict: gui.parts.Verdict) {
+    state.panel = .Closed
+    if verdict != .Confirmed { return }
+    let command = contract.conversation.Command.Reopen(asked.when)
+    state.ask_of(asked.terminal.machine, .Conversation { terminal: asked.terminal.id, command: command.clone() }, .Conversing { terminal: asked.terminal.id, command: command.clone() })
+}
+
+fn State.hear_reopening(mut state: State, terminal: contract.TerminalId, told: contract.conversation.Reopening) {
+    match told {
+        .Reopened => { let _ = state.talking.faces.insert(state.on_hand(terminal), .Conversation) }
+        .WillFollow => state.say_for_a_moment(FOLLOWS)
+        .Hindered { obstacle: .Working | .RunningCommands, .. } => {
+            let .Hindered { obstacle, .. } = told else { return }
+            state.panel = .Reopening(ReopenQuestion { terminal: state.on_hand(terminal), when: .WhenItRests, hindered_by: .Some(obstacle) })
+        }
+        .Hindered { explanation, .. } => state.say_for_a_moment(explanation)
+    }
+}
+
+fn reopen_words(asked: ReopenQuestion) -> presenting.Question {
+    if asked.when == .Now {
+        return presenting.Question {
+            title: "Reopen here as a conversation?",
+            consequence: "This session began without its screen. Claude ends and comes back in this tab, with the same conversation.",
+            act: "Reopen", keep: "Not now",
+        }
+    }
+    let reason = if asked.hindered_by == .Some(.RunningCommands) { "Claude has commands running in the background, and reopening now would end them." } else { "Claude is working." }
+    presenting.Question { title: "Reopen when it finishes?", consequence: "$reason Vlad can wait, and reopen this session when it is done.", act: "Reopen when it finishes", keep: "Not now" }
+}
+
+fn show_reopen_question(state: State, mut v: ui.View<Message>, words: presenting.Question, openness: f32) {
+    let look = state.parts_look()
+    v.scope("question", { move verdict: gui.parts.Verdict => Message.QuestionAnswered(verdict) }) { mut v =>
+        gui.parts.question_frame(mut v, "confirmation", openness, look, gui.parts.Verdict.Dismissed) { mut v =>
+            gui.parts.question_words(mut v, words.title, words.consequence, look)
+            gui.parts.answers(mut v) { mut v =>
+                gui.parts.button(mut v, "keep", words.keep, .Secondary, look, gui.parts.Verdict.Dismissed)
+                gui.parts.button(mut v, "act", words.act, .Primary, look, gui.parts.Verdict.Confirmed)
+            }
+        }
+    }
+}

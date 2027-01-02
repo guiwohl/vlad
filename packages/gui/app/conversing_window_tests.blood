@@ -1,0 +1,41 @@
+namespace gui.app
+
+@tag("processes")
+test "what is typed in the window goes to the draft while the conversation shows, and to the program after the turn" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_talk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), client.Lines.ByOneStream, Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Conversation { terminal: terminal_of(1), snapshot: living_talk() } })?
+            room.turn(core)?
+            assert room.shell.scene.focused() == draft_id()
+
+            room.shell.take_event(typed_letter(108))
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: now().ns })
+            room.turn(core)?
+            assert room.asked(.Conversation { terminal: terminal_of(1), command: .Say { words: "l", pictures: [], moment: .AfterThisTurn } })
+            assert !room.asked(.Terminal { terminal: terminal_of(1), command: .Input([108]) })
+
+            room.shell.tell(.Pressed(.TurnConversation))
+            room.turn(core)?
+            room.shell.take_event(typed_letter(109))
+            room.turn(core)?
+            assert room.asked(.Terminal { terminal: terminal_of(1), command: .Input([109]) })
+            close_shell(mut room.shell)
+        }
+    }
+}
+
+priv fn typed_letter(scalar: i32) -> ui.engine.HostEvent needs { std.sys.Clock } {
+    ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: scalar, t_ns: now().ns }
+}

@@ -1,0 +1,278 @@
+namespace gui.flow
+
+priv const LINE: f32 = 24.0
+
+priv const ROOM: Frame = Frame { size: ui.Size { w: 500.0, h: 400.0 }, column: gui.markdown.Column { left: 50.0, width: 400.0 }, top: 20.0, bottom: 40.0 }
+
+priv fn words(text: str) -> Written { Written.plain(text, gui.markdown.Voice.plain(13.0)) }
+
+priv fn prose(item: u64, text: str) -> Entry { Entry { key: Key { item }, manner: Manner { above: 16.0 }, content: .Prose(text.clone()) } }
+
+priv fn lines(item: u64, text: str) -> Entry { Entry { key: Key { item }, manner: Manner { above: 8.0 }, content: .Lines(words(text)) } }
+
+priv fn many(count: u64) -> str {
+    let text = ""
+    for i in 0..count { text.push("line $i\n") }
+    text
+}
+
+priv fn at(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: 1_000_000_000 + milliseconds * 1_000_000 } }
+
+priv fn still() -> Flow { Flow.empty(gui.markdown.Look { motion: .Reduced, ..gui.markdown.SAMPLE_LOOK }, gui.theme.Theme.light()) }
+
+priv fn Flow.add(mut flow: Flow, move entry: Entry) {
+    let item = entry.key.item
+    flow.show(item, [move entry], .Softly)
+}
+
+priv fn Flow.top(flow: Flow, item: u64) -> f32 { if flow.place_of(Key { item }) is .Some(place) { place.y } else { -1000.0 } }
+
+priv fn Flow.drawn(flow: Flow) -> u64 {
+    let drawn: u64 = 0
+    for held in flow.entries { for slot in held.slots { if slot.drawing is .Some(_) { drawn += 1 } } }
+    drawn
+}
+
+priv fn filled(count: u64) -> Flow needs { gui.markdown.Ruler } {
+    let flow = still()
+    for item in 0..count { flow.add(prose(item, "paragraph $item\n\nsecond of $item")) }
+    flow.arrange(ROOM, at(0))
+    flow
+}
+
+test "entries follow one another from the top, each with its own distance" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = still()
+        flow.add(prose(1, "a\n\nb"))
+        flow.add(lines(2, "one\ntwo"))
+        flow.arrange(ROOM, at(0))
+        assert flow.top(1) == 20.0
+        assert flow.top(2) == 20.0 + LINE + 16.0 + LINE + 8.0
+    }
+}
+
+test "a flow opens at its end and only draws what is near" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(200)
+        let .Some(place) = flow.place_of(Key { item: 199 }) else { assert false }
+        assert place.bottom() == 360.0
+        assert flow.drawn() < 30
+    }
+}
+
+test "what stands on the screen stays there when something above it grows" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(200)
+        flow.scroll_by(-3000.0)
+        flow.arrange(ROOM, at(16))
+        let held = flow.entries[flow.anchor.at.entry].key.item
+        let before = flow.top(held)
+        flow.add(prose(2, "much\n\nmore\n\nthan\n\nbefore"))
+        flow.show(0, [], .AtOnce)
+        flow.arrange(ROOM, at(32))
+        assert flow.top(held) == before
+    }
+}
+
+test "scrolling back moves the page by what was asked, however wrong the guesses were" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = still()
+        for item in 0..40 { flow.add(prose(item, "| a | b |\n| - | - |\n| $item | y |\n\n" )) }
+        flow.arrange(ROOM, at(0))
+        let before = flow.top(39)
+        flow.scroll_by(-130.0)
+        flow.arrange(ROOM, at(16))
+        assert (flow.top(39) - before - 130.0).abs() < 0.01
+    }
+}
+
+test "a page whose first paragraph was the one held still stops at the start" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(1)
+        flow.add(prose(1, many(80)))
+        flow.keep_in_place(Key { item: 0 })
+        flow.scroll_by(-4000.0)
+        flow.arrange(ROOM, at(16))
+        assert flow.top(0) == 20.0
+    }
+}
+
+test "a bubble is as wide as its widest row, also when its words wrap" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = still()
+        let side = Manner { side: .Right, across: 16.0, ground: .Some(Ground { ink: .Quiet, radius: 14.0 }) }
+        flow.show(0, [Entry { key: Key { item: 0 }, manner: side, content: .Lines(words("incomprehensibilities antidisestablishments and a")) }], .AtOnce)
+        flow.arrange(ROOM, at(0))
+        let widest: f32 = 0.0
+        let .Some(drawing) = flow.entries[0].slots[0].drawing else { assert false }
+        for row in drawing.rows { widest = std.num.max<f32>(widest, row.right()) }
+        assert drawing.rows.len() > 1
+        assert (450.0 - 16.0 - widest).abs() <= 1.0
+    }
+}
+
+test "the page stops at both ends" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(40)
+        flow.scroll_by(-90000.0)
+        flow.arrange(ROOM, at(16))
+        assert flow.top(0) == 20.0
+        flow.scroll_by(90000.0)
+        flow.arrange(ROOM, at(32))
+        let .Some(place) = flow.place_of(Key { item: 39 }) else { assert false }
+        assert (place.bottom() - 360.0).abs() < 0.01
+    }
+}
+
+test "new text moves the page only for a reader who is at the end" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(40)
+        flow.add(prose(39, "paragraph 39\n\nsecond of 39\n\nthird"))
+        flow.arrange(ROOM, at(16))
+        assert flow.is_following()
+        let .Some(place) = flow.place_of(Key { item: 39 }) else { assert false }
+        assert place.bottom() == 360.0
+        flow.scroll_by(-100.0)
+        flow.arrange(ROOM, at(32))
+        assert !flow.is_following()
+        let before = flow.top(39)
+        flow.add(prose(39, "paragraph 39\n\nsecond of 39\n\nthird\n\nfourth"))
+        flow.arrange(ROOM, at(48))
+        assert flow.top(39) == before
+        assert flow.hides_its_end()
+    }
+}
+
+test "coming back to the end follows again, and standing near it after leaving does not" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(40)
+        flow.scroll_by(-30.0)
+        flow.arrange(ROOM, at(16))
+        assert !flow.is_following()
+        flow.arrange(ROOM, at(32))
+        assert !flow.is_following()
+        flow.scroll_by(10.0)
+        flow.arrange(ROOM, at(48))
+        assert flow.is_following()
+    }
+}
+
+test "a sent message stands at the top and the answer grows below it without moving the page" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(40)
+        flow.add(lines(40, "a question"))
+        flow.pin(Key { item: 40 })
+        flow.arrange(ROOM, at(16))
+        assert flow.top(40) == 20.0
+        flow.add(prose(41, "a\n\nb\n\nc"))
+        flow.arrange(ROOM, at(32))
+        assert flow.top(40) == 20.0
+        flow.add(prose(41, "a\n\nb\n\nc\n\nd\n\ne\n\nf\n\ng\n\nh\n\ni\n\nj\n\nk"))
+        flow.arrange(ROOM, at(48))
+        assert flow.top(40) < 20.0
+        let .Some(place) = flow.place_of(Key { item: 41 }) else { assert false }
+        assert place.bottom() == 360.0
+    }
+}
+
+test "one selection runs through prose, tools and code, and copies what was written" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = still()
+        flow.add(prose(1, "Some **bold** words\n\n```rust\nlet a = 1\n```\n"))
+        flow.show(2, [lines(2, "Read one file"), Entry { key: Key { item: 2, part: 1 }, ..lines(2, "first\nsecond") }], .AtOnce)
+        flow.add(prose(3, "The end of it"))
+        flow.arrange(ROOM, at(0))
+        flow.select(.Some(Selection { anchor: Place { key: Key { item: 1 }, source: 5 }, head: Place { key: Key { item: 3 }, source: 7 } }))
+        assert flow.copied() == "**bold** words\n\n```rust\nlet a = 1\n```\n\nRead one file\nfirst\nsecond\n\nThe end"
+        assert flow.selection_boxes().len() == 6
+    }
+}
+
+test "a drag selects from where it began, also backwards, and a press alone asks the row" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = still()
+        flow.show(1, [Entry { key: Key { item: 1 }, manner: Manner { answer: .Press }, content: .Lines(words("Read one file")) }], .AtOnce)
+        flow.add(prose(2, "The end of it"))
+        flow.arrange(ROOM, at(0))
+        flow.press_at(50.0, 30.0, 1, .Place)
+        assert flow.release() == .Some(.Press(Key { item: 1 }))
+        flow.press_at(50.0 + 8.0 * 3.0, flow.top(2) + 12.0, 1, .Place)
+        flow.move_to(50.0 + 6.5 * 5.0, 30.0)
+        assert flow.copied() == "one file\n\nThe"
+        assert flow.release() is .None
+        assert flow.has_selection()
+    }
+}
+
+test "a selection keeps its words while text arrives after it and work is opened above it" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(10)
+        flow.select(.Some(Selection { anchor: Place { key: Key { item: 9 }, source: 0 }, head: Place { key: Key { item: 9 }, source: 9 } }))
+        flow.add(prose(9, "paragraph 9\n\nsecond of 9\n\nthird"))
+        flow.show(3, [lines(3, "a\nb"), Entry { key: Key { item: 3, part: 1 }, ..lines(3, "c") }], .AtOnce)
+        flow.arrange(ROOM, at(16))
+        assert flow.copied() == "paragraph"
+    }
+}
+
+test "a long output is cut into parts and only the near ones are drawn" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = still()
+        flow.add(lines(1, many(5000)))
+        flow.arrange(ROOM, at(0))
+        assert flow.entries[0].slots.len() == 157
+        assert flow.drawn() < 8
+        assert flow.height() == 5000.0 * 20.0
+    }
+}
+
+test "a row of one line ends with a sign that there is more" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = still()
+        let entry = Entry { key: Key { item: 1 }, manner: Manner { fit: .OneLine }, content: .Lines(Written.one("abcdefghij".repeat(10), gui.markdown.Voice.plain(13.0))) }
+        flow.show(1, [move entry], .AtOnce)
+        flow.arrange(ROOM, at(0))
+        let .Some(drawing) = flow.slot(At { entry: 0, slot: 0 }).drawing else { assert false }
+        assert drawing.rows.len() == 1
+        assert gui.markdown.shown(drawing).ends_with("…")
+        assert drawing.rows[0].right() <= 450.0
+    }
+}
+
+test "only the part that arrives comes in softly, and with less motion nothing does" {
+    provide { gui.markdown.EvenRuler } {
+        for choice in [gui.tokens.MotionChoice.Full, gui.tokens.MotionChoice.Reduced] {
+            let flow = Flow.empty(gui.markdown.Look { motion: choice, ..gui.markdown.SAMPLE_LOOK }, gui.theme.Theme.light())
+            flow.show(1, [prose(1, "first")], .AtOnce)
+            flow.arrange(ROOM, at(0))
+            flow.show(1, [prose(1, "first\n\nsecond")], .Softly)
+            flow.arrange(ROOM, at(100))
+            assert flow.presence(At { entry: 0, slot: 0 }) == 1.0
+            let second = flow.presence(At { entry: 0, slot: 1 })
+            assert if choice == .Full { second > 0.1 && second < 1.0 } else { second == 1.0 }
+            flow.arrange(ROOM, at(900))
+            assert flow.presence(At { entry: 0, slot: 1 }) == 1.0
+            assert !flow.is_moving()
+        }
+    }
+}
+
+test "what is asked for stays under the pointer when its row opens" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(40)
+        let before = flow.top(38)
+        flow.keep_in_place(Key { item: 38 })
+        flow.add(prose(37, "one\n\ntwo\n\nthree\n\nfour"))
+        flow.add(prose(38, "one\n\ntwo\n\nthree\n\nfour"))
+        flow.arrange(ROOM, at(16))
+        assert flow.top(38) == before
+    }
+}
+
+test "an entry that goes before the next arrangement is no longer among what is seen" {
+    provide { gui.markdown.EvenRuler } {
+        let flow = filled(3)
+        flow.show(2, [], .AtOnce)
+        assert !flow.is_moving() && flow.place_of(Key { item: 1 }) is .Some(_)
+    }
+}

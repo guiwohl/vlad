@@ -1,0 +1,88 @@
+namespace gui.flow
+
+@derive(Copy, Eq, Show)
+pub struct Place { pub key: Key, pub source: u64 }
+
+pub fn Place.is_before(place: Place, other: Place) -> bool { place.key.is_before(other.key) || (place.key == other.key && place.source < other.source) }
+
+@derive(Copy, Eq, Show)
+pub struct Selection { pub anchor: Place, pub head: Place }
+
+pub fn Selection.is_empty(selection: Selection) -> bool { selection.anchor == selection.head }
+
+fn Selection.ends(selection: Selection) -> (Place, Place) {
+    if selection.head.is_before(selection.anchor) { (selection.head, selection.anchor) } else { (selection.anchor, selection.head) }
+}
+
+fn Selection.within(selection: Selection, key: Key, length: u64) -> Option<markdown.Range> {
+    let (start, end) = selection.ends()
+    if key.is_before(start.key) || end.key.is_before(key) { return .None }
+    let from = if key == start.key { start.source } else { 0 }
+    let to = if key == end.key { end.source } else { length }
+    .Some(markdown.Range { start: std.num.min<u64>(from, length), end: std.num.min<u64>(to, length) })
+}
+
+pub fn Flow.select(mut flow: Flow, selection: Option<Selection>) { flow.selection = selection }
+
+pub fn Flow.select_all(mut flow: Flow) {
+    if flow.entries.is_empty() { return }
+    let last = flow.entries.len() - 1
+    let head = Place { key: flow.entries[last].key, source: flow.entries[last].length() }
+    flow.selection = .Some(Selection { anchor: Place { key: flow.entries[0].key, source: 0 }, head })
+}
+
+pub fn Flow.has_selection(flow: Flow) -> bool { if flow.selection is .Some(selection) { !selection.is_empty() } else { false } }
+
+pub fn Flow.copied(flow: Flow) -> str {
+    let .Some(selection) = flow.selection else { return "" }
+    let text = ""
+    let before: Option<u64> = .None
+    for i in 0..flow.entries.len() {
+        let held = flow.entries[i]
+        if held.body is .Room(_) { continue }
+        let .Some(range) = selection.within(held.key, held.length()) else { continue }
+        let part = held.text_in(range)
+        if before is .Some(last) && !text.is_empty() { text.push(between(flow.entries[last], held)) }
+        text.push(if held.body is .Prose(_) && range.end == held.length() { part.trim_end() } else { part })
+        before = .Some(i)
+    }
+    text
+}
+
+priv fn between(above: Held, below: Held) -> str { if above.body is .Lines(_) && below.body is .Lines(_) && above.key.item == below.key.item { "\n" } else { "\n\n" } }
+
+priv const EMPTY_ROW_WIDTH: f32 = 6.0
+
+priv const ABOVE_BASELINE: f32 = 1.05
+
+priv const TALLNESS: f32 = 1.4
+
+fn Flow.selection_boxes(flow: Flow) -> Vec<ui.Rect> {
+    let boxes: Vec<ui.Rect> = []
+    let .Some(selection) = flow.selection else { return boxes }
+    if selection.is_empty() { return boxes }
+    for seen in flow.seen {
+        let held = flow.entries[seen.at.entry]
+        let .Some(range) = selection.within(held.key, held.length()) else { continue }
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        for row in drawing.rows {
+            if row.end() < range.start || row.start() > range.end || range.is_empty() { continue }
+            let left = row.x_of(std.num.max<u64>(range.start, row.start()))
+            let right = if range.end > row.end() { row.right() } else { row.x_of(range.end) }
+            let width = if row.start() == row.end() { EMPTY_ROW_WIDTH } else { right - left }
+            if width <= 0.0 { continue }
+            boxes.push(ui.Rect.new(left, seen.top + row.baseline - row.size * ABOVE_BASELINE, width, row.size * TALLNESS))
+        }
+    }
+    boxes
+}
+
+pub fn Flow.place_at(flow: Flow, x: f32, y: f32) -> Option<Place> {
+    let nearest: Option<Seen> = .None
+    for seen in flow.seen { if nearest is .None || seen.top <= y { nearest = .Some(seen) } }
+    let .Some(seen) = nearest else { return .None }
+    let held = flow.entries[seen.at.entry]
+    let .Some(drawing) = flow.slot(seen.at).drawing else { return .Some(Place { key: held.key, source: 0 }) }
+    let .Some(row) = drawing.row_at(x, y - seen.top) else { return .Some(Place { key: held.key, source: 0 }) }
+    .Some(Place { key: held.key, source: drawing.rows[row].source_at(x) })
+}

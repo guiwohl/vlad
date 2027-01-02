@@ -14,6 +14,8 @@ import cases_core_more
 import cases_core_past
 import cases_core_person
 import cases_core_queue
+import cases_core_reopen
+import cases_core_shell
 import cases_person
 import cases_session
 import cases_talk

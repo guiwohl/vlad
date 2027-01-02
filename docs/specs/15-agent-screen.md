@@ -6,7 +6,8 @@ one to the other at any moment, also in the middle of an answer. This document s
 ## One program, two views
 
 - The agent's own interactive program runs in its terminal, as always. It is the only process of the session.
-- The screen never starts, ends or resumes an agent in order to be shown. Turning the view changes what is drawn and nothing else.
+- The screen never starts, ends or resumes an agent by itself. Turning the view changes what is drawn and nothing else.
+  Only the person can ask for a session that began without its screen to be reopened with it, see below.
 - Nothing the person wrote is lost by turning: what stands unsent in the screen stays there, and so does what stands
   unsent in the terminal.
 - A session whose feed is missing shows its terminal and says why. The screen never guesses.
@@ -87,7 +88,37 @@ at once, earlier ones by pages, running text as it is added, large outputs, diff
 a slow line carries only what is new, and no client has to take a whole conversation because one letter was added.
 
 `agents.screen` decides whether a session is given the feed. It is off by default, and off means that the agent is
-started exactly as without the screen. A session that runs when it is turned on shows its conversation from its next start.
+started exactly as without the screen. A session that runs when it is turned on shows its conversation from its next start, or once it is reopened.
+
+### Reopening a session that began without its screen
+
+Where such a session has no conversation to show, its switch offers to reopen it, and the person decides. Claude is ended
+by the keys a person uses, Ctrl+D twice, and goes on in the same tab: one Vlad started is started again as after a restart
+of Vlad, one typed in a shell is typed again by that shell with the words it was started with. Both are given the mod and
+`--resume` with their conversation.
+
+- What Claude does, and which conversation it holds, is read from the file it keeps for its own process. Without that
+  file, without a record of the conversation, or when another tab holds it too, nothing is done. A Claude nothing was said
+  to has nothing to keep and begins anew.
+- Nothing is ended while Claude works, waits for an answer, has commands in the background, or has unsent words in its
+  box. The box is read from the terminal. For the first and the third Vlad offers to wait and reopen it when it finishes.
+  With words in the box Ctrl+D does nothing, so words typed in the last moment are safe as well.
+- A Claude that does not end within eight seconds goes on as it was. One that does not come back leaves its tab ended,
+  with its last words and the key that starts it again. It never begins another conversation in its place.
+- A first prompt given at the start is not sent again. Words that Vlad does not know, or that may hold a secret, are not
+  typed: it says so, and the person starts it again.
+
+All such sessions are reopened by one act, `vlad agents reopen` or the button under the agent screen in Settings, which is
+there only while the setting is on. The core first looks at each of them and tells three numbers: at rest and reopened now,
+reopened when they finish, and left alone because the conversation or the start is not known for sure. Nothing is ended
+before the person has agreed to the numbers. Each session then follows the rules above, and at most three are ended at the
+same time.
+
+A shell tab is given the socket and, by `CLAUDE_CODE_PLUGIN_DIRS`, the folder of the mod, so a Claude the person types
+there has the screen as well. Folders the person names in that variable stay, before the one of Vlad. The variable is not
+documented by its maker; `run.py "in a shell"` proves it. Only the Claude in front of the shell is heard: not one that
+prints with `-p`, one that another agent or a script runs, one in the background, or one below tmux. When it ends, or is
+put to sleep, the tab is a plain terminal again.
 
 ## Everything the terminal can do
 
@@ -97,7 +128,10 @@ against the commands the installed agent names:
 1. **Native.** Vlad has its own drawing for it.
 2. **Set in.** The agent draws it in the terminal alone, such as signing in, trusting a folder or a rare panel. The
    screen then shows that part of the living terminal in a sheet over the conversation, with the keys going to it, and
-   closes it when the agent is done. Nobody has to turn the view for it.
+   closes it when the agent is done. Nobody has to turn the view for it. The terminal keeps its size. Escape goes to
+   the agent. The button of the sheet and the switch leave without closing the panel, and a line in the conversation
+   then says that the agent waits in the terminal. An agent that has not begun to speak after a few seconds is set in
+   too, since it may be asking to sign in or to trust a folder.
 3. **Not there.** Empty. An item may not be released in this class.
 
 A command Vlad has never heard of is set in, so a new version of an agent never lacks anything.

@@ -1,0 +1,186 @@
+namespace gui.conversation
+
+@derive(Copy, Eq, Show)
+pub enum Standing { Going, Done, Failed, Refused, Stopped }
+
+@derive(Copy, Eq, Show)
+pub enum Clause { Changed, Ran, Read, Searched, Fetched, Used, Helped, Asked, Planned, Thought }
+
+@derive(Copy, Eq, Show)
+pub enum Wording { Words, Code }
+
+@derive(Eq, Show)
+pub struct Phrase { pub verb: str, pub object: str, pub wording: Wording = .Words }
+
+@derive(Eq, Show)
+pub struct Step { pub clause: Clause, pub standing: Standing, pub phrase: Phrase, pub seconds: Option<u64> }
+
+priv const CLAUSES: [Clause; 10] = [.Changed, .Ran, .Read, .Searched, .Fetched, .Used, .Helped, .Asked, .Planned, .Thought]
+
+priv const MOST_CLAUSES: u64 = 3
+
+pub fn clause_of(tool: contract.conversation.Tool) -> Clause {
+    match tool {
+        .Command { .. } => .Ran
+        .Reading(_) => .Read
+        .Search(_) => .Searched
+        .Change(_) => .Changed
+        .Fetch(_) => .Fetched
+        .Delegation(_) => .Helped
+        .Inquiry(_) => .Asked
+        .Plan(_) => .Planned
+        .Borrowed { .. } | .Skill(_) | .Other { .. } => .Used
+    }
+}
+
+pub fn standing_of(state: contract.conversation.CallState) -> Standing {
+    match state {
+        .Preparing(_) | .Running(_) => .Going
+        .Ended { outcome, .. } => standing_after(outcome)
+    }
+}
+
+pub fn standing_after(outcome: contract.conversation.Outcome) -> Standing {
+    match outcome {
+        .Succeeded { .. } => .Done
+        .Failed(_) => .Failed
+        .Refused(_) => .Refused
+        .Stopped => .Stopped
+    }
+}
+
+pub fn phrase_of(tool: contract.conversation.Tool, standing: Standing, folder: str) -> Phrase {
+    Phrase { verb: verb_of(clause_of(tool), standing), object: object_of(tool, folder), wording: if tool is .Command { .. } { .Code } else { .Words } }
+}
+
+pub fn verb_of(clause: Clause, standing: Standing) -> str {
+    let (present, past, plain) = match clause {
+        .Changed => ("Changing", "Changed", "change")
+        .Ran => ("Running", "Ran", "run")
+        .Read => ("Reading", "Read", "read")
+        .Searched => ("Searching for", "Searched for", "search for")
+        .Fetched => ("Opening", "Opened", "open")
+        .Used => ("Using", "Used", "use")
+        .Helped => ("Helper:", "Helper:", "send a helper to")
+        .Asked => ("Asking", "Asked", "ask")
+        .Planned => ("Planning", "Planned", "plan")
+        .Thought => ("Thinking", "Thought", "think")
+    }
+    match standing {
+        .Going => present
+        .Done => past
+        .Failed => if clause == .Ran || clause == .Helped { past } else { "Could not $plain" }
+        .Refused => "Did not $plain"
+        .Stopped => "Stopped ${std.text.lower(present)}"
+    }
+}
+
+pub fn path_from(folder: str, path: contract.Path) -> str {
+    if folder.is_empty() || !path.text.starts_with("$folder/") { return path.text.clone() }
+    path.text[folder.len() + 1..].clone()
+}
+
+fn object_of(tool: contract.conversation.Tool, folder: str) -> str {
+    match tool {
+        .Command { line, .. } => line.replace("\n", " ")
+        .Reading(path) => path_from(folder, path)
+        .Search(words) => words.clone()
+        .Change(change) => path_from(folder, change.path)
+        .Fetch(address) => address.clone()
+        .Delegation(description) => description.clone()
+        .Inquiry(questions) => if questions.is_empty() { "a question" } else { questions[0].words.clone() }
+        .Plan(_) => "the work"
+        .Borrowed { server, tool: name, .. } => "$name of $server"
+        .Skill(name) => "the skill $name"
+        .Other { name, .. } => name.clone()
+    }
+}
+
+pub fn sentence_of(steps: [Step]) -> str {
+    let clauses: Vec<str> = []
+    for clause in CLAUSES {
+        let count: u64 = 0
+        for step in steps { if step.clause == clause && (step.standing == .Done || (clause == .Ran && step.standing == .Failed)) { count += 1 } }
+        if count > 0 && (clause != .Thought || clauses.is_empty()) { clauses.push(said(clause, count)) }
+    }
+    if clauses.is_empty() { return "Nothing done" }
+    let more = clauses.len() > MOST_CLAUSES
+    clauses.truncate(MOST_CLAUSES)
+    if more { clauses.push("more") }
+    capitalised(joined(clauses))
+}
+
+pub fn count_of(steps: [Step], standing: Standing) -> u64 {
+    let count: u64 = 0
+    for step in steps { if step.standing == standing { count += 1 } }
+    count
+}
+
+pub fn worst_of(steps: [Step]) -> Standing {
+    for standing in [Standing.Failed, .Refused, .Stopped] { if count_of(steps, standing) > 0 { return standing } }
+    .Done
+}
+
+priv fn said(clause: Clause, count: u64) -> str {
+    match clause {
+        .Changed => "changed ${counted(count, "file", "files")}"
+        .Ran => "ran ${counted(count, "command", "commands")}"
+        .Read => "read ${counted(count, "file", "files")}"
+        .Searched => if count == 1 { "searched once" } else { "searched $count times" }
+        .Fetched => "opened ${counted(count, "page", "pages")}"
+        .Used => "used ${counted(count, "tool", "tools")}"
+        .Helped => "sent ${counted(count, "helper", "helpers")}"
+        .Asked => "asked ${counted(count, "question", "questions")}"
+        .Planned => "made a plan"
+        .Thought => "thought"
+    }
+}
+
+fn counted(count: u64, one: str, many: str) -> str { if count == 1 { "1 $one" } else { "$count $many" } }
+
+priv fn joined(clauses: [str]) -> str {
+    let text = ""
+    for i in 0..clauses.len() {
+        if i > 0 { text.push(if i + 1 == clauses.len() { " and " } else { ", " }) }
+        text.push(clauses[i])
+    }
+    text
+}
+
+fn capitalised(text: str) -> str { if text.is_empty() { "" } else { "${std.text.upper(text[..1])}${text[1..]}" } }
+
+pub fn live_phrase(steps: [Step]) -> Phrase {
+    let helpers: u64 = 0
+    let latest: Option<u64> = .None
+    for at in 0..steps.len {
+        if steps[at].standing != .Going { continue }
+        latest = .Some(at)
+        if steps[at].clause == .Helped { helpers += 1 }
+    }
+    if helpers > 1 { return Phrase { verb: "", object: "$helpers helpers are working" } }
+    let .Some(at) = latest else { return Phrase { verb: "", object: "Working" } }
+    steps[at].phrase.clone()
+}
+
+pub fn duration(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    if seconds < 3600 { return "${seconds / 60} min ${seconds % 60} s" }
+    "${seconds / 3600} h ${seconds % 3600 / 60} min"
+}
+
+pub fn thousands(count: u64) -> str {
+    if count < 1_000 { return "$count" }
+    if count < 1_000_000 { return "${count / 1_000} k" }
+    "${count / 1_000_000}.${count % 1_000_000 / 100_000} M"
+}
+
+pub fn mode_name(mode: contract.conversation.Mode) -> str {
+    match mode {
+        .AskEach => "Ask each time"
+        .AcceptChanges => "Accept changes"
+        .Planning => "Plan first"
+        .Automatic => "Automatic"
+        .Unrestricted => "No limits"
+        .Other(name) => name.clone()
+    }
+}

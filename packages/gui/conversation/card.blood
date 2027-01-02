@@ -1,0 +1,175 @@
+namespace gui.conversation
+
+priv const CARD_TITLE: f32 = 22.0
+
+priv const CHOICE_ROW: f32 = 46.0
+
+priv const ANSWERS: f32 = 28.0
+
+fn Screen.height_of_card(screen: Screen, talk: contract.conversation.Snapshot) -> f32 {
+    if screen.asked == .Held { return 0.0 }
+    let .Some(asking) = screen.asking(talk) else { return 0.0 }
+    let around = COMPOSER_PAD * 3.0 + gui.tokens.SPACE_SMALL + screen.places.card_body + screen.height_of_answers()
+    match asking.asked {
+        .Permission { .. } => around + CARD_TITLE + screen.wordings.reason.height + screen.height_of_rules()
+        .Questions(_) => around + asking.choices(screen.replying).len().to_f32() * CHOICE_ROW
+        .Plan { .. } => around + CARD_TITLE
+    }
+}
+
+priv fn Screen.height_of_answers(screen: Screen) -> f32 { std.num.max<f32>(screen.wordings.warning.height, ANSWERS) }
+
+priv fn Screen.height_of_rules(screen: Screen) -> f32 {
+    let height: f32 = 0.0
+    for rule in screen.wordings.rules { height += height_of_rule(rule) }
+    height
+}
+
+priv fn height_of_rule(rule: gui.markdown.Drawing) -> f32 { std.num.max<f32>(rule.height, ANSWERS) + gui.tokens.SPACE_MEDIUM }
+
+priv fn contract.conversation.Asking.choices(asking: contract.conversation.Asking, replying: Replying) -> Vec<contract.conversation.Choice> {
+    let .Questions(questions) = asking.asked else { return [] }
+    if replying.question < questions.len() { questions[replying.question].choices.clone() } else { [] }
+}
+
+fn show_card(screen: Screen, mut v: ui.View<Message>, asking: contract.conversation.Asking) {
+    v.col("asked", ui.Box { h: .Fill, pad: ui.Insets { top: COMPOSER_PAD, bottom: COMPOSER_PAD } }) { mut v =>
+        match asking.asked {
+            .Permission { .. } => show_permission(screen, mut v, asking)
+            .Questions(questions) => show_question(screen, mut v, questions)
+            .Plan { continues_in, .. } => show_plan(screen, mut v, title_of(asking.asked, screen.beside.folder), continues_in)
+        }
+    }
+    v.on_input { move event => swallow(event) }
+}
+
+priv fn show_gap(mut v: ui.View<Message>, key: str, height: f32) { v.col(key, ui.Box { h: .Fixed(height) }) { mut _ => } }
+
+priv fn inside_card(height: f32) -> ui.Box { ui.Box { h: .Fixed(height), align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.xy(COMPOSER_PAD, 0.0) } }
+
+priv fn show_title(screen: Screen, mut v: ui.View<Message>, title: str, change: Option<contract.conversation.Change>) {
+    let look = screen.look
+    v.row("title", inside_card(CARD_TITLE)) { mut v =>
+        icons.show(mut v, "icon", .Agent(.Waiting), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.waiting.ink() })
+        gui.parts.words_in(mut v, "words", title, .Label, look.theme.text, screen.places.dock.width - ROOM_BESIDE_A_TITLE, look.theme.measure)
+        v.space()
+        if change is .Some(shown) {
+            gui.parts.words(mut v, "added", "+${shown.added_lines}", .Body, look.theme.code.added, look.theme.measure)
+            gui.parts.words(mut v, "removed", "−${shown.removed_lines}", .Body, look.theme.code.removed, look.theme.measure)
+        }
+    }
+}
+
+priv const ROOM_BESIDE_A_TITLE: f32 = 140.0
+
+fn show_laid(mut v: ui.View<Message>, key: str, drawing: gui.markdown.Drawing, width: f32, theme: gui.theme.Theme) {
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(drawing.height) }) { mut v =>
+        gui.markdown.paint_words(mut v, drawing, gui.markdown.Offset { x: 0.0, y: 0.0 }, drawing.height, theme)
+    }
+}
+
+priv fn show_permission(screen: Screen, mut v: ui.View<Message>, asking: contract.conversation.Asking) {
+    let look = screen.look
+    let .Permission { rules, .. } = asking.asked else { return }
+    let whole = screen.is_whole(asking)
+    show_title(screen, mut v, title_of(asking.asked, screen.beside.folder), screen.change_asked(asking))
+    if screen.wordings.reason.height > 0.0 {
+        v.row("reason", ui.Box { pad: ui.Insets.xy(COMPOSER_PAD, 0.0) }) { mut v =>
+            show_laid(mut v, "words", screen.wordings.reason, screen.places.dock.width - COMPOSER_PAD * 2.0, look.theme)
+            v.describe(0, reason_of(asking.asked))
+        }
+    }
+    show_gap(mut v, "gap", gui.tokens.SPACE_SMALL)
+    v.stack("subject", ui.Box { h: .Fixed(screen.places.card_body), style: v.style(ui.Style { bg: .Some(look.theme.surface.ink()) }) }) { mut v => show_card_flow(screen, mut v) }
+    show_gap(mut v, "before answers", COMPOSER_PAD)
+    for at in 0..screen.wordings.rules.len() { show_rule(screen, mut v, rules[at], at, whole) }
+    v.row("answers", inside_card(screen.height_of_answers())) { mut v =>
+        if screen.wordings.warning.height > 0.0 {
+            show_laid(mut v, "warning", screen.wordings.warning, screen.width_of_warning(), look.theme)
+            v.describe(0, warning_of(asking.asked))
+        } else if !whole { gui.parts.words(mut v, "cut", "The rest of this change is on its way", .Body, look.theme.quiet_text, look.theme.measure) }
+        v.space()
+        gui.parts.button(mut v, "refuse", "Refuse", .Secondary, look, .Decided(.Refuse { words: "", after: .GoOn }))
+        if whole { gui.parts.button(mut v, "allow", "Allow", .Primary, look, .Decided(.Allow(.None))) } else { gui.parts.disabled_button(mut v, "allow", "Allow", "See the whole change first", look) }
+    }
+}
+
+priv fn show_rule(screen: Screen, mut v: ui.View<Message>, rule: str, at: u64, whole: bool) {
+    let drawing = screen.wordings.rules[at]
+    let look = screen.look
+    v.row("rule $at", ui.Box { h: .Fixed(height_of_rule(drawing)), align: .Start, pad: ui.Insets.xy(COMPOSER_PAD, 0.0) }) { mut v =>
+        v.row("words", ui.Box { w: .Hug, h: .Fixed(std.num.max<f32>(drawing.height, ANSWERS)), align: .Center }) { mut v =>
+            show_laid(mut v, "laid", drawing, screen.places.dock.width - COMPOSER_PAD * 2.0 - ROOM_OF_A_RULE_BUTTON, look.theme)
+            v.describe(0, rule)
+        }
+        v.space()
+        if whole { gui.parts.button(mut v, "always", "Always allow", .Secondary, look, .Decided(.AllowFromNowOn(at.to_u32()))) } else { gui.parts.disabled_button(mut v, "always", "Always allow", "See the whole change first", look) }
+    }
+}
+
+priv fn show_plan(screen: Screen, mut v: ui.View<Message>, title: str, continues_in: [contract.conversation.Mode]) {
+    let look = screen.look
+    show_title(screen, mut v, title, .None)
+    show_gap(mut v, "gap", gui.tokens.SPACE_SMALL)
+    v.stack("plan", ui.Box { h: .Fixed(screen.places.card_body) }) { mut v => show_card_flow(screen, mut v) }
+    show_gap(mut v, "before answers", COMPOSER_PAD)
+    v.row("answers", inside_card(ANSWERS)) { mut v =>
+        v.space()
+        gui.parts.button(mut v, "back", "Keep planning", .Secondary, look, .Decided(.SendPlanBack("")))
+        for back in 0..continues_in.len {
+            let at = continues_in.len - 1 - back
+            gui.parts.button(mut v, "approve $at", plan_words(continues_in[at]), if at == 0 { .Primary } else { .Secondary }, look, .Decided(.ApprovePlan(continues_in[at].clone())))
+        }
+    }
+}
+
+priv fn plan_words(mode: contract.conversation.Mode) -> str {
+    match mode {
+        .AskEach => "Begin, ask each time"
+        .AcceptChanges => "Begin"
+        _ => "Begin, ${std.text.lower(mode_name(mode))}"
+    }
+}
+
+priv fn show_question(screen: Screen, mut v: ui.View<Message>, questions: [contract.conversation.Question]) {
+    let look = screen.look
+    let at_question = std.num.min<u64>(screen.replying.question, questions.len - 1)
+    let question = questions[at_question]
+    v.stack("title", ui.Box { h: .Fixed(screen.places.card_body) }) { mut v => show_card_flow(screen, mut v) }
+    show_gap(mut v, "gap", gui.tokens.SPACE_SMALL)
+    v.col("choices", ui.Box { pad: ui.Insets.xy(COMPOSER_PAD - gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
+        for at in 0..question.choices.len() { show_choice(screen, mut v, question.choices[at], at, question.picking) }
+    }
+    show_gap(mut v, "before answers", COMPOSER_PAD)
+    v.row("answers", inside_card(ANSWERS)) { mut v =>
+        let words = if questions.len > 1 { "Question ${at_question + 1} of ${questions.len}" } else if question.picking == .Several { "Choose as many as you like" } else { "Or write an answer of your own below" }
+        gui.parts.words(mut v, "own", words, .Body, look.theme.quiet_text, look.theme.measure)
+        v.space()
+        if at_question > 0 { gui.parts.button(mut v, "back", "Back", .Secondary, look, .QuestionLeft) }
+        let label = if at_question + 1 < questions.len { "Next" } else { "Send answer" }
+        if screen.replying.picks.is_empty() { gui.parts.disabled_button(mut v, "answer", label, "Choose an answer first", look) } else { gui.parts.button(mut v, "answer", label, .Primary, look, .PicksGiven) }
+    }
+}
+
+priv fn show_choice(screen: Screen, mut v: ui.View<Message>, choice: contract.conversation.Choice, at: u64, picking: contract.conversation.Picking) {
+    let look = screen.look
+    let chosen = screen.replying.picks.contains(at)
+    let resting = ui.Style { radius: gui.tokens.RADIUS_SMALL, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }.with_focus_for(v.scope_id().child("choice $at"))
+    let style = v.style(if chosen { gui.parts.chosen_in_panel(resting, look.theme) } else { resting })
+    v.row("choice $at", ui.Box { h: .Fixed(CHOICE_ROW), align: .Center, gap: gui.tokens.SPACE_MEDIUM, style, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
+        v.on_click(.Picked(at))
+        v.describe_click_label(choice.label)
+        if picking == .One { v.describe_radio(chosen) }
+        gui.parts.key_cap(mut v, "${at + 1}", gui.parts.CapInk.usual(look.theme), look)
+        v.col("words", ui.Box {}) { mut v =>
+            let room = screen.places.dock.width - 110.0
+            gui.parts.words_in(mut v, "label", choice.label, .Label, look.theme.text, room, look.theme.measure)
+            gui.parts.words_in(mut v, "detail", choice.explanation, .Caption, look.theme.quiet_text, room, look.theme.measure)
+        }
+        if chosen { icons.show(mut v, "chosen", .Action(.Confirm), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.text.ink() }) }
+    }
+}
+
+priv fn show_card_flow(screen: Screen, mut v: ui.View<Message>) {
+    v.scope("flow", { move event => .Card(event) }) { mut v => gui.flow.draw(screen.card, mut v, { move event => event }, { mut _ => }) }
+}

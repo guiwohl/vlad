@@ -1,0 +1,230 @@
+namespace gui.conversation
+
+pub struct Composer {
+    pub draft: Draft
+    pub attachments: Vec<Attachment>
+    pub offer: Option<Offer>
+    priv drawing: gui.markdown.Drawing
+    priv hint: gui.markdown.Drawing
+    priv width: f32
+    priv scrolled: f32
+    priv focus: Focus
+    priv press: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Focus { Here, Elsewhere }
+
+priv const LEAST_LINES: f32 = 2.0
+
+priv const MOST_LINES: f32 = 9.0
+
+pub const COMPOSER_PAD: f32 = 14.0
+
+pub const ATTACHMENT: f32 = 64.0
+
+pub const FOOT: f32 = 28.0
+
+pub fn Composer.empty() -> Composer {
+    Composer { draft: Draft.empty(), attachments: [], offer: .None, drawing: gui.markdown.Drawing.empty(), hint: gui.markdown.Drawing.empty(), width: 0.0, scrolled: 0.0, focus: .Here, press: .None }
+}
+
+pub fn Composer.arrange(mut composer: Composer, mut sheet: gui.markdown.Sheet, width: f32, beside: Beside, hint: str) needs { gui.markdown.Ruler } {
+    composer.width = std.num.max<f32>(width - COMPOSER_PAD * 2.0, 1.0)
+    let passage = composer_passage(composer.draft.text(), beside, mut sheet.measures)
+    let setting = gui.markdown.Setting { size: READING_SIZE, line_height: READING_LINE }
+    let _ = sheet.flow(passage, gui.markdown.Frame { left: 0.0, width: composer.width }, setting, .Prose)
+    composer.drawing = sheet.finished()
+    composer.hint = sheet.lay_words(hint, gui.markdown.Frame { left: HINT_EDGE, width: composer.width - HINT_EDGE }, gui.markdown.Voice { ink: .Quiet, ..gui.markdown.Voice.plain(READING_SIZE) }, setting)
+    composer.keep_caret_in_sight()
+}
+
+priv const HINT_EDGE: f32 = gui.tokens.CARET_WIDTH * 2.0
+
+fn gui.markdown.Sheet.lay_words(mut sheet: gui.markdown.Sheet, text: str, frame: gui.markdown.Frame, voice: gui.markdown.Voice, setting: gui.markdown.Setting) -> gui.markdown.Drawing needs { gui.markdown.Ruler } {
+    let passage = gui.markdown.Passage.at(0)
+    passage.write(mut sheet.measures, text, voice, 0, .Letters)
+    let _ = sheet.flow(passage, frame, setting, voice.face)
+    sheet.finished()
+}
+
+priv fn composer_passage(text: str, beside: Beside, mut measures: gui.markdown.Measures) -> gui.markdown.Passage needs { gui.markdown.Ruler } {
+    let voice = gui.markdown.Voice.plain(READING_SIZE)
+    let named = gui.markdown.Voice { ink: .Link, ..voice }
+    let passage = gui.markdown.Passage.at(0)
+    loop (start: u64 = 0) {
+        let end = gui.markdown.line_end(text, start)
+        loop (at: u64 = start) {
+            if at >= end { break }
+            let stop = text[..end].find_from(" ", at) ?? end
+            let word = text[at..stop]
+            passage.write(mut measures, word, if names_something(word, at, beside) { named } else { voice }, at, .Letters)
+            if stop < end { passage.write(mut measures, " ", voice, stop, .Letters) }
+            continue(stop + 1)
+        }
+        if end >= text.len() { break }
+        passage.new_line(voice, end, end + 1)
+        continue(end + 1)
+    }
+    passage
+}
+
+priv fn names_something(word: str, at: u64, beside: Beside) -> bool {
+    if word.len() < 2 { return false }
+    if word.starts_with("@") { return beside.files.any({ path => path == word[1..] }) }
+    at == 0 && word.starts_with("/") && beside.commands.any({ command => command.name == word[1..] })
+}
+
+pub fn Composer.text_height(composer: Composer) -> f32 {
+    std.num.clamp<f32>(composer.drawing.height, LEAST_LINES * READING_LINE, MOST_LINES * READING_LINE)
+}
+
+pub fn Composer.height(composer: Composer) -> f32 {
+    let pictures = if composer.attachments.is_empty() { 0.0 } else { ATTACHMENT + gui.tokens.SPACE_MEDIUM }
+    gui.tokens.SPACE_MEDIUM + pictures + composer.text_height() + gui.tokens.SPACE_SMALL + FOOT + gui.tokens.SPACE_SMALL
+}
+
+pub fn Composer.scroll_offset(composer: Composer) -> f32 { composer.scrolled }
+
+priv fn Composer.furthest(composer: Composer) -> f32 { std.num.max<f32>(composer.drawing.height - composer.text_height(), 0.0) }
+
+priv fn Composer.keep_caret_in_sight(mut composer: Composer) {
+    composer.scrolled = std.num.clamp<f32>(composer.scrolled, 0.0, composer.furthest())
+    let .Some(place) = composer.drawing.caret_place(composer.draft.caret().head, .Forward) else { return }
+    let row = composer.drawing.rows[place.row]
+    if row.top < composer.scrolled { composer.scrolled = row.top }
+    let bottom = row.top + row.height
+    if bottom > composer.scrolled + composer.text_height() { composer.scrolled = bottom - composer.text_height() }
+}
+
+@derive(Eq, Show)
+pub enum DraftMessage {
+    Typed(str)
+    Edited(Edit)
+    Strode { stride: Stride, reach: gui.flow.Reach }
+    Climbed { rows: i64, reach: gui.flow.Reach }
+    Pressed { x: f32, y: f32, clicks: u32, reach: gui.flow.Reach }
+    Moved { x: f32, y: f32 }
+    Released
+    Rolled(f32)
+    Focused
+    Blurred
+    ChoseAll
+    Undone
+    Redone
+}
+
+pub fn Composer.update(mut composer: Composer, message: DraftMessage) {
+    match message {
+        .Typed(text) => composer.draft.type_in(text)
+        .Edited(edit) => composer.draft.edit(edit)
+        .Strode { stride, reach } => composer.draft.step(stride, reach)
+        .Climbed { rows, reach } => composer.climb(rows, reach)
+        .Pressed { x, y, clicks, reach } => composer.press_at(x, y, clicks, reach)
+        .Moved { x, y } => if composer.press is .Some(anchor) {
+            composer.draft.place(anchor, .Place)
+            composer.draft.place(composer.source_at(x, y), .Extend)
+        }
+        .Released => composer.press = .None
+        .Rolled(down) => composer.scrolled = std.num.clamp<f32>(composer.scrolled + down, 0.0, composer.furthest())
+        .Focused => composer.focus = .Here
+        .Blurred => composer.focus = .Elsewhere
+        .ChoseAll => composer.draft.choose_all()
+        .Undone => composer.draft.undo()
+        .Redone => composer.draft.redo()
+    }
+}
+
+priv fn Composer.press_at(mut composer: Composer, x: f32, y: f32, clicks: u32, reach: gui.flow.Reach) {
+    let at = composer.source_at(x, y)
+    if clicks < 2 {
+        composer.draft.place(at, reach)
+        composer.press = .Some(composer.draft.caret().anchor)
+        return
+    }
+    let text = composer.draft.text()
+    let range = if clicks == 2 { gui.markdown.word_around(text, at) } else { markdown.Range { start: gui.markdown.line_start(text, at), end: gui.markdown.line_end(text, at) } }
+    composer.draft.place(range.start, .Place)
+    composer.draft.place(range.end, .Extend)
+}
+
+priv fn Composer.source_at(composer: Composer, x: f32, y: f32) -> u64 {
+    let .Some(row) = composer.drawing.row_at(x, y + composer.scrolled) else { return 0 }
+    composer.drawing.rows[row].source_at(x)
+}
+
+priv fn Composer.climb(mut composer: Composer, rows: i64, reach: gui.flow.Reach) {
+    let head = composer.draft.caret().head
+    let .Some(place) = composer.drawing.caret_place(head, .Forward) else { return }
+    let to = place.row.to_i64() + rows
+    if to < 0 { return composer.draft.place(0, reach) }
+    if to >= composer.drawing.rows.len().to_i64() { return composer.draft.place(composer.draft.text().len(), reach) }
+    composer.draft.place(composer.drawing.rows[to.to_u64()].source_at(place.x), reach)
+}
+
+pub fn Composer.is_at_first_row(composer: Composer) -> bool {
+    let .Some(place) = composer.drawing.caret_place(composer.draft.caret().head, .Forward) else { return true }
+    place.row == 0
+}
+
+pub fn show_draft(mut v: ui.View<DraftMessage>, composer: Composer, theme: gui.theme.Theme) {
+    let height = composer.text_height()
+    v.stack("draft", ui.Box { w: .Fixed(composer.width), h: .Fixed(height), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let offset = gui.markdown.Offset { x: 0.0, y: 0.0 - composer.scrolled }
+        gui.markdown.paint_boxes(mut v, composer.chosen_boxes(), theme.text_selection.ink())
+        v.stack("letters", ui.Box { h: .Fill }) { mut v =>
+            gui.markdown.paint_words(mut v, if composer.draft.text().is_empty() { composer.hint } else { composer.drawing }, offset, height, theme)
+            if composer.focus == .Here && composer.draft.caret().range().is_empty() && composer.drawing.caret_place(composer.draft.caret().head, .Forward) is .Some(place) {
+                let at = ui.Rect.new(std.f32.round(place.x), place.top - composer.scrolled + 1.0, gui.tokens.CARET_WIDTH, place.height - 2.0)
+                let _ = v.paint_rect(ui.PaintRect { at, fill: theme.text.ink(), radius: 1.0 })
+            }
+        }
+    }
+    v.describe(0, composer.draft.text())
+    v.on_input { move event => draft_answer(event) }
+}
+
+priv fn Composer.chosen_boxes(composer: Composer) -> Vec<ui.Rect> {
+    let boxes: Vec<ui.Rect> = []
+    let range = composer.draft.caret().range()
+    if range.is_empty() { return boxes }
+    for row in composer.drawing.rows {
+        if row.end() < range.start || row.start() >= range.end { continue }
+        let left = row.x_of(std.num.max<u64>(range.start, row.start()))
+        let right = if range.end > row.end() { row.right() + gui.tokens.SPACE_TIGHT } else { row.x_of(range.end) }
+        boxes.push(ui.Rect.new(left, row.top - composer.scrolled, right - left, row.height))
+    }
+    boxes
+}
+
+priv fn draft_answer(event: ui.InputEvent) -> ui.Reply<DraftMessage> {
+    let reach: gui.flow.Reach = if event.mods.shift { .Extend } else { .Place }
+    match event.kind {
+        .Down { button: .Left, clicks } => .Send(.Pressed { x: event.x, y: event.y, clicks, reach })
+        .Move => .Send(.Moved { x: event.x, y: event.y })
+        .Up { .. } | .Cancel => .Send(.Released)
+        .Wheel { dy, .. } => .Send(.Rolled(dy))
+        .Text { text } => .Send(.Typed(text.clone()))
+        .Key { key, .. } => if draft_key(key, event.mods, reach) is .Some(message) { .Send(message) } else { .Pass }
+        .Focus => .Send(.Focused)
+        .Blur => .Send(.Blurred)
+        _ => .Pass
+    }
+}
+
+priv fn draft_key(key: ui.KeyIn, mods: ui.Mods, reach: gui.flow.Reach) -> Option<DraftMessage> {
+    let jumps = mods.cmd || mods.opt
+    match key {
+        .Space if !mods.cmd => .Some(.Typed(" "))
+        .Enter if mods.shift => .Some(.Edited(.NewLine))
+        .Backspace => .Some(.Edited(if jumps { .BackspaceWord } else { .Backspace }))
+        .Delete => .Some(.Edited(if jumps { .DeleteWord } else { .Delete }))
+        .Left => .Some(.Strode { stride: if jumps { .WordLeft } else { .Left }, reach })
+        .Right => .Some(.Strode { stride: if jumps { .WordRight } else { .Right }, reach })
+        .Home => .Some(.Strode { stride: if mods.cmd { .Start } else { .LineStart }, reach })
+        .End => .Some(.Strode { stride: if mods.cmd { .End } else { .LineEnd }, reach })
+        .Up => .Some(.Climbed { rows: -1, reach })
+        .Down => .Some(.Climbed { rows: 1, reach })
+        _ => .None
+    }
+}
