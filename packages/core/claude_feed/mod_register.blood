@@ -4,12 +4,15 @@ priv const REGISTER: str = r#"import { createFeed } from './feed.js'
 import { observe } from './observe.js'
 import { answerRequests } from './requests.js'
 import { followOrders } from './orders.js'
+import { readPast } from './past.js'
 
+const OTHER_SESSION = new Set(['clear', 'resume', 'fork'])
 const LONGEST_HOLD = 5000
 const TIME_TO_ASK = 50
 
 export function register(on) {
-  const feed = createFeed()
+  let introduce = async () => {}
+  const feed = createFeed(() => void introduce())
   const remarks = new Map()
   const settling = { settle: () => {} }
   const session = { turn: undefined, switching: false }
@@ -26,20 +29,17 @@ export function register(on) {
       fetch: (url, init) => $.http.fetch(url, { ...init, socketPath }),
       pause: (milliseconds) => $.clock.sleep(milliseconds),
     })
-    const [id, info, version, model, commands, mode] = await Promise.all([
-      $.session.id(), $.session.info(), $.session.version(), $.session.model(), $.command.list(),
-      $.state.get({ plugin: 'engine', key: 'mode' }),
-    ])
-    feed.report('hello', {
-      session: id,
-      transcript: info.transcriptPath,
-      version: version.version,
-      model,
-      mode: mode.value,
-      cwd: e.cwd,
-      commands: commands.map(({ name, source }) => ({ name, source })),
-    })
+    introduce = async () => {
+      const [id, version, model, mode] = await Promise.all([
+        $.session.id(), $.session.version(), $.session.model(), $.state.get({ plugin: 'engine', key: 'mode' }),
+      ])
+      const past = await readPast($, feed.remembers())
+      feed.introduce({ session: id, version: version.version, model, mode: mode.value }, past)
+      return {}
+    }
+    await introduce()
     followOrders(feed, {
+      introduce: () => introduce(),
       offer: async ({ text }) => {
         const kept = await $.prompt.read()
         await $.prompt.fill({ text, mode: 'replace' })
@@ -74,6 +74,15 @@ export function register(on) {
   on('classic.PreModelSwitch', async ($, e, next) => {
     const answer = await next(e)
     return session.switching && !answer?.permissionDecision ? { ...answer, permissionDecision: 'allow' } : answer
+  })
+
+  on('classic.SessionStart', async ($, e, next) => {
+    const answer = await next(e)
+    if (feed.isOpen() && OTHER_SESSION.has(e.source)) {
+      feed.startAnew()
+      void introduce()
+    }
+    return answer
   })
 
   observe(on, feed, session, remarks, settling)

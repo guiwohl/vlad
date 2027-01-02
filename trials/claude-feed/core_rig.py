@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -48,19 +49,28 @@ class CoreRig:
         self.followers = []
 
     def start(self):
-        words = [CLAUDE, "--debug-file", self.folder + "/debug.log", *self.flags]
-        self.vlad("config", "set", "agents.claude_command", ",".join(words))
         if self.screen:
             self.vlad("config", "set", "agents.screen", "true")
+        self.start_the_core()
+        self.vlad("space", "add", "garden", self.project)
+        self.open_claude()
+        return self
+
+    def lose_the_core(self):
+        os.kill(self.core.pid, signal.SIGKILL)
+        self.core.wait(10)
+
+    def start_the_core(self):
         self.core = subprocess.Popen([VLAD, "core", "run"], env=self.environment, cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         until(lambda: self.try_vlad("core", "status").returncode == 0, "the core to answer")
-        self.vlad("space", "add", "garden", self.project)
+
+    def open_claude(self, *flags):
+        self.vlad("config", "set", "agents.claude_command", ",".join([CLAUDE, "--debug-file", self.folder + "/debug.log", *self.flags, *flags]))
         self.tab = json.loads(self.vlad("tab", "open", "garden", "--agent", "claude", "--json"))["tab"]
         if self.screen:
             self.follower = self.live()
         else:
             until(self.agent, "the agent to start")
-        return self
 
     def try_vlad(self, *words):
         return subprocess.run([VLAD, *words], env=self.environment, cwd=self.project, capture_output=True, text=True, timeout=30)
