@@ -160,10 +160,7 @@ function Install-Vlad([bool] $isLeaving, [bool] $isReplacing) {
     }
 
     function Get-DownloadInSight([string] $address, [string] $path) {
-        if ($look.IsQuiet) {
-            $null = Get-Download $address $path
-            return
-        }
+        if ($look.IsQuiet) { $null = Get-Download $address $path; return }
         try {
             [Console]::CursorVisible = $false
             $null = Get-Download $address $path { param($arrived, $size) Write-Bar $arrived $size }

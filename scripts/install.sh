@@ -342,11 +342,9 @@ tell_installed() { printf '  %sVlad %s is installed.%s\n\n' "$strong" "$version"
 
 tell_command() {
     called=$(called_by_name)$1
-    if [ "$((${#called} + 14 - ${#1} + ${#2}))" -ge "$columns" ]; then
-        printf '  %s%s%s\n' "$red" "$called" "$plain"
-        return 0
-    fi
-    printf '  %s%s%s%*s%s%s%s\n' "$red" "$called" "$plain" "$((12 - ${#1}))" "" "$soft" "$2" "$plain"
+    purpose=$2
+    [ "$((${#called} + 14 - ${#1} + ${#2}))" -lt "$columns" ] || purpose=
+    printf '  %s%s%s%*s%s%s%s\n' "$red" "$called" "$plain" "$((12 - ${#1}))" "" "$soft" "$purpose" "$plain"
 }
 
 called_by_name() {
