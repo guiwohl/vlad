@@ -1,0 +1,123 @@
+namespace gui.flow
+
+@derive(Copy, Eq, Show)
+pub struct Figure { key: Key, block: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Copy, Source }
+
+fn Flow.figure_of(flow: Flow, at: At) -> Option<Figure> {
+    let held = flow.entries[at.entry]
+    let .Prose(document) = held.body else { return .None }
+    let block = held.slots[at.slot].piece.block
+    match document.block(block).content {
+        .Table { .. } | .Mermaid { .. } => .Some(Figure { key: held.key, block })
+        _ => .None
+    }
+}
+
+fn Flow.shows_source(flow: Flow, at: At) -> bool {
+    if flow.as_source.is_empty() { return false }
+    let .Some(figure) = flow.figure_of(at) else { return false }
+    flow.as_source.contains(figure)
+}
+
+fn Flow.figure_at(flow: Flow, x: f32, y: f32) -> Option<Figure> {
+    let column = flow.frame.column
+    for seen in flow.seen { if gui.markdown.contains(ui.Rect.new(column.left, seen.top, column.width, flow.slot(seen.at).height), x, y) { return flow.figure_of(seen.at) } }
+    .None
+}
+
+fn Flow.is_wide(flow: Flow, drawing: gui.markdown.Drawing) -> bool { drawing.widest > flow.frame.column.left + flow.frame.column.width + 1.0 }
+
+fn Flow.slide(mut flow: Flow, x: f32, y: f32, across: f32) {
+    let .Some(figure) = flow.figure_at(x, y) else { return }
+    for seen in flow.seen {
+        if flow.figure_of(seen.at) != .Some(figure) { continue }
+        let .Some(drawing) = flow.slot(seen.at).drawing else { return }
+        let most = std.num.max<f32>(drawing.widest - flow.frame.column.left - flow.frame.column.width, 0.0)
+        flow.entries[seen.at.entry].slots[seen.at.slot].across = std.num.clamp<f32>(flow.slot(seen.at).across + across, 0.0, most)
+        return
+    }
+}
+
+fn Flow.use_tool(mut flow: Flow, figure: Figure, tool: Tool) -> Option<Request> {
+    let entry = flow.index_of(figure.key)?
+    let .Prose(document) = flow.entries[entry].body else { return .None }
+    if figure.block >= document.count() { return .None }
+    if tool == .Copy { return .Some(.Copy(written_in(document, figure.block))) }
+    if flow.as_source.find_index({ other => other == figure }) is .Some(at) { let _ = flow.as_source.try_remove(at) } else { flow.as_source.push(figure) }
+    flow.keep_in_place(figure.key)
+    for slot in mut flow.entries[entry].slots {
+        if slot.piece.block != figure.block { continue }
+        slot.drawing = .None
+        slot.certainty = .Guessed
+        slot.across = 0.0
+    }
+    .None
+}
+
+priv fn written_in(document: markdown.Document, block: u64) -> str {
+    if document.block(block).content is .Mermaid { lines } { return markdown.code_text(document.source(), lines) }
+    let range = document.block(block).range
+    document.source()[range.start..range.end].trim_end()
+}
+
+priv const BAR_HEIGHT: f32 = 3.0
+
+priv const BAR_BELOW: f32 = 5.0
+
+priv const BAR_SHARE: f32 = 0.35
+
+fn show_wide<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    let column = flow.frame.column
+    for seen in flow.seen {
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        if flow.is_out_of_sight(seen) || !flow.is_wide(drawing) { continue }
+        let hidden = std.num.max<f32>(0.0 - seen.top, 0.0)
+        let height = drawing.height + 1.0 - hidden
+        let across = flow.slot(seen.at).across
+        let clip = v.style(ui.Style { clip_children: true })
+        v.col("wide ${seen.at.entry} ${seen.at.slot}", held_at(ui.Rect.new(column.left, seen.top + hidden, column.width, height))) { mut v =>
+            v.stack("window", ui.Box { w: .Fixed(column.width), h: .Fixed(height), style: clip }) { mut v =>
+                let offset = gui.markdown.Offset { x: 0.0 - column.left - across, y: 0.0 - hidden, presence: flow.presence(seen.at) }
+                gui.markdown.paint_block(mut v, drawing, offset, height, theme)
+                let boxes = [ui.Rect.new(place.x - column.left, place.y - seen.top - hidden, place.w, place.h) for place in flow.selection_boxes(seen)]
+                gui.markdown.paint_boxes(mut v, boxes, theme.text_selection.ink())
+                v.stack("letters", ui.Box { h: .Fill }) { mut v => gui.markdown.paint_words(mut v, drawing, offset, height, theme) }
+            }
+        }
+    }
+}
+
+fn paint_bars<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.Theme) {
+    let column = flow.frame.column
+    for seen in flow.seen {
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        if flow.is_out_of_sight(seen) || !flow.is_wide(drawing) { continue }
+        let whole = drawing.widest - column.left
+        let bar = ui.Rect.new(column.left + flow.slot(seen.at).across / whole * column.width, seen.top + drawing.height + BAR_BELOW, column.width * column.width / whole, BAR_HEIGHT)
+        let _ = v.paint_rect(ui.PaintRect { at: bar, fill: theme.surface.mix(theme.text, BAR_SHARE).ink(), radius: BAR_HEIGHT / 2.0 })
+    }
+}
+
+fn show_tools<Host>(flow: Flow, mut v: ui.View<Host>, send: |move Message| -> Host) {
+    let .Some(figure) = flow.pointed else { return }
+    let look = gui.parts.Look { theme: flow.sheet.theme, motion: flow.sheet.look.motion }
+    let column = flow.frame.column
+    for seen in flow.seen {
+        if flow.figure_of(seen.at) != .Some(figure) || flow.is_out_of_sight(seen) { continue }
+        let size = ui.Size { w: look.theme.measure.control() * 2.0 + gui.tokens.SPACE_TIGHT * 2.0, h: look.theme.measure.control() + gui.tokens.SPACE_TIGHT * 2.0 }
+        let top = std.num.max<f32>(seen.top, flow.frame.top) + gui.tokens.SPACE_TIGHT
+        v.col("figure tools", held_at(ui.Rect.new(column.left + column.width - size.w - gui.tokens.SPACE_TIGHT, top, size.w, size.h))) { mut v =>
+            gui.parts.lifted(mut v, "bar", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }, ui.Style { radius: gui.tokens.RADIUS_MEDIUM, pad: ui.Insets.all(gui.tokens.SPACE_TIGHT) }, look.theme.material(.Floating)) { mut v =>
+                v.row("row", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    gui.parts.icon_button(mut v, "copy", "Copy", .Action(.Copy), .End, look, send(.Used { figure, tool: .Copy }))
+                    let label = if flow.shows_source(seen.at) { "Show drawn" } else { "Show source" }
+                    gui.parts.icon_button(mut v, "source", label, .File(.Code), .End, look, send(.Used { figure, tool: .Source }))
+                }
+            }
+        }
+        return
+    }
+}

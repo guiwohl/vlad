@@ -1,0 +1,108 @@
+namespace diagrams
+
+@derive(Eq, Show)
+struct Spot { name: str, x: f32, y: f32 }
+
+@derive(Eq, Show)
+struct Quadrant { title: str, across: (str, str), up: (str, str), names: Vec<str>, spots: Vec<Spot> }
+
+priv const MOST_SPOTS: u64 = 200
+
+fn read_quadrant(script: Script) -> Quadrant fails { Refusal } {
+    let quadrant = Quadrant { title: script.title.clone(), across: ("", ""), up: ("", ""), names: ["", "", "", ""], spots: [] }
+    for line in script.lines {
+        let (word, rest) = word_and_rest(line.text)
+        match word {
+            "title" => quadrant.title = unquoted(rest)
+            "x-axis" => quadrant.across = ends_of(rest)
+            "y-axis" => quadrant.up = ends_of(rest)
+            "quadrant-1" => quadrant.names[0] = unquoted(rest)
+            "quadrant-2" => quadrant.names[1] = unquoted(rest)
+            "quadrant-3" => quadrant.names[2] = unquoted(rest)
+            "quadrant-4" => quadrant.names[3] = unquoted(rest)
+            "classDef" => {}
+            _ => quadrant.spots.push(spot_in(line)?)
+        }
+    }
+    if quadrant.spots.len() > MOST_SPOTS { fail Refusal.TooLarge }
+    quadrant
+}
+
+priv fn ends_of(text: str) -> (str, str) {
+    let (low, high) = parted(text, "-->") ?? (text.clone(), "")
+    (unquoted(low), unquoted(high))
+}
+
+priv fn spot_in(line: ScriptLine) -> Spot fails { Refusal } {
+    let .Some((before, after)) = parted(line.text, "[") else { fail line.refused() }
+    let (inside, _) = parted(after, "]") ?? (after.clone(), "")
+    let values = listed(inside)
+    if values.len() != 2 { fail line.refused() }
+    let name = if before.ends_with(":") { before[..before.len() - 1].trim() } else { before.clone() }
+    let (bare, _) = parted(name, ":::") ?? (name.clone(), "")
+    Spot { name: unquoted(bare), x: std.num.clamp<f32>(line.number(values[0])?, 0.0, 1.0), y: std.num.clamp<f32>(line.number(values[1])?, 0.0, 1.0) }
+}
+
+priv const QUADRANT_LEAST: f32 = 300.0
+
+priv const QUADRANT_MOST: f32 = 520.0
+
+priv const UP_WIDTH: f32 = 84.0
+
+priv const DOT: f32 = 4.5
+
+fn Quadrant.drawn(quadrant: Quadrant, room: f32) -> Sketch needs { Letters } {
+    let width = std.num.clamp<f32>(room - EDGE * 2.0 - UP_WIDTH, QUADRANT_LEAST, QUADRANT_MOST)
+    let height = width * 0.72
+    let whole = Area { left: 0.0, top: 0.0, width, height }
+    let sketch = Sketch.blank()
+    sketch.framed(whole, GROUP_ROUND, Skin { ground: .Group, edge: .Border })
+    for i in 0..4u64 {
+        let left = if i == 0 || i == 3 { width / 2.0 } else { 0.0 }
+        let top = if i < 2 { 0.0 } else { height / 2.0 }
+        let lines = HEADING.wrapped(quadrant.names[i], width / 2.0 - 24.0)
+        sketch.write_lines(lines, Point { x: left + 12.0, y: top + 10.0 + HEADING.height(lines.len()) / 2.0 }, .Left, HEADING)
+    }
+    let centres = [Point { x: spot.x * width, y: (1.0 - spot.y) * height } for spot in quadrant.spots]
+    let taken: Vec<Area> = [words.area().grown(2.0, 2.0) for words in sketch.words]
+    for centre in centres {
+        sketch.disc(centre, DOT, .Series(0))
+        taken.push(Area.around(centre, DOT * 2.0, DOT * 2.0))
+    }
+    let unplaced: Vec<u64> = []
+    for i in 0..centres.len() {
+        let place = free_place(quadrant.spots[i].name, centres[i], whole, taken)
+        if place is .None { unplaced.push(i) }
+        let .Some(area) = place else { continue }
+        taken.push(area)
+        sketch.write(quadrant.spots[i].name, area.centre(), .Centre, SOFT)
+    }
+    sketch.cut_line(Point { x: width / 2.0, y: 0.0 }, Point { x: width / 2.0, y: height }, taken, THIN, .Border)
+    sketch.cut_line(Point { x: 0.0, y: height / 2.0 }, Point { x: width, y: height / 2.0 }, taken, THIN, .Border)
+    sketch.write(quadrant.across.0, Point { x: 0.0, y: height + 16.0 }, .Left, SOFT)
+    sketch.write(quadrant.across.1, Point { x: width, y: height + 16.0 }, .Right, SOFT)
+    for row in 0..unplaced.len() {
+        let spot = quadrant.spots[unplaced[row]]
+        sketch.write("${spot.name}: ${plain_number(spot.x)}, ${plain_number(spot.y)}", Point { x: 0.0, y: height + 40.0 + row.to_f32() * SOFT.line() }, .Left, SOFT)
+    }
+    let high = SOFT.wrapped(quadrant.up.1, UP_WIDTH)
+    let low = SOFT.wrapped(quadrant.up.0, UP_WIDTH)
+    sketch.write_lines(high, Point { x: -10.0, y: SOFT.height(high.len()) / 2.0 }, .Right, SOFT)
+    sketch.write_lines(low, Point { x: -10.0, y: height - SOFT.height(low.len()) / 2.0 }, .Right, SOFT)
+    sketch.trimmed().titled(quadrant.title)
+}
+
+priv const GROUP_ROUND: f32 = 8.0
+
+priv fn free_place(name: str, centre: Point, whole: Area, taken: [Area]) -> Option<Area> needs { Letters } {
+    let width = SOFT.width(name)
+    let height = SOFT.line()
+    let beside = width / 2.0 + DOT + 5.0
+    let apart = height / 2.0 + DOT + 1.0
+    for (across, down) in [(beside, 0.0f32), (0.0 - beside, 0.0f32), (0.0f32, apart), (0.0f32, 0.0 - apart), (beside, apart), (beside, 0.0 - apart), (0.0 - beside, apart), (0.0 - beside, 0.0 - apart)] {
+        let area = Area.around(Point { x: centre.x + across, y: centre.y + down }, width, height)
+        if area.left < whole.left || area.right() > whole.right() || area.top < whole.top || area.bottom() > whole.bottom() { continue }
+        if !taken.any({ other => other.meets(area) }) { return .Some(area) }
+    }
+    .None
+}

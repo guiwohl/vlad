@@ -1,0 +1,152 @@
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+struct Placed { index: u64, area: Area }
+
+@derive(Eq, Show)
+struct Routed { edge: u64, path: Vec<Point>, label: Point, near_from: Point, near_to: Point }
+
+struct Arranged { width: f32, height: f32, nodes: Vec<Placed>, groups: Vec<Placed>, edges: Vec<Routed> }
+
+const GROUP_PAD: f32 = 16.0
+
+const GROUP_TITLE: f32 = 20.0
+
+priv const PART_GAP: f32 = 28.0
+
+fn Arranged.empty() -> Arranged { Arranged { width: 0.0, height: 0.0, nodes: [], groups: [], edges: [] } }
+
+fn Arranged.take(mut arranged: Arranged, other: Arranged, by: Point) {
+    for placed in other.nodes { arranged.nodes.push(Placed { area: placed.area.moved(by), ..placed }) }
+    for placed in other.groups { arranged.groups.push(Placed { area: placed.area.moved(by), ..placed }) }
+    for routed in other.edges {
+        arranged.edges.push(Routed {
+            edge: routed.edge, path: [point.moved(by) for point in routed.path], label: routed.label.moved(by), near_from: routed.near_from.moved(by), near_to: routed.near_to.moved(by),
+        })
+    }
+    arranged.width = std.num.max<f32>(arranged.width, by.x + other.width)
+    arranged.height = std.num.max<f32>(arranged.height, by.y + other.height)
+}
+
+struct Arranger { graph: Graph, figures: Vec<Figure>, labels: Vec<Vec<str>>, sealed: Vec<bool>, room: f32 }
+
+@derive(Eq, Show)
+struct Scope { cells: Vec<End>, sizes: Vec<Point>, bands: Vec<u64>, direction: Direction }
+
+fn Graph.arranged(move graph: Graph, figures: [Figure], room: f32) -> Arranged needs { Letters } fails { Refusal } {
+    let sealed = graph.sealed_groups()
+    let labels = [if edge.label.is_empty() { [] } else { SOFT.wrapped(edge.label, EDGE_LABEL_WIDTH) } for edge in graph.edges]
+    let direction = graph.direction
+    let arranger = Arranger { graph, figures: figures.to_vec(), labels, sealed, room }
+    arranger.inside(.None, direction)?
+}
+
+const EDGE_LABEL_WIDTH: f32 = 170.0
+
+priv fn Arranger.home(arranger: Arranger, end: End) -> Option<u64> {
+    let around = arranger.graph.groups_around(end)
+    for i in 0..around.len() { if arranger.sealed[around[around.len() - 1 - i]] { return .Some(around[around.len() - 1 - i]) } }
+    .None
+}
+
+fn Arranger.inside(arranger: Arranger, home: Option<u64>, direction: Direction) -> Arranged needs { Letters } fails { Refusal } {
+    let scope = Scope { cells: [], sizes: [], bands: [], direction }
+    let inner: Vec<Arranged> = []
+    for node in 0..arranger.graph.nodes.len() {
+        if arranger.home(.Node(node)) != home { continue }
+        scope.cells.push(.Node(node))
+        scope.sizes.push(Point { x: arranger.figures[node].width, y: arranger.figures[node].height })
+        inner.push(Arranged.empty())
+    }
+    for group in 0..arranger.graph.groups.len() {
+        if arranger.home(.Group(group)) != home { continue }
+        if !arranger.sealed[group] {
+            scope.bands.push(group)
+            continue
+        }
+        let content = arranger.inside(.Some(group), arranger.graph.groups[group].direction ?? direction)?
+        scope.cells.push(.Group(group))
+        scope.sizes.push(arranger.size_of_sealed(group, content))
+        inner.push(content)
+    }
+    let arranged = arranger.arrange_parts(scope, home)?
+    for i in 0..scope.cells.len() {
+        let .Group(group) = scope.cells[i] else { continue }
+        let .Some(place) = arranged.groups.find_index({ placed => placed.index == group }) else { continue }
+        let area = arranged.groups[place].area
+        let title = if arranger.graph.groups[group].title.is_empty() { 0.0 } else { GROUP_TITLE }
+        let spare = area.width - inner[i].width
+        arranged.take(inner[i], Point { x: area.left + spare / 2.0, y: area.top + GROUP_PAD + title })
+    }
+    arranged
+}
+
+priv fn Arranger.size_of_sealed(arranger: Arranger, group: u64, content: Arranged) -> Point needs { Letters } {
+    let title = arranger.graph.groups[group].title
+    let heading = if title.is_empty() { 0.0 } else { GROUP_TITLE }
+    Point { x: std.num.max<f32>(content.width, HEADING.width(title)) + GROUP_PAD * 2.0, y: content.height + heading + GROUP_PAD * 2.0 }
+}
+
+priv fn Arranger.arrange_parts(arranger: Arranger, scope: Scope, home: Option<u64>) -> Arranged needs { Letters } fails { Refusal } {
+    let edges = [i for i in 0..arranger.graph.edges.len() if arranger.home(arranger.graph.edges[i].from) == home && arranger.home(arranger.graph.edges[i].to) == home]
+    let parts = arranger.parts_of(scope, edges)
+    let arranged = Arranged.empty()
+    let left: f32 = 0.0
+    let top: f32 = 0.0
+    let across = scope.direction.is_across()
+    for part in parts {
+        let placed = arranger.arrange_part(scope, part, edges)?
+        if across || (left > 0.0 && left + placed.width > arranger.room) {
+            left = 0.0
+            top = if arranged.height > 0.0 { arranged.height + PART_GAP } else { 0.0 }
+        }
+        arranged.take(placed, Point { x: left, y: top })
+        left += placed.width + PART_GAP
+    }
+    arranged
+}
+
+fn Arranger.cell_of(arranger: Arranger, scope: Scope, end: End) -> Option<u64> {
+    if scope.cells.find_index({ cell => cell == end }) is .Some(at) { return .Some(at) }
+    let .Group(group) = end else { return .None }
+    scope.cells.find_index { cell => arranger.graph.groups_around(cell).contains(group) }
+}
+
+priv fn Arranger.parts_of(arranger: Arranger, scope: Scope, edges: [u64]) -> Vec<Vec<u64>> {
+    let leaders = [i for i in 0..scope.cells.len()]
+    for edge in edges {
+        let .Some(from) = arranger.cell_of(scope, arranger.graph.edges[edge].from) else { continue }
+        let .Some(to) = arranger.cell_of(scope, arranger.graph.edges[edge].to) else { continue }
+        join(mut leaders, from, to)
+    }
+    for band in scope.bands {
+        let first: Option<u64> = .None
+        for i in 0..scope.cells.len() {
+            if !arranger.graph.groups_around(scope.cells[i]).contains(band) { continue }
+            if first is .Some(known) { join(mut leaders, known, i) } else { first = .Some(i) }
+        }
+    }
+    let parts: Vec<Vec<u64>> = []
+    let part_of: Map<u64, u64> = Map.new()
+    for i in 0..scope.cells.len() {
+        let leader = leader_of(leaders, i)
+        if part_of.get_cloned(leader) is .Some(part) {
+            parts[part].push(i)
+            continue
+        }
+        part_of.insert(leader, parts.len())
+        parts.push([i])
+    }
+    parts
+}
+
+priv fn leader_of(leaders: [u64], start: u64) -> u64 {
+    let at = start
+    while leaders[at] != at { at = leaders[at] }
+    at
+}
+
+priv fn join(mut leaders: Vec<u64>, first: u64, second: u64) {
+    let (a, b) = (leader_of(leaders, first), leader_of(leaders, second))
+    if a < b { leaders[b] = a } else { leaders[a] = b }
+}

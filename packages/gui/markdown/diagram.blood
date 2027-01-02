@@ -1,238 +1,134 @@
 namespace gui.markdown
 
-priv struct LetterWidths { priv size: f32, priv label_size: f32, priv label_room: f32, priv widths: Map<u32, f32> }
+pub layer SheetLetters: diagrams.Letters needs { Ruler } {
+    fn width(move text: str, size: f32, weight: diagrams.Weight) -> f32 { Ruler.width(text, face_of(weight).number(), size) }
+}
 
-priv const LETTER_SIZE: f32 = 16.0
+priv fn face_of(weight: diagrams.Weight) -> Face { if weight == .Strong { .Strong } else { .Prose } }
 
-priv const LETTER_LINE: f32 = 1.35
+@derive(Copy, Eq, Show)
+pub enum Unfinished { Drawn, AsWritten }
 
-priv const SEEN_LETTER: f32 = 0.6
+enum Sketched { Drawn(diagrams.Sketch), Refused(str) }
 
-impl mermaid.TextMeasure for LetterWidths {
-    fn measure_line(letters: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
-        mermaid.TextBox { w: letters.width(text) * font.size_pt / letters.size + letters.room_around(font), h: font.size_pt * LETTER_LINE, wrapped: false }
-    }
-    fn measure_wrap(letters: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
-        let whole = letters.width(text) * font.size_pt / letters.size
-        if whole <= max_w || max_w <= 0.0 { return letters.measure_line(text, font) }
-        let widest: f32 = 0.0
-        let lines: f32 = 1.0
-        let line: f32 = 0.0
-        for word in text.split(" ") {
-            let width = letters.width("$word ") * font.size_pt / letters.size
-            if line > 0.0 && line + width > max_w {
-                lines += 1.0
-                line = 0.0
-            }
-            line += width
-            widest = std.num.max(widest, line)
+pub struct Sketches { priv known: Map<u64, Sketched> }
+
+priv const MOST_READINGS: u64 = 128
+
+pub fn Sketches.none() -> Sketches { Sketches { known: Map.new() } }
+
+fn Sketches.read(mut sketches: Sketches, source: str, room: f32) -> u64 needs { Ruler } {
+    let key = word_key(source, Voice.plain(room))
+    if sketches.known.contains(key) { return key }
+    if sketches.known.len() >= MOST_READINGS { sketches.known = Map.new() }
+    let sketched = provide { SheetLetters } {
+        try { Sketched.Drawn(diagrams.drawn(source, room)?) } catch {
+            diagrams.Refusal.Empty => .Refused("This diagram is empty.")
+            diagrams.Refusal.Unknown(kind) => .Refused("Vlad cannot draw “${shortened(kind)}” diagrams.")
+            diagrams.Refusal.Unreadable(line) => .Refused("Line $line of this diagram cannot be read.")
+            diagrams.Refusal.TooLarge => .Refused("This diagram is too large to draw.")
         }
-        mermaid.TextBox { w: std.num.min(widest, max_w) + letters.room_around(font), h: font.size_pt * LETTER_LINE * lines, wrapped: lines > 1.0 }
     }
+    sketches.known.insert(key, move sketched)
+    key
 }
 
-priv fn LetterWidths.room_around(letters: LetterWidths, font: mermaid.FontSpec) -> f32 { if font.size_pt == letters.label_size && font.weight < BOLD_WEIGHT { letters.label_room } else { 0.0 } }
+priv const LONGEST_KIND: u64 = 24
 
-priv fn LetterWidths.width(letters: LetterWidths, text: str) -> f32 {
-    let width: f32 = 0.0
-    for character in text.chars() { width += letters.widths.get_cloned(character) ?? letters.size * SEEN_LETTER }
-    width
-}
-
-priv fn Sheet.letter_widths(mut sheet: Sheet, text: str, diagram: mermaid.Diagram, size: f32) -> LetterWidths needs { Ruler } {
-    let voice = Voice.plain(LETTER_SIZE)
-    let label_room = if flow_of(diagram) == .Some(.Across) { size * gui.tokens.DIAGRAM_LABEL_ROOM_ACROSS } else { 0.0 }
-    let letters = LetterWidths { size: LETTER_SIZE, label_size: size * gui.tokens.DIAGRAM_LABEL_SIZE, label_room, widths: Map.new() }
-    letters.widths.insert(' ', sheet.measures.width(" ", voice))
-    loop (at: u64 = 0) {
-        if at >= text.len() { break }
-        let letter = scalar_at(text, at)
-        if letter > ' ' && !letters.widths.contains(letter) { letters.widths.insert(letter, sheet.measures.width(std.text.from_scalar(letter), voice)) }
-        continue(at + scalar_length(letter))
-    }
-    letters
-}
+priv fn shortened(kind: str) -> str { if kind.len() <= LONGEST_KIND { kind.clone() } else { "${kind[..kind.floor_char_boundary(LONGEST_KIND)]}…" } }
 
 pub fn Sheet.lay_diagram(
     mut sheet: Sheet, document: markdown.Document, block: markdown.Block, lines: [markdown.CodeLine], frame: Frame,
 ) -> Option<f32> needs { Ruler } {
+    if sheet.unfinished == .AsWritten && closing_fence(document, block, lines) is .None { return sheet.lay_code(document, block, lines, "mermaid", frame) }
     let first: Option<f32> = .None
     if sheet.caret_in(block.range) {
         first = sheet.lay_code(document, block, lines, "mermaid", frame)
         sheet.top += std.f32.round(sheet.look.size * gui.tokens.PREVIEW_GAP)
     }
-    let source = markdown.code_text(document.source(), lines)
-    try {
-        let diagram = mermaid.parse(source)?
-        let size = sheet.look.size * gui.tokens.DIAGRAM_SIZE
-        let scene = mermaid.layout_with(diagram, diagram_style(sheet.theme, size, rank_gap(diagram, size)), sheet.letter_widths(source, diagram, size))?
-        sheet.write_scene(scene, frame, block)
-        first
-    } catch {
-        mermaid.Error.Empty | mermaid.Error.UnsupportedDiagram { .. } | mermaid.Error.LimitExceeded { .. } => {
-            if first is .Some(_) { first } else { sheet.lay_code(document, block, lines, "mermaid", frame) }
+    let natural = sheet.look.size * gui.tokens.DIAGRAM_SIZE / diagrams.TEXT
+    let key = sheet.sketches.read(markdown.code_text(document.source(), lines), frame.width / natural)
+    let sketches = std.mem.replace(mut sheet.sketches, Sketches.none())
+    let shown = match sketches.known.get_view(key) {
+        .Some(.Drawn(sketch)) => {
+            sheet.write_sketch(sketch, frame, block, natural)
+            first
         }
-        mermaid.Error.Syntax { line, .. } => {
-            sheet.lay_unreadable(document, block, lines, "mermaid", "The diagram cannot be read. Check line $line.", frame, first)
-        }
+        .Some(.Refused(reason)) => sheet.lay_unreadable(document, block, lines, "mermaid", reason, frame, first)
+        .None => first
     }
+    sheet.sketches = sketches
+    shown
 }
 
-@derive(Copy, Eq)
-priv enum Flow { Across, Down }
+pub const LEAST_DIAGRAM_SCALE: f32 = 0.85
 
-priv fn flow_of(diagram: mermaid.Diagram) -> Option<Flow> {
-    let .Flowchart(chart) = diagram else { return .None }
-    .Some(if chart.dir == .Right || chart.dir == .Left { .Across } else { .Down })
+priv fn Sheet.write_sketch(mut sheet: Sheet, sketch: diagrams.Sketch, frame: Frame, block: markdown.Block, natural: f32) {
+    let wanted = std.num.min<f32>(frame.width / sketch.width, sheet.tallest_diagram / sketch.height)
+    let scale = std.num.clamp<f32>(wanted, natural * LEAST_DIAGRAM_SCALE, natural)
+    let (width, height) = (sketch.width * scale, sketch.height * scale)
+    let left = frame.left + std.num.max<f32>((frame.width - width) / 2.0, 0.0)
+    sheet.draw_sketch(sketch, Canvas { left, top: sheet.top, scale })
+    sheet.drawing.widest = std.num.max<f32>(sheet.drawing.widest, left + width)
+    let place = ui.Rect.new(frame.left, sheet.top, std.num.max<f32>(frame.width, width), height)
+    sheet.drawing.spots.push(.Source { place, source: if block.marks.is_empty() { block.range.start } else { block.marks[0].end } })
+    sheet.top += height
 }
-
-priv fn rank_gap(diagram: mermaid.Diagram, size: f32) -> f32 {
-    let gap = size * gui.tokens.DIAGRAM_RANK_GAP
-    if flow_of(diagram) == .Some(.Down) && has_edge_words(diagram) { gap + size * gui.tokens.DIAGRAM_LABEL_ROOM_DOWN } else { gap }
-}
-
-priv fn has_edge_words(diagram: mermaid.Diagram) -> bool {
-    let .Flowchart(chart) = diagram else { return false }
-    for edge in chart.edges.values() { if edge.label is .Some(_) { return true } }
-    false
-}
-
-priv fn diagram_style(theme: gui.theme.Theme, size: f32, rank_spacing: f32) -> mermaid.Style {
-    let surface = theme.surface
-    mermaid.Style {
-        text: scene_color(theme.text), muted: scene_color(surface.mix(theme.text, gui.tokens.DIAGRAM_SOFT_TEXT)), surface: scene_color(surface),
-        surface_border: scene_color(surface.mix(theme.text, gui.tokens.DIAGRAM_BORDER)), node_fill: scene_color(surface.mix(theme.text, node_share(theme))),
-        node_border: scene_color(surface.mix(theme.text, gui.tokens.DIAGRAM_BORDER)), line: scene_color(surface.mix(theme.text, gui.tokens.DIAGRAM_LINE)),
-        cluster_fill: scene_color(surface.mix(theme.text, group_share(theme))), cluster_border: scene_color(surface.mix(theme.text, gui.tokens.DIAGRAM_GROUP_BORDER)),
-        label_bg: scene_color(surface), font_pt: size, edge_font_pt: size * gui.tokens.DIAGRAM_LABEL_SIZE, title_font_pt: size, max_width: 0.0, auto_turn: false, padding: DIAGRAM_EDGE,
-        node_spacing: size * gui.tokens.DIAGRAM_NODE_GAP, rank_spacing, node_pad_x: size * gui.tokens.DIAGRAM_PAD_ACROSS, node_pad_y: size * gui.tokens.DIAGRAM_PAD_DOWN,
-        min_node_w: 1.0, min_node_h: 1.0, wrap_width: size * gui.tokens.DIAGRAM_WRAP, stroke_width: gui.tokens.DIAGRAM_STROKE, thick_stroke_width: gui.tokens.DIAGRAM_THICK_STROKE,
-    }
-}
-
-priv const DIAGRAM_EDGE: f32 = 2.0
-
-priv fn node_share(theme: gui.theme.Theme) -> f32 { if theme.appearance == .Dark { gui.tokens.DIAGRAM_NODE_DARK } else { gui.tokens.DIAGRAM_NODE_LIGHT } }
-
-priv fn group_share(theme: gui.theme.Theme) -> f32 { if theme.appearance == .Dark { gui.tokens.DIAGRAM_GROUP_DARK } else { gui.tokens.DIAGRAM_GROUP_LIGHT } }
-
-priv fn scene_color(rgb: gui.theme.Rgb) -> color.Rgba {
-    let ink = rgb.ink()
-    color.Rgba { r: ink.r, g: ink.g, b: ink.b, a: ink.a }
-}
-
-fn given(paint: color.Rgba) -> Ink { .Given(ui.Color { r: paint.r, g: paint.g, b: paint.b, a: paint.a }) }
 
 @derive(Copy)
 pub struct Canvas { pub left: f32, pub top: f32, pub scale: f32 }
 
-fn Canvas.dot(canvas: Canvas, point: mermaid.Pt) -> Dot { Dot { x: canvas.left + point.x * canvas.scale, y: canvas.top + point.y * canvas.scale } }
+fn Canvas.dot(canvas: Canvas, point: diagrams.Point) -> Dot { Dot { x: canvas.left + point.x * canvas.scale, y: canvas.top + point.y * canvas.scale } }
 
-priv fn Sheet.write_scene(mut sheet: Sheet, scene: mermaid.Scene, frame: Frame, block: markdown.Block) needs { Ruler } {
-    if scene.width <= 0.0 || scene.height <= 0.0 { return }
-    let scale = std.num.min(std.num.min(frame.width / scene.width, sheet.tallest_diagram / scene.height), 1.0)
-    let canvas = Canvas { left: frame.left + (frame.width - scene.width * scale) / 2.0, top: sheet.top, scale }
-    if scene.kind == .Flowchart { sheet.write_flowchart(scene, canvas) } else { sheet.write_layers(scene, canvas) }
-    for label in scene.labels { sheet.write_scene_label(label, canvas) }
-    let place = ui.Rect.new(frame.left, sheet.top, frame.width, scene.height * scale)
-    sheet.drawing.spots.push(.Source { place, source: if block.marks.is_empty() { block.range.start } else { block.marks[0].end } })
-    sheet.top += scene.height * scale
-}
+fn Canvas.rect(canvas: Canvas, area: diagrams.Area) -> ui.Rect { ui.Rect.new(canvas.left + area.left * canvas.scale, canvas.top + area.top * canvas.scale, area.width * canvas.scale, area.height * canvas.scale) }
 
-priv fn Sheet.write_layers(mut sheet: Sheet, scene: mermaid.Scene, canvas: Canvas) {
-    for layer in 0u8..4u8 {
-        for fill in scene.fills { sheet.write_scene_fill(scene, fill, layer, canvas) }
-        for stroke in scene.strokes { if stroke.layer == layer { sheet.write_scene_stroke(stroke, canvas) } }
+priv const BELOW_MIDDLE: f32 = 0.36
+
+pub fn Sheet.draw_sketch(mut sheet: Sheet, sketch: diagrams.Sketch, canvas: Canvas) {
+    for form in sketch.forms { sheet.drawing.shapes.push(shape_of(form, canvas, sheet.theme)) }
+    for words in sketch.words {
+        let size = words.size * canvas.scale
+        let corner = canvas.dot(diagrams.Point { x: words.left, y: words.middle })
+        sheet.drawing.runs.push(Run {
+            text: words.text.clone(), x: corner.x, baseline: corner.y + size * BELOW_MIDDLE, width: words.width * canvas.scale,
+            voice: Voice { face: face_of(words.weight), size, ink: ink_of(words.tone, sheet.theme) },
+        })
     }
 }
 
-priv fn Sheet.write_scene_fill(mut sheet: Sheet, scene: mermaid.Scene, fill: mermaid.Fill, wanted: u8, canvas: Canvas) {
-    match fill {
-        .Rect { x, y, w, h, radius, corners, color: paint, layer } => {
-            if layer != wanted { return }
-            let corner = canvas.dot(mermaid.Pt { x, y })
-            let place = ui.Rect.new(corner.x, corner.y, w * canvas.scale, h * canvas.scale)
-            let rounded = match corners {
-                .Rounded => radius * canvas.scale
-                .Capsule | .Circle => std.num.min(place.w, place.h) / 2.0
-                .Sharp => 0.0
-            }
-            sheet.fill(place, rounded, sheet.scene_ink(paint))
-        }
-        .Tris { from, len, color: paint, layer } => {
-            if layer != wanted { return }
-            let ink = sheet.scene_ink(paint)
-            for i in from.to_u64()..from.to_u64() + len.to_u64() {
-                let corners = scene.tris[i]
-                sheet.drawing.shapes.push(.Triangle { first: canvas.dot(corners.a), second: canvas.dot(corners.b), third: canvas.dot(corners.c), ink })
-            }
-        }
+priv fn shape_of(form: diagrams.Form, canvas: Canvas, theme: gui.theme.Theme) -> Shape {
+    match form {
+        .Fill { area, radius, tone } => .Fill { place: canvas.rect(area), radius: radius * canvas.scale, ink: ink_of(tone, theme) }
+        .Outline { area, radius, width, tone } => .Frame { place: canvas.rect(area), radius: radius * canvas.scale, width: width * canvas.scale, ink: ink_of(tone, theme) }
+        .Line { from, to, width, tone } => .Stroke { from: canvas.dot(from), to: canvas.dot(to), width: width * canvas.scale, ink: ink_of(tone, theme) }
+        .Triangle { first, second, third, joint, tone } => .Triangle { first: canvas.dot(first), second: canvas.dot(second), third: canvas.dot(third), ink: ink_of(tone, theme), seams: seams_of(joint) }
     }
 }
 
-priv const CURVE_STEPS: u64 = 16
-
-priv fn Sheet.write_scene_stroke(mut sheet: Sheet, stroke: mermaid.Stroke, canvas: Canvas) {
-    let steps: u64 = if stroke.kind == .Line { 1 } else { CURVE_STEPS }
-    let from = point_along(stroke, 0.0)
-    for i in 1..=steps {
-        let to = point_along(stroke, i.to_f32() / steps.to_f32())
-        sheet.write_dashes(stroke, canvas.dot(from), canvas.dot(to), canvas.scale)
-        from = to
+priv fn seams_of(joint: diagrams.Joint) -> u32 {
+    match joint {
+        .Open => 0
+        .FirstSecond => ui.engine.TRI_SHARP_AB
+        .Fan => ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
     }
 }
 
-priv fn point_along(stroke: mermaid.Stroke, share: f32) -> mermaid.Pt {
-    let rest = 1.0 - share
-    match stroke.kind {
-        .Line => mermaid.Pt { x: stroke.p0.x * rest + stroke.p1.x * share, y: stroke.p0.y * rest + stroke.p1.y * share }
-        .QuadBezier => mermaid.Pt {
-            x: stroke.p0.x * rest * rest + stroke.ctrl.x * 2.0 * rest * share + stroke.p1.x * share * share,
-            y: stroke.p0.y * rest * rest + stroke.ctrl.y * 2.0 * rest * share + stroke.p1.y * share * share,
-        }
-        .Arc => {
-            let angle = stroke.ctrl.x * rest + stroke.ctrl.y * share
-            mermaid.Pt { x: stroke.p0.x + std.f32.cos(angle) * stroke.p1.x, y: stroke.p0.y + std.f32.sin(angle) * stroke.p1.x }
-        }
+priv fn ink_of(tone: diagrams.Tone, theme: gui.theme.Theme) -> Ink {
+    match tone {
+        .Words => .Text
+        .SoftWords => .Mixed(gui.tokens.DIAGRAM_SOFT_TEXT)
+        .Line => .Mixed(gui.tokens.DIAGRAM_LINE)
+        .Border => .Mixed(gui.tokens.DIAGRAM_BORDER)
+        .Node => .Mixed(theme.share_by_light(gui.tokens.DIAGRAM_NODE_DARK, gui.tokens.DIAGRAM_NODE_LIGHT))
+        .Group => .Mixed(theme.share_by_light(gui.tokens.DIAGRAM_GROUP_DARK, gui.tokens.DIAGRAM_GROUP_LIGHT))
+        .GroupBorder => .Mixed(gui.tokens.DIAGRAM_GROUP_BORDER)
+        .Surface => .Mixed(0.0)
+        .Alarm => .Callout(.Caution)
+        .Series(position) => .Series(position)
+        .Tint(position) => .SeriesTint(position)
+        .AuthorGround(paint) => .AuthorGround(rgb_of(paint))
+        .AuthorEdge(paint) => .AuthorEdge(rgb_of(paint))
     }
 }
 
-fn Sheet.write_dashes(mut sheet: Sheet, stroke: mermaid.Stroke, from: Dot, to: Dot, scale: f32) {
-    let width = stroke.width * scale
-    let ink = sheet.scene_ink(stroke.color)
-    let length = std.f32.sqrt((to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y))
-    let period = stroke.dash_period * scale
-    if period <= 0.0 || length <= period {
-        sheet.drawing.shapes.push(.Stroke { from, to, width, ink })
-        return
-    }
-    let count = std.f32.floor(length / period).to_u64()
-    for i in 0..=count {
-        let start = i.to_f32() * period / length
-        if start >= 1.0 { break }
-        let end = std.num.min(start + period * stroke.dash_duty / length, 1.0)
-        sheet.drawing.shapes.push(.Stroke { from: between(from, to, start), to: between(from, to, end), width, ink })
-    }
-}
-
-priv fn between(from: Dot, to: Dot, share: f32) -> Dot { Dot { x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share } }
-
-priv const LABEL_BASELINE: f32 = 0.35
-
-priv const BOLD_WEIGHT: u16 = 600
-
-priv fn Sheet.write_scene_label(mut sheet: Sheet, label: mermaid.Label, canvas: Canvas) needs { Ruler } {
-    let size = label.font.size_pt * canvas.scale
-    let corner = canvas.dot(mermaid.Pt { x: label.x, y: label.y })
-    let face: Face = if label.font.mono { .Mono } else if label.font.weight >= BOLD_WEIGHT { .Strong } else { .Prose }
-    let baseline = corner.y + label.h * canvas.scale / 2.0 + size * LABEL_BASELINE
-    let voice = Voice { face, size, ink: if label.is_edge_label { .Mixed(gui.tokens.DIAGRAM_SOFT_TEXT) } else { sheet.scene_ink(label.color) } }
-    let width = sheet.measures.width(label.text, voice)
-    let spare = label.w * canvas.scale - width
-    let indent = match label.align {
-        .Left => 0.0
-        .Center => spare / 2.0
-        .Right => spare
-    }
-    sheet.drawing.runs.push(Run { text: label.text.clone(), x: corner.x + indent, baseline, width, voice })
-}
+priv fn rgb_of(paint: diagrams.Paint) -> gui.theme.Rgb { gui.theme.Rgb { red: paint.red, green: paint.green, blue: paint.blue } }

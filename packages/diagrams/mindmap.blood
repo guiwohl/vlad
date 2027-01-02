@@ -1,0 +1,121 @@
+namespace diagrams
+
+@derive(Eq, Show)
+struct Thought { text: str, parent: Option<u64>, children: Vec<u64>, depth: u64, indent: u64 }
+
+priv const MOST_THOUGHTS: u64 = 400
+
+priv const MOST_DEPTH: u64 = 40
+
+fn read_mindmap(script: Script) -> Vec<Thought> fails { Refusal } {
+    let thoughts: Vec<Thought> = []
+    let open: Vec<u64> = []
+    for line in script.lines {
+        if line.text.starts_with("::") { continue }
+        while !open.is_empty() && thoughts[open[open.len() - 1]].indent >= line.indent { open.truncate(open.len() - 1) }
+        if open.is_empty() && !thoughts.is_empty() {
+            if line.indent > 0 { open.push(0) } else { fail line.refused() }
+        }
+        if thoughts.len() >= MOST_THOUGHTS || open.len() >= MOST_DEPTH { fail Refusal.TooLarge }
+        let at = thoughts.len()
+        let parent: Option<u64> = if open.is_empty() { .None } else { .Some(open[open.len() - 1]) }
+        if parent is .Some(above) { thoughts[above].children.push(at) }
+        thoughts.push(Thought { text: thought_in(line.text), parent, children: [], depth: open.len(), indent: line.indent })
+        open.push(at)
+    }
+    if thoughts.is_empty() { fail Refusal.Empty }
+    thoughts
+}
+
+priv fn thought_in(text: str) -> str {
+    let (bare, _) = parted(text, ":::") ?? (text.clone(), "")
+    for (opens, closes) in [("((", "))"), ("))", "(("), ("{{", "}}"), (")", "("), ("(", ")"), ("[", "]")] {
+        if !bare.ends_with(closes) { continue }
+        if parted(bare, opens) is .Some((_, inside)) { if inside.len() >= closes.len() { return unquoted(inside[..inside.len() - closes.len()]) } }
+    }
+    unquoted(bare)
+}
+
+priv const THOUGHT_WIDTH: f32 = 170.0
+
+priv const THOUGHT_GAP: f32 = 10.0
+
+priv const BRANCH_GAP: f32 = 36.0
+
+priv struct MindMap { priv thoughts: Vec<Thought>, priv lines: Vec<Vec<str>>, priv sizes: Vec<Point>, priv heights: Vec<f32>, priv areas: Vec<Area>, priv branches: Vec<u64> }
+
+fn draw_mindmap(thoughts: Vec<Thought>, title: str, room: f32) -> Sketch needs { Letters } {
+    let lines = [voice_at(thought.depth).wrapped(thought.text, THOUGHT_WIDTH) for thought in thoughts]
+    let sizes = [Point { x: voice_at(thoughts[i].depth).widest(lines[i]) + 24.0, y: voice_at(thoughts[i].depth).height(lines[i].len()) + if thoughts[i].depth == 0 { 22.0 } else { 12.0 } } for i in 0..thoughts.len()]
+    let heights = [size.y for size in sizes]
+    for back in 0..thoughts.len() {
+        let at = thoughts.len() - 1 - back
+        if thoughts[at].children.is_empty() { continue }
+        let sum: f32 = 0.0 - THOUGHT_GAP
+        for child in thoughts[at].children { sum += heights[child] + THOUGHT_GAP }
+        heights[at] = std.num.max<f32>(heights[at], sum)
+    }
+    let count = thoughts.len()
+    let map = MindMap { thoughts: thoughts.clone(), lines, sizes, heights, areas: Vec.filled(count, Area { left: 0.0, top: 0.0, width: 0.0, height: 0.0 }), branches: Vec.filled(count, 0) }
+    map.areas[0] = Area.around(Point { x: 0.0, y: 0.0 }, map.sizes[0].x, map.sizes[0].y)
+    let (right, left) = map.halves(room)
+    map.put(right, map.areas[0], 1.0)
+    map.put(left, map.areas[0], -1.0)
+    map.drawn().trimmed().titled(title)
+}
+
+priv fn voice_at(depth: u64) -> Voice { if depth == 0 { TITLE } else if depth == 1 { STRONG } else { SPOKEN } }
+
+priv const TWO_SIDES: f32 = 560.0
+
+priv fn MindMap.halves(map: MindMap, room: f32) -> (Vec<u64>, Vec<u64>) {
+    let children = map.thoughts[0].children.clone()
+    if room < TWO_SIDES { return (children, []) }
+    let total: f32 = 0.0
+    for child in children { total += map.heights[child] }
+    let right: Vec<u64> = []
+    let left: Vec<u64> = []
+    let used: f32 = 0.0
+    for child in children {
+        if used + map.heights[child] / 2.0 <= total / 2.0 || right.is_empty() { right.push(child) } else { left.push(child) }
+        used += map.heights[child]
+    }
+    (right, left)
+}
+
+priv fn MindMap.put(mut map: MindMap, children: [u64], parent: Area, side: f32) {
+    let whole: f32 = 0.0 - THOUGHT_GAP
+    for child in children { whole += map.heights[child] + THOUGHT_GAP }
+    let top = parent.centre().y - whole / 2.0
+    for child in children {
+        let size = map.sizes[child]
+        let near = if side > 0.0 { parent.right() + BRANCH_GAP } else { parent.left - BRANCH_GAP }
+        let middle = Point { x: near + side * size.x / 2.0, y: top + map.heights[child] / 2.0 }
+        map.areas[child] = Area.around(middle, size.x, size.y)
+        map.branches[child] = if map.thoughts[child].depth == 1 { map.place_of(child) } else { map.branches[map.thoughts[child].parent ?? 0] }
+        let below = map.thoughts[child].children.clone()
+        map.put(below, map.areas[child], side)
+        top += map.heights[child] + THOUGHT_GAP
+    }
+}
+
+priv fn MindMap.place_of(map: MindMap, child: u64) -> u64 { map.thoughts[0].children.find_index({ other => other == child }) ?? 0 }
+
+priv fn MindMap.drawn(map: MindMap) -> Sketch needs { Letters } {
+    let sketch = Sketch.blank()
+    for i in 1..map.thoughts.len() {
+        let parent = map.areas[map.thoughts[i].parent ?? 0]
+        let area = map.areas[i]
+        let (from, to) = if area.left > parent.left { (parent.right(), area.left) } else { (parent.left, area.right()) }
+        let turn = (if area.left > parent.left { to - BRANCH_GAP / 2.0 } else { to + BRANCH_GAP / 2.0 })
+        let (start, end) = (parent.centre().y, area.centre().y)
+        sketch.path([Point { x: from, y: start }, Point { x: turn, y: start }, Point { x: turn, y: end }, Point { x: to, y: end }], if map.thoughts[i].depth == 1 { .Thick } else { .Solid }, [], .Series(map.branches[i]))
+    }
+    for i in 0..map.thoughts.len() {
+        let area = map.areas[i]
+        let depth = map.thoughts[i].depth
+        if depth == 0 { sketch.framed(area, area.height / 2.0, PLAIN) } else { sketch.fill(area, 6.0, if depth == 1 { .Tint(map.branches[i]) } else { .Node }) }
+        sketch.write_lines(map.lines[i], area.centre(), .Centre, voice_at(depth))
+    }
+    sketch
+}

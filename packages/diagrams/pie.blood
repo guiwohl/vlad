@@ -1,0 +1,104 @@
+namespace diagrams
+
+@derive(Eq, Show)
+struct Slice { name: str, value: f32 }
+
+@derive(Eq, Show)
+struct Pie { title: str, slices: Vec<Slice>, tells: Tells }
+
+@derive(Copy, Eq, Show)
+enum Tells { Shares, Values }
+
+priv const MOST_SLICES: u64 = 60
+
+fn read_pie(script: Script) -> Pie fails { Refusal } {
+    let pie = Pie { title: script.title.clone(), slices: [], tells: if script.head.starts_with("showData") { .Values } else { .Shares } }
+    let head = if after(script.head, "showData") is .Some(rest) { rest } else { script.head.clone() }
+    if after(head, "title") is .Some(title) { pie.title = title }
+    for line in script.lines {
+        if line.text == "showData" {
+            pie.tells = .Values
+            continue
+        }
+        if after_word(line.text, "title") is .Some(title) {
+            pie.title = unquoted(title)
+            continue
+        }
+        let at = (try std.text.rfind(line.text, ":")).ok() ?? line.text.len()
+        if at == line.text.len() { fail line.refused() }
+        let value = line.number(line.text[at + 1..])?
+        if value < 0.0 { fail line.refused() }
+        pie.slices.push(Slice { name: unquoted(line.text[..at]), value })
+    }
+    if pie.slices.len() > MOST_SLICES { fail Refusal.TooLarge }
+    if !(pie.total() > 0.0) { fail Refusal.Empty }
+    pie
+}
+
+priv fn Pie.total(pie: Pie) -> f32 {
+    let total: f32 = 0.0
+    for slice in pie.slices { total += slice.value }
+    total
+}
+
+priv const PIE_RADIUS: f32 = 100.0
+
+priv const PIE_STEPS: f32 = 120.0
+
+priv const LEGEND_LINE: f32 = 24.0
+
+priv const LEGEND_NAME: f32 = 240.0
+
+fn Pie.drawn(pie: Pie, room: f32) -> Sketch needs { Letters } {
+    let total = pie.total()
+    let sketch = Sketch.blank()
+    let centre = Point { x: PIE_RADIUS, y: PIE_RADIUS }
+    let from: f32 = 0.0
+    for i in 0..pie.slices.len() {
+        let to = from + pie.slices[i].value / total
+        sketch.draw_slice(centre, from, to, .Series(i))
+        from = to
+    }
+    from = 0.0
+    for slice in pie.slices {
+        if slice.value < total { sketch.line(centre, on_pie(centre, from), 2.0, .Surface) }
+        from += slice.value / total
+    }
+    let beside = room >= PIE_RADIUS * 2.0 + LEGEND_NAME
+    let left = if beside { PIE_RADIUS * 2.0 + 32.0 } else { 0.0 }
+    let top = if beside { PIE_RADIUS - pie.slices.len().to_f32() * LEGEND_LINE / 2.0 } else { PIE_RADIUS * 2.0 + 16.0 }
+    pie.draw_legend(Point { x: left, y: top }, total, mut sketch)
+    sketch.trimmed().titled(pie.title)
+}
+
+priv fn on_pie(centre: Point, share: f32) -> Point {
+    let angle = (share - 0.25) * TURN
+    Point { x: centre.x + std.f32.cos(angle) * PIE_RADIUS, y: centre.y + std.f32.sin(angle) * PIE_RADIUS }
+}
+
+priv fn Sketch.draw_slice(mut sketch: Sketch, centre: Point, from: f32, to: f32, tone: Tone) {
+    let steps = std.num.max<u64>(std.f32.ceil((to - from) * PIE_STEPS).to_u64(), 1)
+    for i in 0..steps {
+        let start = from + (to - from) * i.to_f32() / steps.to_f32()
+        let end = from + (to - from) * (i + 1).to_f32() / steps.to_f32()
+        sketch.forms.push(.Triangle { first: centre, second: on_pie(centre, start), third: on_pie(centre, end), joint: .Fan, tone })
+    }
+}
+
+priv fn Pie.draw_legend(pie: Pie, corner: Point, total: f32, mut sketch: Sketch) needs { Letters } {
+    let widest: f32 = 0.0
+    let names = [SPOKEN.wrapped(slice.name, LEGEND_NAME) for slice in pie.slices]
+    for name in names { widest = std.num.max<f32>(widest, SPOKEN.widest(name)) }
+    let y = corner.y
+    for i in 0..pie.slices.len() {
+        let height = std.num.max<f32>(SPOKEN.height(names[i].len()) + 6.0, LEGEND_LINE)
+        let middle = y + height / 2.0
+        sketch.fill(Area.around(Point { x: corner.x + 5.0, y: middle }, 10.0, 10.0), 2.0, .Series(i))
+        sketch.write_lines(names[i], Point { x: corner.x + 20.0, y: middle }, .Left, SPOKEN)
+        let share = "${plain_number(std.f32.round(pie.slices[i].value / total * 1000.0) / 10.0)}%"
+        let right = corner.x + 20.0 + widest + 64.0
+        sketch.write(share, Point { x: right, y: middle }, .Right, SOFT)
+        if pie.tells == .Values { sketch.write(plain_number(pie.slices[i].value), Point { x: right + 64.0, y: middle }, .Right, SOFT) }
+        y += height
+    }
+}
