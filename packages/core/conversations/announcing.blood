@@ -1,0 +1,58 @@
+namespace core.conversations
+
+fn Screen.hear_event(mut screen: Screen, move event: conversation.Event, at_ms: u64) -> core.Reaction {
+    let changes = screen.talk.hear(move event, at_ms) catch { problem => return core.Reaction.asking(.Note("an event of the agent in terminal ${screen.terminal.number} had no place in its conversation: $problem")) }
+    let reaction = core.Reaction.none()
+    for change in changes { screen.announce(change, mut reaction) }
+    reaction
+}
+
+fn Screen.announce(mut screen: Screen, change: conversation.Change, mut reaction: core.Reaction) {
+    if change == .Everything {
+        reaction.renewed.push(.Conversation(screen.terminal))
+        return
+    }
+    if change is .RequestSettled(request) {
+        let by = screen.settler_of(request.text)
+        reaction.events.push(screen.event(.AskingSettled { asking: contract.conversation.AskingId { text: request.text.clone() }, by }))
+        return
+    }
+    if screen.told_as(change) is .Some(event) { reaction.events.push(screen.event(event.clone())) }
+}
+
+fn Screen.settler_of(mut screen: Screen, request: str) -> contract.conversation.Settler {
+    let .Some(at) = screen.settling.find_index({ settling => settling.request == request }) else { return .Agent }
+    let by = screen.settling[at].by
+    let _ = screen.settling.try_remove(at)
+    by
+}
+
+fn Screen.told_as(screen: Screen, change: conversation.Change) -> Option<contract.conversation.Event> {
+    let talk = screen.talk
+    match change {
+        .Added { author, entry } => .Some(.EntryAdded { thread: shown_thread(author), entry: shown_entry(talk.entry(entry)?) })
+        .Altered { author, entry } => .Some(.EntryChanged { thread: shown_thread(author), entry: shown_entry(talk.entry(entry)?) })
+        .Grew { author, entry, text } => .Some(.TextAppended { thread: shown_thread(author), entry: shown_id(entry), text: text.clone() })
+        .Finished { author, entry, lasted_ms } => .Some(.WritingFinished { thread: shown_thread(author), entry: shown_id(entry), lasted_milliseconds: lasted_ms })
+        .InputGrew { author, entry, received_bytes } => .Some(.InputGrew { thread: shown_thread(author), entry: shown_id(entry), received_bytes })
+        .Printed { author, entry, text } => {
+            let sent = contract.conversation.Excerpt.end_of(text)
+            .Some(.OutputAppended { thread: shown_thread(author), entry: shown_id(entry), skipped_bytes: sent.first_byte, text: sent.text.clone() })
+        }
+        .SubagentBegan(subagent) => .Some(.SubagentBegan(shown_subagent(talk.subagent(subagent)?)))
+        .SubagentEnded { subagent, report } => .Some(.SubagentEnded { subagent: contract.conversation.SubagentId { text: subagent.text.clone() }, outcome: shown_outcome(report) })
+        .RequestOpened(request) => {
+            for open in talk.requests { if open.id == request { return .Some(.AskingOpened(shown_asking(open))) } }
+            .None
+        }
+        .Tasks => .Some(.TasksChanged(shown_tasks(talk.tasks)))
+        .Works => .Some(.WorksChanged(shown_works(talk.works)))
+        .Queue => .None
+        .Activity => .Some(.ActivityChanged(shown_activity(talk.activity())))
+        .Panel => .Some(.PanelChanged(shown_panel(talk.panel)))
+        .Mode => .Some(.ModeChanged(shown_mode(talk.mode?)))
+        .Model => .Some(.ModelChanged(shown_model(talk.model?)))
+        .Usage => .Some(.UsageChanged(shown_usage(talk.usage?)))
+        .RequestSettled(_) | .Everything => .None
+    }
+}

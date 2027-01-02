@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from statistics import median
 
 import cases_asking
+import cases_core
 import cases_person
 import cases_session
 import cases_talk
@@ -23,13 +24,14 @@ AT_ONCE = int(os.environ.get("TRIAL_AT_ONCE", "4"))
 def prove(case):
     given = dict(case.rig)
     flags = given.pop("flags", [])
-    rig = Rig(flags=flags if "--permission-mode" in flags else MANUAL + flags, **given)
+    make = case.kind or Rig
+    rig = make(flags=flags if "--permission-mode" in flags else MANUAL + flags, **given)
     try:
         if case.starts:
             rig.start()
         return case, case.prove(rig), None
     except Exception:
-        screen = rig.terminal.screen() if rig.terminal else ""
+        screen = rig.terminal.screen() if getattr(rig, "terminal", None) else ""
         return case, None, traceback.format_exc() + "\n" + "\n".join(line for line in screen.split("\n") if line.strip())
     finally:
         rig.close()

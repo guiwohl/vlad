@@ -11,6 +11,7 @@ class Case:
     prove: object
     rig: dict = field(default_factory=dict)
     starts: bool = True
+    kind: type = None
 
 
 @dataclass
@@ -19,9 +20,9 @@ class Proof:
     latencies: list = field(default_factory=list)
 
 
-def case(item, route, starts=True, **rig):
+def case(item, route, starts=True, kind=None, **rig):
     def keep(prove):
-        CASES.append(Case(item, route, prove, rig, starts))
+        CASES.append(Case(item, route, prove, rig, starts, kind))
         return prove
     return keep
 

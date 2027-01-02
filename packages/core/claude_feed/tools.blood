@@ -1,0 +1,76 @@
+namespace core.claude_feed
+
+fn tool_of(name: str, input: std.json.Value) -> conversation.Tool {
+    match name {
+        "Bash" | "PowerShell" => .Command { line: text_or_nothing(input, "command"), explanation: text_or_nothing(input, "description") }
+        "Read" => .Reading(text_or_nothing(input, "file_path"))
+        "Grep" | "Glob" => .Search(text_or_nothing(input, "pattern"))
+        "WebSearch" => .Search(text_or_nothing(input, "query"))
+        "WebFetch" => .Fetch(text_or_nothing(input, "url"))
+        "Edit" | "Write" | "NotebookEdit" | "MultiEdit" => .Change(difference_asked_for(input))
+        "Agent" | "Task" => .Delegation(text_or_nothing(input, "description"))
+        "AskUserQuestion" => .Inquiry(questions_in(input))
+        "ExitPlanMode" => .Plan(text_or_nothing(input, "plan"))
+        "Skill" => .Skill(text_in(input, "skill") ?? text_or_nothing(input, "command"))
+        _ => borrowed_or_other(name, input)
+    }
+}
+
+priv fn borrowed_or_other(name: str, input: std.json.Value) -> conversation.Tool {
+    let parts = name.split("__")
+    if parts.len() < 3 || parts[0] != "mcp" { return .Other { name: name.clone(), input: said_by(input) } }
+    .Borrowed { server: parts[1].clone(), tool: std.text.join(parts[2..].to_vec(), "__"), input: said_by(input) }
+}
+
+fn questions_in(input: std.json.Value) -> Vec<conversation.Question> {
+    [
+        conversation.Question {
+            heading: text_or_nothing(asked, "header"),
+            words: text_or_nothing(asked, "question"),
+            picking: if is_set(asked, "multiSelect") { .Several } else { .One },
+            choices: [
+                conversation.Choice { label: text_or_nothing(option, "label"), explanation: text_or_nothing(option, "description"), preview: text_in(option, "preview") }
+                for option in items_in(asked, "options")
+            ],
+        }
+        for asked in items_in(input, "questions")
+    ]
+}
+
+fn rules_in(suggestions: Vec<std.json.Value>) -> Vec<str> { [rule_in(suggestion) for suggestion in suggestions] }
+
+priv fn rule_in(suggestion: std.json.Value) -> str {
+    match text_or_nothing(suggestion, "type") {
+        "addRules" => std.text.join([rule_named(rule) for rule in items_in(suggestion, "rules")], ", ")
+        "setMode" => text_or_nothing(suggestion, "mode")
+        "addDirectories" => std.text.join([folder.clone() for entry in items_in(suggestion, "directories") if entry is .Str(folder)], ", ")
+        other => other.clone()
+    }
+}
+
+priv fn rule_named(rule: std.json.Value) -> str {
+    let tool = text_or_nothing(rule, "toolName")
+    if text_in(rule, "ruleContent") is .Some(content) { "$tool($content)" } else { tool }
+}
+
+fn mode_named(name: str) -> conversation.PermissionMode {
+    match name {
+        "default" | "manual" => .AskEach
+        "acceptEdits" => .AcceptChanges
+        "plan" => .Planning
+        "auto" => .Automatic
+        "bypassPermissions" => .Unrestricted
+        other => .Other(other.clone())
+    }
+}
+
+fn name_of_mode(mode: conversation.PermissionMode) -> str {
+    match mode {
+        .AskEach => "default"
+        .AcceptChanges => "acceptEdits"
+        .Planning => "plan"
+        .Automatic => "auto"
+        .Unrestricted => "bypassPermissions"
+        .Other(name) => name.clone()
+    }
+}

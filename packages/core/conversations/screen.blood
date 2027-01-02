@@ -1,0 +1,111 @@
+namespace core.conversations
+
+@derive(Eq, Show) priv struct Answering { request: str, asker: core.Asker, until_ms: u64 }
+
+@derive(Eq, Show) priv struct Settling { request: str, by: contract.conversation.Settler }
+
+@derive(Eq, Show) priv struct Decision { request: str, text: str }
+
+@derive(Eq, Show) priv struct AwaitingDecision { exchange: ExchangeId, request: str }
+
+@derive(Copy, Eq, Show) priv struct Stopping { asker: core.Asker, until_ms: u64 }
+
+@derive(Copy, Eq, Show) priv enum Hearing {
+    NotYet { refused_at_ms: Option<u64> }
+    Attended
+    Unattended { lost_at_ms: Option<u64> }
+}
+
+struct Screen {
+    terminal: contract.TerminalId
+    feed: contract.conversation.Feed
+    hearing: Hearing
+    epoch: Option<str>
+    process: Option<u64>
+    heard: u64
+    talk: conversation.Conversation
+    ear: core.claude_feed.Ear
+    orders: Vec<str>
+    last_order: u64
+    orders_at: Option<ExchangeId>
+    decisions: Vec<Decision>
+    decisions_at: Vec<AwaitingDecision>
+    answering: Vec<Answering>
+    settling: Vec<Settling>
+    stopping: Vec<Stopping>
+    driving: Option<Driving>
+}
+
+priv fn screen_for(terminal: contract.TerminalId) -> Screen {
+    Screen {
+        terminal, feed: .Coming, hearing: .NotYet(.None), epoch: .None, process: .None, heard: 0,
+        talk: conversation.Conversation.of(conversation.SessionId { text: "" }), ear: core.claude_feed.Ear.of(""),
+        orders: [], last_order: 0, orders_at: .None, decisions: [], decisions_at: [], answering: [], settling: [], stopping: [], driving: .None,
+    }
+}
+
+fn Screen.snapshot(screen: Screen, wall_ms: u64) -> contract.conversation.Snapshot {
+    let talk = screen.talk
+    contract.conversation.Snapshot {
+        taken_at: shown_time(wall_ms), feed: screen.feed.clone(), agent: .Some(.Claude),
+        session: if talk.session.text.is_empty() { .None } else { .Some(contract.conversation.SessionId { text: talk.session.text.clone() }) },
+        activity: shown_activity(talk.activity()), panel: shown_panel(talk.panel),
+        mode: if talk.mode is .Some(mode) { .Some(shown_mode(mode)) } else { .None },
+        model: if talk.model is .Some(model) { .Some(shown_model(model)) } else { .None },
+        usage: if talk.usage is .Some(usage) { .Some(shown_usage(usage)) } else { .None },
+        newest: newest_page(talk.entries, NEWEST_ENTRIES),
+        subagents: [shown_subagent(subagent) for subagent in talk.subagents],
+        askings: [shown_asking(request) for request in talk.requests],
+        tasks: shown_tasks(talk.tasks), works: shown_works(talk.works),
+        queue: [],
+    }
+}
+
+fn Screen.order(mut screen: Screen, order: Order) -> u64 {
+    screen.last_order += 1
+    screen.orders.push(core.claude_feed.order_text(screen.last_order, order))
+    screen.last_order
+}
+
+fn Screen.hand_over_orders(mut screen: Screen) -> Vec<core.Request> {
+    if screen.orders.is_empty() { return [] }
+    let .Some(exchange) = screen.orders_at else { return [] }
+    screen.orders_at = .None
+    let orders = std.mem.take(mut screen.orders)
+    [giving(exchange, .Page("[${std.text.join(orders, ",")}]"))]
+}
+
+fn Screen.hand_over_decisions(mut screen: Screen) -> Vec<core.Request> {
+    let given: Vec<core.Request> = []
+    for decision in screen.decisions {
+        for waiting in screen.decisions_at {
+            if waiting.request == decision.request { given.push(giving(waiting.exchange, .Page(decision.text.clone()))) }
+        }
+    }
+    let decided = [decision.request.clone() for decision in screen.decisions]
+    screen.decisions_at.retain({ waiting => !decided.contains(waiting.request) })
+    given
+}
+
+fn Screen.keys(screen: Screen, text: str) -> core.Request {
+    .Terminal(core.terminals.Request { terminal: screen.terminal, action: .Input(std.bytes.of_str(text)) })
+}
+
+fn Screen.is_asking(screen: Screen) -> bool { screen.talk.waits_for_the_person() || screen.talk.panel != .Closed }
+
+fn Screen.is_busy(screen: Screen) -> bool {
+    match screen.talk.activity() {
+        .Working(_) | .Compacting(_) => true
+        .Idle | .Ended => false
+    }
+}
+
+fn Screen.set_feed(mut screen: Screen, feed: contract.conversation.Feed) -> core.Reaction {
+    if screen.feed == feed { return core.Reaction.none() }
+    screen.feed = feed.clone()
+    core.Reaction { events: [screen.event(.FeedChanged(feed.clone()))], ..core.Reaction.none() }
+}
+
+fn Screen.event(screen: Screen, move event: contract.conversation.Event) -> contract.Event {
+    .Conversation { terminal: screen.terminal, event }
+}

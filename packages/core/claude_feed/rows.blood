@@ -1,0 +1,82 @@
+namespace core.claude_feed
+
+fn Ear.row(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let message = input_named(line, "message")
+    if is_set(message, "isMeta") { return [] }
+    let row = text_or_nothing(line, "row")
+    match text_or_nothing(line, "door") {
+        "response" => ear.answered(author_of(line), row, message)
+        "prompt" => ear.prompted(line, row, message)
+        "delivery" => delivered(row, message)
+        "command" => from_the_command_line(row, text_of(message))
+        _ => []
+    }
+}
+
+priv fn Ear.answered(mut ear: Ear, author: conversation.Author, row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
+    let told: Vec<core.conversations.Told> = []
+    let at: u64 = 0
+    for block in items_in(message, "content") {
+        at += 1
+        let kind = text_or_nothing(block, "type")
+        let voice: conversation.Voice = if kind == "thinking" { .Thought } else { .Said }
+        if kind != "text" && kind != "thinking" { continue }
+        let text = text_or_nothing(block, kind)
+        if text.is_empty() { continue }
+        let entry = ear.take_block(author, voice) ?? entry_named("$row.$at")
+        told.push(happened(.WroteWhole { author: author.clone(), entry, voice, text }))
+    }
+    told
+}
+
+priv fn Ear.prompted(mut ear: Ear, line: std.json.Value, row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
+    let text = text_of(message)
+    ear.last_prompt = .Some(text.clone())
+    if text_or_nothing(input_named(line, "origin"), "kind") == "task-notification" {
+        return [said(row, .Notice, tagged(text, "summary") ?? text)]
+    }
+    [said(row, .Person, text)]
+}
+
+priv fn delivered(row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
+    let lines = text_of(message).split("\n")
+    let words: Vec<str> = []
+    for at in 0..lines.len() {
+        if at < 2 { continue }
+        if lines[at].starts_with("This is how Claude Code") { break }
+        words.push(lines[at].clone())
+    }
+    [said(row, .Person, std.text.join(words, "\n").trim())]
+}
+
+priv fn from_the_command_line(row: str, text: str) -> Vec<core.conversations.Told> {
+    if tagged(text, "bash-input") is .Some(line) { return [said(row, .Shell, line)] }
+    if tagged(text, "bash-stdout") is .Some(output) {
+        let errors = tagged(text, "bash-stderr") ?? ""
+        return noticed(row, "$output$errors")
+    }
+    if tagged(text, "command-name") is .Some(name) {
+        let arguments = tagged(text, "command-args") ?? ""
+        return [said(row, .Person, "$name $arguments".trim())]
+    }
+    noticed(row, tagged(text, "local-command-stdout") ?? tagged(text, "local-command-stderr") ?? "")
+}
+
+priv fn noticed(row: str, words: str) -> Vec<core.conversations.Told> {
+    if words.trim().is_empty() { [] } else { [said(row, .Notice, words)] }
+}
+
+priv fn said(row: str, speaker: conversation.Speaker, text: str) -> core.conversations.Told {
+    happened(.Prompted { author: .Main, entry: entry_named(row), prompt: conversation.Prompt { speaker, text: text.clone(), pictures: [] } })
+}
+
+fn text_of(message: std.json.Value) -> str {
+    if text_in(message, "content") is .Some(text) { return text }
+    std.text.join([text_or_nothing(block, "text") for block in items_in(message, "content") if text_or_nothing(block, "type") == "text"], "\n")
+}
+
+priv fn tagged(text: str, tag: str) -> Option<str> {
+    let parts = text.split("<$tag>")
+    if parts.len() < 2 { return .None }
+    .Some(parts[1].split("</$tag>")[0].clone())
+}

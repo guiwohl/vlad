@@ -1,0 +1,100 @@
+namespace core.claude_feed
+
+priv const REQUESTS: str = r#"const LONGEST_WAIT = 600_000
+const PAUSE_WITHOUT_VLAD = 200
+
+export function answerRequests(on, feed, remarks, settling, gate) {
+  const asking = []
+  const open = new Map()
+  settling.settle = settle
+  let asked = 0
+
+  on('tool.check', async ($, e, next) => {
+    await gate.passed()
+    const verdict = await gate.during(next(e))
+    feed.report('tool-check', {
+      call: e.tool_use_id, tool: e.tool, agent: e.agentId, decision: verdict.decision, reason: verdict.reason,
+    })
+    if (verdict.decision === 'ask' && e.tool_use_id) asking.push({ call: e.tool_use_id, tool: e.tool, input: JSON.stringify(e.input) })
+    return verdict
+  })
+
+  on('classic.PermissionRequest', async ($, e, next) => {
+    if (!feed.isOpen()) return next(e)
+    asked += 1
+    const request = asked
+    const before = await fileBefore($, e.tool_name, e.tool_input)
+    const call = callAskedFor(e.tool_name, JSON.stringify(e.tool_input))
+    feed.report('request', {
+      request, call, tool: e.tool_name, input: e.tool_input, suggestions: e.permission_suggestions,
+      mode: e.permission_mode, agent: e.agent_id, before,
+    })
+    const settledElsewhere = new Promise((resolve) => {
+      open.set(request, { call, settle: () => resolve({ by: 'terminal', answer: {} }) })
+    })
+    next.signal.addEventListener('abort', () => open.get(request)?.settle())
+    const ownHooks = next(e).then((answer) => (answer?.decision ? { by: 'own-hook', answer } : waitForever()))
+    const { by, answer, remark } = await Promise.race([
+      ownHooks, settledElsewhere, answerOfVlad(request, e, next.signal),
+    ])
+    open.delete(request)
+    if (remark && call) remarks.set(call, remark)
+    feed.report('request-answered', { request, call, by })
+    return answer
+  })
+
+  on('tool.run', ($, e, next) => {
+    settle(e.tool_use_id)
+    feed.report('tool-running', { call: e.tool_use_id, tool: e.tool, agent: e.agentId })
+    return next(e)
+  })
+
+  function settle(call) {
+    for (const request of open.values()) if (request.call === call) request.settle()
+  }
+
+  function callAskedFor(tool, input) {
+    const exact = asking.findIndex((ask) => ask.tool === tool && ask.input === input)
+    const index = exact >= 0 ? exact : asking.findIndex((ask) => ask.tool === tool)
+    return index >= 0 ? asking.splice(index, 1)[0].call : undefined
+  }
+
+  async function answerOfVlad(request, asked, signal) {
+    while (!signal.aborted) {
+      const text = await feed.ask(`answer?request=${request}`, { timeoutMs: LONGEST_WAIT })
+      if (text !== undefined) {
+        const { remark, ...told } = JSON.parse(text)
+        return { by: 'vlad', answer: { decision: decisionOn(asked, told) }, remark }
+      }
+      await feed.pause(PAUSE_WITHOUT_VLAD)
+    }
+    return waitForever()
+  }
+}
+
+function waitForever() {
+  return new Promise(() => {})
+}
+
+const CHANGES_FILES = new Set(['Edit', 'Write'])
+const LARGEST_FILE = 1024 * 1024
+
+async function fileBefore($, tool, input) {
+  if (!CHANGES_FILES.has(tool)) return undefined
+  try {
+    const text = await $.fs.read(input.file_path)
+    return typeof text === 'string' && text.length <= LARGEST_FILE ? text : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function decisionOn(asked, { behavior, message, interrupt, answers, rule, mode }) {
+  if (behavior !== 'allow') return { behavior, message, interrupt }
+  const updatedInput = answers ? { ...asked.tool_input, answers } : asked.tool_input
+  const suggested = rule === undefined ? [] : [asked.permission_suggestions[rule]]
+  const chosen = mode === undefined ? [] : [{ type: 'setMode', mode, destination: 'session' }]
+  const updatedPermissions = [...suggested, ...chosen]
+  return updatedPermissions.length > 0 ? { behavior, updatedInput, updatedPermissions } : { behavior, updatedInput }
+}
+"#

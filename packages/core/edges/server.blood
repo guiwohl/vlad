@@ -14,6 +14,8 @@ priv const HOLDER: u64 = 4
 
 priv const WORKERS: u64 = 5
 
+priv const FEED: u64 = 6
+
 priv const FIRST_VISITOR: u64 = 16
 
 priv const MOST_VISITORS: u64 = 256
@@ -34,6 +36,7 @@ priv linear struct Server {
     signals: std.sys.SignalWatcher
     settings: SettingsWatch
     link: HolderLink
+    feed: FeedDoor
     owed: Vec<core.Request>
     visitors: Vec<Visitor>
     next_visitor: u64
@@ -63,6 +66,7 @@ priv fn watch_sources(mut server: Server) needs { std.sys.Poll, std.sys.Signals 
     let readable = std.sys.Interest.of(.Readable)
     std.sys.Poll.register(mut server.poller, server.listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, readable)?
     std.sys.Poll.register(mut server.poller, watched_descriptor(server.settings), std.sys.Token { raw: SETTINGS }, readable)?
+    watch_feed_door(server.feed, mut server.poller, std.sys.Token { raw: FEED })?
     if std.sys.Signals.poll_fd(server.signals) is .Some(descriptor) {
         std.sys.Poll.register(mut server.poller, descriptor.raw_fd(), std.sys.Token { raw: SIGNALS }, readable)?
     }
@@ -77,7 +81,8 @@ priv fn react(mut server: Server, event: std.sys.PollEvent) needs { Host, machin
             let _ = server.served.happened(.Settings(.FileTouched), now_ms())
         }
         HOLDER | WORKERS => {}
-        _ => hear_visitor(mut server, event)
+        FEED => let_callers_in(mut server.feed, mut server.poller)
+        token => if is_caller(token) { hear_caller(mut server.feed, token) } else { hear_visitor(mut server, event) }
     }
 }
 
@@ -91,6 +96,7 @@ priv fn hear_visitor(mut server: Server, event: std.sys.PollEvent) needs { std.s
 
 priv fn take_part(mut server: Server, lanes: [std.sync.Channel<core.Errand>], results: std.sync.Channel<core.Happening>) needs { Host, machine.Kernel } fails { std.sys.IoError } {
     let now = now_ms()
+    server.served.clock_says((std.time.wall_ns() / 1_000_000).to_u64())
     perform(mut server, lanes, server.served.time_passed(now))
     for at in 0..server.visitors.len_linear() {
         perform(mut server, lanes, absorb(mut server.visitors[at], mut server.served, now))
@@ -100,12 +106,19 @@ priv fn take_part(mut server: Server, lanes: [std.sync.Channel<core.Errand>], re
     for happening in finished { perform(mut server, lanes, server.served.happened(happening, now)) }
     for happening in heard_from_holder(mut server.link) { perform(mut server, lanes, server.served.happened(happening, now)) }
     catch_up_with_holder(mut server.link)
+    hear_agents(mut server, lanes, now)?
     for at in 0..server.visitors.len_linear() { speak(mut server.visitors[at], mut server.served) }
     see_off(mut server, lanes)?
     tell_why_clients_waited(mut server)
     reopen_when_rested(mut server)?
     renew_watches(mut server)?
     watch_holder(mut server.link, mut server.poller, std.sys.Token { raw: HOLDER })?
+}
+
+priv fn hear_agents(mut server: Server, lanes: [std.sync.Channel<core.Errand>], now: u64) needs { Host, machine.Kernel } fails { std.sys.IoError } {
+    for visit in visits_at(mut server.feed, server.served) { perform(mut server, lanes, server.served.visited(visit, now)) }
+    speak_to_callers(mut server.feed, mut server.poller)?
+    for exchange in see_callers_off(mut server.feed, mut server.poller)? { server.served.hung_up(exchange, now) }
 }
 
 priv fn perform(mut server: Server, lanes: [std.sync.Channel<core.Errand>], requests: Vec<core.Request>) needs { Host, machine.Kernel } {
@@ -115,6 +128,7 @@ priv fn perform(mut server: Server, lanes: [std.sync.Channel<core.Errand>], requ
             .Errand(errand) => {
                 let _ = lanes[errand.lane()].send(errand.clone())
             }
+            .Feed(gift) => give_to_caller(mut server.feed, gift)
             .Note(text) => note(server.link.locations, text)
             .GiveWay(program) => {
                 server.successor = .Some(program.clone())
