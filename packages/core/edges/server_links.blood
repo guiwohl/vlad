@@ -1,0 +1,178 @@
+namespace core.edges
+
+priv const FIRST_SERVER: u64 = 2_199_023_255_552
+
+priv const READ_FROM_A_SERVER: u64 = 262_144
+
+priv const MOST_FROM_A_SERVER: u64 = 67_108_864
+
+@derive(Copy, Eq) priv enum Talk { Upgrading, Open, Gone }
+
+linear struct ServerLink {
+    terminal: contract.TerminalId
+    token: u64
+    socket: std.os.Fd
+    received: std.bytes.Bytes
+    part: std.bytes.Bytes
+    unsent: std.bytes.Bytes
+    sent: u64
+    held_back: Vec<str>
+    talk: Talk
+    watched: std.sys.Interest
+}
+
+linear struct ServerLinks { links: Vec<ServerLink>, next: u64 }
+
+fn no_server_links() -> ServerLinks { ServerLinks { links: Vec.new_linear(), next: FIRST_SERVER } }
+
+fn is_server(token: u64) -> bool { token >= FIRST_SERVER }
+
+fn ask_server(mut links: ServerLinks, mut poller: std.sys.Poller, wire: core.codex_feed.Wire) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    match wire {
+        .Reach { terminal, path } => reach_server(mut links, mut poller, terminal, path)
+        .Say { terminal, text } => say_to_server(mut links, terminal, text)
+    }
+}
+
+priv fn reach_server(mut links: ServerLinks, mut poller: std.sys.Poller, terminal: contract.TerminalId, path: str)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    for at in 0..links.links.len_linear() {
+        if links.links[at].terminal == terminal && links.links[at].talk != .Gone { return }
+    }
+    let connected = try std.sys.Unix.connect(path)
+    let .Ok(socket) = move connected else { return }
+    let token = links.next
+    let interest = std.sys.Interest.of(.Readable).with(.Writable)
+    let is_ready = (try std.sys.Net.set_nonblocking(socket, true)).is_ok()
+        && (try std.sys.Poll.register(mut poller, socket.borrow().raw_fd(), std.sys.Token { raw: token }, interest)).is_ok()
+    if !is_ready {
+        std.sys.Net.close_quiet(move socket)
+        return
+    }
+    links.next += 1
+    let unsent = std.bytes.Bytes.new()
+    unsent.push_str(UPGRADE_REQUEST)
+    links.links.push_linear(ServerLink {
+        terminal, token, socket: move socket, received: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), unsent: move unsent, sent: 0,
+        held_back: [], talk: .Upgrading, watched: interest,
+    })
+}
+
+priv fn say_to_server(mut links: ServerLinks, terminal: contract.TerminalId, text: str) {
+    for at in 0..links.links.len_linear() {
+        if links.links[at].terminal != terminal { continue }
+        match links.links[at].talk {
+            .Open => links.links[at].unsent.push_bytes(client_frame(text).view_of())
+            .Upgrading => links.links[at].held_back.push(text.clone())
+            .Gone => {}
+        }
+    }
+}
+
+fn hear_server(mut links: ServerLinks, token: u64) needs { std.sys.Net } {
+    for at in 0..links.links.len_linear() {
+        if links.links[at].token == token { read_server(mut links.links[at]) }
+    }
+}
+
+priv fn read_server(mut link: ServerLink) needs { std.sys.Net } {
+    if link.talk == .Gone { return }
+    let count = std.sys.Net.recv_upto(link.socket, mut link.received, READ_FROM_A_SERVER) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { link.talk = .Gone }
+            return
+        }
+    }
+    if count == 0 || link.received.len() > MOST_FROM_A_SERVER { link.talk = .Gone }
+}
+
+struct ServerReport { terminal: contract.TerminalId, report: core.codex_feed.Report }
+
+fn reports_of_servers(mut links: ServerLinks) -> Vec<ServerReport> {
+    let reports: Vec<ServerReport> = []
+    for at in 0..links.links.len_linear() { take_reports(mut links.links[at], mut reports) }
+    reports
+}
+
+priv fn take_reports(mut link: ServerLink, mut reports: Vec<ServerReport>) {
+    if link.talk == .Upgrading {
+        match upgrade_answer(link.received.view_of()) {
+            .Coming => return
+            .Refused => {
+                link.talk = .Gone
+                return
+            }
+            .Taken(length) => {
+                drop_front(mut link.received, length)
+                link.talk = .Open
+                for text in std.mem.take(mut link.held_back) { link.unsent.push_bytes(client_frame(text).view_of()) }
+                reports.push(ServerReport { terminal: link.terminal, report: .Connected })
+            }
+        }
+    }
+    if link.received.is_empty() { return }
+    let frames = read_frames(link.received.view_of(), std.mem.replace(mut link.part, std.bytes.Bytes.new()))
+    let Frames { messages, part, used, pongs, is_closed } = move frames
+    link.part = move part
+    drop_front(mut link.received, used)
+    for _ in 0..pongs { link.unsent.push_bytes(pong_frame().view_of()) }
+    if is_closed { link.talk = .Gone }
+    for text in messages { reports.push(ServerReport { terminal: link.terminal, report: .Said(text.clone()) }) }
+}
+
+priv fn drop_front(mut bytes: std.bytes.Bytes, count: u64) {
+    let left = bytes.len() - count
+    bytes.copy_within(0, count, left)
+    bytes.truncate(left)
+}
+
+fn speak_to_servers(mut links: ServerLinks, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for at in 0..links.links.len_linear() {
+        if links.links[at].talk == .Gone { continue }
+        send_to_server(mut links.links[at])
+        let owes = links.links[at].sent < links.links[at].unsent.len()
+        let wanted = if owes { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        if links.links[at].talk == .Gone || wanted == links.links[at].watched { continue }
+        std.sys.Poll.modify(mut poller, links.links[at].socket.borrow().raw_fd(), std.sys.Token { raw: links.links[at].token }, wanted)?
+        links.links[at].watched = wanted
+    }
+}
+
+priv fn send_to_server(mut link: ServerLink) needs { std.sys.Net } {
+    while link.sent < link.unsent.len() {
+        link.sent += std.sys.Net.send_from(link.socket, link.unsent, link.sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { link.talk = .Gone }
+                return
+            }
+        }
+    }
+    link.unsent.clear()
+    link.sent = 0
+}
+
+fn see_servers_off(mut links: ServerLinks, mut poller: std.sys.Poller) -> Vec<contract.TerminalId> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let gone: Vec<contract.TerminalId> = []
+    let at: u64 = 0
+    while at < links.links.len_linear() {
+        if links.links[at].talk != .Gone {
+            at += 1
+            continue
+        }
+        std.sys.Poll.deregister(mut poller, links.links[at].socket.borrow().raw_fd())?
+        let link = links.links.remove(at) catch { std.NotFound {} => return gone }
+        gone.push(link.terminal)
+        close_server_link(move link)
+    }
+    gone
+}
+
+priv fn close_server_link(move link: ServerLink) needs { std.sys.Net } {
+    let ServerLink { socket, .. } = move link
+    std.sys.Net.close_quiet(move socket)
+}
+
+fn close_server_links(move links: ServerLinks) needs { std.sys.Net } {
+    let ServerLinks { links: open, .. } = move links
+    for link in move open { close_server_link(move link) }
+}

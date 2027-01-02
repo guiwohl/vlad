@@ -5,6 +5,11 @@ pub fn Core.visited(mut core: Core, visit: core.conversations.Visit, now_ms: u64
     core.publish(reaction)
 }
 
+pub fn Core.app_server_reported(mut core: Core, terminal: contract.TerminalId, report: core.codex_feed.Report, now_ms: u64) -> Vec<Request> {
+    let reaction = core.subjects.server_reported(terminal, report, now_ms)
+    core.publish(reaction)
+}
+
 pub fn Core.hung_up(mut core: Core, exchange: core.conversations.ExchangeId, now_ms: u64) { core.subjects.conversations.hung_up(exchange, now_ms) }
 
 pub fn Core.clock_says(mut core: Core, wall_ms: u64) { core.subjects.conversations.clock_says(wall_ms) }
@@ -22,11 +27,33 @@ fn Subjects.agent_visited(mut subjects: Subjects, visit: core.conversations.Visi
     let before = subjects.conversations.status(terminal)
     let reaction = subjects.conversations.visited(visit, now_ms)
     if is_left_over { reaction.renewed.push(.Conversation(terminal)) }
-    let after = subjects.conversations.status(visit.terminal)
-    if before != after && after is .Some(report) && (before.is_some() || report != .Finished) {
-        reaction.then(subjects.organisation.hear(visit.terminal, .HookReported(report), now_ms))
-    }
+    reaction.then(subjects.status_since(terminal, before, now_ms))
     reaction
+}
+
+fn Subjects.server_reported(mut subjects: Subjects, terminal: contract.TerminalId, report: core.codex_feed.Report, now_ms: u64) -> Reaction {
+    let before = subjects.conversations.status(terminal)
+    let reaction = subjects.conversations.app_server_reported(terminal, report, now_ms)
+    reaction.then(subjects.status_since(terminal, before, now_ms))
+    reaction
+}
+
+fn Subjects.hear_title(mut subjects: Subjects, terminal: contract.TerminalId, signal: agents.Signal, now_ms: u64) -> Reaction {
+    let .TitleChanged(title) = signal else { return subjects.organisation.hear(terminal, signal, now_ms) }
+    if !subjects.conversations.is_codex(terminal) { return subjects.organisation.hear(terminal, signal, now_ms) }
+    let before = subjects.conversations.status(terminal)
+    let reaction = subjects.conversations.codex_titled(terminal, title, now_ms)
+    reaction.then(subjects.organisation.hear(terminal, .TitleChanged(core.codex_feed.title_for_vlad(title)), now_ms))
+    reaction.then(subjects.status_since(terminal, before, now_ms))
+    reaction
+}
+
+priv fn Subjects.status_since(mut subjects: Subjects, terminal: contract.TerminalId, before: Option<agents.HookReport>, now_ms: u64) -> Reaction {
+    let after = subjects.conversations.status(terminal)
+    if before == after { return Reaction.none() }
+    let .Some(report) = after else { return Reaction.none() }
+    if before.is_none() && report == .Finished { return Reaction.none() }
+    subjects.organisation.hear(terminal, .HookReported(report), now_ms)
 }
 
 fn Subjects.give_screens(mut subjects: Subjects, mut reaction: Reaction) {
@@ -53,7 +80,12 @@ fn Subjects.give_screens(mut subjects: Subjects, mut reaction: Reaction) {
 }
 
 priv fn Subjects.equipment_for(subjects: Subjects, terminal: contract.TerminalId) -> Option<core.conversations.Equipment> {
-    if !wants_screens(subjects.settings) || !subjects.organisation.is_claude(terminal) { return .None }
+    if !subjects.organisation.is_claude(terminal) { return .None }
+    subjects.screen_equipment()
+}
+
+fn Subjects.screen_equipment(subjects: Subjects) -> Option<core.conversations.Equipment> {
+    if !wants_screens(subjects.settings) { return .None }
     subjects.conversations.equipment()
 }
 
@@ -71,7 +103,7 @@ fn Subjects.obey_conversation(mut subjects: Subjects, terminal: contract.Termina
 
 priv fn Subjects.hindrance_at(subjects: Subjects, terminal: contract.TerminalId) -> contract.conversation.Hindrance {
     if subjects.organisation.is_shell(terminal) { return .NoAgent }
-    if !subjects.organisation.is_claude(terminal) { return .AgentHasNone }
+    if !subjects.organisation.is_claude(terminal) && !subjects.organisation.is_codex(terminal) { return .AgentHasNone }
     if std.os.target() is .Windows { return .SystemHasNone }
     if wants_screens(subjects.settings) { .StartedWithoutIt } else { .SettingIsOff }
 }

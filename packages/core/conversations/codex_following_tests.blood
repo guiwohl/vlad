@@ -1,0 +1,134 @@
+namespace core.conversations
+
+const THERE: contract.TerminalId = contract.TerminalId { number: 9 }
+
+const PERSON: core.Asker = core.Asker { client: contract.ClientId { number: 1 }, request: contract.RequestId { number: 11 } }
+
+priv const SOCKET: str = "/run/codex-9.sock"
+
+priv const THREAD: str = "01a2d457-1fe6-7f23-9bb6-ed50d7e44042"
+
+priv fn waiting() -> State {
+    let state = State.without_equipment()
+    state.expect_codex(THERE, SOCKET)
+    state
+}
+
+priv fn connected() -> State {
+    let state = waiting()
+    let _ = state.time_passed(0)
+    let _ = state.app_server_reported(THERE, .Connected, 100)
+    let _ = state.app_server_reported(THERE, .Said(r#"{"id":"init","result":{}}"#), 100)
+    state
+}
+
+priv fn showing() -> State {
+    let state = connected()
+    let _ = state.codex_titled(THERE, "01a2d457-1fe6-7f23-9bb6-ed5... | project", 100)
+    let _ = state.app_server_reported(THERE, .Said("{\"id\":\"loaded\",\"result\":{\"data\":[\"$THREAD\"]}}"), 100)
+    let _ = state.app_server_reported(THERE, .Said("{\"id\":\"join $THREAD\",\"result\":{\"thread\":{\"turns\":[]},\"model\":\"gpt-made-up\",\"approvalPolicy\":\"on-request\"}}"), 100)
+    state
+}
+
+priv fn server_says(mut state: State, line: str) -> core.Reaction { state.app_server_reported(THERE, .Said(line.replace("THREAD", THREAD)), 200) }
+
+priv fn wires(reaction: core.Reaction) -> Vec<core.codex_feed.Wire> {
+    let found: Vec<core.codex_feed.Wire> = []
+    for request in reaction.requests { if request is .AppServer(wire) { found.push(wire.clone()) } }
+    found
+}
+
+priv fn said_to_server(reaction: core.Reaction) -> str {
+    for wire in wires(reaction) { if wire is .Say { text, .. } { return text.clone() } }
+    ""
+}
+
+priv fn look(state: State) -> contract.conversation.Snapshot fails { std.NotFound } { state.snapshot(THERE) ?? fail std.NotFound {} }
+
+test "the server of a tab is reached until it listens" {
+    let state = waiting()
+    assert state.next_deadline() == .Some(0)
+    assert wires(state.time_passed(0)) == [core.codex_feed.Wire.Reach { terminal: THERE, path: SOCKET }]
+    assert wires(state.time_passed(REACH_AGAIN_MS)) == [core.codex_feed.Wire.Reach { terminal: THERE, path: SOCKET }]
+}
+
+test "a server that never listens is not offered and no longer reached" {
+    let state = waiting()
+    let _ = state.time_passed(0)
+    let _ = state.time_passed(SPEAKS_WITHIN_MS)
+    assert look(state)?.feed is .NotOffered { hindrance: .AgentRefusesIt, .. }
+    assert wires(state.time_passed(SPEAKS_WITHIN_MS + REACH_AGAIN_MS)).is_empty()
+}
+
+test "a connection is greeted and the feed goes live" {
+    let state = waiting()
+    let _ = state.time_passed(0)
+    assert said_to_server(state.app_server_reported(THERE, .Connected, 100)).contains("initialize")
+    let _ = state.app_server_reported(THERE, .Said(r#"{"id":"init","result":{}}"#), 100)
+    let snapshot = look(state)?
+    assert snapshot.feed == .Live
+    assert snapshot.agent == .Some(.Codex)
+}
+
+test "what the person says starts a turn and is answered by the server" {
+    let state = showing()
+    let sent = state.obey(THERE, .Say { words: "go", pictures: [], moment: .AtTheNextStep }, PERSON, 200)
+    assert said_to_server(sent).contains("turn/start")
+    assert sent.replies.is_empty()
+    let told = server_says(mut state, r#"{"id":"order 1","result":{}}"#)
+    assert told.replies.len() == 1 && told.replies[0].outcome is .Done(_)
+}
+
+test "a stop interrupts the turn that runs" {
+    let state = showing()
+    let _ = server_says(mut state, r#"{"method":"turn/started","params":{"threadId":"THREAD","turn":{"id":"t1"}}}"#)
+    assert state.status(THERE) == .Some(.Working)
+    assert said_to_server(state.obey(THERE, .Stop, PERSON, 200)).contains("turn/interrupt")
+}
+
+test "a permission is shown, answered to the server and settled by the person" {
+    let state = showing()
+    let _ = server_says(mut state, r#"{"method":"turn/started","params":{"threadId":"THREAD","turn":{"id":"t1"}}}"#)
+    let _ = server_says(mut state, r#"{"method":"item/commandExecution/requestApproval","id":4,"params":{"threadId":"THREAD","itemId":"call-1","command":"touch x","availableDecisions":["accept","cancel"]}}"#)
+    assert state.status(THERE) == .Some(.Waiting)
+    let asking = look(state)?.askings[0].asking.clone()
+    let answered = state.obey(THERE, .Answer { asking, decision: .Allow(.None) }, PERSON, 200)
+    assert said_to_server(answered) == r#"{"id":4,"result":{"decision":"accept"}}"#
+    let settled = server_says(mut state, r#"{"method":"serverRequest/resolved","params":{"threadId":"THREAD","requestId":4}}"#)
+    assert settled.replies.len() == 1 && settled.replies[0].outcome is .Done(_)
+}
+
+test "the mode is set on the thread" {
+    let state = showing()
+    assert said_to_server(state.obey(THERE, .SetMode(.Planning), PERSON, 200)).contains("thread/settings/update")
+}
+
+test "the modes of a Codex session can be asked for" {
+    let state = showing()
+    let reaction = state.obey(THERE, .ListChoices, PERSON, 200)
+    assert reaction.replies.len() == 1
+    let .Done(.Conversation(.Choices { modes, .. })) = reaction.replies[0].outcome else {
+        assert false
+        return
+    }
+    assert modes == [contract.conversation.Mode.AskEach, .Planning, .Automatic]
+}
+
+test "what Vlad cannot yet do with Codex is refused at once" {
+    let state = showing()
+    let reaction = state.obey(THERE, .ReadDraft, PERSON, 200)
+    assert reaction.replies.len() == 1 && reaction.replies[0].outcome is .Refused(_)
+}
+
+test "a program of the terminal is never heard through the mod" {
+    let state = connected()
+    let visit = Visit { visitor: Visitor { exchange: ExchangeId { number: 1 }, process: 4, lineage: .OfTheTerminal }, terminal: THERE, epoch: "e1", asked: .Orders }
+    assert state.visited(visit, 100).requests == [giving(ExchangeId { number: 1 }, .Forbidden)]
+}
+
+test "a connection that ends is lost and reached again" {
+    let state = connected()
+    let _ = state.app_server_reported(THERE, .Closed, 300)
+    assert look(state)?.feed is .Lost(_)
+    assert wires(state.time_passed(300 + REACH_AGAIN_MS)).len() == 1
+}
