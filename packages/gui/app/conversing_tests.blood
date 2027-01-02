@@ -184,10 +184,72 @@ test "a sent picture that is copied goes to the clipboard from its file, and the
         stage.send(.TalkPictureRead { wanted: .Sent { terminal: here(terminal_of(1)), picture: name.clone() }, picture: .Some(gui.code.Picture { image: ui.ImageId.none(), size: ui.Size { w: 4.0, h: 4.0 }, byte_count: 2 }) })?
         stage.send(.ConversationUsed(.Previewed(.Opened { gallery: .Sent(0), at: 0, origin: ui.Rect.zero() })))?
         assert stage.state.is_previewing() && !stage.state.writes_to_agent()
+        let told = stage.told.len()
+        stage.send(.TextPasted("rm"))?
+        assert stage.told.len() == told && stage.draft().is_empty()
         stage.send(.ConversationUsed(.Previewed(.CopyWanted)))?
         stage.answer(.Done(.ImageRead([7, 8])))?
         assert stage.effects.contains(.WritePicture(contract.conversation.Attachment { bytes: [7, 8], format: .Jpeg }))
         stage.send(.ConversationUsed(.Previewed(.Viewed(.Left))))?
         assert stage.state.writes_to_agent()
+    }
+}
+
+priv fn the_key(name: str) -> contract.settings.Key { contract.settings.Key { name: name.clone() } }
+
+priv fn Stage.reads_conversations_at(mut stage: Stage, points: i64) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let setting = contract.settings.Setting { key: the_key("agents.text_size"), value: .Whole(points), source: .Chosen }
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(contract.settings.Snapshot { settings: [setting], problems: [] }) })?
+}
+
+test "the keys of text size change the conversation while it is shown, and the terminal while that is" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        stage.send(.Pressed(.LargerText))?
+        assert stage.asked(.Settings(.Set { key: the_key("agents.text_size"), value: .Whole(16) }))
+        assert !stage.asked(.Settings(.Set { key: the_key("terminal.font_size"), value: .Whole(14) }))
+        stage.send(.Pressed(.UsualText))?
+        assert stage.asked(.Settings(.Reset { key: the_key("agents.text_size") }))
+        stage.send(.Pressed(.TurnConversation))?
+        stage.send(.Pressed(.LargerText))?
+        assert stage.asked(.Settings(.Set { key: the_key("terminal.font_size"), value: .Whole(14) }))
+    }
+}
+
+test "the text of a conversation stays within its range" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        for (points, past) in [(32i64, Action.LargerText), (10, .SmallerText)] {
+            stage.reads_conversations_at(points)?
+            stage.told.clear()
+            stage.send(.Pressed(past))?
+            assert !stage.told.any({ message => message is .Command { .. } })
+        }
+    }
+}
+
+test "another text size reaches the open conversation alone, and what is written stays" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        stage.writes("half a thought")?
+        stage.reads_conversations_at(22)?
+        let .Some(screen) = stage.state.talking.screen else { assert false }
+        assert screen.look.theme.measure.control() > stage.state.theme.measure.control()
+        assert stage.state.theme.measure == gui.tokens.Measure.standard() && stage.state.preferences.terminal.text_size == 13.0
+        assert stage.draft() == "half a thought"
+    }
+}
+
+test "going back reads the pictures of the message first, and shows them in the box after" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        let picture = contract.conversation.Picture { picture: contract.conversation.PictureId { text: "p" }, format: .Png, byte_count: 1 }
+        let sent = contract.conversation.Entry { entry: contract.conversation.EntryId { text: "second" }, at: hour(1), content: .Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of("see"), pictures: [picture.clone()] } }
+        stage.talks(1, contract.conversation.Snapshot { newest: contract.conversation.Page { entries: [spoken("first"), sent], earlier: 0 }, ..living_talk() })?
+        stage.send(.ConversationUsed(.Returned(1)))?
+        assert commands_to(stage, 1) == [contract.conversation.Command.ReadPicture(picture.picture), .RewindConversation(contract.conversation.EntryId { text: "second" })]
     }
 }

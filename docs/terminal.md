@@ -3,7 +3,8 @@
 `vlad tui` is the same product inside a terminal: the same core, spaces, tabs, files, usage and settings as the
 window, at the same time as it if wanted. It works over `ssh`, inside tmux, from 80 columns by 24 lines, and on a
 [phone](#on-a-phone). It uses the theme of Vlad where the terminal has the colours, those of the terminal otherwise,
-and never tells anything by colour alone.
+and never tells anything by colour alone. A theme chosen by name paints the whole screen, with what programs write in it;
+Dark, Light and Follow Omarchy leave the ground of the terminal as it is.
 
 There is no bar of tabs. The sidebar is the way around, and the terminal has the rest of the screen.
 

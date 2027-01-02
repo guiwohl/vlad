@@ -19,7 +19,7 @@ vlad config edit                vlad config path
 
 | Section | Examples |
 |---|---|
-| Appearance | theme (follows Omarchy by default on Linux and light and dark of the system on macOS), interface font and size, density, motion (follows the desktop by default), scale |
+| Appearance | theme (one of the built-in ones; follows Omarchy by default on Linux and light and dark of the system on macOS and Windows, with one theme for each), interface font and size, density, motion (follows the desktop by default), scale |
 | Terminal | font, size, line height, cursor, history, scroll speed, copy on select, bell |
 | Agents | commands started for each agent, notifications, when a finished agent counts as seen |
 | Sidebar | width, side, which sections appear and in what order |

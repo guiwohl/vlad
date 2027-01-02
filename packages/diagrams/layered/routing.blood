@@ -1,0 +1,218 @@
+namespace diagrams.layered
+
+priv const TRACK_GAP: f32 = 10.0
+
+priv const ROW_GAP: f32 = 40.0
+
+priv const LABEL_GAP: f32 = 16.0
+
+priv const LEAVING_ROOM: f32 = 12.0
+
+priv const ARRIVING_ROOM: f32 = 20.0
+
+priv const NEAR_GAP: f32 = 4.0
+
+priv const NEAR_ASIDE: f32 = 9.0
+
+@derive(Copy, Eq, Show)
+priv struct Passage { priv start: f32, priv end: f32 }
+
+priv struct Rows { priv tops: Vec<f32>, priv heights: Vec<f32>, priv passages: Vec<Passage>, priv starts: Vec<f32>, priv ends: Vec<f32>, priv whole: f32 }
+
+@derive(Copy, Eq, Show)
+priv struct Span { priv first: u64, priv last: u64 }
+
+fn Weave.route(mut weave: Weave) -> Laid {
+    let ports = weave.ports()
+    let turns: Vec<Vec<Turn>> = [[] for _ in 0..weave.rows.len()]
+    for i in 0..weave.links.len() {
+        let link = weave.links[i]
+        let Ends { upper, lower } = ports.ends[link.tie]
+        let upper_port: Option<u64> = if weave.items[link.upper].role is .Cell(_) { .Some(upper) } else { .None }
+        let lower_port: Option<u64> = if weave.items[link.lower].role is .Cell(_) { .Some(lower) } else { .None }
+        let from = if upper_port is .Some(port) { ports.ports[port].x } else { weave.items[link.upper].x }
+        let to = if lower_port is .Some(port) { ports.ports[port].x } else { weave.items[link.lower].x }
+        turns[weave.items[link.upper].rank].push(Turn { link: i, from, to, upper_port, lower_port })
+    }
+    let channels: Vec<Channel> = []
+    for row in turns { channels.push(channel_of(row)) }
+    let spans = weave.band_spans()
+    let rows = weave.stacked(channels, spans)
+    weave.laid(ports, turns, channels, spans, rows)
+}
+
+priv fn Weave.band_spans(weave: Weave) -> Vec<Span> {
+    let spans: Vec<Span> = Vec.filled(weave.plan.bands.len(), Span { first: std.u64.MAX, last: 0 })
+    for item in weave.items {
+        for band in item.bands { spans[band] = Span { first: std.num.min<u64>(spans[band].first, item.rank), last: std.num.max<u64>(spans[band].last, item.rank) } }
+    }
+    spans
+}
+
+priv fn Weave.start_of(weave: Weave, band: u64, spans: [Span]) -> f32 {
+    let inside: f32 = 0.0
+    for child in 0..weave.plan.bands.len() {
+        if weave.plan.bands[child].parent == .Some(band) && child != band && spans[child].first == spans[band].first { inside = std.num.max<f32>(inside, weave.start_of(child, spans)) }
+    }
+    weave.plan.bands[band].start + inside
+}
+
+priv fn Weave.end_of(weave: Weave, band: u64, spans: [Span]) -> f32 {
+    let inside: f32 = 0.0
+    for child in 0..weave.plan.bands.len() {
+        if weave.plan.bands[child].parent == .Some(band) && child != band && spans[child].last == spans[band].last { inside = std.num.max<f32>(inside, weave.end_of(child, spans)) }
+    }
+    weave.plan.bands[band].end + inside
+}
+
+priv fn Weave.stacked(weave: Weave, channels: [Channel], spans: [Span]) -> Rows {
+    let count = weave.rows.len()
+    let starts = [weave.start_of(band, spans) for band in 0..spans.len]
+    let ends = [weave.end_of(band, spans) for band in 0..spans.len]
+    let heights: Vec<f32> = Vec.filled(count, 0.0)
+    for item in weave.items { heights[item.rank] = std.num.max<f32>(heights[item.rank], item.along) }
+    let rows = Rows { tops: [], heights, passages: [], starts, ends, whole: 0.0 }
+    let y = widest_at(rows.starts, spans, { span => span.first == 0 })
+    for rank in 0..count {
+        rows.tops.push(y)
+        y += rows.heights[rank]
+        for band in 0..spans.len {
+            if spans[band].last != rank || spans[band].first > rank { continue }
+            let missing = weave.plan.bands[band].least.along - (y + rows.ends[band] - (rows.tops[spans[band].first] - rows.starts[band]))
+            if missing > 0.0 {
+                y += missing
+                rows.heights[rank] += missing
+            }
+        }
+        y += widest_at(rows.ends, spans, { span => span.last == rank && span.first <= rank })
+        if rank + 1 == count { break }
+        let start = y
+        y += weave.room_between(rank, channels[rank])
+        rows.passages.push(Passage { start, end: y })
+        y += widest_at(rows.starts, spans, { span => span.first == rank + 1 })
+    }
+    rows.whole = y
+    rows
+}
+
+priv fn widest_at(rooms: [f32], spans: [Span], wanted: |Span| -> bool) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..spans.len { if wanted(spans[i]) { most = std.num.max<f32>(most, rooms[i]) } }
+    most
+}
+
+priv fn Weave.room_between(weave: Weave, rank: u64, channel: Channel) -> f32 {
+    let near: f32 = 0.0
+    for link in weave.links {
+        if weave.items[link.upper].rank != rank { continue }
+        let tie = weave.plan.ties[link.tie]
+        let (at_upper, at_lower) = if weave.strands[link.tie].course == .Onward { (tie.near_from, tie.near_to) } else { (tie.near_to, tie.near_from) }
+        let upper = if weave.items[link.upper].role is .Cell(_) { at_upper.along } else { 0.0 }
+        let lower = if weave.items[link.lower].role is .Cell(_) { at_lower.along } else { 0.0 }
+        near = std.num.max<f32>(near, upper + lower)
+    }
+    let tracks = std.num.max<u64>(channel.tracks, 1) - 1
+    let turning = LEAVING_ROOM + tracks.to_f32() * TRACK_GAP + ARRIVING_ROOM + near
+    let resting = if weave.has_labels(rank) || weave.has_labels(rank + 1) { LABEL_GAP + if weave.has_labels(rank) { LEAVING_ROOM } else { 0.0 } } else { ROW_GAP }
+    if channel.tracks == 0 { resting + near } else { std.num.max<f32>(turning, resting) }
+}
+
+priv fn Weave.has_labels(weave: Weave, rank: u64) -> bool {
+    for item in weave.rows[rank] { if weave.items[item].role is .Label(_) { return true } }
+    false
+}
+
+priv fn Weave.laid(weave: Weave, ports: Ports, turns: [Vec<Turn>], channels: [Channel], spans: [Span], rows: Rows) -> Laid {
+    let routes: Vec<Vec<diagrams.Point>> = [[] for _ in 0..weave.plan.ties.len()]
+    for rank in 0..turns.len {
+        for turn in turns[rank] {
+            let link = weave.links[turn.link]
+            if turn.upper_port is .Some(_) { routes[link.tie].push(diagrams.Point { x: turn.from, y: rows.middle(rank) + weave.items[link.upper].along / 2.0 }) }
+            if channels[rank].rail_of.get_cloned(turn.link) is .Some(rail) {
+                let y = rows.track(rank, channels[rank], channels[rank].rails[rail].track)
+                routes[link.tie].push(diagrams.Point { x: turn.from, y })
+                routes[link.tie].push(diagrams.Point { x: turn.to, y })
+            }
+            if turn.lower_port is .Some(_) { routes[link.tie].push(diagrams.Point { x: turn.to, y: rows.middle(rank + 1) - weave.items[link.lower].along / 2.0 }) }
+        }
+    }
+    let laid = Laid {
+        cells: [diagrams.Point { x: weave.items[i].x, y: rows.middle(weave.items[i].rank) } for i in 0..weave.plan.cells.len()],
+        bands: weave.band_areas(spans, rows), paths: [], labels: Vec.filled(weave.plan.ties.len(), diagrams.Point { x: 0.0, y: 0.0 }), near_from: [], near_to: [], across: 0.0, along: rows.whole,
+    }
+    for item in weave.items { if item.role is .Label(tie) { laid.labels[tie] = diagrams.Point { x: item.x, y: rows.middle(item.rank) } } }
+    for i in 0..routes.len() {
+        let path = routes[i].clone()
+        let tie = weave.plan.ties[i]
+        let (upper, lower) = (path[0], path[path.len() - 1])
+        let (near_upper, near_lower) = if weave.strands[i].course == .Onward { (tie.near_from, tie.near_to) } else { (tie.near_to, tie.near_from) }
+        let above = diagrams.Point { x: upper.x + NEAR_ASIDE + near_upper.across / 2.0, y: upper.y + NEAR_GAP + near_upper.along / 2.0 }
+        let below = diagrams.Point { x: lower.x + NEAR_ASIDE + near_lower.across / 2.0, y: lower.y - NEAR_GAP - near_lower.along / 2.0 }
+        if weave.strands[i].course == .Turned { path.reverse() }
+        laid.near_from.push(if weave.strands[i].course == .Onward { above } else { below })
+        laid.near_to.push(if weave.strands[i].course == .Onward { below } else { above })
+        laid.paths.push(path)
+    }
+    laid.brought_to_start(weave)
+    laid
+}
+
+priv fn Rows.middle(rows: Rows, rank: u64) -> f32 { rows.tops[rank] + rows.heights[rank] / 2.0 }
+
+priv fn Rows.track(rows: Rows, rank: u64, channel: Channel, track: u64) -> f32 {
+    let Passage { start, end } = rows.passages[rank]
+    let depth = (std.num.max<u64>(channel.tracks, 1) - 1).to_f32() * TRACK_GAP
+    (start + end - depth) / 2.0 - (ARRIVING_ROOM - LEAVING_ROOM) / 2.0 + track.to_f32() * TRACK_GAP
+}
+
+priv fn Weave.band_areas(weave: Weave, spans: [Span], rows: Rows) -> Vec<diagrams.Area> {
+    let lows: Vec<f32> = Vec.filled(spans.len, std.f32.INFINITY)
+    let highs: Vec<f32> = Vec.filled(spans.len, 0.0 - std.f32.INFINITY)
+    for item in weave.items {
+        let (low, high) = (item.x - item.before, item.x + item.after)
+        for back in 0..item.bands.len() {
+            let band = item.bands[item.bands.len() - 1 - back]
+            low -= weave.plan.bands[band].low
+            high += weave.plan.bands[band].high
+            lows[band] = std.num.min<f32>(lows[band], low)
+            highs[band] = std.num.max<f32>(highs[band], high)
+        }
+    }
+    let areas: Vec<diagrams.Area> = []
+    for band in 0..spans.len {
+        if spans[band].first > spans[band].last {
+            areas.push(diagrams.Area { left: 0.0, top: 0.0, width: 0.0, height: 0.0 })
+            continue
+        }
+        let top = rows.tops[spans[band].first] - rows.starts[band]
+        let bottom = rows.tops[spans[band].last] + rows.heights[spans[band].last] + rows.ends[band]
+        areas.push(diagrams.Area { left: lows[band], top, width: std.num.max<f32>(highs[band] - lows[band], weave.plan.bands[band].least.across), height: bottom - top })
+    }
+    areas
+}
+
+priv fn Laid.brought_to_start(mut laid: Laid, weave: Weave) {
+    let low = std.f32.INFINITY
+    let high = 0.0 - std.f32.INFINITY
+    for item in weave.items {
+        low = std.num.min<f32>(low, item.x - item.before)
+        high = std.num.max<f32>(high, item.x + item.after)
+    }
+    for area in laid.bands {
+        if area.width <= 0.0 { continue }
+        low = std.num.min<f32>(low, area.left)
+        high = std.num.max<f32>(high, area.right())
+    }
+    for i in 0..laid.paths.len() {
+        high = std.num.max<f32>(high, laid.near_from[i].x + weave.plan.ties[i].near_from.across / 2.0)
+        high = std.num.max<f32>(high, laid.near_to[i].x + weave.plan.ties[i].near_to.across / 2.0)
+    }
+    let by = diagrams.Point { x: 0.0 - low, y: 0.0 }
+    laid.cells = [point.moved(by) for point in laid.cells]
+    laid.labels = [point.moved(by) for point in laid.labels]
+    laid.near_from = [point.moved(by) for point in laid.near_from]
+    laid.near_to = [point.moved(by) for point in laid.near_to]
+    laid.bands = [area.moved(by) for area in laid.bands]
+    laid.paths = [[point.moved(by) for point in path] for path in laid.paths]
+    laid.across = high - low
+}

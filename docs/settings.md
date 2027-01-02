@@ -48,6 +48,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `agents.claude_command` | Claude command | `claude` | a list of texts, at least 1 | The program and arguments that start Claude. |
 | `agents.codex_command` | Codex command | `codex` | a list of texts, at least 1 | The program and arguments that start Codex. |
 | `agents.screen` | Agent screen | `false` | true or false | Lets Vlad follow the conversation of each Claude started from now on, to show it in a screen of its own. |
+| `agents.text_size` | Conversation text size | `15` | a whole number from 10 to 32 | The size of the text in the conversation with an agent, in points. |
 | `agents.notify_waiting` | Notify when waiting | `true` | true or false | Sends a desktop notification when an agent needs an answer or a permission. |
 | `agents.notify_finished` | Notify when finished | `true` | true or false | Sends a desktop notification when an agent finishes. |
 | `agents.notification_sound` | Notification sound | `false` | true or false | Plays a sound with agent notifications. |
@@ -191,8 +192,8 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 | `keys.focus_machine_7` | Focus machine 7 | `Ctrl+Alt+7` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 7 of the sidebar. |
 | `keys.focus_machine_8` | Focus machine 8 | `Ctrl+Alt+8` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 8 of the sidebar. |
 | `keys.focus_machine_9` | Focus machine 9 | `Ctrl+Alt+9` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | With several machines, shows only machine 9 of the sidebar. |
-| `keys.larger_text` | Larger terminal text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text larger. |
-| `keys.smaller_text` | Smaller terminal text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes terminal text smaller. |
+| `keys.larger_text` | Larger text | `Ctrl+Shift+Plus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes the text of what is shown larger: a terminal, a conversation or a file. |
+| `keys.smaller_text` | Smaller text | `Ctrl+Shift+Minus` | a shortcut such as Ctrl+Shift+T, or none. Applies: everywhere | Makes the text of what is shown smaller: a terminal, a conversation or a file. |
 | `keys.terminal_copy` | Copy | `Ctrl+Shift+C` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Copies the selection of a terminal. |
 | `keys.terminal_paste` | Paste | `Ctrl+Shift+V` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Pastes into a terminal. |
 | `keys.terminal_search` | Search history | `Ctrl+Shift+F` | a shortcut such as Ctrl+Shift+T, or none. Applies: in a terminal | Searches the history of a terminal. |

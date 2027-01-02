@@ -10,7 +10,7 @@ pub struct Screen {
     priv openings: Openings
     priv releasing: Option<Releasing>
     priv pending: Option<Pending>
-    priv brought_back: Option<str>
+    priv coming_back: Option<ComingBack>
     priv settled: Option<contract.conversation.AskingId>
     priv replying: Replying
     priv whole: Option<Whole>
@@ -43,6 +43,7 @@ pub struct Wordings { pub reason: gui.markdown.Drawing, pub warning: gui.markdow
 @derive(Eq)
 pub enum Request {
     Tell(contract.conversation.Command)
+    GoBack { prompt: contract.conversation.EntryId, pictures: Vec<contract.conversation.PictureId> }
     Open(str)
     Copy(str)
     CopyPicture(contract.conversation.Attachment)
@@ -65,16 +66,29 @@ priv const FOOT_MARGIN: f32 = gui.tokens.SPACE_LARGE
 priv const NO_COLUMN: gui.markdown.Column = gui.markdown.Column { left: 0.0, width: 1.0 }
 
 pub fn Screen.of(talk: contract.conversation.Snapshot, move beside: Beside, look: gui.parts.Look, clock: contract.Timestamp) -> Screen {
-    let reading = reading_look(look.motion)
+    let reading = reading_look(look.theme.measure, look.motion)
     let screen = Screen {
         beside, composer: Composer.empty(), look, flow: gui.flow.Flow.empty(reading, look.theme), card: gui.flow.Flow.empty(reading, look.theme),
-        sheet: gui.markdown.Sheet.blank(reading, look.theme), openings: Openings.none(), releasing: .None, pending: .None, brought_back: .None, settled: .None,
+        sheet: gui.markdown.Sheet.blank(reading, look.theme), openings: Openings.none(), releasing: .None, pending: .None, coming_back: .None, settled: .None,
         replying: Replying.begun(), whole: .None, tasks: .Closed, helpers: Helpers.unwatched(), page: .None, risen: .Nothing, preview: Preview.closed(), changing: Changing.nothing(), picked: .None, refusal: .None, asked: .Held, typed: .None,
         places: Places { size: ui.Size { w: 0.0, h: 0.0 }, column: NO_COLUMN, dock: NO_COLUMN, dock_height: 0.0, card_body: 0.0 }, pixels_per_point: 1.0,
         wordings: Wordings { reason: gui.markdown.Drawing.empty(), warning: gui.markdown.Drawing.empty(), rules: [], refusal: gui.markdown.Drawing.empty() }, now: std.time.Instant { ns: 0 }, clock,
     }
     screen.begin(talk)
     screen
+}
+
+pub fn Screen.wear(mut screen: Screen, talk: contract.conversation.Snapshot, look: gui.parts.Look) {
+    let before = gui.theme.Theme { measure: look.theme.measure, ..screen.look.theme }
+    let reading = reading_look(look.theme.measure, look.motion)
+    screen.look = look
+    screen.sheet = gui.markdown.Sheet.blank(reading, look.theme)
+    screen.flow.wear(reading, look.theme)
+    screen.card.wear(reading, look.theme)
+    screen.wear_on_page(reading, look.theme)
+    if before == look.theme { return }
+    screen.renew(talk)
+    screen.lay_page(talk)
 }
 
 pub fn Screen.begin(mut screen: Screen, talk: contract.conversation.Snapshot) {
@@ -121,7 +135,7 @@ pub fn Screen.hear(mut screen: Screen, talk: contract.conversation.Snapshot, eve
         .EntryAdded { thread: .Main, entry } => screen.show_added(talk, entry)
         .EntryChanged { thread: .Main, entry } => screen.show_entry(talk, entry.entry)
         .TextAppended { thread: .Main, entry, .. } | .WritingFinished { thread: .Main, entry, .. } | .InputGrew { thread: .Main, entry, .. } | .OutputAppended { thread: .Main, entry, .. } => screen.show_entry(talk, entry)
-        .EntryAdded { thread: .Subagent(helper), .. } | .EntryChanged { thread: .Subagent(helper), .. } | .TextAppended { thread: .Subagent(helper), .. } | .SubagentEnded { subagent: helper, .. } => screen.show_helper(talk, helper)
+        .SubagentEnded { subagent: helper, .. } => screen.show_helper(talk, helper)
         .SubagentBegan(helper) => screen.show_entry(talk, helper.begun_by)
         .ActivityChanged(_) => {
             screen.leave_return(talk)
@@ -194,10 +208,6 @@ priv fn Screen.show_helper(mut screen: Screen, talk: contract.conversation.Snaps
     for known in talk.subagents { if known.subagent == helper { screen.show_entry(talk, known.begun_by) } }
 }
 
-priv fn Screen.show_working_helpers(mut screen: Screen, talk: contract.conversation.Snapshot) {
-    for helper in talk.subagents { if helper.state == .Working { screen.show_entry(talk, helper.begun_by) } }
-}
-
 fn Screen.show_tail(mut screen: Screen, talk: contract.conversation.Snapshot, arrival: gui.flow.Arrival) {
     let count = talk.newest.entries.len()
     if count > 0 { screen.show_section(talk, section_at(talk.newest.entries, count - 1), arrival) }
@@ -262,7 +272,7 @@ priv fn ends_with_work(talk: contract.conversation.Snapshot) -> bool {
 }
 
 fn Screen.show_card(mut screen: Screen, talk: contract.conversation.Snapshot) {
-    screen.card = gui.flow.Flow.empty(reading_look(screen.look.motion), screen.look.theme)
+    screen.card = gui.flow.Flow.empty(reading_look(screen.look.theme.measure, screen.look.motion), screen.look.theme)
     screen.asked = .Held
     screen.replying = Replying.begun()
     screen.fill_card(talk)
@@ -281,10 +291,9 @@ pub fn Screen.arrange(mut screen: Screen, talk: contract.conversation.Snapshot, 
     screen.clock = clock
     screen.helpers.pass(now)
     if busy_since(talk.activity).is_some() && (ticks || screen.releasing is .Some(_)) { screen.show_tail(talk, .Softly) }
-    if ticks { screen.show_working_helpers(talk) }
     screen.asked = if screen.asking(talk) is .None { .Held } else { may_ask(screen.asked, screen.typed, now) }
-    let margin = if size.w < NARROW { DOCK_REACH + gui.tokens.SPACE_SMALL } else { gui.tokens.SPACE_VAST + DOCK_REACH }
-    let width = std.f32.floor(std.num.max<f32>(std.num.min<f32>(size.w - margin * 2.0, WIDEST_COLUMN), 1.0))
+    let margin = if size.w < screen.look.theme.measure.scaled(NARROW) { DOCK_REACH + gui.tokens.SPACE_SMALL } else { gui.tokens.SPACE_VAST + DOCK_REACH }
+    let width = std.f32.floor(std.num.max<f32>(std.num.min<f32>(size.w - margin * 2.0, screen.look.theme.measure.scaled(WIDEST_COLUMN)), 1.0))
     let column = gui.markdown.Column { left: std.f32.floor((size.w - width) / 2.0), width }
     let dock = gui.markdown.Column { left: column.left - DOCK_REACH, width: width + DOCK_REACH * 2.0 }
     screen.composer.arrange(mut screen.sheet, dock.width, screen.beside, screen.hint_in_sight(talk))

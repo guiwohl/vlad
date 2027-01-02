@@ -1,0 +1,146 @@
+namespace diagrams.layered
+
+priv const SWEEPS: u64 = 12
+
+@derive(Copy, Eq)
+priv enum Side { Above, Below }
+
+fn Weave.order(mut weave: Weave) {
+    weave.number_by_discovery()
+    weave.settle_rows(weave.band_keys())
+    let best = weave.rows.clone()
+    let fewest = weave.crossings()
+    for sweep in 0..SWEEPS {
+        if fewest == 0 { break }
+        let keys = weave.band_keys()
+        if sweep % 2 == 0 { for rank in 0..weave.rows.len() { weave.sort_row(rank, .Above, keys) } } else {
+            for i in 0..weave.rows.len() { weave.sort_row(weave.rows.len() - 1 - i, .Below, keys) }
+        }
+        let crossings = weave.crossings()
+        if crossings >= fewest { continue }
+        fewest = crossings
+        best = weave.rows.clone()
+    }
+    weave.rows = best
+    weave.number_rows()
+}
+
+priv fn Weave.number_by_discovery(mut weave: Weave) {
+    let below: Vec<Vec<u64>> = [[] for _ in 0..weave.items.len()]
+    for link in weave.links { below[link.upper].push(link.lower) }
+    let places: Vec<f32> = Vec.filled(weave.items.len(), -1.0)
+    let met: u64 = 0
+    for start in 0..weave.plan.cells.len() {
+        if weave.items[start].rank != 0 && weave.has_above(start) { continue }
+        discover(start, below, mut places, mut met)
+    }
+    for item in 0..weave.items.len() { discover(item, below, mut places, mut met) }
+    for i in 0..weave.items.len() { weave.items[i].place = places[i] / std.num.max<u64>(met, 1).to_f32() }
+}
+
+priv fn Weave.has_above(weave: Weave, item: u64) -> bool {
+    for link in weave.links { if link.lower == item { return true } }
+    false
+}
+
+priv fn discover(start: u64, below: [Vec<u64>], mut places: Vec<f32>, mut met: u64) {
+    let waiting: Vec<u64> = [start]
+    while !waiting.is_empty() {
+        let item = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        if places[item] >= 0.0 { continue }
+        places[item] = met.to_f32()
+        met += 1
+        for i in 0..below[item].len() { waiting.push(below[item][below[item].len() - 1 - i]) }
+    }
+}
+
+priv fn Weave.band_keys(weave: Weave) -> Vec<f32> {
+    let sums: Vec<f32> = Vec.filled(weave.plan.bands.len(), 0.0)
+    let counts: Vec<f32> = Vec.filled(weave.plan.bands.len(), 0.0)
+    for item in weave.items {
+        for band in item.bands {
+            sums[band] += item.place
+            counts[band] += 1.0
+        }
+    }
+    [if counts[i] > 0.0 { sums[i] / counts[i] } else { 0.0 } for i in 0..sums.len()]
+}
+
+priv fn Weave.sort_row(mut weave: Weave, rank: u64, side: Side, keys: [f32]) {
+    let sums: Map<u64, (f32, f32)> = Map.new()
+    for link in weave.links {
+        let (item, other) = if side == .Above { (link.lower, link.upper) } else { (link.upper, link.lower) }
+        if weave.items[item].rank != rank { continue }
+        let (sum, count) = sums.get_cloned(item) ?? (0.0, 0.0)
+        sums.insert(item, (sum + weave.items[other].place, count + 1.0))
+    }
+    for item in weave.rows[rank] { if sums.get_cloned(item) is .Some((sum, count)) { weave.items[item].place = sum / count } }
+    weave.settle_row(rank, keys)
+}
+
+priv fn Weave.settle_rows(mut weave: Weave, keys: [f32]) { for rank in 0..weave.rows.len() { weave.settle_row(rank, keys) } }
+
+priv fn Weave.settle_row(mut weave: Weave, rank: u64, keys: [f32]) {
+    let row = weave.rows[rank].clone()
+    let items = weave.items.view_of()
+    row.sort_by { a, b => compared(items, keys, a, b) }
+    weave.rows[rank] = row
+    weave.number_row(rank)
+}
+
+priv fn compared(items: [Item], keys: [f32], a: u64, b: u64) -> Ordering {
+    let (first, second) = (items[a].bands.view_of(), items[b].bands.view_of())
+    let depth: u64 = 0
+    while depth < first.len && depth < second.len && first[depth] == second[depth] { depth += 1 }
+    let left = if depth < first.len { keys[first[depth]] } else { items[a].place }
+    let right = if depth < second.len { keys[second[depth]] } else { items[b].place }
+    if left < right { return .Less }
+    if left > right { return .Greater }
+    if depth < first.len && depth < second.len { return first[depth].cmp(second[depth]) }
+    a.cmp(b)
+}
+
+priv fn Weave.number_rows(mut weave: Weave) { for rank in 0..weave.rows.len() { weave.number_row(rank) } }
+
+priv fn Weave.number_row(mut weave: Weave, rank: u64) {
+    let count = std.num.max<u64>(weave.rows[rank].len(), 1).to_f32()
+    for i in 0..weave.rows[rank].len() { weave.items[weave.rows[rank][i]].place = (i.to_f32() + 0.5) / count }
+}
+
+fn Weave.crossings(weave: Weave) -> u64 {
+    let positions: Vec<u64> = Vec.filled(weave.items.len(), 0)
+    for row in weave.rows { for i in 0..row.len() { positions[row[i]] = i } }
+    let channels: Vec<Vec<(u64, u64)>> = [[] for _ in 0..weave.rows.len()]
+    for link in weave.links { channels[weave.items[link.upper].rank].push((positions[link.upper], positions[link.lower])) }
+    let total: u64 = 0
+    for rank in 0..channels.len() {
+        if rank + 1 >= weave.rows.len() { break }
+        channels[rank].sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        total += inversions(channels[rank], weave.rows[rank + 1].len())
+    }
+    total
+}
+
+priv fn inversions(pairs: [(u64, u64)], width: u64) -> u64 {
+    let tree: Vec<u64> = Vec.filled(width + 1, 0)
+    let crossed: u64 = 0
+    for seen in 0..pairs.len {
+        let (_, lower) = pairs[seen]
+        let not_after: u64 = 0
+        loop (at: u64 = lower + 1) {
+            if at == 0 { break }
+            not_after += tree[at]
+            continue(at - lowest_bit(at))
+        }
+        crossed += seen - not_after
+        loop (at: u64 = lower + 1) {
+            if at > width { break }
+            tree[at] += 1
+            continue(at + lowest_bit(at))
+        }
+    }
+    crossed
+}
+
+priv fn lowest_bit(value: u64) -> u64 { value & (value ^ (value - 1)) }

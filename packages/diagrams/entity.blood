@@ -1,0 +1,99 @@
+namespace diagrams
+
+priv struct Entities { priv graph: Graph, priv known: Map<str, u64>, priv open: Option<u64> }
+
+fn read_entities(script: Script) -> Graph fails { Refusal } {
+    let entities = Entities { graph: Graph.blank(.Down), known: Map.new(), open: .None }
+    entities.graph.title = script.title.clone()
+    for line in script.lines { entities.read(line)? }
+    entities.graph
+}
+
+priv fn Entities.read(mut entities: Entities, line: ScriptLine) fails { Refusal } {
+    let text = line.text.clone()
+    if entities.open is .Some(entity) {
+        if text == "}" {
+            entities.open = .None
+            return
+        }
+        return entities.add_attribute(entity, text)
+    }
+    if after_word(text, "direction") is .Some(name) {
+        entities.graph.direction = direction_named(name) ?? .Down
+        return
+    }
+    if after(text, "title ") is .Some(title) {
+        entities.graph.title = unquoted(title)
+        return
+    }
+    if after_word(text, "classDef") is .Some(_) || after_word(text, "class") is .Some(_) || after_word(text, "style") is .Some(_) { return }
+    if relation_in(text) is .Some(relation) {
+        let from = entities.entity(relation.from, line)?
+        let to = entities.entity(relation.to, line)?
+        entities.graph.edges.push(Edge { from: .Node(from), to: .Node(to), pattern: relation.pattern, head_from: relation.head_from, head_to: relation.head_to, label: relation.label.clone() })
+        return
+    }
+    if text.ends_with("{") {
+        entities.open = .Some(entities.entity(text[..text.len() - 1].trim(), line)?)
+        return
+    }
+    let _ = entities.entity(text, line)?
+}
+
+priv fn Entities.entity(mut entities: Entities, written: str, line: ScriptLine) -> u64 fails { Refusal } {
+    let (name, alias) = if parted(written, "[") is .Some((name, rest)) { (unquoted(name), unquoted(rest.replace("]", ""))) } else { (unquoted(written), "") }
+    if name.is_empty() || (name.contains(" ") && !written.contains("\"")) { fail line.refused() }
+    let at = entities.known.get_cloned(name) ?? entities.graph.nodes.len()
+    if at == entities.graph.nodes.len() {
+        entities.known.insert(name.clone(), at)
+        entities.graph.nodes.push(Node { shape: .Box, content: .Table { note: "", name, parts: [[]] } })
+    }
+    if !alias.is_empty() {
+        let .Table { parts, .. } = entities.graph.nodes[at].content else { return at }
+        let kept = parts.clone()
+        entities.graph.nodes[at].content = .Table { note: "", name: alias, parts: kept }
+    }
+    at
+}
+
+priv fn Entities.add_attribute(mut entities: Entities, entity: u64, text: str) {
+    let .Table { name, parts, .. } = entities.graph.nodes[entity].content else { return }
+    let (title, rows) = (name.clone(), parts[0].clone())
+    let (words, comment) = parted(text, "\"") ?? (text.clone(), "")
+    let (kind, rest) = word_and_rest(words)
+    let (attribute, keys) = word_and_rest(rest)
+    let remark = comment.replace("\"", "")
+    rows.push([kind, attribute, if remark.is_empty() { keys } else if keys.is_empty() { remark } else { "$keys  $remark" }])
+    entities.graph.nodes[entity].content = .Table { note: "", name: title, parts: [rows] }
+}
+
+priv struct Relation { priv from: str, priv to: str, priv label: str, priv pattern: Pattern, priv head_from: Head, priv head_to: Head }
+
+priv fn relation_in(text: str) -> Option<Relation> {
+    let (ends, label) = parted(text, " : ") ?? parted(text, ":") ?? (text.clone(), "")
+    for (mark, pattern) in [("--", Pattern.Solid), ("..", Pattern.Dotted), (".-", Pattern.Dotted), ("-.", Pattern.Dotted)] {
+        loop (from: u64 = 2) {
+            let at = std.text.find_from(ends, mark, from) ?? ends.len()
+            if at + 4 > ends.len() { break }
+            if at >= 2 && ends.is_char_boundary(at - 2) && ends.is_char_boundary(at + 4) {
+                let head_from = cardinality(ends[at - 2..at])
+                let head_to = cardinality(ends[at + 2..at + 4])
+                if head_from is .Some(first) && head_to is .Some(second) {
+                    return .Some(Relation { from: ends[..at - 2].trim(), to: ends[at + 4..].trim(), label: unquoted(label), pattern, head_from: first, head_to: second })
+                }
+            }
+            continue(at + 1)
+        }
+    }
+    .None
+}
+
+priv fn cardinality(mark: str) -> Option<Head> {
+    match mark {
+        "||" => .Some(.One)
+        "|o" | "o|" => .Some(.NoneOrOne)
+        "}|" | "|{" => .Some(.OneOrMore)
+        "}o" | "o{" => .Some(.NoneOrMore)
+        _ => .None
+    }
+}

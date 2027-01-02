@@ -1,0 +1,108 @@
+namespace diagrams.layered
+
+@derive(Copy, Eq, Show)
+struct Turn { link: u64, from: f32, to: f32, upper_port: Option<u64>, lower_port: Option<u64> }
+
+@derive(Eq, Show)
+struct Rail { low: f32, high: f32, tops: Vec<f32>, bottoms: Vec<f32>, track: u64 }
+
+struct Channel { rails: Vec<Rail>, rail_of: Map<u64, u64>, tracks: u64 }
+
+priv const LEAST_TURN: f32 = 0.5
+
+fn channel_of(turns: [Turn]) -> Channel {
+    let uses: Map<(Edge, u64), u64> = Map.new()
+    for turn in turns {
+        if !turn.is_bent() { continue }
+        for end in turn.ends() { uses.insert(end, (uses.get_cloned(end) ?? 0) + 1) }
+    }
+    let channel = Channel { rails: [], rail_of: Map.new(), tracks: 0 }
+    let shared: Map<(Edge, u64), u64> = Map.new()
+    for turn in turns {
+        if !turn.is_bent() { continue }
+        let owner = busiest(turn.ends(), uses)
+        let known: Option<u64> = if owner is .Some(end) { shared.get_cloned(end) } else { .None }
+        let rail = known ?? channel.rails.len()
+        if rail == channel.rails.len() { channel.rails.push(Rail { low: turn.from, high: turn.from, tops: [], bottoms: [], track: 0 }) }
+        if owner is .Some(end) { shared.insert(end, rail) }
+        channel.rails[rail].take(turn)
+        channel.rail_of.insert(turn.link, rail)
+    }
+    channel.lay_tracks()
+    channel
+}
+
+priv fn Turn.is_bent(turn: Turn) -> bool { (turn.from - turn.to).abs() > LEAST_TURN }
+
+priv fn Turn.ends(turn: Turn) -> Vec<(Edge, u64)> {
+    let ends: Vec<(Edge, u64)> = []
+    if turn.upper_port is .Some(port) { ends.push((.Lower, port)) }
+    if turn.lower_port is .Some(port) { ends.push((.Upper, port)) }
+    ends
+}
+
+priv fn busiest(ends: [(Edge, u64)], uses: Map<(Edge, u64), u64>) -> Option<(Edge, u64)> {
+    let best: Option<(Edge, u64)> = .None
+    let most: u64 = 0
+    for end in ends {
+        let count = uses.get_cloned(end) ?? 0
+        if count <= most { continue }
+        most = count
+        best = .Some(end)
+    }
+    best
+}
+
+priv fn Rail.take(mut rail: Rail, turn: Turn) {
+    rail.low = std.num.min<f32>(rail.low, std.num.min<f32>(turn.from, turn.to))
+    rail.high = std.num.max<f32>(rail.high, std.num.max<f32>(turn.from, turn.to))
+    rail.tops.push(turn.from)
+    rail.bottoms.push(turn.to)
+}
+
+priv const MOST_SORTED: u64 = 64
+
+priv const SAME_PLACE: u64 = 100
+
+priv fn Channel.lay_tracks(mut channel: Channel) {
+    let order: Vec<u64> = [i for i in 0..channel.rails.len()]
+    let rails = channel.rails.view_of()
+    order.sort_by { a, b => if rails[a].low == rails[b].low { a.cmp(b) } else if rails[a].low < rails[b].low { .Less } else { .Greater } }
+    if order.len() <= MOST_SORTED {
+        for _ in 0..order.len() {
+            let swapped: u64 = 0
+            for i in 1..order.len() {
+                let (above, below) = (order[i - 1], order[i])
+                if cost_above(rails[below], rails[above]) >= cost_above(rails[above], rails[below]) { continue }
+                order[i - 1] = below
+                order[i] = above
+                swapped += 1
+            }
+            if swapped == 0 { break }
+        }
+    }
+    let tracks: Vec<u64> = Vec.filled(channel.rails.len(), 0)
+    let count: u64 = 0
+    for i in 0..order.len() {
+        let track: u64 = 0
+        for before in order[..i] { if rails[before].overlaps(rails[order[i]]) { track = std.num.max<u64>(track, tracks[before] + 1) } }
+        tracks[order[i]] = track
+        count = std.num.max<u64>(count, track + 1)
+    }
+    for i in 0..tracks.len() { channel.rails[i].track = tracks[i] }
+    channel.tracks = count
+}
+
+priv const RAIL_ROOM: f32 = 6.0
+
+priv fn Rail.overlaps(rail: Rail, other: Rail) -> bool { rail.low < other.high + RAIL_ROOM && other.low < rail.high + RAIL_ROOM }
+
+priv fn cost_above(above: Rail, below: Rail) -> u64 {
+    let cost: u64 = 0
+    for top in below.tops { if top > above.low && top < above.high { cost += 1 } }
+    for bottom in above.bottoms {
+        if bottom > below.low && bottom < below.high { cost += 1 }
+        for top in below.tops { if (top - bottom).abs() < RAIL_ROOM { cost += SAME_PLACE } }
+    }
+    cost
+}

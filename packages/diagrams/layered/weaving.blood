@@ -1,0 +1,100 @@
+namespace diagrams.layered
+
+fn woven(move plan: Plan, ranking: Ranking) -> Weave fails { diagrams.Refusal } {
+    let rows_kept = kept_rows(plan, ranking)
+    let items: Vec<Item> = []
+    for i in 0..plan.cells.len() {
+        let cell = plan.cells[i]
+        items.push(Item { role: .Cell(i), before: cell.before, after: cell.after, along: cell.along, rank: rows_kept[ranking.ranks[i] * 2], bands: cell.bands.clone(), place: i.to_f32(), x: 0.0 })
+    }
+    let weave = Weave { plan, items, links: [], strands: [], rows: [] }
+    for tie in 0..weave.plan.ties.len() { weave.string(tie, ranking, rows_kept)? }
+    weave.raise_pillars()
+    let last: u64 = 0
+    for item in weave.items { last = std.num.max<u64>(last, item.rank) }
+    weave.rows = [[] for _ in 0..=last]
+    for i in 0..weave.items.len() { weave.rows[weave.items[i].rank].push(i) }
+    weave
+}
+
+fn Extent.is_empty(extent: Extent) -> bool { extent.across <= 0.0 || extent.along <= 0.0 }
+
+priv fn label_row(tie: Tie, ranking: Ranking, at: u64) -> u64 {
+    let upper = ranking.ranks[upper_of(tie, ranking.courses[at])]
+    let lower = ranking.ranks[lower_of(tie, ranking.courses[at])]
+    if ranking.courses[at] == .Onward { upper * 2 + 1 } else { lower * 2 - 1 }
+}
+
+priv fn kept_rows(plan: Plan, ranking: Ranking) -> Vec<u64> {
+    let last: u64 = 0
+    for rank in ranking.ranks { last = std.num.max<u64>(last, rank) }
+    let used: Vec<bool> = Vec.filled(last * 2 + 1, false)
+    for rank in ranking.ranks { used[rank * 2] = true }
+    for i in 0..plan.ties.len() { if !plan.ties[i].label.is_empty() { used[label_row(plan.ties[i], ranking, i)] = true } }
+    let rows: Vec<u64> = []
+    let next: u64 = 0
+    for kept in used {
+        rows.push(next)
+        if kept { next += 1 }
+    }
+    rows
+}
+
+priv fn Weave.string(mut weave: Weave, tie_at: u64, ranking: Ranking, rows: [u64]) fails { diagrams.Refusal } {
+    let tie = weave.plan.ties[tie_at]
+    let course = ranking.courses[tie_at]
+    let (upper, lower) = (upper_of(tie, course), lower_of(tie, course))
+    let (first, last) = (weave.items[upper].rank, weave.items[lower].rank)
+    let bands = shared_bands(weave.items[upper].bands, weave.items[lower].bands)
+    let label: Option<u64> = if tie.label.is_empty() { .None } else { .Some(rows[label_row(tie, ranking, tie_at)]) }
+    let strand: Vec<u64> = [upper]
+    for rank in first + 1..last {
+        let is_label = label == .Some(rank)
+        let half = if is_label { tie.label.across / 2.0 } else { 0.0 }
+        strand.push(weave.items.len())
+        weave.items.push(Item {
+            role: if is_label { .Label(tie_at) } else { .Bend(tie_at) }, before: half, after: half, along: if is_label { tie.label.along } else { 0.0 },
+            rank, bands: bands.clone(), place: weave.items[upper].place, x: 0.0,
+        })
+        if weave.items.len() > MOST_ITEMS { fail diagrams.Refusal.TooLarge }
+    }
+    strand.push(lower)
+    for i in 1..strand.len() { weave.links.push(Link { upper: strand[i - 1], lower: strand[i], tie: tie_at, weight: weave.weight_between(strand[i - 1], strand[i]) }) }
+    weave.strands.push(Strand { items: strand, course })
+}
+
+priv fn Weave.weight_between(weave: Weave, upper: u64, lower: u64) -> f32 {
+    let cells: u64 = 0
+    for item in [upper, lower] { if weave.items[item].role is .Cell(_) { cells += 1 } }
+    match cells {
+        0 => 8.0
+        1 => 2.0
+        _ => 1.0
+    }
+}
+
+fn shared_bands(first: [u64], second: [u64]) -> Vec<u64> {
+    let shared: Vec<u64> = []
+    for i in 0..std.num.min<u64>(first.len(), second.len()) {
+        if first[i] != second[i] { break }
+        shared.push(first[i])
+    }
+    shared
+}
+
+priv fn Weave.raise_pillars(mut weave: Weave) {
+    for band in 0..weave.plan.bands.len() {
+        let present: Vec<u64> = []
+        let chain: Vec<u64> = []
+        for item in weave.items {
+            let .Some(depth) = item.bands.find_index({ known => known == band }) else { continue }
+            if !present.contains(item.rank) { present.push(item.rank) }
+            if chain.is_empty() { chain = item.bands[..depth + 1].to_vec() }
+        }
+        if present.is_empty() { continue }
+        present.sort()
+        for rank in present[0]..present[present.len() - 1] {
+            if !present.contains(rank) { weave.items.push(Item { role: .Pillar, before: 0.0, after: 0.0, along: 0.0, rank, bands: chain.clone(), place: 0.0, x: 0.0 }) }
+        }
+    }
+}

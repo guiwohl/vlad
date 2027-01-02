@@ -1,0 +1,188 @@
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+priv enum Mark { Bars, Curve }
+
+@derive(Eq, Show)
+priv struct Plotted { priv mark: Mark, priv values: Vec<f32> }
+
+@derive(Eq, Show)
+struct Chart { title: str, lies: Lie, names: Vec<str>, span: Option<(f32, f32)>, across_title: str, up_title: str, bounds: Option<(f32, f32)>, plotted: Vec<Plotted> }
+
+@derive(Copy, Eq, Show)
+enum Lie { Upright, Flat }
+
+priv const MOST_VALUES: u64 = 400
+
+fn read_chart(script: Script) -> Chart fails { Refusal } {
+    let chart = Chart { title: script.title.clone(), lies: if script.head.contains("horizontal") { .Flat } else { .Upright }, names: [], span: .None, across_title: "", up_title: "", bounds: .None, plotted: [] }
+    for line in script.lines {
+        let (word, rest) = word_and_rest(line.text)
+        match word {
+            "title" => chart.title = unquoted(rest)
+            "x-axis" => {
+                let (title, names, span) = axis_in(line, rest)?
+                chart.across_title = title
+                chart.names = names
+                chart.span = span
+            }
+            "y-axis" => {
+                let (title, _, span) = axis_in(line, rest)?
+                chart.up_title = title
+                chart.bounds = span
+            }
+            "bar" => chart.plotted.push(Plotted { mark: .Bars, values: values_in(line, rest)? })
+            "line" => chart.plotted.push(Plotted { mark: .Curve, values: values_in(line, rest)? })
+            _ => fail line.refused()
+        }
+    }
+    if chart.plotted.is_empty() || chart.longest() == 0 { fail Refusal.Empty }
+    if chart.longest() > MOST_VALUES || chart.names.len() > MOST_VALUES || chart.plotted.len() > MOST_PLOTTED { fail Refusal.TooLarge }
+    chart
+}
+
+priv const MOST_PLOTTED: u64 = 24
+
+priv fn axis_in(line: ScriptLine, text: str) -> (str, Vec<str>, Option<(f32, f32)>) fails { Refusal } {
+    if parted(text, "[") is .Some((title, names)) { return (unquoted(title), [with_breaks(name) for name in listed(names.replace("]", ""))], .None) }
+    let .Some((before, high)) = parted(text, "-->") else { return (unquoted(text), [], .None) }
+    let start = before.len()
+    while start > 0 && before.byte(start - 1) != ' ' && before.byte(start - 1) != '"' { start -= 1 }
+    (unquoted(before[..start]), [], .Some((line.number(before[start..])?, line.number(high)?)))
+}
+
+priv fn values_in(line: ScriptLine, text: str) -> Vec<f32> fails { Refusal } {
+    let .Some((_, values)) = parted(text, "[") else { fail line.refused() }
+    let numbers: Vec<f32> = []
+    for value in listed(values.replace("]", "")) { numbers.push(line.number(value)?) }
+    numbers
+}
+
+priv fn Chart.longest(chart: Chart) -> u64 {
+    let longest: u64 = 0
+    for plotted in chart.plotted { longest = std.num.max<u64>(longest, plotted.values.len()) }
+    longest
+}
+
+priv fn Chart.range(chart: Chart) -> (f32, f32) {
+    let low: f32 = 0.0
+    let high: f32 = 0.0
+    for plotted in chart.plotted {
+        for value in plotted.values {
+            low = std.num.min<f32>(low, value)
+            high = std.num.max<f32>(high, value)
+        }
+    }
+    if chart.bounds is .Some((least, most)) {
+        low = least
+        high = most
+    }
+    if high > low { (low, high) } else { (low, low + 1.0) }
+}
+
+priv const PLOT_HEIGHT: f32 = 240.0
+
+priv const PLOT_LEAST: f32 = 280.0
+
+priv const PLOT_MOST: f32 = 620.0
+
+priv const STEPS: f32 = 6.0
+
+priv const SLOT_SHARE: f32 = 0.64
+
+priv const MOST_BAR: f32 = 44.0
+
+@derive(Copy)
+priv struct Plot { priv lies: Lie, priv width: f32, priv height: f32, priv low: f32, priv high: f32 }
+
+priv fn Plot.length(plot: Plot) -> f32 { if plot.lies == .Upright { plot.width } else { plot.height } }
+
+priv fn Plot.at(plot: Plot, along: f32, value: f32) -> Point {
+    let share = (std.num.clamp<f32>(value, plot.low, plot.high) - plot.low) / (plot.high - plot.low)
+    if plot.lies == .Upright { Point { x: along, y: plot.height * (1.0 - share) } } else { Point { x: plot.width * share, y: along } }
+}
+
+fn Chart.drawn(chart: Chart, room: f32) -> Sketch needs { Letters } {
+    let slots = std.num.max<u64>(chart.longest(), chart.names.len())
+    let (low, high) = chart.range()
+    let width = std.num.clamp<f32>(room - PLOT_MARGIN, PLOT_LEAST, PLOT_MOST)
+    let plot = Plot { lies: chart.lies, width, height: if chart.lies == .Upright { PLOT_HEIGHT } else { std.num.max<f32>(slots.to_f32() * 26.0, 120.0) }, low, high }
+    let sketch = Sketch.blank()
+    chart.draw_scale(plot, mut sketch)
+    chart.draw_marks(plot, slots, mut sketch)
+    chart.draw_names(plot, slots, mut sketch)
+    chart.write_axis_titles(plot, mut sketch)
+    sketch.trimmed().titled(chart.title)
+}
+
+priv const PLOT_MARGIN: f32 = 90.0
+
+priv fn Chart.draw_scale(chart: Chart, plot: Plot, mut sketch: Sketch) needs { Letters } {
+    for value in even_steps(plot.low, plot.high, STEPS) {
+        let start = plot.at(0.0, value)
+        sketch.line(start, plot.at(plot.length(), value), THIN, .GroupBorder)
+        if chart.lies == .Upright { sketch.write(plain_number(value), Point { x: -8.0, y: start.y }, .Right, SOFT) } else { sketch.write(plain_number(value), Point { x: start.x, y: plot.height + 14.0 }, .Centre, SOFT) }
+    }
+}
+
+priv fn Chart.draw_marks(chart: Chart, plot: Plot, slots: u64, mut sketch: Sketch) {
+    let slot = plot.length() / slots.to_f32()
+    let groups: u64 = 0
+    for plotted in chart.plotted { if plotted.mark == .Bars { groups += 1 } }
+    let bar = if groups == 0 { 0.0 } else { std.num.min<f32>(slot * SLOT_SHARE / groups.to_f32(), MOST_BAR) }
+    let floor = std.num.clamp<f32>(0.0, plot.low, plot.high)
+    let group: u64 = 0
+    for position in 0..chart.plotted.len() {
+        let plotted = chart.plotted[position]
+        if plotted.mark != .Bars { continue }
+        for i in 0..plotted.values.len() {
+            let start = (i.to_f32() + 0.5) * slot + (group.to_f32() - groups.to_f32() / 2.0) * bar
+            let area = spanned([plot.at(start, floor), plot.at(start + std.num.max<f32>(bar - 1.0, 0.5), plotted.values[i])])
+            sketch.fill(area, std.num.min<f32>(2.0, std.num.min<f32>(area.width, area.height) / 2.0), .Series(position))
+        }
+        group += 1
+    }
+    for position in 0..chart.plotted.len() {
+        let plotted = chart.plotted[position]
+        if plotted.mark != .Curve { continue }
+        let points = [plot.at((i.to_f32() + 0.5) * slot, plotted.values[i]) for i in 0..plotted.values.len()]
+        for i in 1..points.len() { sketch.line(points[i - 1], points[i], CURVE, .Series(position)) }
+        if slot < 12.0 { continue }
+        for point in points {
+            sketch.disc(point, 4.0, .Surface)
+            sketch.disc(point, 3.0, .Series(position))
+        }
+    }
+}
+
+priv const CURVE: f32 = 2.0
+
+priv fn Chart.slot_name(chart: Chart, slot: u64, slots: u64) -> str {
+    if slot < chart.names.len() { return chart.names[slot].clone() }
+    let .Some((from, to)) = chart.span else { return if chart.names.is_empty() { "${slot + 1}" } else { "" } }
+    plain_number(if slots <= 1 { from } else { from + (to - from) * slot.to_f32() / (slots - 1).to_f32() })
+}
+
+priv fn Chart.draw_names(chart: Chart, plot: Plot, slots: u64, mut sketch: Sketch) needs { Letters } {
+    let slot = plot.length() / slots.to_f32()
+    let names = [SOFT.wrapped(chart.slot_name(i, slots), std.num.max<f32>(slot - 8.0, NAME_LEAST)) for i in 0..slots]
+    let widest: f32 = 0.0
+    for name in names { widest = std.num.max<f32>(widest, if chart.lies == .Upright { SOFT.widest(name) + 8.0 } else { SOFT.height(name.len()) }) }
+    let every = std.num.max<u64>(std.f32.ceil(widest / slot).to_u64(), 1)
+    for i in 0..slots {
+        if i % every != 0 { continue }
+        let along = (i.to_f32() + 0.5) * slot
+        let height = SOFT.height(names[i].len())
+        if chart.lies == .Upright { sketch.write_lines(names[i], Point { x: along, y: plot.height + 6.0 + height / 2.0 }, .Centre, SOFT) } else { sketch.write_lines(names[i], Point { x: -8.0, y: along }, .Right, SOFT) }
+    }
+}
+
+priv const NAME_LEAST: f32 = 56.0
+
+priv fn Chart.write_axis_titles(chart: Chart, plot: Plot, mut sketch: Sketch) needs { Letters } {
+    let (below, above) = if chart.lies == .Upright { (chart.across_title.clone(), chart.up_title.clone()) } else { (chart.up_title.clone(), chart.across_title.clone()) }
+    let low = plot.height
+    for words in sketch.words { low = std.num.max<f32>(low, words.area().bottom()) }
+    sketch.write(below, Point { x: plot.width / 2.0, y: low + 16.0 }, .Centre, HEADING)
+    sketch.write(above, Point { x: 0.0, y: -18.0 }, .Left, HEADING)
+}

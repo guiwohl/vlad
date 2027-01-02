@@ -59,12 +59,15 @@ priv fn State.agent_terminal(state: State) -> Option<contract.TerminalId> {
 
 fn State.leave_conversation(mut state: State) {
     let .Some(terminal) = std.mem.take(mut state.talking.watched) else { return }
-    if std.mem.take(mut state.talking.screen) is .Some(screen) {
-        let _ = state.talking.composers.insert(state.on_hand(terminal), screen.composer.clone())
-        state.release_talk_pictures(screen)
-    }
+    state.put_screen_away(terminal)
     state.talking.earliest = .None
     state.unfollow(.Conversation(terminal))
+}
+
+priv fn State.put_screen_away(mut state: State, terminal: contract.TerminalId) {
+    let .Some(screen) = std.mem.take(mut state.talking.screen) else { return }
+    let _ = state.talking.composers.insert(state.on_hand(terminal), screen.composer.clone())
+    state.release_talk_pictures(screen)
 }
 
 fn State.load_conversation(mut state: State, terminal: contract.TerminalId) {
@@ -98,7 +101,7 @@ priv fn State.open_conversation(mut state: State, terminal: contract.TerminalId)
     let .Some(talk) = state.talk() else { return }
     let beside = gui.conversation.Beside.nothing(state.name_of_work())
     beside.folder = state.folder_of_program()
-    let screen = gui.conversation.Screen.of(talk, beside, state.parts_look(), state.core_clock())
+    let screen = gui.conversation.Screen.of(talk, beside, state.conversation_look(), state.core_clock())
     if state.talking.composers.get_cloned(state.on_hand(terminal)) is .Some(composer) { screen.composer = composer }
     state.talking.screen = .Some(screen)
 }
@@ -115,10 +118,18 @@ fn State.core_clock(state: State) -> contract.Timestamp {
 
 fn State.dress_conversation(mut state: State) {
     let .Some(terminal) = state.talking.watched else { return }
-    let .Some(held) = std.mem.take(mut state.talking.screen) else { return }
-    let _ = state.talking.composers.insert(state.on_hand(terminal), held.composer.clone())
-    state.release_talk_pictures(held)
-    state.open_conversation(terminal)
+    if state.talk() is .None { return state.put_screen_away(terminal) }
+    let look = state.conversation_look()
+    state.change_talk { mut screen, talk =>
+        screen.wear(talk, look)
+        .None
+    }
+}
+
+priv fn State.conversation_look(state: State) -> gui.parts.Look {
+    let window = state.parts_look()
+    let measure = gui.conversation.measure_for(state.preferences.conversation_text_size, window.theme.measure)
+    gui.parts.Look { theme: gui.theme.Theme { measure, ..window.theme }, ..window }
 }
 
 fn State.shows_running_light(state: State) -> bool {
@@ -188,8 +199,12 @@ fn State.use_conversation(mut state: State, message: gui.conversation.Message) {
 priv fn State.grant_to_conversation(mut state: State, terminal: contract.TerminalId, request: gui.conversation.Request) {
     match request {
         .Tell(command) => {
-            state.ask(.Conversation { terminal, command: command.clone() }, .Conversing { terminal, command: command.clone() })
+            state.ask_conversation(terminal, command)
             state.await_panel(terminal, command)
+        }
+        .GoBack { prompt, pictures } => {
+            for picture in pictures { state.ask_conversation(terminal, .ReadPicture(picture.clone())) }
+            state.ask_conversation(terminal, .RewindConversation(prompt.clone()))
         }
         .Open(address) => if leads_outside(address) { state.open_address(address) } else { state.open_at_line(state.full_path(address), .None, state.now) }
         .Copy(text) => state.effects.push(.CopyForPerson { text: text.clone(), from: state.tab_in_use() })
@@ -201,6 +216,10 @@ priv fn State.grant_to_conversation(mut state: State, terminal: contract.Termina
         .ShowTerminal => state.show_terminal_of(terminal)
         .SeekFiles(query) => if state.current_tab() is .Some(tab) { state.ask(.Tree { space: tab.place.space, command: .FindFiles { query: query.clone(), limit: MOST_FILES_OFFERED } }, .FilesToName { terminal, query: query.clone() }) }
     }
+}
+
+fn State.ask_conversation(mut state: State, terminal: contract.TerminalId, command: contract.conversation.Command) {
+    state.ask(.Conversation { terminal, command: command.clone() }, .Conversing { terminal, command: command.clone() })
 }
 
 priv const MOST_FILES_OFFERED: u32 = 24
@@ -249,11 +268,8 @@ fn State.take_conversation_answer(mut state: State, terminal: contract.TerminalI
             screen.take_difference_of(talk, entry, difference)
             .None
         }
-        (.RewindConversation(_), _) => state.change_talk { mut screen, _ =>
-            screen.hear_returned()
-            .None
-        }
-        (.ReadPicture(picture), .ImageRead(bytes)) => state.take_read_picture(terminal, picture, bytes)
+        (.RewindConversation(_), _) => state.hear_returned(terminal)
+        (.ReadPicture(picture), .ImageRead(bytes)) => state.take_sent_picture(terminal, picture, bytes)
         (.ListCommands, .Conversation(.Commands(commands))) => state.change_talk { mut screen, _ =>
             screen.take_commands(commands.clone())
             .None

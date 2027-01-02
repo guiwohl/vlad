@@ -146,7 +146,13 @@ It is one surface. From top to bottom: what waits, the pictures, the draft, and 
 
 - **What waits.** One line for each message, four at most before they scroll, and how many there are. A message Vlad keeps
   can be taken back.
-- **Pictures.** Two rows at most before they scroll. Backspace in an empty draft takes the last one away.
+- **Pictures.** Two rows at most before they scroll. Each fills its frame. The cross that takes one away stands inside it,
+  top right, and shows while the pointer or the focus is on it. Backspace in an empty draft takes the last one away.
+- **A picture, large.** A click or Enter on a picture, in the box or in a message, opens it over the whole window on a dark
+  ground, as large as it fits and never above its true size. The wheel, + and - zoom, a drag moves, Left and Right go
+  round the pictures of the same message, Ctrl+C copies. Escape, a click beside it and the cross close it. It grows out of
+  the small one in 140 ms, and only fades with reduced motion. Pictures are decoded beside the drawing. One whose file is
+  gone says so.
 - **Model and effort.** One control and one panel. Up and Down go through models, Left and Right through efforts, Enter takes,
   Escape leaves, and typing looks for a model. A choice shows as on its way until the agent confirms it. The agent does
   not tell which efforts a model knows, so a refusal is told in the panel.

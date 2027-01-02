@@ -6,6 +6,8 @@ pub enum Message {
     Released
     Left
     Scrolled { down: f32 }
+    Slid { x: f32, y: f32, across: f32 }
+    Used { figure: Figure, tool: Tool }
 }
 
 pub fn draw<Host>(flow: Flow, mut v: ui.View<Host>, send: |move Message| -> Host, show_over: |mut ui.View<Host>| -> ()) {
@@ -13,9 +15,12 @@ pub fn draw<Host>(flow: Flow, mut v: ui.View<Host>, send: |move Message| -> Host
     let clipped = v.style(ui.Style { clip_children: true })
     v.stack("flow", ui.Box { h: .Fill, style: clipped }) { mut v =>
         paint_entries(flow, mut v, theme)
+        paint_bars(flow, mut v, theme)
         v.stack("letters", ui.Box { h: .Fill }) { mut v => paint_letters(flow, mut v, theme) }
+        show_wide(flow, mut v, theme)
         show_marks(flow, mut v, theme)
         show_over(mut v)
+        show_tools(flow, mut v, send)
     }
     v.on_input { move event => answered(event, send) }
 }
@@ -43,7 +48,7 @@ pub fn Flow.keys_in_view(flow: Flow) -> Vec<Key> {
     keys
 }
 
-priv fn Flow.is_out_of_sight(flow: Flow, seen: Seen) -> bool { seen.top > flow.frame.size.h || seen.top + flow.slot(seen.at).height < 0.0 }
+fn Flow.is_out_of_sight(flow: Flow, seen: Seen) -> bool { seen.top > flow.frame.size.h || seen.top + flow.slot(seen.at).height < 0.0 }
 
 priv const BEYOND: f32 = 24.0
 
@@ -56,10 +61,13 @@ priv fn paint_entries<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.T
     }
     for seen in flow.seen {
         let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
-        if flow.is_out_of_sight(seen) { continue }
+        if flow.is_out_of_sight(seen) || flow.is_wide(drawing) { continue }
         gui.markdown.paint_block(mut v, drawing, flow.offset(seen), flow.frame.size.h, theme)
     }
-    gui.markdown.paint_boxes(mut v, flow.selection_boxes(), theme.text_selection.ink())
+    for seen in flow.seen {
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        if !flow.is_wide(drawing) { gui.markdown.paint_boxes(mut v, flow.selection_boxes(seen), theme.text_selection.ink()) }
+    }
 }
 
 priv fn Flow.offset(flow: Flow, seen: Seen) -> gui.markdown.Offset { gui.markdown.Offset { x: 0.0, y: seen.top, presence: flow.presence(seen.at) } }
@@ -83,7 +91,7 @@ priv fn paint_ground<Host>(flow: Flow, mut v: ui.View<Host>, entry: u64, theme: 
 priv fn paint_letters<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.Theme) {
     for seen in flow.seen {
         let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
-        if !flow.is_out_of_sight(seen) { gui.markdown.paint_words(mut v, drawing, flow.offset(seen), flow.frame.size.h, theme) }
+        if !flow.is_out_of_sight(seen) && !flow.is_wide(drawing) { gui.markdown.paint_words(mut v, drawing, flow.offset(seen), flow.frame.size.h, theme) }
     }
 }
 
@@ -94,9 +102,10 @@ priv fn show_marks<Host>(flow: Flow, mut v: ui.View<Host>, theme: gui.theme.Them
         let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
         if drawing.rows.is_empty() { continue }
         let row = drawing.rows[0]
+        let manner = flow.manner_of(seen.at.entry)
         let middle = seen.top + row.top + row.height / 2.0
-        if held.manner.mark is .Some(mark) { show_mark(flow, mut v, held.key, "mark", mark, held.reach.left + held.manner.across, middle, theme) }
-        if held.manner.tail is .Some(mark) { show_mark(flow, mut v, held.key, "tail", mark, row.right() + gui.tokens.SPACE_TIGHT, middle, theme) }
+        if manner.mark is .Some(mark) { show_mark(flow, mut v, held.key, "mark", mark, held.reach.left + manner.across, middle, theme) }
+        if manner.tail is .Some(mark) { show_mark(flow, mut v, held.key, "tail", mark, row.right() + gui.tokens.SPACE_TIGHT, middle, theme) }
     }
 }
 
@@ -117,7 +126,8 @@ priv fn answered<Host>(event: ui.InputEvent, send: |move Message| -> Host) -> ui
         .Move => .Send(send(.Moved { x: event.x, y: event.y }))
         .Up { .. } | .Cancel => .Send(send(.Released))
         .Leave => .Send(send(.Left))
-        .Wheel { dy, .. } => .Send(send(.Scrolled { down: dy }))
+        .Wheel { dy, .. } if event.mods.shift => .Send(send(.Slid { x: event.x, y: event.y, across: dy }))
+        .Wheel { dx, dy, .. } => .Send(send(if dx.abs() > dy.abs() { .Slid { x: event.x, y: event.y, across: dx } } else { .Scrolled { down: dy } }))
         _ => .Pass
     }
 }
@@ -128,6 +138,8 @@ pub fn Flow.update(mut flow: Flow, message: Message) -> Option<Request> {
         .Moved { x, y } => flow.move_to(x, y)
         .Left => flow.leave()
         .Scrolled { down } => flow.scroll_by(down)
+        .Slid { x, y, across } => flow.slide(x, y, across)
+        .Used { figure, tool } => return flow.use_tool(figure, tool)
         .Released => return flow.release()
     }
     .None
