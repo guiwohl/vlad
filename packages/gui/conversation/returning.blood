@@ -4,6 +4,12 @@ const RETURN: u64 = 3
 
 const RETURN_ROW: f32 = 36.0
 
+struct ComingBack { words: str, pictures: Vec<PictureBack> }
+
+priv struct PictureBack { picture: contract.conversation.Picture, bytes: Option<Vec<u8>> }
+
+pub struct Attached { pub name: str, pub bytes: Vec<u8> }
+
 pub fn Screen.may_return(screen: Screen, talk: contract.conversation.Snapshot) -> bool { talk.activity == .Idle && screen.pending is .None && screen.can_send(talk) }
 
 pub fn is_there_a_way_back(talk: contract.conversation.Snapshot, item: u64) -> bool {
@@ -35,13 +41,47 @@ fn Screen.return_to(mut screen: Screen, talk: contract.conversation.Snapshot, it
     let entry = talk.newest.entries[item - talk.newest.earlier]
     let .Prompt { speaker: .Person, words, pictures } = entry.content else { return .None }
     screen.leave_return(talk)
-    screen.brought_back = if words.is_whole() { .Some(words_beside_pictures(words.text, pictures.len())) } else { .None }
-    .Some(.Tell(.RewindConversation(entry.entry.clone())))
+    let wanted: Vec<contract.conversation.Picture> = if words.is_whole() && screen.composer.is_untouched() { pictures.clone() } else { [] }
+    screen.coming_back = if words.is_whole() { .Some(ComingBack { words: words_beside_pictures(words.text, pictures.len()), pictures: [PictureBack { picture: picture.clone(), bytes: .None } for picture in wanted] }) } else { .None }
+    .Some(.GoBack { prompt: entry.entry.clone(), pictures: [picture.picture.clone() for picture in wanted] })
 }
 
-pub fn Screen.hear_returned(mut screen: Screen) {
-    let .Some(words) = std.mem.take(mut screen.brought_back) else { return }
-    if screen.composer.draft.is_empty() { screen.composer.draft = Draft.of(words) }
+pub fn Screen.keep_coming_back(mut screen: Screen, picture: contract.conversation.PictureId, bytes: Vec<u8>) -> bool {
+    let .Some(coming) = std.mem.take(mut screen.coming_back) else { return false }
+    let back = coming
+    let at = back.pictures.find_index({ awaited => awaited.picture.picture == picture && awaited.bytes is .None })
+    if at is .Some(found) { back.pictures[found].bytes = .Some(bytes.clone()) }
+    screen.coming_back = .Some(back)
+    at is .Some(_)
+}
+
+pub fn Screen.hear_returned(mut screen: Screen) -> Vec<Attached> {
+    let attached: Vec<Attached> = []
+    let .Some(back) = std.mem.take(mut screen.coming_back) else { return attached }
+    if !screen.composer.is_untouched() { return attached }
+    screen.composer.draft = Draft.of(back.words)
+    for held in back.pictures {
+        let .Some(bytes) = held.bytes else { continue }
+        attached.push(Attached { name: screen.attach(contract.conversation.Attachment { bytes: bytes.clone(), format: held.picture.format }), bytes: bytes.clone() })
+    }
+    if attached.len() < back.pictures.len() { screen.refusal = .Some(Refusal { title: "Not every picture came back", words: "Vlad no longer keeps it. Attach it again if the agent needs it." }) }
+    attached
+}
+
+priv fn Composer.is_untouched(composer: Composer) -> bool { composer.draft.is_empty() && composer.attachments.is_empty() }
+
+@derive(Copy, Eq, Show)
+pub enum PicturesAfterReturn { NoneSent, ComeBack, Lost }
+
+pub fn Screen.pictures_after_return(screen: Screen, talk: contract.conversation.Snapshot, item: u64) -> PicturesAfterReturn {
+    let .Prompt { pictures, .. } = talk.newest.entries[item - talk.newest.earlier].content else { return .NoneSent }
+    if pictures.is_empty() { return .NoneSent }
+    if pictures.all({ sent => screen.beside.images.contains_str(sent.picture.text) }) { .ComeBack } else { .Lost }
+}
+
+pub fn question_of_return(pictures: PicturesAfterReturn, width: f32) -> str {
+    if pictures == .Lost { return if width < ROOM_OF_THE_LONGEST_QUESTION { "All from here on is forgotten, the picture too." } else { "The agent forgets all from here on. Files stay. The picture does not come back." } }
+    if width < ROOM_OF_THE_WHOLE_QUESTION { "All from here on is forgotten." } else { "The agent forgets all from here on. Files stay as they are." }
 }
 
 pub fn words_beside_pictures(text: str, pictures: u64) -> str {
@@ -59,12 +99,14 @@ priv const PICTURE_NAMED: str = "[Image #"
 
 priv const ROOM_OF_THE_WHOLE_QUESTION: f32 = 520.0
 
+priv const ROOM_OF_THE_LONGEST_QUESTION: f32 = 660.0
+
 fn show_returns(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
     if !screen.may_return(talk) { return }
     for key in screen.flow.keys_in_view() {
         if key.item >= PENDING { continue }
         let .Some(place) = screen.flow.place_of(key) else { continue }
-        if key.part == RETURN { show_question_of_return(mut v, key.item, place, screen.look) }
+        if key.part == RETURN { show_question_of_return(mut v, key.item, question_of_return(screen.pictures_after_return(talk, key.item), place.w / screen.look.theme.measure.letters(1.0)), place, screen.look) }
         if key.part == BUBBLE && is_there_a_way_back(talk, key.item) {
             let size = screen.look.theme.measure.control()
             v.col("return ${key.item}", gui.flow.held_at(ui.Rect.new(place.x - size - gui.tokens.SPACE_TIGHT, place.y + (std.num.min<f32>(place.h, screen.look.theme.measure.scaled(READING_LINE + gui.tokens.SPACE_MEDIUM * 2.0)) - size) / 2.0, size, size))) { mut v =>
@@ -74,10 +116,10 @@ fn show_returns(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.
     }
 }
 
-priv fn show_question_of_return(mut v: ui.View<Message>, item: u64, place: ui.Rect, look: gui.parts.Look) {
+priv fn show_question_of_return(mut v: ui.View<Message>, item: u64, question: str, place: ui.Rect, look: gui.parts.Look) {
     v.col("question $item", gui.flow.held_at(place)) { mut v =>
         v.row("row", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), align: .Center, justify: .End, gap: gui.tokens.SPACE_SMALL }) { mut v =>
-            gui.parts.words(mut v, "words", if place.w < look.theme.measure.scaled(ROOM_OF_THE_WHOLE_QUESTION) { "All from here on is forgotten." } else { "The agent forgets all from here on. Files stay as they are." }, .Body, look.theme.quiet_text, look.theme.measure)
+            gui.parts.words(mut v, "words", question, .Body, look.theme.quiet_text, look.theme.measure)
             gui.parts.button(mut v, "keep", "Keep", .Quiet, look, .ReturnTurned(item))
             gui.parts.button(mut v, "go", "Go back", .Secondary, look, .Returned(item))
         }

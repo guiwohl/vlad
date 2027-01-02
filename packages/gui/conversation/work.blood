@@ -36,12 +36,13 @@ priv struct Placed { at: u64, step: Step }
 
 fn Writer.work(mut writer: Writer, talk: contract.conversation.Snapshot, section: Section, openings: Openings) {
     let course = course_of(talk, section, writer.light.doing)
+    if course == .Finished && is_blank(talk.newest.entries, section) { return }
     if stands_alone(section, course) { return writer.lone(talk, section.first(), openings) }
     let entries = talk.newest.entries
     let placed: Vec<Placed> = [Placed { at, step: step_of(talk, at, writer.light) } for at in section.first()..section.past() if is_step(entries[at])]
     let steps: Vec<Step> = [held.step.clone() for held in placed]
     let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
-    let mark = if course == .Going { writer.live_mark() } else if count_of(steps, .Going) > 0 { writer.working_mark() } else { writer.mark_of(worst_of(steps), .Action(.Confirm)) }
+    let mark = if course == .Going { writer.live_mark() } else if count_of(steps, .Going) > 0 { writer.working_mark() } else { writer.mark_of(worst_of(steps), if steps.any({ step => step.clause == .Helped }) { icon_of(.Helped) } else { .Action(.Confirm) }) }
     writer.add(SUMMARY, gui.flow.Manner {
         above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: .Press, mark: .Some(mark), tail: .Some(turning_mark(opening)),
     }, .Lines(writer.head(talk, section, course, steps)))
@@ -55,10 +56,21 @@ fn Writer.work(mut writer: Writer, talk: contract.conversation.Snapshot, section
     for shown in now_at_work(steps, course) { writer.step(part_of_step(section, placed[shown].at, course), talk, entries[placed[shown].at], placed[shown].step, openings) }
 }
 
+fn is_blank(entries: [contract.conversation.Entry], section: Section) -> bool {
+    for at in section.first()..section.past() {
+        match entries[at].content {
+            .Thought { text, .. } | .Said { text, .. } => if !text.trim_view().is_empty() { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
 fn now_at_work(steps: [Step], course: Course) -> Vec<u64> {
     let going: Vec<u64> = [at for at in 0..steps.len if steps[at].standing == .Going]
     if going.len() > MOST_AT_ONCE { going.drop_front(going.len() - MOST_AT_ONCE) }
-    if going.is_empty() && course == .Going && steps.len > 0 { going.push(steps.len - 1) }
+    if !going.is_empty() || course == .Finished { return going }
+    for back in 0..steps.len { if steps[steps.len - 1 - back].clause != .Helped { return [steps.len - 1 - back] } }
     going
 }
 
@@ -68,7 +80,7 @@ priv fn Writer.lone(mut writer: Writer, talk: contract.conversation.Snapshot, at
     let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
     let opens = has_more(talk, entry)
     writer.add(SUMMARY, gui.flow.Manner {
-        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if opens { .Press } else { .Nothing }, aside: room_of_stopping(talk, entry),
+        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if opens { .Press } else { .Nothing },
         mark: .Some(writer.mark_of(step.standing, icon_of(step.clause))), tail: if opens { .Some(turning_mark(opening)) } else { .None },
     }, .Lines(writer.told(talk, entry, step)))
     if opening == .Open { writer.detail(1, talk, entry, openings, ICON_ROOM) }
@@ -95,18 +107,35 @@ priv fn Writer.head(writer: Writer, talk: contract.conversation.Snapshot, sectio
     written
 }
 
-priv const CLAUSES: [Clause; 10] = [.Thought, .Changed, .Ran, .Read, .Searched, .Fetched, .Used, .Helped, .Asked, .Planned]
+priv const CLAUSES: [Clause; 10] = [.Thought, .Helped, .Changed, .Ran, .Read, .Searched, .Fetched, .Used, .Asked, .Planned]
 
 priv const MOST_CLAUSES: u64 = 4
 
+@derive(Copy, Eq, Show)
+priv enum Telling { Done, Tried }
+
 pub fn sentence_of(steps: [Step]) -> str {
+    let done = clauses_of(steps, .Done)
+    capitalised(std.text.join(if done.is_empty() { clauses_of(steps, .Tried) } else { done }, ", "))
+}
+
+priv fn is_told(step: Step, telling: Telling) -> bool {
+    if telling == .Tried || step.standing == .Done { return true }
+    match step.clause {
+        .Ran => step.standing == .Failed
+        .Helped => step.standing != .Refused
+        _ => false
+    }
+}
+
+priv fn clauses_of(steps: [Step], telling: Telling) -> Vec<str> {
     let clauses: Vec<str> = []
     for clause in CLAUSES {
         let count: u64 = 0
         let seconds: u64 = 0
         let files: Vec<str> = []
         for step in steps {
-            if step.clause != clause || (step.standing != .Done && !(clause == .Ran && step.standing == .Failed)) { continue }
+            if step.clause != clause || !is_told(step, telling) { continue }
             seconds += step.seconds ?? 0
             if clause == .Changed || clause == .Read {
                 if files.contains(step.phrase.object) { continue }
@@ -114,27 +143,40 @@ pub fn sentence_of(steps: [Step]) -> str {
             }
             count += 1
         }
-        if count > 0 { clauses.push(said(clause, count, seconds)) }
+        if count > 0 { clauses.push(if telling == .Done { said(clause, count, seconds) } else { amount_of(clause, count) }) }
     }
-    if clauses.is_empty() { return "Nothing done" }
     let more = clauses.len() > MOST_CLAUSES
     clauses.truncate(MOST_CLAUSES)
     if more { clauses.push("more") }
-    capitalised(std.text.join(clauses, ", "))
+    clauses
 }
 
 priv fn said(clause: Clause, count: u64, seconds: u64) -> str {
     match clause {
         .Thought => if seconds == 0 { "thought" } else { "thought for ${duration(seconds)}" }
-        .Changed => "changed ${counted(count, "file", "files")}"
-        .Ran => "ran ${counted(count, "command", "commands")}"
-        .Read => "read ${counted(count, "file", "files")}"
         .Searched => if count == 1 { "searched once" } else { "searched $count times" }
-        .Fetched => "opened ${counted(count, "page", "pages")}"
-        .Used => "used ${counted(count, "tool", "tools")}"
-        .Helped => "sent ${counted(count, "agent", "agents")}"
-        .Asked => "asked ${counted(count, "question", "questions")}"
+        .Changed => "changed ${amount_of(clause, count)}"
+        .Ran => "ran ${amount_of(clause, count)}"
+        .Read => "read ${amount_of(clause, count)}"
+        .Fetched => "opened ${amount_of(clause, count)}"
+        .Used => "used ${amount_of(clause, count)}"
+        .Helped => "started ${amount_of(clause, count)}"
+        .Asked => "asked ${amount_of(clause, count)}"
         .Planned => "made a plan"
+    }
+}
+
+priv fn amount_of(clause: Clause, count: u64) -> str {
+    match clause {
+        .Thought => "thinking"
+        .Changed | .Read => counted(count, "file", "files")
+        .Ran => counted(count, "command", "commands")
+        .Searched => counted(count, "search", "searches")
+        .Fetched => counted(count, "page", "pages")
+        .Used => counted(count, "tool", "tools")
+        .Helped => counted(count, "agent", "agents")
+        .Asked => counted(count, "question", "questions")
+        .Planned => "a plan"
     }
 }
 
@@ -168,13 +210,6 @@ priv fn icon_of(clause: Clause) -> icons.Name {
     }
 }
 
-pub const ROOM_OF_STOPPING: f32 = 28.0
-
-priv fn room_of_stopping(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> f32 {
-    let .Some(helper) = helper_of(talk, entry.entry) else { return 0.0 }
-    if helper.state is .Working { ROOM_OF_STOPPING } else { 0.0 }
-}
-
 priv fn has_more(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> bool {
     if entry.content is .Call { tool: .Change(change), .. } && !change.hunks.is_empty() { return true }
     !told_by(talk, entry).trim().is_empty()
@@ -184,24 +219,23 @@ priv fn Writer.step(mut writer: Writer, part: u64, talk: contract.conversation.S
     let opening = openings.of(gui.flow.Key { item: writer.item, part })
     let more = has_more(talk, entry)
     writer.add(part, gui.flow.Manner {
-        indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if more { .Press } else { .Nothing }, aside: room_of_stopping(talk, entry),
-        mark: .Some(if step.standing == .Going && writer.light.doing == .Waiting && step.clause != .Helped { quiet_mark(icon_of(step.clause)) } else { writer.mark_of(step.standing, icon_of(step.clause)) }), tail: if more { .Some(turning_mark(opening)) } else { .None },
-    }, .Lines(writer.told(talk, entry, step)))
+        indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if more { .Press } else { .Nothing },
+        mark: .Some(if step.standing == .Going && writer.light.doing == .Waiting { quiet_mark(icon_of(step.clause)) } else { writer.mark_of(step.standing, icon_of(step.clause)) }), tail: if more { .Some(turning_mark(opening)) } else { .None },
+    }, .Lines(writer.told(talk, entry, in_a_group(step))))
     if more && opening == .Open { writer.detail(part, talk, entry, openings, ICON_ROOM * 2.0) }
+}
+
+priv fn in_a_group(step: Step) -> Step {
+    if step.clause != .Helped || step.standing == .Refused { return step.clone() }
+    Step { phrase: Phrase { verb: "", object: if step.phrase.object == AN_AGENT { capitalised(AN_AGENT) } else { step.phrase.object.clone() } }, ..step.clone() }
 }
 
 priv fn Writer.told(writer: Writer, talk: contract.conversation.Snapshot, entry: contract.conversation.Entry, step: Step) -> gui.flow.Written {
     let written = writer.going_line(step.phrase, .None)
-    let helper = helper_of(talk, entry.entry)
+    if step.clause == .Helped { written.write("  ${errand_of(talk, entry)}", plain(.Quiet)) }
     if step.standing == .Going {
-        if helper is .Some(known) && present_of_helper(known, writer.light.folder) is .Some(phrase) {
-            written.write("  ", plain(.Quiet))
-            written.write("${phrase.verb} ", plain(.Quiet))
-            written.write(phrase.object, if phrase.wording == .Code { mono(.Quiet) } else { plain(.Quiet) })
-        }
         if entry.content is .Call { state: .Preparing(bytes), .. } && bytes >= 1_000 { written.write("  ${thousands(bytes)}B written", plain(.Quiet)) }
     }
-    if helper is .Some(known) && step.standing != .Going && known.newest.earlier == 0 { written.write("  ${counted(known.newest.entries.len(), "step", "steps")}", plain(.Quiet)) }
     if entry.content is .Call { tool: .Change(change), .. } && step.standing != .Refused {
         written.write("  +${change.added_lines}", plain(.Given(writer.theme.code.added.ink())))
         written.write(" −${change.removed_lines}", plain(.Given(writer.theme.code.removed.ink())))
@@ -210,7 +244,8 @@ priv fn Writer.told(writer: Writer, talk: contract.conversation.Snapshot, entry:
     match step.standing {
         .Failed => if step.clause == .Ran || step.clause == .Helped { written.write("  failed", strong(.Given(writer.theme.danger.ink()))) }
         .Refused => written.write("  not allowed", strong(.Given(writer.theme.waiting.ink())))
-        .Going | .Done | .Stopped => {}
+        .Stopped => if step.clause == .Helped { written.write("  stopped", plain(.Quiet)) }
+        .Going | .Done => {}
     }
     written
 }

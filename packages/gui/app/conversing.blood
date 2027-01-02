@@ -82,6 +82,7 @@ fn State.load_conversation(mut state: State, terminal: contract.TerminalId) {
     }
     state.talking.screen = .Some(screen)
     state.change_talk { mut screen, talk =>
+        if screen.take_earlier_of_helper(talk) == .Helper { return .None }
         let past = if known is .Some(before) { talk.newest.entries.find_index({ entry => entry.entry == before }) } else { Option<u64>.None }
         match past {
             .Some(0) => screen.renew(talk)
@@ -145,9 +146,11 @@ fn State.fit_conversation(mut state: State, window: ui.Window) needs { ui.Window
 
 priv fn State.read_back(mut state: State) {
     let .Some(terminal) = state.talking.watched else { return }
-    let reaches_back = state.talking.screen is .Some(screen) && state.talk() is .Some(talk) && screen.reaches_back(talk)
-    if !reaches_back || state.connection().status() != .Connected { return }
-    state.change_connection { mut connection => let _ = try connection.read_earlier(terminal, .Main) }
+    let .Some(screen) = state.talking.screen else { return }
+    let .Some(talk) = state.talk() else { return }
+    let .Some(thread) = screen.thread_reaching_back(talk) else { return }
+    if state.connection().status() != .Connected { return }
+    state.change_connection { mut connection => let _ = try connection.read_earlier(terminal, thread) }
 }
 
 priv fn State.link_to_core(state: State) -> gui.conversation.Link {
@@ -186,8 +189,12 @@ fn State.use_conversation(mut state: State, message: gui.conversation.Message) {
 priv fn State.grant_to_conversation(mut state: State, terminal: contract.TerminalId, request: gui.conversation.Request) {
     match request {
         .Tell(command) => {
-            state.ask(.Conversation { terminal, command: command.clone() }, .Conversing { terminal, command: command.clone() })
+            state.ask_conversation(terminal, command)
             state.await_panel(terminal, command)
+        }
+        .GoBack { prompt, pictures } => {
+            for picture in pictures { state.ask_conversation(terminal, .ReadPicture(picture.clone())) }
+            state.ask_conversation(terminal, .RewindConversation(prompt.clone()))
         }
         .Open(address) => if leads_outside(address) { state.open_address(address) } else { state.open_at_line(state.full_path(address), .None, state.now) }
         .Copy(text) => state.effects.push(.CopyForPerson { text: text.clone(), from: state.tab_in_use() })
@@ -197,6 +204,10 @@ priv fn State.grant_to_conversation(mut state: State, terminal: contract.Termina
         .ShowTerminal => state.show_terminal_of(terminal)
         .SeekFiles(query) => if state.current_tab() is .Some(tab) { state.ask(.Tree { space: tab.place.space, command: .FindFiles { query: query.clone(), limit: MOST_FILES_OFFERED } }, .FilesToName { terminal, query: query.clone() }) }
     }
+}
+
+fn State.ask_conversation(mut state: State, terminal: contract.TerminalId, command: contract.conversation.Command) {
+    state.ask(.Conversation { terminal, command: command.clone() }, .Conversing { terminal, command: command.clone() })
 }
 
 priv const MOST_FILES_OFFERED: u32 = 24
@@ -245,11 +256,8 @@ fn State.take_conversation_answer(mut state: State, terminal: contract.TerminalI
             screen.take_difference_of(talk, entry, difference)
             .None
         }
-        (.RewindConversation(_), _) => state.change_talk { mut screen, _ =>
-            screen.hear_returned()
-            .None
-        }
-        (.ReadPicture(picture), .ImageRead(bytes)) => state.effects.push(.ShowTalkPicture { wanted: .Sent { terminal: state.on_hand(terminal), picture: picture.clone() }, bytes: bytes.clone() })
+        (.RewindConversation(_), _) => state.hear_returned(terminal)
+        (.ReadPicture(picture), .ImageRead(bytes)) => state.take_sent_picture(terminal, picture, bytes)
         (.ListCommands, .Conversation(.Commands(commands))) => state.change_talk { mut screen, _ =>
             screen.take_commands(commands.clone())
             .None
