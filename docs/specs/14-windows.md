@@ -69,6 +69,9 @@ Programs in a terminal get the environment of Windows, untouched.
 
 ## Agents
 
+The [agent screen](15-agent-screen.md) is not offered on Windows: a mod reaches the core through a Unix socket, and there is
+none it could use. The terminal of the agent works as always, and a screen of it says why it shows nothing.
+
 An agent installed by npm is a script, `claude.cmd`. The holder finds it by its name and runs it through `cmd`, and Vlad
 looks through that `cmd` at the program it carries. `cmd` reads the line before the script does,
 so every word and the path of the script go in quotes, where `& | < > ^ ( )` mean nothing, and `!` means nothing because delayed

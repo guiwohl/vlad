@@ -7,6 +7,9 @@ the installed program in a private terminal against a made-up service on this ma
 python3 -B trials/claude-feed/run.py
 ```
 
+`run.py Core:` runs only the cases that go through the real core, `build/vlad`, with `vlad conversation` as their client.
+`VLAD_UNDER_TEST` names another program.
+
 The table it prints has one line for each case that ran: item, route, result, latency. It ends with 1 when a case fails.
 Words after the command choose cases by their name: `run.py plan queue`.
 
