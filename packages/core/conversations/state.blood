@@ -56,6 +56,7 @@ pub fn State.visited(mut state: State, visit: Visit, now_ms: u64) -> core.Reacti
         .Orders => state.screens[at].await_orders(visit)
         .Answer(request) => state.screens[at].await_decision(visit, request)
     }
+    reaction.requests.append_move(state.screens[at].look_for_names())
     reaction.requests.append_move(state.screens[at].hand_over_orders())
     reaction
 }
@@ -77,6 +78,7 @@ pub fn State.program_ended(mut state: State, terminal: contract.TerminalId) -> c
     reaction.then(state.screens[at].hear_event(.SessionEnded, wall_ms))
     reaction.then(state.screens[at].set_feed(.Lost("The agent has ended.")))
     state.screens[at].hearing = .Unattended(.None)
+    state.screens[at].give_up_reaching()
     reaction
 }
 
@@ -118,6 +120,8 @@ pub fn State.obey(mut state: State, terminal: contract.TerminalId, command: cont
         .SetDraft(words) => state.screens[at].wish(.PutBackInTheBox(words.clone()), .OnlyThatItWasDone, asker, now_ms)
         .ReadEarlier { .. } | .ReadText { .. } | .ReadDifference(_) | .ReadPicture(_) | .Reopen(_) => core.Reaction.none()
     }
+    let wall_ms = state.wall_ms
+    reaction.then(state.screens[at].bounced_back(wall_ms, now_ms))
     reaction.requests.append_move(state.screens[at].hand_over_orders())
     reaction
 }
@@ -132,8 +136,10 @@ pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
     let reaction = core.Reaction.none()
     for at in 0..state.screens.len() {
         reaction.then(state.screens[at].time_passed(now_ms))
+        reaction.requests.append_move(state.screens[at].reach_when_due(now_ms))
         reaction.requests.append_move(state.screens[at].hand_over_orders())
     }
+    state.screens.retain({ screen => !screen.was_never_found() })
     reaction
 }
 
@@ -149,12 +155,14 @@ fn Screen.reading(screen: Screen, command: contract.conversation.Command, asker:
     }
 }
 fn Screen.admits(screen: Screen, visitor: Visitor) -> bool {
+    if screen.codex.is_some() { return false }
     if screen.process is .Some(process) { return process == visitor.process }
     visitor.lineage == .OfTheTerminal
 }
 
 fn Screen.stop(mut screen: Screen, asker: core.Asker, now_ms: u64) -> core.Reaction {
     if !screen.is_busy() { return refused(asker, .Invalid, "Nothing runs that could be stopped.") }
+    if screen.codex.is_some() { return screen.wish(.Interrupt, .OnlyThatItWasDone, asker, now_ms) }
     screen.stopping.push(Stopping { asker, until_ms: now_ms + TAKEN_WITHIN_MS })
     core.Reaction.asking(screen.keys(core.claude_feed.STOP))
 }
@@ -165,6 +173,7 @@ fn Screen.next_deadline(screen: Screen) -> Option<u64> {
         .NotYet(at_ms) | .Unattended(at_ms) => at_ms
         .Attended => .None
     }
+    earliest = core.sooner(earliest, screen.reach_due_at())
     if screen.driving is .Some(driving) { earliest = core.sooner(earliest, .Some(driving.until_ms)) }
     for answering in screen.answering { earliest = core.sooner(earliest, .Some(answering.until_ms)) }
     for stopping in screen.stopping { earliest = core.sooner(earliest, .Some(stopping.until_ms)) }
@@ -178,6 +187,7 @@ fn Screen.time_passed(mut screen: Screen, now_ms: u64) -> core.Reaction {
         .NotYet(.None) => screen.hearing = .NotYet(.Some(now_ms + SPEAKS_WITHIN_MS))
         .NotYet(.Some(at_ms)) => if at_ms <= now_ms {
             screen.hearing = .Unattended(.None)
+            screen.give_up_reaching()
             reaction.then(screen.set_feed(.NotOffered { hindrance: .AgentRefusesIt, explanation: reason(.AgentRefusesIt) }))
         }
         .Unattended(.Some(at_ms)) => if at_ms <= now_ms {

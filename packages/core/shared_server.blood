@@ -71,9 +71,50 @@ pub fn Subjects.let_through(mut subjects: Subjects, terminal: contract.TerminalI
             subjects.held_back.requests.push(asked.clone())
             continue
         }
-        released.push(.Terminal(if flag == .Known { started_alone(asked, commands.codex) } else { asked.clone() }))
+        released.push(.Terminal(subjects.start_of_codex(asked, commands.codex, flag)))
     }
     released
+}
+
+priv fn Subjects.start_of_codex(mut subjects: Subjects, asked: core.terminals.Request, codex: Vec<str>, flag: AloneFlag) -> core.terminals.Request {
+    let equipment: Option<core.conversations.Equipment> = if subjects.organisation.is_codex(asked.terminal) { subjects.screen_equipment() } else { .None }
+    if flag == .Unknown {
+        if equipment.is_some() { subjects.conversations.refuse_codex(asked.terminal) }
+        return asked.clone()
+    }
+    let .Some(equipment) = equipment else { return started_alone(asked, codex) }
+    subjects.with_own_server(asked, codex, equipment.codex_folder)
+}
+
+priv fn Subjects.with_own_server(mut subjects: Subjects, asked: core.terminals.Request, codex: Vec<str>, folder: str) -> core.terminals.Request {
+    let socket = codex_socket(folder, asked.terminal)
+    let action: core.terminals.Action = match asked.action {
+        .Open(launch) => .Open(launched_with_server(launch, codex, socket))
+        .StartAgain(launch) => .StartAgain(launched_with_server(launch, codex, socket))
+        _ => return asked.clone()
+    }
+    subjects.conversations.expect_codex(asked.terminal, socket)
+    core.terminals.Request { terminal: asked.terminal, action }
+}
+
+fn Subjects.rejoin_codex(mut subjects: Subjects, survivors: [core.terminals.Survivor]) -> Reaction {
+    let .Some(equipment) = subjects.screen_equipment() else { return Reaction.none() }
+    let reaction = Reaction.none()
+    for survivor in survivors {
+        let terminal = survivor.terminal
+        if !subjects.organisation.is_codex(terminal) { continue }
+        subjects.conversations.await_codex_again(terminal, codex_socket(equipment.codex_folder, terminal))
+        reaction.renewed.push(.Conversation(terminal))
+    }
+    reaction
+}
+
+priv fn codex_socket(folder: str, terminal: contract.TerminalId) -> str { "$folder/codex-${terminal.number}.sock" }
+
+priv fn launched_with_server(launch: core.terminals.Launch, codex: Vec<str>, socket: str) -> core.terminals.Launch {
+    let .Command(words) = launch.program else { return launch.clone() }
+    if !begins_with(words, codex) { return launch.clone() }
+    core.terminals.Launch { program: .Command(core.codex_feed.launch_words(words, socket)), ..launch.clone() }
 }
 
 priv fn alone_words(words: Vec<str>) -> Vec<str> {

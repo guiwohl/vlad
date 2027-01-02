@@ -10,11 +10,13 @@ pub struct Screen {
     priv openings: Openings
     priv releasing: Option<Releasing>
     priv pending: Option<Pending>
+    priv brought_back: Option<str>
     priv settled: Option<contract.conversation.AskingId>
     priv replying: Replying
     priv whole: Option<Whole>
     priv tasks: Opening
     priv helpers: Helpers
+    priv page: Option<HelperPage>
     priv risen: Risen
     priv changing: Changing
     priv picked: Option<str>
@@ -63,8 +65,8 @@ pub fn Screen.of(talk: contract.conversation.Snapshot, move beside: Beside, look
     let reading = reading_look(look.motion)
     let screen = Screen {
         beside, composer: Composer.empty(), look, flow: gui.flow.Flow.empty(reading, look.theme), card: gui.flow.Flow.empty(reading, look.theme),
-        sheet: gui.markdown.Sheet.blank(reading, look.theme), openings: Openings.none(), releasing: .None, pending: .None, settled: .None,
-        replying: Replying.begun(), whole: .None, tasks: .Closed, helpers: Helpers.unwatched(), risen: .Nothing, changing: Changing.nothing(), picked: .None, refusal: .None, asked: .Held, typed: .None,
+        sheet: gui.markdown.Sheet.blank(reading, look.theme), openings: Openings.none(), releasing: .None, pending: .None, brought_back: .None, settled: .None,
+        replying: Replying.begun(), whole: .None, tasks: .Closed, helpers: Helpers.unwatched(), page: .None, risen: .Nothing, changing: Changing.nothing(), picked: .None, refusal: .None, asked: .Held, typed: .None,
         places: Places { size: ui.Size { w: 0.0, h: 0.0 }, column: NO_COLUMN, dock: NO_COLUMN, dock_height: 0.0, card_body: 0.0 }, pixels_per_point: 1.0,
         wordings: Wordings { reason: gui.markdown.Drawing.empty(), warning: gui.markdown.Drawing.empty(), rules: [], refusal: gui.markdown.Drawing.empty() }, now: std.time.Instant { ns: 0 }, clock,
     }
@@ -73,11 +75,15 @@ pub fn Screen.of(talk: contract.conversation.Snapshot, move beside: Beside, look
 }
 
 pub fn Screen.begin(mut screen: Screen, talk: contract.conversation.Snapshot) {
+    screen.lay_entries(talk)
+    screen.show_card(talk)
+}
+
+fn Screen.lay_entries(mut screen: Screen, talk: contract.conversation.Snapshot) {
     screen.flow.drop_from(0)
     screen.releasing = .None
     for section in sections_of(talk.newest.entries) { screen.show_section(talk, section, .AtOnce) }
     screen.show_written_so_far(talk)
-    screen.show_card(talk)
     screen.show_pulse(talk, .AtOnce)
 }
 
@@ -107,13 +113,17 @@ pub fn Screen.hear_earlier(mut screen: Screen, talk: contract.conversation.Snaps
 
 pub fn Screen.hear(mut screen: Screen, talk: contract.conversation.Snapshot, event: contract.conversation.Event) -> Option<Request> {
     screen.helpers.hear(event, screen.now)
+    screen.hear_on_page(talk, event)
     match event {
         .EntryAdded { thread: .Main, entry } => screen.show_added(talk, entry)
         .EntryChanged { thread: .Main, entry } => screen.show_entry(talk, entry.entry)
         .TextAppended { thread: .Main, entry, .. } | .WritingFinished { thread: .Main, entry, .. } | .InputGrew { thread: .Main, entry, .. } | .OutputAppended { thread: .Main, entry, .. } => screen.show_entry(talk, entry)
         .EntryAdded { thread: .Subagent(helper), .. } | .EntryChanged { thread: .Subagent(helper), .. } | .TextAppended { thread: .Subagent(helper), .. } | .SubagentEnded { subagent: helper, .. } => screen.show_helper(talk, helper)
         .SubagentBegan(helper) => screen.show_entry(talk, helper.begun_by)
-        .ActivityChanged(_) => screen.show_tail(talk, .Softly)
+        .ActivityChanged(_) => {
+            screen.leave_return(talk)
+            screen.show_tail(talk, .Softly)
+        }
         .ModelChanged(_) => screen.model_changed()
         .PanelChanged(.OpenInTerminal) => screen.leave_to_terminal(talk)
         .AskingOpened(_) | .AskingSettled { .. } => {
@@ -274,13 +284,15 @@ pub fn Screen.arrange(mut screen: Screen, talk: contract.conversation.Snapshot, 
     let width = std.f32.floor(std.num.max<f32>(std.num.min<f32>(size.w - margin * 2.0, WIDEST_COLUMN), 1.0))
     let column = gui.markdown.Column { left: std.f32.floor((size.w - width) / 2.0), width }
     let dock = gui.markdown.Column { left: column.left - DOCK_REACH, width: width + DOCK_REACH * 2.0 }
-    screen.composer.arrange(mut screen.sheet, dock.width, screen.beside, screen.hint(talk))
+    screen.composer.arrange(mut screen.sheet, dock.width, screen.beside, screen.hint_in_sight(talk))
     screen.places = Places { size, column, dock, dock_height: 0.0, card_body: 0.0 }
     screen.arrange_card(talk, now)
     screen.arrange_refusal()
     screen.places.dock_height = screen.height_of_dock(talk)
     let bottom = screen.places.dock_height + FOOT_MARGIN + gui.tokens.SPACE_WIDE
-    screen.flow.arrange(gui.flow.Frame { size, column, top: gui.tokens.SPACE_WIDE, bottom }, now)
+    let frame = gui.flow.Frame { size, column, top: gui.tokens.SPACE_WIDE, bottom }
+    screen.flow.arrange(frame, now)
+    screen.arrange_page(talk, if ticks { .Ticked } else { .Between }, frame)
 }
 
 pub fn Screen.is_moving(screen: Screen, talk: contract.conversation.Snapshot) -> bool {
@@ -292,8 +304,8 @@ priv const MOVING_FRAME: u64 = 8_000_000
 priv const LISTENING_PAUSE: u64 = 100_000_000
 
 pub fn Screen.wakes_at(screen: Screen, talk: contract.conversation.Snapshot) -> Option<std.time.Instant> {
-    if screen.flow.is_moving() || screen.card.is_moving() { return .Some(screen.in_a_while(MOVING_FRAME)) }
-    if screen.releasing is .Some(_) || screen.holds_a_request_back(talk) { return .Some(screen.in_a_while(LISTENING_PAUSE)) }
+    if screen.flow.is_moving() || screen.card.is_moving() || screen.page_is_moving() { return .Some(screen.in_a_while(MOVING_FRAME)) }
+    if screen.releasing is .Some(_) || screen.page_is_writing() || screen.holds_a_request_back(talk) { return .Some(screen.in_a_while(LISTENING_PAUSE)) }
     if !is_at_work(talk) { return screen.helpers.changes_at() }
     .Some(screen.in_a_while((MILLISECONDS - screen.clock.unix_milliseconds % MILLISECONDS) * 1_000_000))
 }
@@ -301,7 +313,7 @@ pub fn Screen.wakes_at(screen: Screen, talk: contract.conversation.Snapshot) -> 
 priv fn Screen.in_a_while(screen: Screen, nanoseconds: u64) -> std.time.Instant { std.time.Instant { ns: screen.now.ns + nanoseconds } }
 
 pub fn Screen.scroll_offsets(screen: Screen) -> Vec<f32> {
-    let offsets = screen.flow.scroll_places()
+    let offsets = screen.flow_in_sight().scroll_places()
     offsets.append_move(screen.card.scroll_places())
     offsets.append_move([screen.composer.scroll_offset(), screen.composer.pictures_rolled, screen.composer.waiting_rolled])
     if screen.risen is .Models(picker) { offsets.push(picker.scrolled) }

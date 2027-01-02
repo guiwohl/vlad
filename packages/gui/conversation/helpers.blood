@@ -5,6 +5,8 @@ pub enum HelperMessage {
     StopWanted(contract.conversation.SubagentId)
     StopLeft
     StopDecided(contract.conversation.SubagentId)
+    Opened(contract.conversation.SubagentId)
+    Left
 }
 
 priv struct SeenOff { helper: contract.conversation.SubagentId, until: std.time.Instant }
@@ -17,7 +19,7 @@ fn Helpers.unwatched() -> Helpers { Helpers { fold: .Closed, seen_off: [], stopp
 
 fn Helpers.hear(mut helpers: Helpers, event: contract.conversation.Event, now: std.time.Instant) {
     match event {
-        .SubagentBegan(helper) => helpers.seen_off.retain { leaving => leaving.helper != helper.subagent }
+        .SubagentBegan(helper) if helper.state == .Working => helpers.seen_off.retain { leaving => leaving.helper != helper.subagent }
         .SubagentEnded { subagent, .. } => helpers.see_off(subagent, now)
         _ => {}
     }
@@ -49,6 +51,7 @@ fn Helpers.update(mut helpers: Helpers, message: HelperMessage) -> Option<Reques
             helpers.stopping = .None
             return .Some(.Tell(.StopSubagent(helper.clone())))
         }
+        .Opened(_) | .Left => {}
     }
     .None
 }
@@ -59,24 +62,21 @@ fn Helpers.in_sight(helpers: Helpers, talk: contract.conversation.Snapshot) -> V
 
 pub fn helpers_at_work(talk: contract.conversation.Snapshot) -> u64 { talk.subagents.count { helper => helper.state == .Working } }
 
-pub fn name_of_helper(helper: contract.conversation.Subagent) -> str { if helper.description.is_empty() { "A helper" } else { capitalised(helper.description) } }
+pub fn name_of_helper(helper: contract.conversation.Subagent) -> str { if helper.name.is_empty() { capitalised(helper.description) } else { helper.name.clone() } }
 
-pub fn last_moved(talk: contract.conversation.Snapshot) -> Option<u64> {
-    let latest: Option<u64> = .None
-    for at in 0..talk.subagents.len() {
-        if talk.subagents[at].state != .Working { continue }
-        if latest is .Some(before) && moved_at(talk.subagents[before]) > moved_at(talk.subagents[at]) { continue }
-        latest = .Some(at)
-    }
-    latest
+pub fn errand_of_helper(helper: contract.conversation.Subagent) -> str { if helper.name.is_empty() { "" } else { helper.description.clone() } }
+
+@derive(Eq, Show)
+pub struct Gathering { pub names: str, pub rest: str }
+
+pub fn gathering(names: Vec<str>, shown: u64) -> Gathering {
+    let count = names.len()
+    if shown < count { return Gathering { names: std.text.join(names[..shown].to_vec(), ", "), rest: "and ${count - shown} more are working" } }
+    if count == 1 { return Gathering { names: names[0].clone(), rest: "is working" } }
+    Gathering { names: "${std.text.join(names[..count - 1].to_vec(), ", ")} and ${names[count - 1]}", rest: "are working" }
 }
 
-priv fn moved_at(helper: contract.conversation.Subagent) -> u64 {
-    let entries = helper.newest.entries
-    if entries.is_empty() { helper.since.unix_milliseconds } else { std.num.max<u64>(entries[entries.len() - 1].at.unix_milliseconds, helper.since.unix_milliseconds) }
-}
-
-pub fn doing_of_helper(talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent, folder: str) -> str {
+pub fn doing_of_helper(talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent) -> str {
     if helper.state is .Ended(outcome) { return end_of_helper(outcome) }
     if waits_for_an_answer(talk, helper) { return "Waits for your answer" }
     let entries = helper.newest.entries
@@ -84,14 +84,32 @@ pub fn doing_of_helper(talk: contract.conversation.Snapshot, helper: contract.co
     if going.is_empty() { return if !entries.is_empty() && entries[entries.len() - 1].content is .Said { writing: .Growing, .. } { "Writing" } else { "Thinking" } }
     let latest = going[going.len() - 1].clone()
     let alike = going.count { tool => clause_of(tool) == clause_of(latest) }
-    if alike > 1 { return doing_several(clause_of(latest), alike) }
-    if latest is .Command { explanation, .. } && !explanation.is_empty() { return capitalised(explanation) }
-    let phrase = phrase_of(latest, .Going, folder)
-    "${phrase.verb} ${phrase.object}"
+    if alike > 1 { doing_several(clause_of(latest), alike) } else { doing_one(latest) }
+}
+
+priv fn doing_one(tool: contract.conversation.Tool) -> str {
+    match tool {
+        .Command { explanation, .. } => if explanation.is_empty() { "Running a command" } else { capitalised(explanation) }
+        .Reading(path) => "Reading ${file_name(path)}"
+        .Change(change) => "Changing ${file_name(change.path)}"
+        .Search(_) => "Searching"
+        .Fetch(_) => "Opening a page"
+        .Delegation(_) => "Waiting for another agent"
+        .Inquiry(_) => "Asking a question"
+        .Plan(_) => "Planning the work"
+        .Skill(name) => "Using the skill $name"
+        .Borrowed { server, .. } => "Using $server"
+        .Other { .. } => "Using a tool"
+    }
 }
 
 pub fn waits_for_an_answer(talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent) -> bool {
     talk.askings.any { asking => asking.thread == .Subagent(helper.subagent.clone()) }
+}
+
+priv fn file_name(path: contract.Path) -> str {
+    let parts = path.text.split("/")
+    parts[parts.len() - 1].clone()
 }
 
 priv fn doing_several(clause: Clause, count: u64) -> str {
@@ -99,14 +117,14 @@ priv fn doing_several(clause: Clause, count: u64) -> str {
         .Ran => "Running $count commands"
         .Read => "Reading $count files"
         .Changed => "Changing $count files"
-        .Searched => "Searching in $count ways"
+        .Searched => "Searching"
         .Fetched => "Opening $count pages"
-        .Helped => "Waiting for $count helpers"
+        .Helped => "Waiting for $count agents"
         _ => "Using $count tools"
     }
 }
 
-priv fn end_of_helper(outcome: contract.conversation.Outcome) -> str {
+fn end_of_helper(outcome: contract.conversation.Outcome) -> str {
     match standing_after(outcome) {
         .Done | .Going => "Done"
         .Failed => "Failed"

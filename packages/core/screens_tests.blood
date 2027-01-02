@@ -3,7 +3,7 @@ namespace core
 priv fn tab_of(program: contract.organisation.Program, settings_text: str, is_equipped: bool) -> (Core, Option<core.terminals.Launch>) {
     let process = empty_core(settings_text)
     let _ = greet(mut process, FIRST, .None)
-    if is_equipped { process.equip(core.conversations.Equipment { socket: "/run/feed.sock", folder: "/run/mod" }) }
+    if is_equipped { process.equip(core.conversations.Equipment { socket: "/run/feed.sock", folder: "/run/mod", codex_folder: "/run" }) }
     let _ = organise(mut process, 1, space_named("Site", at_top(0)))
     let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 0 }
     let requests = organise(mut process, 2, .CreateTab { place, program: program.clone() })
@@ -42,8 +42,8 @@ test "with the setting on Claude is given the folder and the socket" {
     assert process.subjects.conversation_of(terminal(2)).feed == .Coming
 }
 
-test "an agent that has no mod is given nothing" {
-    for program in [contract.organisation.Program.Agent(.Codex), .Agent(.OpenCode)] {
+test "an agent without a feed is given nothing" {
+    for program in [contract.organisation.Program.Agent(.OpenCode)] {
         let (_, bare) = tab_of(program, "", true)
         let (_, given) = tab_of(program, ON, true)
         assert given == bare
@@ -55,6 +55,57 @@ test "a terminal without a conversation says why" {
     assert off.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .SettingIsOff, .. }
     let (shell, _) = tab_of(.Shell, ON, true)
     assert shell.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .NoAgent, .. }
-    let (codex, _) = tab_of(.Agent(.Codex), ON, true)
-    assert codex.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .AgentHasNone, .. }
+    let (other, _) = tab_of(.Agent(.OpenCode), ON, true)
+    assert other.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .AgentHasNone, .. }
+}
+
+priv fn codex_started(settings_text: str, flag: AloneFlag) -> (Core, Vec<str>) {
+    let (process, _) = tab_of(.Agent(.Codex), settings_text, true)
+    let words: Vec<str> = []
+    for request in process.happened(.ProgramAsked { terminal: terminal(2), flag }, 0) {
+        if request is .Terminal(asked) && asked.action is .Open(launch) && launch.program is .Command(given) { words = given.clone() }
+    }
+    (process, words)
+}
+
+test "with the setting on Codex starts with a server of its own" {
+    let (process, words) = codex_started(ON, .Known)
+    assert words == core.codex_feed.launch_words(["codex"], "/run/codex-2.sock")
+    assert process.subjects.conversation_of(terminal(2)).feed == .Coming
+    assert process.subjects.conversation_of(terminal(2)).agent == .Some(.Codex)
+}
+
+test "a Codex too old for the screen starts as always and says so" {
+    let (process, words) = codex_started(ON, .Unknown)
+    assert words == ["codex"]
+    assert process.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .AgentRefusesIt, .. }
+}
+
+test "with the setting off Codex starts as today" {
+    let (process, words) = codex_started("", .Known)
+    assert words == ["codex", "--no-daemon"]
+    assert process.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .SettingIsOff, .. }
+}
+
+priv const THREAD: str = "01a2d457-1fe6-7f23-9bb6-ed50d7e44042"
+
+priv fn server_says(mut process: Core, line: str) {
+    let _ = process.app_server_reported(terminal(2), .Said(line.replace("THREAD", THREAD)), 100)
+}
+
+test "the thread a Codex talks in is the one its tab goes on with" {
+    let (process, _) = codex_started(ON, .Known)
+    let _ = process.app_server_reported(terminal(2), .Connected, 100)
+    server_says(mut process, r#"{"id":"init","result":{}}"#)
+    let _ = process.subjects.hear_title(terminal(2), .TitleChanged("01a2d457-1fe6-7f23-9bb6-ed5... | project"), 100)
+    server_says(mut process, r#"{"id":"loaded","result":{"data":["THREAD"]}}"#)
+    server_says(mut process, r#"{"id":"join THREAD","result":{"thread":{"turns":[]}}}"#)
+    let _ = process.happened(occurred(2, .Opened { process: 7 }), 100)
+    let _ = process.happened(occurred(2, .Ended(.Exited(0))), 200)
+    let _ = ask(mut process, FIRST, 90, .Terminal { terminal: terminal(2), command: .Restart }, 300)
+    let words: Vec<str> = []
+    for request in process.happened(.ProgramAsked { terminal: terminal(2), flag: .Known }, 300) {
+        if request is .Terminal(asked) && asked.action is .StartAgain(launch) && launch.program is .Command(given) { words = given.clone() }
+    }
+    assert words == core.codex_feed.launch_words(["codex", "resume", THREAD], "/run/codex-2.sock")
 }

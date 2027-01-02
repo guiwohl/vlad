@@ -37,6 +37,7 @@ priv linear struct Server {
     settings: SettingsWatch
     link: HolderLink
     feed: FeedDoor
+    servers: ServerLinks
     owed: Vec<core.Request>
     visitors: Vec<Visitor>
     next_visitor: u64
@@ -82,7 +83,9 @@ priv fn react(mut server: Server, event: std.sys.PollEvent) needs { Host, machin
         }
         HOLDER | WORKERS => {}
         FEED => let_callers_in(mut server.feed, mut server.poller)
-        token => if is_caller(token) { hear_caller(mut server.feed, token) } else { hear_visitor(mut server, event) }
+        token => if is_server(token) { hear_server(mut server.servers, token) }
+            else if is_caller(token) { hear_caller(mut server.feed, token) }
+            else { hear_visitor(mut server, event) }
     }
 }
 
@@ -107,6 +110,7 @@ priv fn take_part(mut server: Server, lanes: [std.sync.Channel<core.Errand>], re
     for happening in heard_from_holder(mut server.link) { perform(mut server, lanes, server.served.happened(happening, now)) }
     catch_up_with_holder(mut server.link)
     hear_agents(mut server, lanes, now)?
+    hear_app_servers(mut server, lanes, now)?
     for at in 0..server.visitors.len_linear() { speak(mut server.visitors[at], mut server.served) }
     see_off(mut server, lanes)?
     tell_why_clients_waited(mut server)
@@ -121,6 +125,12 @@ priv fn hear_agents(mut server: Server, lanes: [std.sync.Channel<core.Errand>], 
     for exchange in see_callers_off(mut server.feed, mut server.poller)? { server.served.hung_up(exchange, now) }
 }
 
+priv fn hear_app_servers(mut server: Server, lanes: [std.sync.Channel<core.Errand>], now: u64) needs { Host, machine.Kernel } fails { std.sys.IoError } {
+    for heard in reports_of_servers(mut server.servers) { perform(mut server, lanes, server.served.app_server_reported(heard.terminal, heard.report, now)) }
+    speak_to_servers(mut server.servers, mut server.poller)?
+    for terminal in see_servers_off(mut server.servers, mut server.poller)? { perform(mut server, lanes, server.served.app_server_reported(terminal, .Closed, now)) }
+}
+
 priv fn perform(mut server: Server, lanes: [std.sync.Channel<core.Errand>], requests: Vec<core.Request>) needs { Host, machine.Kernel } {
     for request in requests {
         match request {
@@ -129,6 +139,7 @@ priv fn perform(mut server: Server, lanes: [std.sync.Channel<core.Errand>], requ
                 let _ = lanes[errand.lane()].send(errand.clone())
             }
             .Feed(gift) => give_to_caller(mut server.feed, gift)
+            .AppServer(wire) => ask_server(mut server.servers, mut server.poller, wire)
             .Note(text) => note(server.link.locations, text)
             .GiveWay(program) => {
                 server.successor = .Some(program.clone())

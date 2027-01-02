@@ -1,0 +1,189 @@
+namespace core.conversations
+
+const REACH_AGAIN_MS: u64 = 200
+
+priv const TOO_OLD: str = "This Codex is too old for the screen of agents. It runs in its terminal as always."
+
+priv const LOST_WORDS: str = "The connection to Codex was lost."
+
+@derive(Copy, Eq, Show) priv enum Reaching {
+    Due { at_ms: u64 }
+    Reached
+    GivenUp
+}
+
+@derive(Copy, Eq, Show) priv enum Origin { Started, Surviving }
+
+struct CodexLine { ear: core.codex_feed.Ear, path: str, reaching: Reaching, origin: Origin, bounced: Vec<Told> }
+
+pub fn State.expect_codex(mut state: State, terminal: contract.TerminalId, path: str) {
+    state.forget(terminal)
+    let screen = screen_for(terminal)
+    screen.codex = .Some(CodexLine { ear: core.codex_feed.Ear.fresh(), path: path.clone(), reaching: .Due(0), origin: .Started, bounced: [] })
+    state.screens.push(screen)
+}
+
+pub fn State.await_codex_again(mut state: State, terminal: contract.TerminalId, path: str) {
+    state.expect_codex(terminal, path)
+    let .Some(at) = state.index_of(terminal) else { return }
+    let _ = state.screens[at].on_codex { mut line =>
+        line.origin = .Surviving
+        []
+    }
+}
+
+pub fn State.codex_thread(state: State, terminal: contract.TerminalId) -> Option<str> {
+    let at = state.index_of(terminal)?
+    let .Some(line) = state.screens[at].codex else { return .None }
+    line.ear.joined_thread()
+}
+
+fn Screen.was_never_found(screen: Screen) -> bool {
+    let .Some(line) = screen.codex else { return false }
+    line.origin == .Surviving && line.reaching == .GivenUp
+}
+
+pub fn State.refuse_codex(mut state: State, terminal: contract.TerminalId) {
+    state.expect_codex(terminal, "")
+    let .Some(at) = state.index_of(terminal) else { return }
+    state.screens[at].hearing = .Unattended(.None)
+    state.screens[at].give_up_reaching()
+    state.screens[at].feed = .NotOffered { hindrance: .AgentRefusesIt, explanation: TOO_OLD }
+}
+
+pub fn State.is_codex(state: State, terminal: contract.TerminalId) -> bool {
+    let .Some(at) = state.index_of(terminal) else { return false }
+    state.screens[at].codex.is_some()
+}
+
+pub fn State.app_server_reported(mut state: State, terminal: contract.TerminalId, report: core.codex_feed.Report, now_ms: u64) -> core.Reaction {
+    let .Some(at) = state.index_of(terminal) else { return core.Reaction.none() }
+    let wall_ms = state.wall_ms
+    let reaction = match report {
+        .Connected => state.screens[at].codex_connected()
+        .Said(text) => {
+            let told = state.screens[at].on_codex { mut line => line.ear.hear(text) }
+            state.screens[at].hear_codex(told, wall_ms, now_ms)
+        }
+        .Closed => state.screens[at].codex_closed(now_ms)
+    }
+    reaction.requests.append_move(state.screens[at].hand_over_orders())
+    reaction
+}
+
+pub fn State.codex_titled(mut state: State, terminal: contract.TerminalId, title: str, now_ms: u64) -> core.Reaction {
+    let .Some(at) = state.index_of(terminal) else { return core.Reaction.none() }
+    let wall_ms = state.wall_ms
+    let told = state.screens[at].on_codex { mut line => line.ear.titled(title) }
+    let reaction = state.screens[at].hear_codex(told, wall_ms, now_ms)
+    reaction.requests.append_move(state.screens[at].hand_over_orders())
+    reaction
+}
+
+fn Screen.on_codex(mut screen: Screen, act: (mut CodexLine) -> Vec<Told>) -> Vec<Told> {
+    let .Some(line) = std.mem.replace(mut screen.codex, .None) else { return [] }
+    let told = act(mut line)
+    screen.codex = .Some(move line)
+    told
+}
+
+fn Screen.hear_codex(mut screen: Screen, told: Vec<Told>, wall_ms: u64, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for heard in told {
+        reaction.then(screen.hear_told(heard, wall_ms, now_ms))
+        if heard is .Happened(.TurnEnded { .. }) { reaction.then(screen.rested(now_ms)) }
+    }
+    if !screen.is_busy() {
+        for stopping in screen.stopping { reaction.then(core.Reaction.answering(stopping.asker, .Nothing)) }
+        screen.stopping = []
+    }
+    reaction
+}
+
+fn Screen.bounced_back(mut screen: Screen, wall_ms: u64, now_ms: u64) -> core.Reaction {
+    let told = screen.on_codex { mut line => std.mem.take(mut line.bounced) }
+    screen.hear_codex(told, wall_ms, now_ms)
+}
+
+priv fn Screen.codex_connected(mut screen: Screen) -> core.Reaction {
+    screen.hearing = .Attended
+    let _ = screen.on_codex { mut line =>
+        line.reaching = .Reached
+        line.ear.connected()
+        []
+    }
+    core.Reaction.none()
+}
+
+priv fn Screen.codex_closed(mut screen: Screen, now_ms: u64) -> core.Reaction {
+    let .Some(line) = screen.codex else { return core.Reaction.none() }
+    if line.reaching != .Reached { return core.Reaction.none() }
+    let _ = screen.on_codex { mut line =>
+        line.reaching = .Due(now_ms + REACH_AGAIN_MS)
+        line.ear.disconnected()
+        []
+    }
+    screen.hearing = .Unattended(.None)
+    let reaction = screen.let_everyone_down(LOST_WORDS)
+    reaction.then(screen.set_feed(.Lost(LOST_WORDS)))
+    reaction
+}
+
+fn Screen.reach_due_at(screen: Screen) -> Option<u64> {
+    let .Some(line) = screen.codex else { return .None }
+    let .Due(at_ms) = line.reaching else { return .None }
+    .Some(at_ms)
+}
+
+fn Screen.give_up_reaching(mut screen: Screen) {
+    let _ = screen.on_codex { mut line =>
+        line.reaching = .GivenUp
+        []
+    }
+}
+
+fn Screen.reach_when_due(mut screen: Screen, now_ms: u64) -> Vec<core.Request> {
+    let .Some(due_at_ms) = screen.reach_due_at() else { return [] }
+    if due_at_ms > now_ms { return [] }
+    let path = if screen.codex is .Some(line) { line.path.clone() } else { "" }
+    let _ = screen.on_codex { mut line =>
+        line.reaching = .Due(now_ms + REACH_AGAIN_MS)
+        []
+    }
+    [.AppServer(.Reach { terminal: screen.terminal, path })]
+}
+
+fn Screen.to_server(mut screen: Screen) -> Vec<core.Request> {
+    let lines: Vec<str> = []
+    let _ = screen.on_codex { mut line =>
+        lines.append_move(line.ear.take_out())
+        []
+    }
+    [.AppServer(.Say { terminal: screen.terminal, text: text.clone() }) for text in lines]
+}
+
+fn Screen.order_codex(mut screen: Screen, order: Order) {
+    let number = screen.last_order
+    let _ = screen.on_codex { mut line =>
+        line.bounced.append_move(line.ear.order(number, order.clone()))
+        []
+    }
+}
+
+fn Screen.answer_codex(mut screen: Screen, request: conversation.RequestId, answer: conversation.Answer) {
+    let _ = screen.on_codex { mut line =>
+        line.ear.answer(request.clone(), answer.clone())
+        []
+    }
+}
+
+fn Screen.say_to_codex(mut screen: Screen, saying: Saying, driver: Driver, now_ms: u64) -> core.Reaction {
+    if screen.is_asking() { return screen.refuse_driver(driver, core.refusal(.Occupied, "The agent waits for an answer first.")) }
+    match driver {
+        .Client(asker) => screen.wish(.Send(saying.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .Held(number) => {
+            let _ = screen.order(.Send(saying.clone()))
+            screen.held_was_said(number)
+        }
+    }
+}
