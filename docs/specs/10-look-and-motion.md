@@ -45,6 +45,7 @@ the side of the sidebar and as high as the space stands in the list. On the wall
 
 - It is atmosphere. Every hue has the same brightness, and none is much more colourful than another: violet and blue are held back.
 - The ground stays darker than every pane, and words on the sidebar keep the contrast of the theme where the light is strongest.
+- In a theme with a colour of its own, warm paper or deep wine, the light leans to that colour, so a cold space never stains it.
 - Another space brings its light over 600 ms, from the colours on screen, so walking quickly through the Crypt never flashes. Then it is still and draws nothing.
 - Colours of status are always stronger than the light, which passes under the rims of the Crypt.
 
@@ -95,6 +96,7 @@ figures line up by their right edge.
 - Figures roll digit by digit. Bars grow from where they were, never from zero again on an update.
 - The meters of the sidebar are read once a second and stay out of the way: a new reading is there in one frame. Only another level, or ten points or more, rolls, and nothing rolls within a second of typing.
 - Another theme of the desktop arrives as a blend of every colour, those of the terminal and of Markdown pages included, and goes on from the colours on screen when a third one comes. The first theme is simply there, and programs in terminals hear of the new one once, at the start.
+- A theme tried in the gallery of Settings is there in 160 ms.
 - Reduced motion turns all of it into a fade of 90 ms. It follows the desktop unless the person chooses Full or Reduced; a desktop that does not answer means Full.
 - Nothing is drawn while nothing moves. A mark that turns without end is drawn 30 times a second, and 10 times while the window has no focus. A frame of a movement costs less than 4 ms on this machine.
 
