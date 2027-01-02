@@ -1,101 +1,204 @@
 namespace gui.conversation
 
-priv const HELPER_ROW: f32 = 34.0
+priv const GATHERED: f32 = 40.0
 
-priv const MOST_HELPER_ROWS: f32 = 5.0
+priv const HEADING_OF_AGENTS: f32 = 36.0
+
+priv const MOST_AGENT_ROWS: f32 = 5.0
+
+priv const FEWEST_AGENT_ROWS: f32 = 2.0
+
+priv const SHARE_OF_THE_WINDOW: f32 = 0.45
 
 priv const PART_OF_A_ROW: f32 = 0.5
 
+priv const MOST_MARKS: u64 = 3
+
 priv const ROOM_OF_TIME: f32 = 76.0
 
-priv const NARROWEST_WITH_TIME: f32 = 440.0
+priv const ROOM_OF_TOKENS: f32 = 84.0
+
+priv const ROOM_OF_THE_QUESTION: f32 = 132.0
+
+priv const NARROWEST_ERRAND: f32 = 72.0
+
+const NARROWEST_WITH_TOKENS: f32 = 520.0
 
 fn Screen.height_of_helpers(screen: Screen, talk: contract.conversation.Snapshot) -> f32 {
     let count = screen.helpers.in_sight(talk).len()
     if count == 0 { return 0.0 }
-    HELPER_ROW + if screen.helpers.fold == .Open { height_of_rows(count) } else { 0.0 }
+    if screen.helpers.fold == .Open { HEADING_OF_AGENTS + screen.height_of_agent_rows(count) + gui.tokens.SPACE_TIGHT } else { GATHERED }
 }
 
-priv fn height_of_rows(count: u64) -> f32 {
-    let rows = count.to_f32()
-    gui.tokens.SPACE_TIGHT + HELPER_ROW * if rows > MOST_HELPER_ROWS { MOST_HELPER_ROWS + PART_OF_A_ROW } else { rows }
+priv fn Screen.height_of_agent_rows(screen: Screen, count: u64) -> f32 {
+    let row = screen.look.theme.measure.card()
+    let fitting = std.f32.floor((screen.places.size.h * SHARE_OF_THE_WINDOW - HEADING_OF_AGENTS) / row)
+    let most = std.num.clamp<f32>(fitting, FEWEST_AGENT_ROWS, MOST_AGENT_ROWS)
+    std.f32.round(row * if count.to_f32() > most { most + PART_OF_A_ROW } else { count.to_f32() })
 }
 
 fn show_helpers(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
-    v.col("helpers", ui.Box { h: .Fill, justify: .End }) { mut v =>
-        if screen.helpers.fold == .Open { show_helper_rows(screen, talk, mut v) }
-        show_summary(screen, talk, mut v)
-    }
+    if screen.helpers.fold == .Open { show_opened(screen, talk, mut v) } else { show_gathering(screen, talk, mut v) }
     v.on_input { move event => swallow(event) }
 }
 
-priv fn show_summary(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+priv fn show_gathering(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
     let look = screen.look
-    let count = helpers_at_work(talk)
-    let id = v.scope_id().child("summary")
-    v.row("summary", row_box(v.style(helper_row_style(look).with_focus_for(id)), SUMMARY_END)) { mut v =>
+    let working = [helper.clone() for helper in talk.subagents if helper.state == .Working]
+    let style = v.style(pressable_row(look, gui.tokens.RADIUS_LARGE, v.scope_id().child("gathering")))
+    v.row("gathering", ui.Box { h: .Fixed(GATHERED), align: .Center, gap: gui.tokens.SPACE_SMALL, style, pad: ui.Insets { left: COMPOSER_PAD, right: gui.tokens.SPACE_SMALL } }) { mut v =>
         v.on_click(.Helper(.FoldTurned))
-        v.describe_click_label(if screen.helpers.fold == .Open { "Hide the helpers" } else { "Show the helpers" })
-        if count > 0 { show_working(mut v, screen, talk) } else { show_end(mut v, .Done, look) }
-        gui.parts.words(mut v, "count", if count > 0 { "${counted(count, "helper", "helpers")} at work" } else { "No helper is at work" }, .Label, look.theme.text, look.theme.measure)
-        if screen.helpers.fold == .Closed && last_moved(talk) is .Some(at) {
-            gui.parts.words_in(mut v, "latest", name_of_helper(talk.subagents[at]), .Body, look.theme.quiet_text, screen.places.dock.width - ROOM_OF_THE_COUNT, look.theme.measure)
+        v.describe_click_label("Show the agents")
+        let marks = std.num.clamp(working.len(), 1, MOST_MARKS)
+        v.row("marks", ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_HAIR }) { mut v =>
+            for at in 0..marks { show_maker(mut v, "mark $at", talk, if working.is_empty() { .AtRest } else { .AtWork }, gui.tokens.ICON_MEDIUM, look) }
         }
+        let room = screen.places.dock.width - COMPOSER_PAD - marks.to_f32() * (gui.tokens.ICON_MEDIUM + gui.tokens.SPACE_HAIR) - FOOT - 4.0 * gui.tokens.SPACE_SMALL
+        show_who_works(screen, talk, working, room, mut v)
         v.space()
-        icons.show(mut v, "turn", .View(if screen.helpers.fold == .Open { .Down } else { .Up }), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+        show_turn(mut v, .Up, look)
     }
 }
 
-priv const SUMMARY_END: f32 = COMPOSER_PAD
+priv fn show_turn(mut v: ui.View<Message>, towards: icons.ViewIcon, look: gui.parts.Look) {
+    v.row("turn", ui.Box { w: .Fixed(FOOT), h: .Fixed(FOOT), align: .Center, justify: .Center }) { mut v => icons.show(mut v, "icon", .View(towards), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() }) }
+}
 
-priv const ROOM_OF_THE_COUNT: f32 = 210.0
+priv fn show_who_works(screen: Screen, talk: contract.conversation.Snapshot, working: Vec<contract.conversation.Subagent>, room: f32, mut v: ui.View<Message>) {
+    let theme = screen.look.theme
+    if working.is_empty() { return gui.parts.words(mut v, "rest", "No agent works any more", .Body, theme.quiet_text, theme.measure) }
+    let asking = working.find_index({ helper => waits_for_an_answer(talk, helper) })
+    if asking is .Some(at) { return show_sentence(Gathering { names: name_of_helper(working[at]), rest: "waits for your answer" }, theme.waiting, room, theme, mut v) }
+    if working.len() == 1 {
+        let time = duration(seconds_between(working[0].since, screen.clock))
+        return show_sentence(Gathering { names: name_of_helper(working[0]), rest: "${doing_of_helper(talk, working[0])}, $time" }, theme.quiet_text, room, theme, mut v)
+    }
+    show_sentence(widest_gathering([name_of_helper(helper) for helper in working], room, theme, mut v), theme.quiet_text, room, theme, mut v)
+}
 
-priv fn show_helper_rows(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+priv fn widest_gathering(names: Vec<str>, room: f32, theme: gui.theme.Theme, mut v: ui.View<Message>) -> Gathering {
+    for fewer in 0..MOST_MARKS {
+        let shown = MOST_MARKS - fewer
+        if shown > names.len() { continue }
+        let told = gathering(names, shown)
+        if v.measure_text(told.names, theme.measure.font(.Label)) + gui.tokens.SPACE_TIGHT + v.measure_text(told.rest, theme.measure.font(.Body)) <= room { return told }
+    }
+    gathering(names, 1)
+}
+
+priv fn show_sentence(told: Gathering, ink: gui.theme.Rgb, room: f32, theme: gui.theme.Theme, mut v: ui.View<Message>) {
+    let measure = theme.measure
+    let rest = std.num.min<f32>(v.measure_text(told.rest, measure.font(.Body)).ceil(), std.f32.floor(room / 2.0))
+    let names = gui.parts.fit_words(mut v, told.names, .Label, room - rest - gui.tokens.SPACE_TIGHT, measure).shown(told.names)
+    let left = room - v.measure_text(names, measure.font(.Label)).ceil() - gui.tokens.SPACE_TIGHT
+    v.row("sentence", ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        gui.parts.words(mut v, "names", names, .Label, theme.text, measure)
+        gui.parts.words_in(mut v, "rest", told.rest, .Body, ink, left, measure)
+    }
+}
+
+priv fn show_opened(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let look = screen.look
     let shown = screen.helpers.in_sight(talk)
-    v.scroll("rows", ui.Box { h: .Fixed(height_of_rows(shown.len())) }) { mut v =>
-        v.col("content", ui.Box { pad: ui.Insets { top: gui.tokens.SPACE_TIGHT } }) { mut v =>
-            for at in shown { show_helper_row(screen, talk, talk.subagents[at], mut v) }
+    v.col("opened", ui.Box {}) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed(HEADING_OF_AGENTS), align: .Center, pad: ui.Insets { left: COMPOSER_PAD, right: gui.tokens.SPACE_SMALL } }) { mut v =>
+            gui.parts.words(mut v, "count", counted(shown.len(), "agent", "agents"), .Caption, look.theme.quiet_text, look.theme.measure)
+            v.space()
+            let style = v.style(pressable_row(look, gui.tokens.RADIUS_SMALL, v.scope_id().child("close")))
+            v.row("close", ui.Box { w: .Fixed(FOOT), h: .Fixed(FOOT), align: .Center, justify: .Center, style }) { mut v =>
+                v.on_click(.Helper(.FoldTurned))
+                v.describe_click_label("Hide the agents")
+                icons.show(mut v, "icon", .View(.Down), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.text.ink() })
+            }
         }
+        show_agent_rows(screen, talk, shown, mut v)
     }
 }
 
-priv fn show_helper_row(screen: Screen, talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent, mut v: ui.View<Message>) {
+priv fn show_agent_rows(screen: Screen, talk: contract.conversation.Snapshot, shown: Vec<u64>, mut v: ui.View<Message>) {
+    let row = screen.look.theme.measure.card()
+    let height = screen.height_of_agent_rows(shown.len())
+    let is_cut = row * shown.len().to_f32() > height
+    v.stack("agents", ui.Box { h: .Fixed(height) }) { mut v =>
+        v.scroll("rows", ui.Box { h: .Fixed(height) }) { mut v =>
+            v.col("content", ui.Box { pad: ui.Insets { bottom: if is_cut { row * PART_OF_A_ROW } else { 0.0 } } }) { mut v =>
+                for at in shown { show_agent(screen, talk, talk.subagents[at], mut v) }
+            }
+        }
+        if is_cut { show_more_below(screen.look.theme, row, mut v) }
+    }
+}
+
+priv fn show_more_below(theme: gui.theme.Theme, height: f32, mut v: ui.View<Message>) {
+    let ground = theme.floating().ink()
+    v.col("more below", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.decorative()
+        v.rect("falling", ui.Box { h: .Fixed(height), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ground.with_alpha(0.0), to: ground, vertical: true }) }) })
+    }
+}
+
+priv fn show_agent(screen: Screen, talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent, mut v: ui.View<Message>) {
     let look = screen.look
     let width = screen.places.dock.width
-    let is_working = helper.state == .Working
-    v.row("helper ${helper.subagent.text}", row_box(v.style(ui.Style {}), gui.tokens.SPACE_TIGHT)) { mut v =>
-        if helper.state is .Ended(outcome) { show_end(mut v, standing_after(outcome), look) } else { show_working(mut v, screen, talk) }
-        let name_room = std.f32.floor(width * NAME_SHARE)
-        v.row("who", ui.Box { w: .Fixed(name_room) }) { mut v => gui.parts.words_in(mut v, "name", name_of_helper(helper), .Label, look.theme.text, name_room, look.theme.measure) }
-        if screen.helpers.stopping == .Some(helper.subagent.clone()) { return show_stop_question(helper, look, mut v) }
-        let time_room = if width < NARROWEST_WITH_TIME { 0.0 } else { ROOM_OF_TIME }
-        let ink = if waits_for_an_answer(talk, helper) { look.theme.waiting } else { look.theme.quiet_text }
-        gui.parts.words_in(mut v, "doing", doing_of_helper(talk, helper, screen.beside.folder), .Body, ink, width - name_room - time_room - ROOM_BESIDE_THE_WORDS, look.theme.measure)
+    let key = "agent ${helper.subagent.text}"
+    let is_over = v.hover_within(v.scope_id().child(key))
+    let is_asked = screen.helpers.stopping == .Some(helper.subagent.clone())
+    let beside = if is_asked { ROOM_OF_THE_QUESTION } else { ROOM_OF_TIME + FOOT + if width >= NARROWEST_WITH_TOKENS { ROOM_OF_TOKENS } else { 0.0 } }
+    v.row(key, ui.Box { h: .Fixed(look.theme.measure.card()), align: .Center, gap: gui.tokens.SPACE_MEDIUM, pad: ui.Insets { left: COMPOSER_PAD, right: gui.tokens.SPACE_SMALL } }) { mut v =>
+        show_maker(mut v, "mark", talk, if helper.state == .Working { .AtWork } else { .AtRest }, gui.tokens.ICON_LARGE, look)
+        show_who_and_what(talk, helper, if is_asked { .StopAsked } else { .Told }, width - COMPOSER_PAD - gui.tokens.ICON_LARGE - 2.0 * gui.tokens.SPACE_MEDIUM - beside - gui.tokens.SPACE_SMALL, look.theme, mut v)
         v.space()
-        if !is_working { return }
-        if time_room > 0.0 { gui.parts.words(mut v, "time", duration(seconds_between(helper.since, screen.clock)), .Body, look.theme.quiet_text, look.theme.measure) }
-        show_stop(mut v, "stop", "Stop ${name_of_helper(helper)}", look, .Helper(.StopWanted(helper.subagent.clone())))
+        if is_asked { show_stop_question(helper, look, mut v) } else { show_figures_and_stop(screen, helper, if is_over { .Pointed } else { .Plain }, mut v) }
     }
 }
 
-priv const NAME_SHARE: f32 = 0.4
+@derive(Copy, Eq, Show)
+priv enum SecondLine { Told, StopAsked }
 
-priv const ROOM_BESIDE_THE_WORDS: f32 = COMPOSER_PAD + gui.tokens.SPACE_TIGHT + gui.tokens.ICON_SMALL + FOOT + 4.0 * gui.tokens.SPACE_SMALL
+priv fn show_who_and_what(talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent, second: SecondLine, room: f32, theme: gui.theme.Theme, mut v: ui.View<Message>) {
+    let measure = theme.measure
+    v.col("lines", ui.Box { w: .Fixed(room) }) { mut v =>
+        v.row("who", ui.Box { h: .Fixed(measure.line(.Label)), align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            let name = gui.parts.fit_words(mut v, name_of_helper(helper), .Label, room, measure).shown(name_of_helper(helper))
+            gui.parts.words(mut v, "name", name, .Label, theme.text, measure)
+            let left = room - v.measure_text(name, measure.font(.Label)).ceil() - gui.tokens.SPACE_SMALL
+            if !errand_of_helper(helper).is_empty() && left >= NARROWEST_ERRAND { gui.parts.words_in(mut v, "errand", errand_of_helper(helper), .Caption, theme.quiet_text, left, measure) }
+        }
+        let (words, ink) = if second == .StopAsked { ("Stop this agent?", theme.text) } else { (doing_of_helper(talk, helper), if waits_for_an_answer(talk, helper) { theme.waiting } else { theme.quiet_text }) }
+        v.row("what", ui.Box { h: .Fixed(measure.line(.Caption)), align: .Center }) { mut v => gui.parts.words_in(mut v, "words", words, .Caption, ink, room, measure) }
+    }
+}
+
+priv fn show_figures_and_stop(screen: Screen, helper: contract.conversation.Subagent, pointing: Pointing, mut v: ui.View<Message>) {
+    let look = screen.look
+    v.row("figures", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        if screen.places.dock.width >= NARROWEST_WITH_TOKENS { show_amount(mut v, "tokens", if helper.tokens == 0 { "" } else { "${thousands(helper.tokens)} tokens" }, ROOM_OF_TOKENS, look) }
+        show_amount(mut v, "time", if helper.state == .Working { duration(seconds_between(helper.since, screen.clock)) } else { "" }, ROOM_OF_TIME, look)
+        if helper.state is .Ended(outcome) { return v.row("end", ui.Box { w: .Fixed(FOOT), align: .Center, justify: .Center }) { mut v => show_end(mut v, standing_after(outcome), look) } }
+        let seen = v.style(ui.Style { opacity: if pointing == .Pointed { 1.0 } else { 0.0 }, pressed_opacity: .Some(1.0), focus_for: v.scope_id().child("stop").child("press") })
+        v.row("stop", ui.Box { w: .Fixed(FOOT), h: .Fixed(FOOT), style: seen }) { mut v => show_stop(mut v, "press", "Stop ${name_of_helper(helper)}", look, .Helper(.StopWanted(helper.subagent.clone()))) }
+    }
+}
+
+priv fn show_amount(mut v: ui.View<Message>, key: str, text: str, room: f32, look: gui.parts.Look) {
+    v.row(key, ui.Box { w: .Fixed(room), justify: .End, align: .Center, pad: ui.Insets { right: gui.tokens.SPACE_TIGHT } }) { mut v => gui.parts.words(mut v, "words", text, .Caption, look.theme.quiet_text, look.theme.measure) }
+}
 
 priv fn show_stop_question(helper: contract.conversation.Subagent, look: gui.parts.Look, mut v: ui.View<Message>) {
-    v.space()
-    gui.parts.button(mut v, "keep", "Keep", .Quiet, look, .Helper(.StopLeft))
-    gui.parts.button(mut v, "stop it", "Stop it", .Destructive, look, .Helper(.StopDecided(helper.subagent.clone())))
+    v.row("answers", ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        gui.parts.button(mut v, "keep", "Keep", .Quiet, look, .Helper(.StopLeft))
+        gui.parts.button(mut v, "stop", "Stop", .Destructive, look, .Helper(.StopDecided(helper.subagent.clone())))
+    }
 }
 
-priv fn row_box(style: ui.StyleId, end: f32) -> ui.Box {
-    ui.Box { h: .Fixed(HELPER_ROW), align: .Center, gap: gui.tokens.SPACE_SMALL, style, pad: ui.Insets { left: COMPOSER_PAD, right: end } }
-}
+priv fn pressable_row(look: gui.parts.Look, radius: f32, id: ui.Id) -> ui.Style { ui.Style { radius, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }.with_focus_for(id) }
 
-priv fn helper_row_style(look: gui.parts.Look) -> ui.Style { ui.Style { radius: gui.tokens.RADIUS_LARGE, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) } }
+@derive(Copy, Eq, Show)
+enum Presence { AtWork, AtRest }
 
-priv fn show_working(mut v: ui.View<Message>, screen: Screen, talk: contract.conversation.Snapshot) {
-    icons.show(mut v, "mark", .Agent(.Working), gui.tokens.ICON_SMALL, icons.Brush { ink: screen.working_ink(talk).ink(), movement: gui.tokens.working_movement(screen.look.motion) })
+fn show_maker(mut v: ui.View<Message>, key: str, talk: contract.conversation.Snapshot, presence: Presence, size: f32, look: gui.parts.Look) {
+    let program: contract.organisation.Program = if talk.agent is .Some(kind) { .Agent { kind: kind.clone() } } else { .Shell }
+    icons.show(mut v, key, gui.sidebar.program_icon(program), size, icons.Brush { ink: gui.sidebar.agent_ink(program, if presence == .AtWork { .Working } else { .Idle }, look.theme).ink() })
 }
 
 priv fn show_end(mut v: ui.View<Message>, standing: Standing, look: gui.parts.Look) {
