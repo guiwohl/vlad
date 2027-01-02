@@ -176,3 +176,39 @@ def tasks(rig):
     for state in ("Pending", "Doing", "Done"):
         came(rig, since, "TasksChanged.*Dig the bed.*TaskState." + state)
     return Proof("made, begun and done")
+
+
+@core_case("Core: say a command that opens a panel")
+def say_panel(rig):
+    late = []
+    for command in ("/permissions", "/help", "/config"):
+        since = rig.follower.mark()
+        at = time.time()
+        rig.talk("say", command)
+        late.append(ms(time.time(), at))
+        came(rig, since, "PanelChanged.*OpenInTerminal")
+        while "Panel.OpenInTerminal" in rig.talk("show"):
+            rig.type("\x1b")
+            time.sleep(0.3)
+    rig.talk("draft", "half a thought")
+    since = rig.follower.mark()
+    rig.talk("say", "/permissions")
+    came(rig, since, "PanelChanged.*OpenInTerminal")
+    rig.type("\x1b")
+    came(rig, since, "PanelChanged.*Closed")
+    expect("half a thought" in rig.talk("draft"), rig.talk("draft"))
+    rig.talk("draft", "")
+    turn_over(rig, say(rig, "stream"))
+    return Proof("taken when the panel opens, the draft stays, and the next words are taken after it", late)
+
+
+@core_case("Core: say a command that only answers")
+def say_answering(rig):
+    late = []
+    for command in ("/effort high", "/clear"):
+        at = time.time()
+        rig.talk("say", command)
+        late.append(ms(time.time(), at))
+        time.sleep(1)
+    turn_over(rig, say(rig, "stream"))
+    return Proof("/effort and /clear are taken", late)
