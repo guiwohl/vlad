@@ -1,13 +1,14 @@
 namespace gui.conversation
 
-pub fn draw(screen: Screen, mut v: ui.View<Message>) {
+pub fn draw(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
     let theme = screen.look.theme
     v.stack("conversation", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(theme.surface.ink()), clip_children: true }) }) { mut v =>
         show_keys(screen, mut v)
         gui.flow.draw(screen.flow, mut v, { move event => .Flow(event) }) { mut v =>
-            show_sent_pictures(screen, mut v)
-            if screen.is_empty() { show_invitation(screen, mut v) } else { show_fade(screen, mut v) }
-            show_dock(screen, mut v)
+            show_sent_pictures(screen, talk, mut v)
+            show_beside_the_end(screen, talk, mut v)
+            if screen.is_empty(talk) { show_invitation(screen, mut v) } else { show_fade(screen, mut v) }
+            show_dock(screen, talk, mut v)
         }
     }
 }
@@ -30,7 +31,7 @@ priv const FADE: f32 = 28.0
 
 priv fn show_fade(screen: Screen, mut v: ui.View<Message>) {
     let ground = screen.look.theme.surface.ink()
-    let covered = screen.places.dock_height + gui.tokens.SPACE_LARGE
+    let covered = screen.places.dock_height + screen.room_of_the_way() + gui.tokens.SPACE_LARGE
     v.col("fade", ui.Box { h: .Fill, justify: .End }) { mut v =>
         v.decorative()
         v.rect("falling", ui.Box { h: .Fixed(FADE), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ground.with_alpha(0.0), to: ground, vertical: true }) }) })
@@ -38,29 +39,56 @@ priv fn show_fade(screen: Screen, mut v: ui.View<Message>) {
     }
 }
 
-priv fn show_sent_pictures(screen: Screen, mut v: ui.View<Message>) {
+priv fn show_sent_pictures(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
     for room in screen.flow.rooms() {
-        let .Sent(sent) = screen.conversation.items[room.key.item] else { continue }
-        v.col("pictures ${room.key.item}", gui.flow.held_at(ui.Rect.new(room.place.x, room.place.y, room.place.w, room.place.h))) { mut v =>
+        v.col("pictures ${room.key.item}", gui.flow.held_at(room.place)) { mut v =>
             v.row("row", ui.Box { w: .Fixed(room.place.w), h: .Fixed(room.place.h), justify: .End, gap: gui.tokens.SPACE_SMALL }) { mut v =>
-                for at in 0..sent.pictures.len() { show_tile(mut v, "tile $at", sent.pictures[at], TILE, screen.look) }
+                if room.key.item == PENDING {
+                    show_waiting_pictures(screen, mut v)
+                    return
+                }
+                let .Prompt { pictures, .. } = talk.newest.entries[room.key.item - talk.newest.earlier].content else { return }
+                for at in 0..pictures.len() { show_tile(mut v, "tile $at", "Picture ${at + 1}", (try screen.beside.images.get(pictures[at].picture.text)).ok(), TILE, screen.look) }
             }
         }
     }
 }
 
-fn show_tile(mut v: ui.View<Message>, key: str, picture: Attachment, size: f32, look: gui.parts.Look) {
+priv fn show_waiting_pictures(screen: Screen, mut v: ui.View<Message>) {
+    let .Some(pending) = screen.pending else { return }
+    for at in 0..pending.pictures.len() { show_tile(mut v, "tile $at", pending.pictures[at].name, pending.pictures[at].image, TILE, screen.look) }
+}
+
+priv const MARK_AT_REST: f32 = 16.0
+
+priv fn show_beside_the_end(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let count = talk.newest.entries.len()
+    if count == 0 || screen.pending.is_some() { return }
+    let .TurnEnded { ending, .. } = talk.newest.entries[count - 1].content else { return }
+    let .Some(place) = screen.flow.place_of(gui.flow.Key { item: talk.newest.earlier + count - 1 }) else { return }
+    match ending {
+        .Answered => v.col("vlad", gui.flow.held_at(ui.Rect.new(place.x - 1.0, std.f32.round(place.y + (place.h - MARK_AT_REST) / 2.0), MARK_AT_REST, MARK_AT_REST))) { mut v => avatars.brand_mark(mut v, "mark", MARK_AT_REST) }
+        .Failed(_) => v.col("again", gui.flow.held_at(ui.Rect.new(place.x, place.y, place.w, place.h))) { mut v =>
+            v.row("row", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), align: .Center, justify: .End }) { mut v =>
+                gui.parts.button_with_icon(mut v, "try", "Try again", .Action(.Refresh), .Secondary, screen.look, .Asked(.TryAgain))
+            }
+        }
+        .Stopped => {}
+    }
+}
+
+fn show_tile(mut v: ui.View<Message>, key: str, name: str, shown: Option<ui.ImageId>, size: f32, look: gui.parts.Look) {
     let theme = look.theme
     let style = v.style(ui.Style { radius: gui.tokens.RADIUS_MEDIUM, clip_children: true, bg: .Some(theme.surface.stepped(0.06).ink()), border_w: gui.tokens.BORDER_WIDTH, border: .Some(theme.control_rim()) })
     v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style }) { mut v =>
-        match picture.image {
+        match shown {
             .Some(image) => {
                 v.image("picture", ui.Size { w: size, h: size }, image)
-                v.describe_image(picture.name)
+                v.describe_image(name)
             }
             .None => v.col("file", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: gui.tokens.SPACE_TIGHT }) { mut v =>
                 icons.show(mut v, "icon", .File(.Document), gui.tokens.ICON_LARGE, icons.Brush { ink: theme.quiet_text.ink() })
-                gui.parts.words_in(mut v, "name", picture.name, .Caption, theme.quiet_text, size - gui.tokens.SPACE_SMALL, theme.measure)
+                gui.parts.words_in(mut v, "name", name, .Caption, theme.quiet_text, size - gui.tokens.SPACE_SMALL, theme.measure)
             }
         }
     }
@@ -72,15 +100,18 @@ priv const SUGGESTIONS: [(str, str); 3] = [
     ("Review what changed since yesterday", "Look for mistakes and for tests that are missing")
 ]
 
+priv const MARK_OF_A_BEGINNING: f32 = 40.0
+
 priv fn show_invitation(screen: Screen, mut v: ui.View<Message>) {
     let look = screen.look
     let places = screen.places
     let middle = places.size.h - screen.rise_when_empty()
     let title_height = look.theme.measure.line(.Title)
-    let top = std.num.max<f32>(middle - screen.composer.height() - title_height - gui.tokens.SPACE_WIDE, 0.0)
+    let top = std.num.max<f32>(middle - screen.composer.height() - title_height - gui.tokens.SPACE_WIDE - MARK_OF_A_BEGINNING - gui.tokens.SPACE_LARGE, 0.0)
     v.col("invitation", ui.Box { h: .Fill, pad: ui.Insets { left: places.dock.left, top } }) { mut v =>
+        v.row("vlad", ui.Box { w: .Fixed(places.dock.width), h: .Fixed(MARK_OF_A_BEGINNING + gui.tokens.SPACE_LARGE), justify: .Center }) { mut v => avatars.brand_mark(mut v, "mark", MARK_OF_A_BEGINNING) }
         v.row("title", ui.Box { w: .Fixed(places.dock.width), h: .Fixed(title_height), justify: .Center }) { mut v =>
-            gui.parts.words(mut v, "words", "What shall we do in ${screen.conversation.place}?", .Title, look.theme.text, look.theme.measure)
+            gui.parts.words(mut v, "words", "What shall we do in ${screen.beside.place}?", .Title, look.theme.text, look.theme.measure)
         }
         v.col("room", ui.Box { h: .Fixed(gui.tokens.SPACE_WIDE + screen.composer.height() + gui.tokens.SPACE_LARGE) }) { mut _ => }
         for at in 0..SUGGESTIONS.len {
@@ -98,89 +129,3 @@ priv fn show_invitation(screen: Screen, mut v: ui.View<Message>) {
     }
 }
 
-pub fn show_composer(screen: Screen, mut v: ui.View<Message>) {
-    let look = screen.look
-    v.col("inside", ui.Box { h: .Fill, pad: ui.Insets { top: gui.tokens.SPACE_MEDIUM, bottom: gui.tokens.SPACE_SMALL } }) { mut v =>
-        if !screen.composer.attachments.is_empty() {
-            v.row("attachments", ui.Box { h: .Fixed(ATTACHMENT + gui.tokens.SPACE_MEDIUM), gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.xy(COMPOSER_PAD, 0.0) }) { mut v =>
-                for at in 0..screen.composer.attachments.len() { show_tile(mut v, "attached $at", screen.composer.attachments[at], ATTACHMENT, look) }
-            }
-        }
-        v.row("written", ui.Box { pad: ui.Insets.xy(COMPOSER_PAD, 0.0) }) { mut v =>
-            v.scope("draft", { move event => .Draft(event) }) { mut v => show_draft(mut v, screen.composer, look.theme) }
-        }
-        v.col("gap", ui.Box { h: .Fixed(gui.tokens.SPACE_SMALL) }) { mut _ => }
-        show_foot(screen, mut v)
-    }
-    v.on_input { move event => swallow(event) }
-}
-
-fn hint_of(screen: Screen) -> str {
-    if screen.conversation.link is .Lost { .. } { return "You can write on. It is sent when the connection is back" }
-    match screen.conversation.asking {
-        .Some(.Permission { .. }) if screen.asked == .Shown => "Say what to do instead"
-        .Some(.Question { .. }) if screen.asked == .Shown => "Write an answer of your own"
-        _ => if screen.conversation.session is .Working { .. } { "Add something for the agent to do next" } else if screen.is_empty() { "Describe a task, name a file with @ or a command with /" } else { "Ask for the next step" }
-    }
-}
-
-priv fn show_foot(screen: Screen, mut v: ui.View<Message>) {
-    let look = screen.look
-    let settings = screen.conversation.settings
-    let wide = screen.places.dock.width > 380.0
-    v.row("foot", ui.Box { h: .Fixed(FOOT), align: .Center, gap: gui.tokens.SPACE_HAIR, pad: ui.Insets { left: gui.tokens.SPACE_SMALL, right: COMPOSER_PAD } }) { mut v =>
-        gui.parts.icon_press(mut v, "attach", "Attach a file or a picture", .Action(.Add), look, .Asked(.Attach))
-        show_setting(mut v, "model", "Model", settings.model, look, .Asked(.ChangeSetting(.Model)))
-        if wide { show_setting(mut v, "effort", "Effort", settings.effort, look, .Asked(.ChangeSetting(.Effort))) }
-        show_setting(mut v, "permission", "Permission", settings.permission, look, .Asked(.ChangeSetting(.Permission)))
-        v.space()
-        if screen.holds_a_request_back() {
-            icons.show(mut v, "waiting", .Agent(.Waiting), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.waiting.ink() })
-            v.spacer("before held", .Fixed(gui.tokens.SPACE_TIGHT), .Fixed(1.0))
-            gui.parts.words(mut v, "held", "The agent has a question", .Body, look.theme.quiet_text, look.theme.measure)
-            v.spacer("after held", .Fixed(gui.tokens.SPACE_SMALL), .Fixed(1.0))
-        }
-        show_going(screen, mut v)
-    }
-}
-
-priv fn show_setting(mut v: ui.View<Message>, key: str, name: str, value: str, look: gui.parts.Look, move message: Message) {
-    let id = v.scope_id().child(key)
-    let style = v.style(ui.Style { radius: gui.tokens.RADIUS_SMALL, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }.with_focus_for(id))
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(FOOT), align: .Center, gap: gui.tokens.SPACE_TIGHT, style, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
-        v.on_click(message)
-        v.describe_click_label("$name, $value")
-        gui.parts.words(mut v, "value", value, .Body, look.theme.quiet_text, look.theme.measure)
-        icons.show(mut v, "opens", .View(.Down), gui.tokens.SPACE_MEDIUM, icons.Brush { ink: look.theme.quiet_text.ink() })
-    }
-}
-
-priv fn show_going(screen: Screen, mut v: ui.View<Message>) {
-    let look = screen.look
-    let empty = screen.composer.draft.is_empty() && screen.composer.attachments.is_empty()
-    if screen.conversation.session is .Working { .. } && screen.conversation.link == .Living && empty {
-        show_round(mut v, "stop", "Stop the agent", .Action(.Stop), look.theme.control(), look.theme.text, look, .Some(.Asked(.Stop)))
-        return
-    }
-    let label = if screen.conversation.link is .Lost { .. } { "Send when the connection is back" } else if screen.conversation.session is .Working { .. } { "Send when the agent is done" } else { "Send" }
-    if empty {
-        show_round(mut v, "send", label, .View(.MoveUp), look.theme.surface.stepped(0.1), look.theme.quiet_text, look, .None)
-        return
-    }
-    show_round(mut v, "send", label, .View(.MoveUp), look.theme.accent, look.theme.on_accent, look, .Some(.Submitted))
-}
-
-priv fn show_round(mut v: ui.View<Message>, key: str, label: str, icon: icons.Name, ground: gui.theme.Rgb, ink: gui.theme.Rgb, look: gui.parts.Look, move message: Option<Message>) {
-    let id = v.scope_id().child(key)
-    let style = v.style(ui.Style { radius: FOOT / 2.0, ..gui.parts.lit_control(ground, look.theme) }.with_focus_for(id))
-    v.row(key, ui.Box { w: .Fixed(FOOT), h: .Fixed(FOOT), align: .Center, justify: .Center, style }) { mut v =>
-        match move message {
-            .Some(pressed) => {
-                v.on_click(pressed)
-                v.describe_click_label(label)
-            }
-            .None => v.describe(ui.DISABLED, label)
-        }
-        icons.show(mut v, "icon", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: ink.ink() })
-    }
-}
