@@ -4,6 +4,7 @@ priv const FEED: str = r#"const LONGEST_BATCH = 512 * 1024
 const MOST_WAITING = 8 * 1024 * 1024
 const FIRST_DELAY = 50
 const LONGEST_DELAY = 2000
+const LONGEST_LETTERS = 4096
 const MOST_REMEMBERED = 4 * 1024 * 1024
 const REMEMBERED = new Set([
   'turn-start', 'turn-end', 'step-start', 'step-end', 'piece', 'row', 'tool-start', 'tool-end', 'request', 'request-answered', 'agent', 'agent-report', 'hook',
@@ -25,7 +26,8 @@ export function createFeed(lost) {
 
   function report(kind, fields = {}) {
     if (silent) return
-    remember({ at: Date.now(), kind, ...fields })
+    const at = Date.now()
+    remember({ at, kind, ...fields })
     const last = waiting[waiting.length - 1]
     if (kind === 'piece' && last && continues(last.event, fields)) {
       last.event.text += fields.text
@@ -33,7 +35,7 @@ export function createFeed(lost) {
       waitingSize += fields.text.length
     } else {
       sequence += 1
-      keep({ sequence, at: Date.now(), kind, ...fields })
+      keep({ sequence, at, kind, ...fields })
     }
     if (waitingSize > MOST_WAITING) {
       waiting = []
@@ -53,8 +55,9 @@ export function createFeed(lost) {
       last.text += event.text
       turn.size += event.text.length
     } else {
-      turn.events.push(event)
-      turn.size += JSON.stringify(event).length
+      const light = withoutPictures(event)
+      turn.events.push(light)
+      turn.size += JSON.stringify(light).length
     }
     if (event.kind === 'turn-end' && !event.agent) turns.push({ events: [], size: 0 })
     forgetOldest()
@@ -73,7 +76,7 @@ export function createFeed(lost) {
   function introduce(hello, past) {
     waiting = []
     waitingSize = 0
-    const recalled = [...past, ...turns.flatMap(({ events }) => events), ...newest.values()]
+    const recalled = [...newestOf([...past.map(withoutPictures), ...turns.flatMap(({ events }) => events)]), ...newest.values()]
     const older = introduction
     introduction = standingPromise()
     void introduction.promise.then(older.keep)
@@ -181,5 +184,34 @@ function standingPromise() {
   let keep
   const promise = new Promise((resolve) => { keep = resolve })
   return { promise, keep }
+}
+
+function newestOf(events) {
+  let size = 0
+  let first = events.length
+  while (first > 0 && size <= MOST_REMEMBERED) {
+    first -= 1
+    size += JSON.stringify(events[first]).length
+  }
+  if (size <= MOST_REMEMBERED) return events
+  const kept = events.slice(first + 1)
+  const turn = kept.findIndex(({ kind, agent }) => kind === 'turn-start' && !agent)
+  return turn < 0 ? kept : kept.slice(turn)
+}
+
+function withoutPictures(event) {
+  return JSON.parse(JSON.stringify(event, (key, value) => withoutLetters(value)))
+}
+
+function withoutLetters(value) {
+  for (const name of ['data', 'base64']) {
+    const letters = value?.[name]
+    if (typeof letters === 'string' && letters.length > LONGEST_LETTERS) return { ...value, [name]: '', bytes: bytesIn(letters) }
+  }
+  return value
+}
+
+function bytesIn(letters) {
+  return Math.floor(letters.length / 4) * 3 - (letters.match(/=*$/)[0].length)
 }
 "#

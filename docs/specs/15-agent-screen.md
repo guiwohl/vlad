@@ -24,13 +24,15 @@ one to the other at any moment, also in the middle of an answer. This document s
 | The end of the program | The terminal | The app server and the terminal |
 | Without the feed | Terminal only | Terminal only |
 
-`trials/claude-feed` proves every line for Claude Code, and is run against each new version of it. What it taught:
+`trials/claude-feed` proves every line for Claude Code, by itself and through the core (`run.py Core:`), and is run against
+each new version of it. What it taught:
 
 - Text pasted from four lines on reaches the model as pasted content, not as the words of the person. Hence the box.
 - A prompt the mod submits by itself is told to the model as the word of a plugin. It is never used.
 - A plan is approved only together with its input. Without it the answer is dropped in silence.
 - A mod whose file changes is loaded again at once. Each version of Vlad gives its own folder.
-- No event tells a change of the permission mode. The next hook does, and after Shift+Tab the foot of the terminal.
+- The permission mode is a value the agent keeps for its mods. Each change of it is told at once, also one made by a key
+  in the terminal. Vlad shows a mode only after the agent has said it.
 - Orders go to the newest session of a tab alone.
 
 `trials/codex-feed` does the same for Codex. What it taught:
@@ -45,6 +47,37 @@ one to the other at any moment, also in the middle of an answer. This document s
 - The daemon all tabs share is never used, since nothing tells which of its conversations belongs to which tab.
 
 No file of the person is changed for this. A status line of their own goes on working.
+
+What the feed of Claude Code does not tell, so the screen does not claim it:
+
+- The output of a command while it runs. It comes whole when the command ends.
+- What was thought before a session was taken up again, and how long a turn took then. Times come from the transcript, and
+  an entry the transcript does not name has the time of the one before it.
+- The pictures of an earlier life of the core. Their place and size are kept, and reading one says that it is gone.
+- A model or effort that is set from the screen becomes the agent's own default, as with its own commands.
+
+### How the feed is kept private
+
+| Guard | What it does |
+|---|---|
+| `feed.sock`, 0600, in a folder 0700 | Nobody but the person, and root, can open it |
+| The user of the other side, asked of the system | A caller of another user is hung up on at once |
+| The process of the other side, asked of the system | Only the process of the terminal's agent is heard, or one of its next three generations. Once one has introduced itself, only that very process |
+| The epoch | An order or an answer goes to the running mod that introduced itself last, never to a former one |
+| A request is settled once | A second answer is refused, and an answer names the request it is for |
+
+A stranger gets 403 and changes nothing. More is not claimed: a program of the same person can already type into a
+terminal through the socket of the core, as it could into any terminal. No text of a conversation is written to a log, nor to
+the disk by Vlad: after the core was renewed or lost, the mod tells the conversation again, at most 4 MiB, the newest first.
+A prompt Vlad keeps for later is kept by the mod as well, so it is not lost with the core.
+
+The mod is written to `claude-mod/<version>` in the runtime folder of the instance, where the version is taken from its own
+text. Windows has no socket a mod can reach, so there the feed is `NotOffered`, and terminals work as always.
+
+### A second agent
+
+`claude_feed` in the core is the only place that knows a word of Claude: it turns lines into `Told` and orders into lines.
+`conversations` keeps the screens, queues, answers and wishes, and knows no agent. Codex becomes a second adapter beside it.
 
 The core owns the feed, since it is where the agent runs: the same screen works for a machine over SSH. It keeps a
 conversation in Vlad's own words, and clients know nothing of Claude or Codex.

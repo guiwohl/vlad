@@ -99,6 +99,7 @@ If that core cannot even get as far as counting its starts, nothing is left to b
   former or the new state, never half of one.
 - Tabs return without a storm: the visible one first, the others in order, a few at a time.
 - An agent that worked when the power went is resumed and waits; Vlad does not send it a message.
+- The screen of a conversation is not kept on disk. The agent tells it again, to a renewed core as to one that was lost.
 - A conversation that cannot be found says so in its tab and offers the latest of that folder.
 
 ## Proof

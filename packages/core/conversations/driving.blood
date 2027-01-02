@@ -2,28 +2,50 @@ namespace core.conversations
 
 priv const TAKEN_WITHIN_MS: u64 = 4_000
 
+priv const PICTURE_TAKEN_WITHIN_MS: u64 = 21_000
+
 @derive(Eq, Show) priv enum Drive {
-    Offering { order: u64 }
+    Offering { order: u64, saying: Saying }
+    Attaching { order: u64, saying: Saying, kept: str, attached: u64 }
+    Wording { order: u64, kept: str }
     Entering { kept: str }
     Holding { order: u64, mode: conversation.PermissionMode }
     Switching { mode: conversation.PermissionMode, from: conversation.PermissionMode, presses: u64 }
 }
 
-@derive(Eq, Show) priv struct Driving { asker: core.Asker, drive: Drive, until_ms: u64 }
+@derive(Copy, Eq, Show) enum Driver {
+    Client(core.Asker)
+    Held { number: u64 }
+}
 
-fn Screen.say(mut screen: Screen, words: str, asker: core.Asker, now_ms: u64) -> core.Reaction {
-    if words.trim().is_empty() { return refused(asker, .Invalid, "The prompt is empty.") }
-    if screen.refusal_to_drive() is .Some(refusal) { return core.Reaction.refusing(asker, refusal) }
-    let order = screen.order(.PutInTheBox(words.clone()))
-    screen.driving = .Some(Driving { asker, drive: .Offering(order), until_ms: now_ms + TAKEN_WITHIN_MS })
+@derive(Eq, Show) priv struct Driving { driver: Driver, drive: Drive, until_ms: u64 }
+
+fn Screen.say(mut screen: Screen, saying: Saying, driver: Driver, now_ms: u64) -> core.Reaction {
+    if screen.refusal_to_drive() is .Some(refusal) { return screen.refuse_driver(driver, refusal) }
+    let order = screen.order(.PutInTheBox(if saying.paths.is_empty() { saying.words.clone() } else { "" }))
+    screen.driving = .Some(Driving { driver, drive: .Offering { order, saying: saying.clone() }, until_ms: now_ms + TAKEN_WITHIN_MS + PICTURE_TAKEN_WITHIN_MS * saying.paths.len() })
     core.Reaction.none()
+}
+
+fn Screen.refuse_driver(screen: Screen, driver: Driver, refusal: contract.Refusal) -> core.Reaction {
+    match driver {
+        .Client(asker) => core.Reaction.refusing(asker, refusal.clone())
+        .Held(_) => core.Reaction.none()
+    }
+}
+
+fn Screen.content_driver(mut screen: Screen, driver: Driver) -> core.Reaction {
+    match driver {
+        .Client(asker) => core.Reaction.answering(asker, .Nothing)
+        .Held(number) => screen.held_was_said(number)
+    }
 }
 
 fn Screen.set_mode(mut screen: Screen, mode: conversation.PermissionMode, asker: core.Asker, now_ms: u64) -> core.Reaction {
     if screen.refusal_to_drive() is .Some(refusal) { return core.Reaction.refusing(asker, refusal) }
     if screen.talk.mode == .Some(mode.clone()) { return core.Reaction.answering(asker, .Nothing) }
     let order = screen.order(.HoldChecks)
-    screen.driving = .Some(Driving { asker, drive: .Holding { order, mode: mode.clone() }, until_ms: now_ms + TAKEN_WITHIN_MS })
+    screen.driving = .Some(Driving { driver: .Client(asker), drive: .Holding { order, mode: mode.clone() }, until_ms: now_ms + TAKEN_WITHIN_MS })
     core.Reaction.none()
 }
 
@@ -36,12 +58,18 @@ fn Screen.refusal_to_drive(screen: Screen) -> Option<contract.Refusal> {
 fn Screen.carried(mut screen: Screen, order: u64, words: str) -> core.Reaction {
     let .Some(driving) = screen.driving.clone() else { return core.Reaction.none() }
     match driving.drive {
-        .Offering(expected) => {
+        .Offering { order: expected, saying } => {
             if expected != order { return core.Reaction.none() }
-            if screen.is_asking() { return screen.give_up("The agent asked something meanwhile, so nothing was sent.") }
-            screen.driving = .Some(Driving { drive: .Entering(words.clone()), ..driving.clone() })
-            core.Reaction.asking(screen.keys(core.claude_feed.ENTER))
+            if saying.paths.is_empty() { screen.enter(driving, words) } else { screen.attach(driving, saying, words, 0) }
         }
+        .Attaching { order: expected, saying, kept, attached } => {
+            if expected != order { return core.Reaction.none() }
+            if attached < saying.paths.len() { return screen.attach(driving, saying, kept, attached) }
+            let wording = screen.order(.AddToTheBox(" ${saying.words}"))
+            screen.driving = .Some(Driving { drive: .Wording { order: wording, kept: kept.clone() }, ..driving.clone() })
+            core.Reaction.none()
+        }
+        .Wording { order: expected, kept } => if expected == order { screen.enter(driving, kept) } else { core.Reaction.none() }
         .Holding { order: expected, mode } => {
             if expected != order { return core.Reaction.none() }
             let from = screen.talk.mode.clone() ?? conversation.PermissionMode.AskEach
@@ -51,19 +79,32 @@ fn Screen.carried(mut screen: Screen, order: u64, words: str) -> core.Reaction {
     }
 }
 
+priv fn Screen.enter(mut screen: Screen, driving: Driving, kept: str) -> core.Reaction {
+    screen.driving = .Some(Driving { drive: .Entering(kept.clone()), ..driving.clone() })
+    if screen.is_asking() { return screen.give_up("The agent asked something meanwhile, so nothing was sent.") }
+    core.Reaction.asking(screen.keys(core.claude_feed.ENTER))
+}
+
+priv fn Screen.attach(mut screen: Screen, driving: Driving, saying: Saying, kept: str, attached: u64) -> core.Reaction {
+    let order = screen.order(.AwaitPictures(attached + 1))
+    screen.driving = .Some(Driving { drive: .Attaching { order, saying: saying.clone(), kept: kept.clone(), attached: attached + 1 }, ..driving.clone() })
+    if screen.is_asking() { return screen.give_up("The agent asked something meanwhile, so nothing was sent.") }
+    core.Reaction.asking(screen.keys(core.claude_feed.pasted(saying.paths[attached])))
+}
+
 fn Screen.not_carried(mut screen: Screen, order: u64) -> core.Reaction {
     let .Some(driving) = screen.driving else { return core.Reaction.none() }
     match driving.drive {
-        .Offering(expected) | .Holding { order: expected, .. } => if expected == order { screen.give_up("The agent did not take it.") } else { core.Reaction.none() }
+        .Offering { order: expected, .. } | .Attaching { order: expected, .. } | .Wording { order: expected, .. } | .Holding { order: expected, .. } => if expected == order { screen.give_up("The agent did not take it.") } else { core.Reaction.none() }
         .Entering(_) | .Switching { .. } => core.Reaction.none()
     }
 }
 
 fn Screen.prompt_taken(mut screen: Screen) -> core.Reaction {
-    let .Some(Driving { asker, drive: .Entering(kept), .. }) = screen.driving.clone() else { return core.Reaction.none() }
+    let .Some(Driving { driver, drive: .Entering(kept), .. }) = screen.driving.clone() else { return core.Reaction.none() }
     screen.driving = .None
     if !kept.is_empty() { let _ = screen.order(.PutBackInTheBox(kept)) }
-    core.Reaction.answering(asker, .Nothing)
+    screen.content_driver(driver)
 }
 
 fn Screen.mode_told(mut screen: Screen) -> core.Reaction {
@@ -73,7 +114,7 @@ fn Screen.mode_told(mut screen: Screen) -> core.Reaction {
     if present == mode {
         screen.driving = .None
         let _ = screen.order(.ReleaseChecks)
-        return core.Reaction.answering(driving.asker, .Nothing)
+        return screen.content_driver(driving.driver)
     }
     if present == from || presses >= core.claude_feed.MOST_MODES { return screen.give_up("This session does not offer that mode.") }
     screen.press_for_mode(driving, mode, from, presses)
@@ -91,11 +132,11 @@ fn Screen.give_up(mut screen: Screen, words: str) -> core.Reaction {
     let .Some(driving) = screen.driving.clone() else { return core.Reaction.none() }
     screen.driving = .None
     match driving.drive {
-        .Offering(_) => {}
-        .Entering(kept) => { let _ = screen.order(.PutBackInTheBox(kept)) }
+        .Offering { .. } => {}
+        .Attaching { kept, .. } | .Wording { kept, .. } | .Entering(kept) => { let _ = screen.order(.PutBackInTheBox(kept)) }
         .Holding { .. } | .Switching { .. } => { let _ = screen.order(.ReleaseChecks) }
     }
-    refused(driving.asker, .Failed, words)
+    screen.refuse_driver(driving.driver, core.refusal(.Failed, words.clone()))
 }
 
 priv fn refused(asker: core.Asker, kind: contract.RefusalKind, words: str) -> core.Reaction {
