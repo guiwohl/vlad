@@ -88,7 +88,8 @@ def borrowed_tools(rig):
     since = say(rig, "skill")
     turn_over(rig, since)
     shown = rig.talk("show")
-    expect("watered roses" in shown and "mcp__garden__water" in shown and "simplify" in shown, shown)
+    told = re.findall(r"Content\.Call .*?CallState\.\w+ .{0,160}", shown)
+    expect("watered roses" in shown and "server: garden" in shown and "simplify" in shown, "\n".join(told))
     return Proof("told like any other tool")
 
 
