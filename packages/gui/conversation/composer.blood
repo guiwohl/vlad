@@ -5,6 +5,7 @@ pub struct Composer {
     pub attachments: Vec<Attachment>
     pub offer: Option<Offer>
     priv drawing: gui.markdown.Drawing
+    priv hint: gui.markdown.Drawing
     priv width: f32
     priv scrolled: f32
     priv focus: Focus
@@ -25,16 +26,24 @@ pub const ATTACHMENT: f32 = 64.0
 pub const FOOT: f32 = 28.0
 
 pub fn Composer.empty() -> Composer {
-    Composer { draft: Draft.empty(), attachments: [], offer: .None, drawing: gui.markdown.Drawing.empty(), width: 0.0, scrolled: 0.0, focus: .Here, press: .None }
+    Composer { draft: Draft.empty(), attachments: [], offer: .None, drawing: gui.markdown.Drawing.empty(), hint: gui.markdown.Drawing.empty(), width: 0.0, scrolled: 0.0, focus: .Here, press: .None }
 }
 
-pub fn Composer.arrange(mut composer: Composer, mut sheet: gui.markdown.Sheet, width: f32, conversation: Conversation) needs { gui.markdown.Ruler } {
+pub fn Composer.arrange(mut composer: Composer, mut sheet: gui.markdown.Sheet, width: f32, conversation: Conversation, hint: str) needs { gui.markdown.Ruler } {
     composer.width = std.num.max<f32>(width - COMPOSER_PAD * 2.0, 1.0)
     let passage = composer_passage(composer.draft.text(), conversation, mut sheet.measures)
     let setting = gui.markdown.Setting { size: READING_SIZE, line_height: READING_LINE }
     let _ = sheet.flow(passage, gui.markdown.Frame { left: 0.0, width: composer.width }, setting, .Prose)
     composer.drawing = sheet.finished()
+    composer.hint = sheet.lay_hint(hint, composer.width, setting)
     composer.keep_caret_in_sight()
+}
+
+priv fn gui.markdown.Sheet.lay_hint(mut sheet: gui.markdown.Sheet, hint: str, width: f32, setting: gui.markdown.Setting) -> gui.markdown.Drawing needs { gui.markdown.Ruler } {
+    let passage = gui.markdown.Passage.at(0)
+    passage.write(mut sheet.measures, hint, gui.markdown.Voice { ink: .Quiet, ..gui.markdown.Voice.plain(READING_SIZE) }, 0, .Letters)
+    let _ = sheet.flow(passage, gui.markdown.Frame { left: gui.tokens.CARET_WIDTH, width: width - gui.tokens.CARET_WIDTH }, setting, .Prose)
+    sheet.finished()
 }
 
 priv fn composer_passage(text: str, conversation: Conversation, mut measures: gui.markdown.Measures) -> gui.markdown.Passage needs { gui.markdown.Ruler } {
@@ -154,17 +163,13 @@ pub fn Composer.is_at_first_row(composer: Composer) -> bool {
     place.row == 0
 }
 
-pub fn show_draft(mut v: ui.View<DraftMessage>, composer: Composer, hint: str, theme: gui.theme.Theme) {
+pub fn show_draft(mut v: ui.View<DraftMessage>, composer: Composer, theme: gui.theme.Theme) {
     let height = composer.text_height()
     v.stack("draft", ui.Box { w: .Fixed(composer.width), h: .Fixed(height), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         let offset = gui.markdown.Offset { x: 0.0, y: 0.0 - composer.scrolled }
         gui.markdown.paint_boxes(mut v, composer.chosen_boxes(), theme.text_selection.ink())
         v.stack("letters", ui.Box { h: .Fill }) { mut v =>
-            if composer.draft.text().is_empty() {
-                let font = ui.Font { face: gui.fonts.PROSE_REGULAR, explicit_face: true, size_pt: READING_SIZE }
-                let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect.new(0.0, composer.first_letter_top(), composer.width, READING_LINE), color: theme.quiet_text.ink(), font })
-            }
-            gui.markdown.paint_words(mut v, composer.drawing, offset, height, theme)
+            gui.markdown.paint_words(mut v, if composer.draft.text().is_empty() { composer.hint } else { composer.drawing }, offset, height, theme)
             if composer.focus == .Here && composer.draft.caret().range().is_empty() && composer.drawing.caret_place(composer.draft.caret().head, .Forward) is .Some(place) {
                 let at = ui.Rect.new(std.f32.round(place.x), place.top - composer.scrolled + 1.0, gui.tokens.CARET_WIDTH, place.height - 2.0)
                 let _ = v.paint_rect(ui.PaintRect { at, fill: theme.text.ink(), radius: 1.0 })
@@ -173,11 +178,6 @@ pub fn show_draft(mut v: ui.View<DraftMessage>, composer: Composer, hint: str, t
     }
     v.describe(0, composer.draft.text())
     v.on_input { move event => draft_answer(event) }
-}
-
-priv fn Composer.first_letter_top(composer: Composer) -> f32 {
-    let .Some(place) = composer.drawing.caret_place(0, .Forward) else { return 0.0 }
-    std.f32.round(place.top)
 }
 
 priv fn Composer.chosen_boxes(composer: Composer) -> Vec<ui.Rect> {

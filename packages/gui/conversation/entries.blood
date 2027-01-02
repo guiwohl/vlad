@@ -51,6 +51,8 @@ priv const BUBBLE: u64 = 1
 
 const MORE: u64 = 2
 
+fn first_part_of(sent: Sent) -> u64 { if sent.pictures.is_empty() { BUBBLE } else { PICTURES } }
+
 pub const TILE: f32 = 96.0
 
 priv fn Writer.sent(mut writer: Writer, sent: Sent, openings: Openings) {
@@ -98,26 +100,44 @@ priv fn turning_mark(opening: Opening) -> gui.flow.Mark {
     gui.flow.Mark { name: .View(if opening == .Open { .Down } else { .Right }), ink: .Quiet, size: gui.tokens.SPACE_MEDIUM }
 }
 
+priv fn Writer.working_mark(writer: Writer) -> gui.flow.Mark {
+    gui.flow.Mark { name: .Agent(.Working), ink: .Given(writer.theme.working.ink()), size: gui.tokens.ICON_SMALL, movement: .Working }
+}
+
 priv fn Writer.work(mut writer: Writer, steps: [Step], course: Course, openings: Openings) {
     if steps.len == 0 { return }
     let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
-    let written = gui.flow.Written.blank()
-    written.start_line(.None)
-    let mark = if course == .Going {
-        let now = steps[steps.len - 1]
-        written.write(present_of(now), plain(.Text))
-        if now.seconds > 1 { written.write("  ${duration(now.seconds)}", plain(.Quiet)) }
-        gui.flow.Mark { name: .Agent(.Working), ink: .Given(writer.theme.working.ink()), size: gui.tokens.ICON_SMALL, movement: .Working }
-    } else {
-        written.write(sentence_of(steps), plain(.Quiet))
-        quiet_mark(.Action(.Confirm))
-    }
+    let lone = steps.len == 1
+    let opens = !lone || has_more(steps[0].deed)
+    let mark = if course == .Going { writer.working_mark() } else if lone { quiet_mark(icon_of(steps[0].deed)) } else { quiet_mark(.Action(.Confirm)) }
     writer.add(SUMMARY, gui.flow.Manner {
-        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: .Press, mark: .Some(mark), tail: .Some(turning_mark(opening)),
-    }, .Lines(move written))
+        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if opens { .Press } else { .Nothing },
+        mark: .Some(mark), tail: if opens { .Some(turning_mark(opening)) } else { .None },
+    }, .Lines(writer.summary(steps, course)))
     if opening == .Closed { return }
+    if lone { return writer.detail(1, steps[0].deed, openings, ICON_ROOM) }
     for at in 0..steps.len { writer.step(1 + at * PARTS_OF_A_STEP, steps[at], openings) }
 }
+
+priv fn Writer.summary(writer: Writer, steps: [Step], course: Course) -> gui.flow.Written {
+    if course == .Going { return going_line(live_sentence(steps), steps[steps.len - 1].seconds) }
+    if steps.len == 1 { return writer.told(steps[0]) }
+    gui.flow.Written.one(sentence_of(steps), plain(.Quiet))
+}
+
+fn going_line(words: str, seconds: u64) -> gui.flow.Written {
+    let written = gui.flow.Written.one(words, plain(.Text))
+    if seconds > 1 { written.write("  ${duration(seconds)}", plain(.Quiet)) }
+    written
+}
+
+pub fn pulse_entries(seconds: u64, theme: gui.theme.Theme) -> Vec<gui.flow.Entry> {
+    let writer = Writer { item: PULSE, entries: [], theme }
+    writer.add(SUMMARY, gui.flow.Manner { above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, mark: .Some(writer.working_mark()) }, .Lines(going_line("Working", seconds)))
+    writer.entries
+}
+
+pub const PULSE: u64 = 1_000_000_000_000
 
 priv fn icon_of(deed: Deed) -> icons.Name {
     match deed {
@@ -143,15 +163,15 @@ priv fn has_more(deed: Deed) -> bool {
 priv fn Writer.step(mut writer: Writer, part: u64, step: Step, openings: Openings) {
     let opening = openings.of(gui.flow.Key { item: writer.item, part })
     let more = has_more(step.deed)
-    let going = gui.flow.Mark { name: .Agent(.Working), ink: .Given(writer.theme.working.ink()), size: gui.tokens.ICON_SMALL, movement: .Working }
     writer.add(part, gui.flow.Manner {
         indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if more { .Press } else { .Nothing },
-        mark: .Some(if step.outcome == .Going { going } else { quiet_mark(icon_of(step.deed)) }), tail: if more { .Some(turning_mark(opening)) } else { .None },
+        mark: .Some(if step.outcome == .Going { writer.working_mark() } else { quiet_mark(icon_of(step.deed)) }), tail: if more { .Some(turning_mark(opening)) } else { .None },
     }, .Lines(writer.told(step)))
-    if more && opening == .Open { writer.detail(part, step.deed, openings) }
+    if more && opening == .Open { writer.detail(part, step.deed, openings, ICON_ROOM * 2.0) }
 }
 
 priv fn Writer.told(writer: Writer, step: Step) -> gui.flow.Written {
+    if step.outcome == .Going { return going_line(present_of(step), step.seconds) }
     let written = gui.flow.Written.blank()
     written.start_line(.None)
     written.write("${verb_of(step.deed)} ", plain(.Quiet))
@@ -176,34 +196,34 @@ priv fn Writer.told(writer: Writer, step: Step) -> gui.flow.Written {
     written
 }
 
-priv fn Writer.panel(writer: Writer) -> gui.flow.Manner {
+priv fn Writer.panel(writer: Writer, indent: f32) -> gui.flow.Manner {
     gui.flow.Manner {
-        above: gui.tokens.SPACE_HAIR, indent: ICON_ROOM * 2.0, across: gui.tokens.SPACE_MEDIUM, down: gui.tokens.SPACE_SMALL, size: CODE_SIZE, line: 20.0, fit: .Letters,
+        above: gui.tokens.SPACE_HAIR, indent, across: gui.tokens.SPACE_MEDIUM, down: gui.tokens.SPACE_SMALL, size: CODE_SIZE, line: 20.0,
         ground: .Some(panel_ground(writer.theme)),
     }
 }
 
-priv fn Writer.detail(mut writer: Writer, part: u64, deed: Deed, openings: Openings) {
+priv fn Writer.detail(mut writer: Writer, part: u64, deed: Deed, openings: Openings, indent: f32) {
     let open = openings.of(gui.flow.Key { item: writer.item, part: part + 2 }) == .Open
     match deed {
-        .Thought { text } => writer.add(part + 1, gui.flow.Manner { indent: ICON_ROOM * 2.0 }, .Lines(gui.flow.Written.plain(text, plain(.Quiet))))
-        .Ran { output, .. } => writer.output(part, output, open)
-        .Used { input, output, .. } => writer.output(part, if output.is_empty() { input.clone() } else { "$input\n\n$output" }, open)
-        .Helped { task, now, .. } => writer.add(part + 1, gui.flow.Manner { indent: ICON_ROOM * 2.0 }, .Lines(gui.flow.Written.plain("$task\n$now", plain(.Quiet))))
+        .Thought { text } => writer.add(part + 1, gui.flow.Manner { indent }, .Lines(gui.flow.Written.plain(text, plain(.Quiet))))
+        .Ran { output, .. } => writer.output(part, output, open, indent)
+        .Used { input, output, .. } => writer.output(part, if output.is_empty() { input.clone() } else { "$input\n\n$output" }, open, indent)
+        .Helped { task, now, .. } => writer.add(part + 1, gui.flow.Manner { indent }, .Lines(gui.flow.Written.plain("$task\n$now", plain(.Quiet))))
         .Changed { path, difference } => {
-            writer.add(part + 1, gui.flow.Manner { margin: CHANGE_MARGIN, ..writer.panel() }, .Lines(written_change(path, difference, MOST_CHANGE, writer.theme)))
+            writer.add(part + 1, gui.flow.Manner { margin: CHANGE_MARGIN, ..writer.panel(indent) }, .Lines(written_change(path, difference, MOST_CHANGE, writer.theme)))
         }
         .Read { .. } | .Searched { .. } | .Fetched { .. } => {}
     }
 }
 
-priv fn Writer.output(mut writer: Writer, part: u64, text: str, open: bool) {
+priv fn Writer.output(mut writer: Writer, part: u64, text: str, open: bool, indent: f32) {
     let lines = text.lines().len()
     let shown = if open { text.clone() } else { last_lines(text, MOST_OUTPUT) }
-    writer.add(part + 1, writer.panel(), .Lines(gui.flow.Written.plain(shown, mono(.Mixed(0.82)))))
+    writer.add(part + 1, writer.panel(indent), .Lines(gui.flow.Written.plain(shown, mono(.Mixed(0.82)))))
     if lines <= MOST_OUTPUT { return }
     let words = if open { "Show the last $MOST_OUTPUT lines" } else { "Show all $lines lines" }
-    writer.add(part + 2, gui.flow.Manner { above: gui.tokens.SPACE_HAIR, indent: ICON_ROOM * 2.0, line: 24.0, answer: .Press }, .Lines(gui.flow.Written.one(words, plain(.Quiet))))
+    writer.add(part + 2, gui.flow.Manner { above: gui.tokens.SPACE_HAIR, indent, line: 24.0, answer: .Press }, .Lines(gui.flow.Written.one(words, plain(.Quiet))))
 }
 
 priv fn Writer.trouble(mut writer: Writer, title: str, advice: str) {

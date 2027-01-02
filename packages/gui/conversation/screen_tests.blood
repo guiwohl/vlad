@@ -1,0 +1,148 @@
+namespace gui.conversation
+
+priv const SIZE: ui.Size = ui.Size { w: 900.0, h: 600.0 }
+
+priv fn moment(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: 50_000_000_000 + milliseconds * 1_000_000 } }
+
+priv fn talk(move items: Vec<Item>) -> Conversation {
+    Conversation {
+        items, tasks: [], asking: .None, queue: [], link: .Living, session: .Resting, settings: Settings { model: "m", effort: "e", permission: "p" }, place: "harbour"
+        files: ["src/watch.rs", "README.md"], commands: [Command { name: "plan", does: "Plan first" }]
+    }
+}
+
+priv fn opened(move conversation: Conversation) -> Screen needs { gui.markdown.Ruler } {
+    let screen = Screen.of(conversation, gui.parts.Look { theme: gui.theme.Theme.light(), motion: .Reduced })
+    screen.arrange(SIZE, moment(0))
+    screen
+}
+
+priv fn Screen.type_words(mut screen: Screen, text: str) { let _ = screen.update(.Draft(.Typed(text.clone()))) }
+
+priv fn question() -> Asking { .Question { title: "Which?", choices: [Choice { label: "a", detail: "" }, Choice { label: "b", detail: "" }], picked: .None } }
+
+priv fn spoken(count: u64) -> Item {
+    let text = ""
+    for i in 0..count { text.push("paragraph $i\n\n") }
+    .Said { text, speech: .Whole }
+}
+
+test "a message is sent at once, and waits while the agent works or the connection is lost" {
+    provide { gui.markdown.EvenRuler } {
+        let screen = opened(talk([]))
+        screen.type_words("first")
+        assert screen.update(.Submitted) == .Some(.Send("first"))
+        assert screen.conversation.items.len() == 1
+        screen.tell_session(.Working { seconds: 1 })
+        screen.type_words("second")
+        assert screen.update(.Submitted) == .Some(.Queue("second"))
+        screen.tell_session(.Resting)
+        screen.tell_link(.Lost { seconds_until_retry: 4 })
+        screen.type_words("third")
+        assert screen.update(.Submitted) == .Some(.Queue("third"))
+        assert screen.conversation.queue == ["second", "third"]
+        assert screen.conversation.items.len() == 1
+    }
+}
+
+test "a waiting message comes back into the composer" {
+    provide { gui.markdown.EvenRuler } {
+        let conversation = talk([])
+        conversation.queue = ["one", "two"]
+        let screen = opened(move conversation)
+        assert screen.update(.Asked(.Unqueue(0))) == .Some(.Unqueue(0))
+        assert screen.composer.draft.text() == "one"
+        assert screen.conversation.queue == ["two"]
+    }
+}
+
+test "a sent message stands near the top and stays there while the answer grows" {
+    provide { gui.markdown.EvenRuler } {
+        let screen = opened(talk([spoken(60)]))
+        screen.type_words("next")
+        let _ = screen.update(.Submitted)
+        screen.arrange(SIZE, moment(20))
+        let key = gui.flow.Key { item: 1, part: BUBBLE }
+        let .Some(before) = screen.flow.place_of(key) else { assert false }
+        assert before.y < 60.0
+        screen.add(spoken(3))
+        screen.arrange(SIZE, moment(40))
+        let .Some(after) = screen.flow.place_of(key) else { assert false }
+        assert after.y == before.y
+    }
+}
+
+test "a request waits for a pause in typing" {
+    provide { gui.markdown.EvenRuler } {
+        let screen = opened(talk([spoken(1)]))
+        screen.type_words("half a")
+        screen.ask(.Some(question()))
+        screen.arrange(SIZE, moment(1400))
+        assert screen.holds_a_request_back()
+        screen.arrange(SIZE, moment(1600))
+        assert !screen.holds_a_request_back()
+        screen.type_words("b")
+        screen.arrange(SIZE, moment(1700))
+        assert !screen.holds_a_request_back()
+    }
+}
+
+test "a number picks a choice only while nothing is written, and enter sends it" {
+    provide { gui.markdown.EvenRuler } {
+        let screen = opened(talk([spoken(1)]))
+        screen.ask(.Some(question()))
+        screen.arrange(SIZE, moment(20))
+        screen.type_words("2")
+        assert screen.composer.draft.text() == ""
+        assert screen.update(.Submitted) == .Some(.Answer(1))
+        screen.type_words("a")
+        screen.type_words("1")
+        assert screen.composer.draft.text() == "a1"
+    }
+}
+
+test "a file and a command are offered where they are written" {
+    provide { gui.markdown.EvenRuler } {
+        let screen = opened(talk([]))
+        screen.type_words("see @wat")
+        let .Some(offer) = screen.composer.offer else { assert false }
+        assert offer.rows == [OfferRow { label: "watch.rs", detail: "src" }]
+        assert screen.update(.Submitted) == .None
+        assert screen.composer.draft.text() == "see @src/watch.rs "
+        screen.type_words("/")
+        assert screen.composer.offer == .None
+        screen.composer.draft = Draft.empty()
+        screen.type_words("/pl")
+        assert screen.update(.Submitted) == .None
+        assert screen.composer.draft.text() == "/plan "
+    }
+}
+
+test "a row that is opened stays where it was pressed" {
+    provide { gui.markdown.EvenRuler } {
+        let steps: Vec<Step> = [Step { deed: .Ran { command: "x", output: "one\ntwo" }, outcome: .Done, seconds: 1 }, Step { deed: .Thought { text: "long" }, outcome: .Done, seconds: 1 }]
+        let screen = opened(talk([spoken(40), .Work { steps, course: .Finished }, spoken(2)]))
+        let key = gui.flow.Key { item: 1, part: SUMMARY }
+        let .Some(before) = screen.flow.place_of(key) else { assert false }
+        let _ = screen.update(.Flow(.Pressed { x: before.x + 30.0, y: before.y + 6.0, clicks: 1, reach: .Place }))
+        let _ = screen.update(.Flow(.Released))
+        screen.arrange(SIZE, moment(20))
+        let .Some(after) = screen.flow.place_of(key) else { assert false }
+        assert after.y == before.y
+        assert screen.flow.place_of(gui.flow.Key { item: 1, part: 1 }) is .Some(_)
+    }
+}
+
+test "the screen always shows that the agent works" {
+    provide { gui.markdown.EvenRuler } {
+        let screen = opened(talk([spoken(1)]))
+        let pulse = gui.flow.Key { item: PULSE }
+        assert screen.flow.place_of(pulse) is .None
+        screen.tell_session(.Working { seconds: 1 })
+        screen.arrange(SIZE, moment(20))
+        assert screen.flow.place_of(pulse) is .Some(_)
+        screen.add(.Work { steps: [Step { deed: .Read { path: "a", lines: 1 }, outcome: .Going, seconds: 1 }], course: .Going })
+        screen.arrange(SIZE, moment(40))
+        assert screen.flow.place_of(pulse) is .None
+    }
+}
