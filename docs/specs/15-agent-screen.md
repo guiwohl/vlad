@@ -89,6 +89,12 @@ a slow line carries only what is new, and no client has to take a whole conversa
 `agents.screen` decides whether a session is given the feed. It is off by default, and off means that the agent is
 started exactly as without the screen. A session that runs when it is turned on shows its conversation from its next start.
 
+A shell tab is given the socket and, by `CLAUDE_CODE_PLUGIN_DIRS`, the folder of the mod, so a Claude the person types
+there has the screen as well. Folders the person names in that variable stay, before the one of Vlad. The variable is not
+documented by its maker; `run.py "in a shell"` proves it. Only the Claude in front of the shell is heard: not one that
+prints with `-p`, one that another agent or a script runs, one in the background, or one below tmux. When it ends, or is
+put to sleep, the tab is a plain terminal again.
+
 ## Everything the terminal can do
 
 Every item of the terminal is in one of three classes, and the list is kept in this repository and checked by a test
