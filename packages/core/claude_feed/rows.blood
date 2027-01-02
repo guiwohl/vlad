@@ -7,12 +7,17 @@ fn Ear.row(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
     let door = text_or_nothing(line, "door")
     if author_of(line) != .Main { return if door == "response" { ear.answered(author_of(line), row, message) } else { [] } }
     if tagged(text_of(message), "task-notification") is .Some(notice) { return ear.notified(Notice { door, row, words: notice, whole: text_of(message) }) }
+    if door == "prompt" || door == "queue" || door == "delivery" {
+        let origin = origin_of(text_of(message))
+        if origin != .Person { return ear.told_by_others(door, row, text_of(message), origin) }
+    }
     match door {
         "response" => ear.answered(.Main, row, message)
         "prompt" => ear.prompted(row, message)
         "queue" => ear.queue_turned(text_of(message))
         "compaction" => ear.compacted(row, message)
         "delivery" => delivered(row, message)
+        "tool-result" => results_in(message)
         "command" => {
             let told = from_the_command_line(row, text_of(message))
             told.push(.PromptTaken(text_of(message)))
@@ -31,9 +36,21 @@ priv fn Ear.answered(mut ear: Ear, author: conversation.Author, row: str, messag
         let voice: conversation.Voice = if kind == "thinking" { .Thought } else { .Said }
         if kind != "text" && kind != "thinking" { continue }
         let text = text_or_nothing(block, kind)
-        if text.is_empty() { continue }
-        let entry = ear.take_block(author, voice) ?? entry_named("$row.$at")
+        let heard_growing = ear.take_block(author, voice)
+        if text.is_empty() && (voice == .Said || heard_growing.is_none()) { continue }
+        let entry = heard_growing ?? entry_named("$row.$at")
         told.push(happened(.WroteWhole { author: author.clone(), entry, voice, text }))
+    }
+    told
+}
+
+priv fn results_in(message: std.json.Value) -> Vec<core.conversations.Told> {
+    let told: Vec<core.conversations.Told> = []
+    for block in items_in(message, "content") {
+        if text_or_nothing(block, "type") != "tool_result" { continue }
+        let words = text_of(block)
+        let outcome: conversation.Outcome = if is_set(block, "is_error") { .Failed(words) } else { .Succeeded { output: words, pictures: [] } }
+        told.push(happened(.CallEnded { entry: entry_named(text_or_nothing(block, "tool_use_id")), outcome }))
     }
     told
 }
@@ -52,6 +69,12 @@ priv fn Ear.notified(mut ear: Ear, notice: Notice) -> Vec<core.conversations.Tol
     ear.last_prompt = .Some(notice.whole.clone())
     told.push(said(notice.row, .Notice, tagged(notice.words, "summary") ?? notice.words))
     told
+}
+
+priv fn Ear.told_by_others(mut ear: Ear, door: str, row: str, whole: str, origin: Origin) -> Vec<core.conversations.Told> {
+    if door == "queue" { return [] }
+    if door == "prompt" { ear.last_prompt = .Some(whole.clone()) }
+    if origin is .AnotherSession(words) { noticed(row, words) } else { [] }
 }
 
 priv fn Ear.prompted(mut ear: Ear, row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
