@@ -1,0 +1,84 @@
+namespace cli
+
+priv const BETWEEN_LOOKS_NS: u64 = 1_000_000
+
+priv fn run_conversation(action: cli.ConversationAction) -> Answer needs { Reach, std.sys.Stdio } fails { Failure } {
+    match action {
+        .Show(tab) => told("${followed_talk(tab)?}")
+        .Follow(tab) => {
+            follow_conversation(contract.TerminalId { number: tab })?
+            told("")
+        }
+        .Say { tab, words } => converse(tab, .Say { words: words.clone(), pictures: [], moment: .AtTheNextStep })?
+        .Stop(tab) => converse(tab, .Stop)?
+        .Mode { tab, mode } => converse(tab, .SetMode(mode_called(mode)))?
+        .Allow { tab, rule, remark, mode } => {
+            let asking = first_asking(tab)?
+            let decision: contract.conversation.Decision = if asking.asked is .Plan { .. } { .ApprovePlan(mode_called(mode ?? "ask")) }
+                else if rule is .Some(number) { .AllowFromNowOn(number) } else { .Allow(remark.clone()) }
+            converse(tab, .Answer { asking: asking.asking, decision })?
+        }
+        .Refuse { tab, words, stop } => {
+            let asking = first_asking(tab)?
+            let decision: contract.conversation.Decision = if asking.asked is .Plan { .. } { .SendPlanBack(words.clone()) } else { .Refuse { words: words.clone(), after: if stop { .Stop } else { .GoOn } } }
+            converse(tab, .Answer { asking: asking.asking, decision })?
+        }
+        .Reply { tab, answers } => converse(tab, .Answer { asking: first_asking(tab)?.asking, decision: .Reply([reply_written(answer) for answer in answers.split("/")]) })?
+    }
+}
+
+priv fn followed_talk(tab: u64) -> contract.conversation.Snapshot needs { Reach } fails { Failure } {
+    let state = look_at(.Conversation(contract.TerminalId { number: tab }))?
+    let .Conversation { snapshot, .. } = state else { fail not_done("The core sent something else than a conversation.") }
+    snapshot.clone()
+}
+
+priv fn first_asking(tab: u64) -> contract.conversation.Asking needs { Reach } fails { Failure } {
+    followed_talk(tab)?.askings.get_cloned(0) ?? fail not_done("The agent asks nothing.")
+}
+
+priv fn converse(tab: u64, command: contract.conversation.Command) -> Answer needs { Reach } fails { Failure } {
+    told("${ask_core(.Conversation { terminal: contract.TerminalId { number: tab }, command: command.clone() }, PATIENCE_OF_A_PERSON_NS)?}")
+}
+
+priv fn mode_called(name: str) -> contract.conversation.Mode {
+    match name {
+        "ask" => .AskEach
+        "accept" => .AcceptChanges
+        "plan" => .Planning
+        "auto" => .Automatic
+        "unrestricted" => .Unrestricted
+        other => .Other(other.clone())
+    }
+}
+
+priv fn reply_written(answer: str) -> contract.conversation.QuestionReply {
+    let picks: Vec<u32> = []
+    for word in answer.split(",") {
+        let number: Option<u64> = try std.num.parse_u64(word.trim())
+        let .Some(pick) = number else { return .Worded(answer.clone()) }
+        picks.push(pick.to_u32())
+    }
+    .Picked(picks)
+}
+
+priv fn follow_conversation(terminal: contract.TerminalId) needs { Reach, std.sys.Stdio } fails { Failure } {
+    provide { client.ByteStream.Toward(place_of_core()?) } {
+        let connection = line_to_core()
+        connection.follow(.Conversation(terminal))
+        loop {
+            for change in step(mut connection, std.sys.Clock.now() + PATIENCE_OF_A_PERSON_NS)? {
+                match change {
+                    .Loaded(.Conversation(_)) => if connection.mirror().conversation(terminal) is .Some(snapshot) { say_line("${snapshot.to_owned()}")? }
+                    .Happened(.Conversation { event, .. }) => say_line("$event")?
+                    _ => {}
+                }
+            }
+            std.sys.Clock.sleep(std.time.nanos(BETWEEN_LOOKS_NS))
+        }
+    }
+}
+
+priv fn say_line(line: str) needs { std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.time.wall_ns() / 1_000_000} $line\n")) catch { _ => fail not_done("Nobody reads the conversation any more.") }
+}

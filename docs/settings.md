@@ -45,6 +45,7 @@ Settings live in `~/.config/vlad/config.toml`. Only values that differ from the 
 |---|---|---|---|---|
 | `agents.claude_command` | Claude command | `claude` | a list of texts, at least 1 | The program and arguments that start Claude. |
 | `agents.codex_command` | Codex command | `codex` | a list of texts, at least 1 | The program and arguments that start Codex. |
+| `agents.screen` | Agent screen | `false` | true or false | Lets Vlad follow the conversation of each Claude started from now on, to show it in a screen of its own. |
 | `agents.notify_waiting` | Notify when waiting | `true` | true or false | Sends a desktop notification when an agent needs an answer or a permission. |
 | `agents.notify_finished` | Notify when finished | `true` | true or false | Sends a desktop notification when an agent finishes. |
 | `agents.notification_sound` | Notification sound | `false` | true or false | Plays a sound with agent notifications. |

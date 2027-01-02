@@ -1,0 +1,82 @@
+namespace core.edges
+
+priv const LONGEST_HEADING: u64 = 16_384
+
+priv const LONGEST_BODY: u64 = 33_554_432
+
+@derive(Eq, Show) struct FeedRequest { terminal: contract.TerminalId, epoch: str, asked: core.conversations.Asked }
+
+@derive(Eq, Show) enum FeedReading {
+    Incomplete
+    Whole { request: FeedRequest }
+    Unreadable
+}
+
+fn read_feed_request(bytes: [u8]) -> FeedReading {
+    let .Some(body_at) = end_of_heading(bytes) else { return if bytes.len() > LONGEST_HEADING { .Unreadable } else { .Incomplete } }
+    let heading = std.text.from_utf8_slice(bytes[0..body_at]) catch { std.Malformed { .. } => return .Unreadable }
+    let lines = heading.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 { return .Unreadable }
+    let .Some(length) = length_of_body(lines) else { return .Unreadable }
+    if length > LONGEST_BODY { return .Unreadable }
+    if bytes.len() < body_at + length { return .Incomplete }
+    let body = std.text.from_utf8_slice(bytes[body_at..body_at + length]) catch { std.Malformed { .. } => return .Unreadable }
+    if request_to(words[0], words[1], body) is .Some(request) { .Whole(request) } else { .Unreadable }
+}
+
+priv fn end_of_heading(bytes: [u8]) -> Option<u64> {
+    let last = std.num.min(bytes.len(), LONGEST_HEADING)
+    for at in 3..last {
+        if bytes[at] == '\n' && bytes[at - 1] == '\r' && bytes[at - 2] == '\n' && bytes[at - 3] == '\r' { return .Some(at + 1) }
+    }
+    .None
+}
+
+priv fn length_of_body(lines: Vec<str>) -> Option<u64> {
+    for line in lines {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        let name = std.text.ascii_lower_str(parts[0])
+        if name == "transfer-encoding" { return .None }
+        if name == "content-length" {
+            let length: Option<u64> = try std.num.parse_u64(parts[1].trim())
+            return length
+        }
+    }
+    .Some(0)
+}
+
+priv fn request_to(method: str, target: str, body: str) -> Option<FeedRequest> {
+    let parts = target.split("?")
+    if parts.len() != 2 { return .None }
+    let number: Option<u64> = try std.num.parse_u64(named(parts[1], "terminal")?)
+    let asked: core.conversations.Asked = match "$method ${parts[0]}" {
+        "POST /feed" => .Hear(body.split("\n"))
+        "GET /orders" => .Orders
+        "GET /answer" => {
+            let request: Option<u64> = try std.num.parse_u64(named(parts[1], "request")?)
+            .Answer(request?)
+        }
+        _ => return .None
+    }
+    .Some(FeedRequest { terminal: contract.TerminalId { number: number? }, epoch: named(parts[1], "epoch")?, asked })
+}
+
+priv fn named(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        let parts = pair.split("=")
+        if parts.len() == 2 && parts[0] == name && !parts[1].is_empty() { return .Some(parts[1].clone()) }
+    }
+    .None
+}
+
+fn feed_reply(given: core.conversations.Given) -> std.bytes.Bytes {
+    let (status, text) = match given {
+        .Page(text) => ("200 OK", text.clone())
+        .Forbidden => ("403 Forbidden", "")
+    }
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("HTTP/1.1 $status\r\ncontent-type: application/json\r\ncontent-length: ${text.len()}\r\nconnection: close\r\n\r\n$text")
+    reply
+}

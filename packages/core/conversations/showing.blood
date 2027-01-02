@@ -1,0 +1,232 @@
+namespace core.conversations
+
+priv const NEWEST_ENTRIES: u64 = 60
+
+priv const NEWEST_OF_A_SUBAGENT: u64 = 10
+
+pub const LARGEST_SHOWN_DIFFERENCE: u64 = 400
+
+fn shown_entry(entry: conversation.Entry) -> contract.conversation.Entry {
+    contract.conversation.Entry { entry: shown_id(entry.id), at: shown_time(entry.at_ms), content: shown_content(entry.content) }
+}
+
+fn shown_id(id: conversation.EntryId) -> contract.conversation.EntryId { contract.conversation.EntryId { text: id.text.clone() } }
+
+fn shown_time(at_ms: u64) -> contract.Timestamp { contract.Timestamp { unix_milliseconds: at_ms } }
+
+fn shown_thread(author: conversation.Author) -> contract.conversation.Thread {
+    match author {
+        .Main => .Main
+        .Subagent(id) => .Subagent(contract.conversation.SubagentId { text: id.text.clone() })
+    }
+}
+
+priv fn shown_content(content: conversation.Content) -> contract.conversation.Content {
+    match content {
+        .Prompt(prompt) => .Prompt { speaker: shown_speaker(prompt.speaker), words: contract.conversation.Excerpt.beginning_of(prompt.text), pictures: [shown_picture(picture) for picture in prompt.pictures] }
+        .Written(writing) => match writing.voice {
+            .Said => .Said { text: writing.text.clone(), writing: shown_writing(writing.state) }
+            .Thought => .Thought { text: writing.text.clone(), writing: shown_writing(writing.state) }
+        }
+        .Called(call) => .Call { tool: shown_tool(call.tool), state: shown_call_state(call.state) }
+        .Compacted(summary) => .Compacted(contract.conversation.Excerpt.beginning_of(summary))
+        .TurnEnded { ending, lasted_ms, changes } => .TurnEnded {
+            ending: shown_ending(ending), lasted_milliseconds: lasted_ms,
+            changes: contract.conversation.FileChanges { files: changes.files, added_lines: changes.added_lines, removed_lines: changes.removed_lines },
+        }
+    }
+}
+
+priv fn shown_speaker(speaker: conversation.Speaker) -> contract.conversation.Speaker {
+    match speaker {
+        .Person => .Person
+        .Shell => .Shell
+        .Notice => .Notice
+    }
+}
+
+priv fn shown_ending(ending: conversation.TurnEnding) -> contract.conversation.TurnEnding {
+    match ending {
+        .Answered => .Answered
+        .Stopped => .Stopped
+        .Failed(words) => .Failed(words.clone())
+    }
+}
+
+fn shown_picture(picture: conversation.Picture) -> contract.conversation.Picture {
+    let format: contract.ImageFormat = match picture.format {
+        .Png => .Png
+        .Jpeg => .Jpeg
+        .Gif => .Gif
+        .WebP => .WebP
+    }
+    contract.conversation.Picture { picture: contract.conversation.PictureId { text: picture.id.text.clone() }, format, byte_count: picture.byte_count }
+}
+
+priv fn shown_writing(state: conversation.WritingState) -> contract.conversation.Writing {
+    match state {
+        .Growing => .Growing
+        .Finished(lasted_ms) => .Finished(lasted_ms)
+    }
+}
+
+fn shown_tool(tool: conversation.Tool) -> contract.conversation.Tool {
+    match tool {
+        .Command { line, explanation } => .Command { line: line.clone(), explanation: explanation.clone() }
+        .Reading(path) => .Reading(contract.Path { text: path.clone() })
+        .Search(words) => .Search(words.clone())
+        .Change(difference) => .Change(shown_change(difference))
+        .Fetch(address) => .Fetch(address.clone())
+        .Delegation(description) => .Delegation(description.clone())
+        .Inquiry(questions) => .Inquiry([shown_question(question) for question in questions])
+        .Plan(text) => .Plan(text.clone())
+        .Skill(name) => .Skill(name.clone())
+        .Borrowed { server, tool: borrowed, input } => .Borrowed { server: server.clone(), tool: borrowed.clone(), input: contract.conversation.Excerpt.beginning_of(input) }
+        .Other { name, input } => .Other { name: name.clone(), input: contract.conversation.Excerpt.beginning_of(input) }
+    }
+}
+
+priv fn shown_call_state(state: conversation.CallState) -> contract.conversation.CallState {
+    match state {
+        .Preparing(received_bytes) => .Preparing(received_bytes)
+        .Running(output) => .Running(contract.conversation.Excerpt.end_of(output))
+        .Ended { outcome, lasted_ms } => .Ended { outcome: shown_outcome(outcome), lasted_milliseconds: lasted_ms }
+    }
+}
+
+fn shown_outcome(outcome: conversation.Outcome) -> contract.conversation.Outcome {
+    match outcome {
+        .Succeeded { output, pictures } => .Succeeded { output: contract.conversation.Excerpt.end_of(output), pictures: [shown_picture(picture) for picture in pictures] }
+        .Failed(output) => .Failed(contract.conversation.Excerpt.end_of(output))
+        .Refused(words) => .Refused(words.clone())
+        .Stopped => .Stopped
+    }
+}
+
+fn shown_question(question: conversation.Question) -> contract.conversation.Question {
+    contract.conversation.Question {
+        heading: question.heading.clone(), words: question.words.clone(),
+        picking: if question.picking == .One { .One } else { .Several },
+        choices: [contract.conversation.Choice { label: choice.label.clone(), explanation: choice.explanation.clone(), preview: choice.preview.clone() } for choice in question.choices],
+    }
+}
+
+priv fn shown_change(difference: conversation.Difference) -> contract.conversation.Change {
+    let lines = difference.lines_changed()
+    let hunks: Vec<contract.git.Hunk> = []
+    let room = LARGEST_SHOWN_DIFFERENCE
+    let bytes: u64 = 0
+    let completeness: contract.conversation.Completeness = .Whole
+    for hunk in difference.hunks {
+        let whole = shown_hunk(hunk)
+        let kept: Vec<contract.git.Line> = []
+        for line in whole.lines {
+            if room == 0 || bytes + line.text.len() > contract.conversation.EXCERPT_BYTES {
+                completeness = .Cut
+                break
+            }
+            room -= 1
+            bytes += line.text.len()
+            kept.push(line.clone())
+        }
+        if !kept.is_empty() { hunks.push(contract.git.Hunk { lines: kept, ..whole }) }
+    }
+    contract.conversation.Change { path: contract.Path { text: difference.path.clone() }, added_lines: lines.added, removed_lines: lines.removed, hunks, completeness }
+}
+
+fn shown_hunk(hunk: conversation.Hunk) -> contract.git.Hunk {
+    let lines: Vec<contract.git.Line> = []
+    for line in hunk.lines {
+        lines.push(match line {
+            .Kept(text) => contract.git.Line { kind: .Context, text: text.clone() }
+            .Removed(text) => contract.git.Line { kind: .Removed, text: text.clone() }
+            .Added(text) => contract.git.Line { kind: .Added, text: text.clone() }
+        })
+    }
+    contract.git.Hunk { old_first_line: hunk.first_line_before.to_u32(), new_first_line: hunk.first_line_after.to_u32(), lines }
+}
+
+fn shown_mode(mode: conversation.PermissionMode) -> contract.conversation.Mode {
+    match mode {
+        .AskEach => .AskEach
+        .AcceptChanges => .AcceptChanges
+        .Planning => .Planning
+        .Automatic => .Automatic
+        .Unrestricted => .Unrestricted
+        .Other(name) => .Other(name.clone())
+    }
+}
+
+fn mode_wanted(mode: contract.conversation.Mode) -> conversation.PermissionMode {
+    match mode {
+        .AskEach => .AskEach
+        .AcceptChanges => .AcceptChanges
+        .Planning => .Planning
+        .Automatic => .Automatic
+        .Unrestricted => .Unrestricted
+        .Other(name) => .Other(name.clone())
+    }
+}
+
+fn shown_asking(request: conversation.Request) -> contract.conversation.Asking {
+    let asked: contract.conversation.Asked = match request.asked {
+        .Permission { tool, standing_rules } => .Permission { tool: shown_tool(tool), rules: standing_rules.clone() }
+        .Questions(questions) => .Questions([shown_question(question) for question in questions])
+        .Plan(text) => .Plan { text: text.clone(), continues_in: [.AskEach, .AcceptChanges, .Automatic] }
+    }
+    contract.conversation.Asking {
+        asking: contract.conversation.AskingId { text: request.id.text.clone() }, thread: shown_thread(request.author), entry: shown_id(request.call), asked,
+    }
+}
+
+fn shown_activity(activity: conversation.Activity) -> contract.conversation.Activity {
+    match activity {
+        .Idle => .Idle
+        .Working(since_ms) => .Working(shown_time(since_ms))
+        .Compacting(since_ms) => .Compacting(shown_time(since_ms))
+        .Ended => .Ended
+    }
+}
+
+fn shown_panel(panel: conversation.Panel) -> contract.conversation.Panel { if panel == .Closed { .Closed } else { .OpenInTerminal } }
+
+fn newest_page(entries: Vec<conversation.Entry>, most: u64) -> contract.conversation.Page {
+    let earlier = entries.len().saturating_sub(most)
+    contract.conversation.Page { entries: [shown_entry(entry) for entry in entries[earlier..]], earlier }
+}
+
+fn shown_subagent(subagent: conversation.Subagent) -> contract.conversation.Subagent {
+    contract.conversation.Subagent {
+        subagent: contract.conversation.SubagentId { text: subagent.id.text.clone() }, begun_by: shown_id(subagent.call),
+        description: subagent.description.clone(),
+        state: match subagent.state {
+            .Working => .Working
+            .Reported(report) => .Ended(shown_outcome(report))
+        },
+        newest: newest_page(subagent.entries, NEWEST_OF_A_SUBAGENT),
+    }
+}
+
+fn shown_tasks(tasks: Vec<conversation.Task>) -> Vec<contract.conversation.Task> {
+    [
+        contract.conversation.Task {
+            task: contract.conversation.TaskId { text: task.id.text.clone() }, subject: task.subject.clone(),
+            state: match task.state {
+                .Pending => .Pending
+                .Doing => .Doing
+                .Done => .Done
+            },
+        }
+        for task in tasks
+    ]
+}
+
+fn shown_works(works: Vec<conversation.Work>) -> Vec<contract.conversation.Work> {
+    [contract.conversation.Work { work: contract.conversation.WorkId { text: work.id.text.clone() }, entry: shown_id(work.call), command: work.command.clone() } for work in works]
+}
+
+fn shown_model(model: conversation.Model) -> contract.conversation.Model { contract.conversation.Model { name: model.name.clone(), effort: model.effort.clone() } }
+
+fn shown_usage(usage: conversation.Usage) -> contract.conversation.Usage {
+    contract.conversation.Usage { context_tokens: usage.context_tokens, window_tokens: usage.window_tokens, cost_in_microdollars: usage.cost_in_microdollars }
+}

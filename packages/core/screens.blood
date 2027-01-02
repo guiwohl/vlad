@@ -1,0 +1,73 @@
+namespace core
+
+pub fn Core.visited(mut core: Core, visit: core.conversations.Visit, now_ms: u64) -> Vec<Request> {
+    let reaction = core.subjects.agent_visited(visit, now_ms)
+    core.publish(reaction)
+}
+
+pub fn Core.hung_up(mut core: Core, exchange: core.conversations.ExchangeId, now_ms: u64) { core.subjects.conversations.hung_up(exchange, now_ms) }
+
+pub fn Core.clock_says(mut core: Core, wall_ms: u64) { core.subjects.conversations.clock_says(wall_ms) }
+
+pub fn Core.equip(mut core: Core, equipment: core.conversations.Equipment) { core.subjects.conversations.equip(equipment.clone()) }
+
+pub fn Core.knows_caller(core: Core, terminal: contract.TerminalId, process: u64) -> bool { core.subjects.conversations.knows_caller(terminal, process) }
+
+pub fn Core.process_of(core: Core, terminal: contract.TerminalId) -> Option<u32> { core.subjects.terminals.process_of(terminal) }
+
+fn Subjects.agent_visited(mut subjects: Subjects, visit: core.conversations.Visit, now_ms: u64) -> Reaction {
+    let before = subjects.conversations.status(visit.terminal)
+    let reaction = subjects.conversations.visited(visit, now_ms)
+    let after = subjects.conversations.status(visit.terminal)
+    if before != after && after is .Some(report) && (before.is_some() || report != .Finished) {
+        reaction.then(subjects.organisation.hear(visit.terminal, .HookReported(report), now_ms))
+    }
+    reaction
+}
+
+fn Subjects.give_screens(mut subjects: Subjects, mut reaction: Reaction) {
+    for at in 0..reaction.requests.len() {
+        let .Terminal(asked) = reaction.requests[at] else { continue }
+        let launch = match asked.action {
+            .Open(launch) | .StartAgain(launch) => launch.clone()
+            _ => continue
+        }
+        let terminal = asked.terminal
+        let is_again = asked.action is .StartAgain(_)
+        subjects.conversations.forget(terminal)
+        reaction.renewed.push(.Conversation(terminal))
+        let .Some(equipment) = subjects.equipment_for(terminal) else { continue }
+        let .Command(words) = launch.program else { continue }
+        let given = launch.clone()
+        let more = words.clone()
+        more.append_move(["--plugin-dir", equipment.folder.clone()])
+        given.program = .Command(more)
+        given.variables = [core.terminals.Variable { name: "VLAD_FEED_SOCKET", value: equipment.socket.clone() }]
+        subjects.conversations.expect(terminal)
+        reaction.requests[at] = .Terminal(core.terminals.Request { terminal, action: if is_again { .StartAgain(given) } else { .Open(given) } })
+    }
+}
+
+priv fn Subjects.equipment_for(subjects: Subjects, terminal: contract.TerminalId) -> Option<core.conversations.Equipment> {
+    if !wants_screens(subjects.settings) || !subjects.organisation.is_claude(terminal) { return .None }
+    subjects.conversations.equipment()
+}
+
+priv fn wants_screens(settings: core.settings.State) -> bool { settings.value("agents.screen") is .Some(.Toggle(true)) }
+
+fn Subjects.conversation_of(subjects: Subjects, terminal: contract.TerminalId) -> contract.conversation.Snapshot {
+    subjects.conversations.snapshot(terminal) ?? core.conversations.unheard(subjects.hindrance_at(terminal), contract.Timestamp { unix_milliseconds: subjects.conversations.wall_ms() })
+}
+
+fn Subjects.obey_conversation(mut subjects: Subjects, terminal: contract.TerminalId, command: contract.conversation.Command, asker: Asker, now_ms: u64) -> Reaction {
+    if subjects.lacks(.Conversation(terminal)) { return Reaction.refusing(asker, refusal(.Missing, "That terminal no longer exists.")) }
+    if !subjects.conversations.holds(terminal) { return Reaction.refusing(asker, refusal(.Failed, core.conversations.reason(subjects.hindrance_at(terminal)))) }
+    subjects.conversations.obey(terminal, command, asker, now_ms)
+}
+
+priv fn Subjects.hindrance_at(subjects: Subjects, terminal: contract.TerminalId) -> contract.conversation.Hindrance {
+    if subjects.organisation.is_shell(terminal) { return .NoAgent }
+    if !subjects.organisation.is_claude(terminal) { return .AgentHasNone }
+    if std.os.target() is .Windows { return .SystemHasNone }
+    if wants_screens(subjects.settings) { .StartedWithoutIt } else { .SettingIsOff }
+}

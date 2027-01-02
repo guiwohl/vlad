@@ -1,0 +1,71 @@
+namespace core.conversations
+
+fn Screen.hear_lines(mut screen: Screen, visit: Visit, lines: Vec<str>, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.asking(giving(visit.visitor.exchange, .Page("{}")))
+    for line in lines {
+        let .Some(parsed) = core.claude_feed.parsed(line) else { continue }
+        let heading = core.claude_feed.heading_of(parsed)
+        if screen.epoch != .Some(visit.epoch.clone()) {
+            if screen.epoch.is_some() && heading.sequence != 1 { continue }
+            screen.begin_epoch(visit)
+        }
+        if heading.sequence <= screen.heard { continue }
+        screen.heard = heading.sequence
+        for told in screen.ear.hear(parsed) { reaction.then(screen.hear_told(told, heading.at_ms, now_ms)) }
+    }
+    if !screen.is_busy() {
+        for stopping in screen.stopping { reaction.then(core.Reaction.answering(stopping.asker, .Nothing)) }
+        screen.stopping = []
+    }
+    reaction
+}
+
+fn Screen.begin_epoch(mut screen: Screen, visit: Visit) {
+    screen.epoch = .Some(visit.epoch.clone())
+    screen.process = .Some(visit.visitor.process)
+    screen.heard = 0
+    screen.ear = core.claude_feed.Ear.of(visit.epoch)
+    screen.orders = []
+    screen.decisions = []
+}
+
+fn Screen.hear_told(mut screen: Screen, told: Told, at_ms: u64, now_ms: u64) -> core.Reaction {
+    match told {
+        .Introduced(introduction) => {
+            let reaction = screen.set_feed(.Live)
+            if screen.hearing is .NotYet(_) { screen.hearing = .Unattended(.Some(now_ms + LOST_AFTER_MS)) }
+            if screen.talk.session.text != introduction.session {
+                reaction.then(screen.hear_event(.SessionBegan(conversation.SessionId { text: introduction.session.clone() }), at_ms))
+            }
+            reaction
+        }
+        .Happened(event) => {
+            let is_mode = event is .ModeIs(_)
+            let reaction = screen.hear_event(event.clone(), at_ms)
+            if is_mode { reaction.then(screen.mode_told()) }
+            reaction
+        }
+        .RequestSettled { request, by } => screen.request_settled(request, by, at_ms)
+        .PromptTaken(_) => screen.prompt_taken()
+        .Carried { order, words } => screen.carried(order, words)
+        .NotCarried { order, .. } => screen.not_carried(order)
+    }
+}
+
+fn Screen.await_orders(mut screen: Screen, visit: Visit) -> core.Reaction {
+    let exchange = visit.visitor.exchange
+    if screen.epoch != .Some(visit.epoch.clone()) { return core.Reaction.asking(giving(exchange, .Forbidden)) }
+    let reaction = core.Reaction.none()
+    if screen.orders_at is .Some(older) { reaction.requests.push(giving(older, .Page("[]"))) }
+    screen.orders_at = .Some(exchange)
+    screen.hearing = .Attended
+    if screen.feed is .Lost(_) { reaction.then(screen.set_feed(.Live)) }
+    reaction
+}
+
+fn Screen.await_decision(mut screen: Screen, visit: Visit, request: u64) -> core.Reaction {
+    let exchange = visit.visitor.exchange
+    if screen.epoch != .Some(visit.epoch.clone()) { return core.Reaction.asking(giving(exchange, .Forbidden)) }
+    screen.decisions_at.push(AwaitingDecision { exchange, request: "${visit.epoch}.$request" })
+    core.Reaction { requests: screen.hand_over_decisions(), ..core.Reaction.none() }
+}

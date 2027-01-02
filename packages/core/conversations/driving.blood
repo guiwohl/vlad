@@ -1,0 +1,103 @@
+namespace core.conversations
+
+priv const TAKEN_WITHIN_MS: u64 = 4_000
+
+@derive(Eq, Show) priv enum Drive {
+    Offering { order: u64 }
+    Entering { kept: str }
+    Holding { order: u64, mode: conversation.PermissionMode }
+    Switching { mode: conversation.PermissionMode, from: conversation.PermissionMode, presses: u64 }
+}
+
+@derive(Eq, Show) priv struct Driving { asker: core.Asker, drive: Drive, until_ms: u64 }
+
+fn Screen.say(mut screen: Screen, words: str, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    if words.trim().is_empty() { return refused(asker, .Invalid, "The prompt is empty.") }
+    if screen.refusal_to_drive() is .Some(refusal) { return core.Reaction.refusing(asker, refusal) }
+    let order = screen.order(.PutInTheBox(words.clone()))
+    screen.driving = .Some(Driving { asker, drive: .Offering(order), until_ms: now_ms + TAKEN_WITHIN_MS })
+    core.Reaction.none()
+}
+
+fn Screen.set_mode(mut screen: Screen, mode: conversation.PermissionMode, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    if screen.refusal_to_drive() is .Some(refusal) { return core.Reaction.refusing(asker, refusal) }
+    if screen.talk.mode == .Some(mode.clone()) { return core.Reaction.answering(asker, .Nothing) }
+    let order = screen.order(.HoldChecks)
+    screen.driving = .Some(Driving { asker, drive: .Holding { order, mode: mode.clone() }, until_ms: now_ms + TAKEN_WITHIN_MS })
+    core.Reaction.none()
+}
+
+fn Screen.refusal_to_drive(screen: Screen) -> Option<contract.Refusal> {
+    if screen.driving.is_some() { return .Some(core.refusal(.Occupied, "The agent is still taking what came before.")) }
+    if screen.is_asking() { return .Some(core.refusal(.Occupied, "The agent waits for an answer first.")) }
+    .None
+}
+
+fn Screen.carried(mut screen: Screen, order: u64, words: str) -> core.Reaction {
+    let .Some(driving) = screen.driving.clone() else { return core.Reaction.none() }
+    match driving.drive {
+        .Offering(expected) => {
+            if expected != order { return core.Reaction.none() }
+            if screen.is_asking() { return screen.give_up("The agent asked something meanwhile, so nothing was sent.") }
+            screen.driving = .Some(Driving { drive: .Entering(words.clone()), ..driving.clone() })
+            core.Reaction.asking(screen.keys(core.claude_feed.ENTER))
+        }
+        .Holding { order: expected, mode } => {
+            if expected != order { return core.Reaction.none() }
+            let from = screen.talk.mode.clone() ?? conversation.PermissionMode.AskEach
+            screen.press_for_mode(driving, mode, from, 0)
+        }
+        .Entering(_) | .Switching { .. } => core.Reaction.none()
+    }
+}
+
+fn Screen.not_carried(mut screen: Screen, order: u64) -> core.Reaction {
+    let .Some(driving) = screen.driving else { return core.Reaction.none() }
+    match driving.drive {
+        .Offering(expected) | .Holding { order: expected, .. } => if expected == order { screen.give_up("The agent did not take it.") } else { core.Reaction.none() }
+        .Entering(_) | .Switching { .. } => core.Reaction.none()
+    }
+}
+
+fn Screen.prompt_taken(mut screen: Screen) -> core.Reaction {
+    let .Some(Driving { asker, drive: .Entering(kept), .. }) = screen.driving.clone() else { return core.Reaction.none() }
+    screen.driving = .None
+    if !kept.is_empty() { let _ = screen.order(.PutBackInTheBox(kept)) }
+    core.Reaction.answering(asker, .Nothing)
+}
+
+fn Screen.mode_told(mut screen: Screen) -> core.Reaction {
+    let .Some(driving) = screen.driving.clone() else { return core.Reaction.none() }
+    let .Switching { mode, from, presses } = driving.drive else { return core.Reaction.none() }
+    let .Some(present) = screen.talk.mode.clone() else { return core.Reaction.none() }
+    if present == mode {
+        screen.driving = .None
+        let _ = screen.order(.ReleaseChecks)
+        return core.Reaction.answering(driving.asker, .Nothing)
+    }
+    if present == from || presses >= core.claude_feed.MOST_MODES { return screen.give_up("This session does not offer that mode.") }
+    screen.press_for_mode(driving, mode, from, presses)
+}
+
+fn Screen.press_for_mode(
+    mut screen: Screen, driving: Driving, mode: conversation.PermissionMode, from: conversation.PermissionMode, presses: u64,
+) -> core.Reaction {
+    if screen.is_asking() { return screen.give_up("The agent waits for an answer first.") }
+    screen.driving = .Some(Driving { drive: .Switching { mode: mode.clone(), from: from.clone(), presses: presses + 1 }, ..driving.clone() })
+    core.Reaction.asking(screen.keys(core.claude_feed.NEXT_MODE))
+}
+
+fn Screen.give_up(mut screen: Screen, words: str) -> core.Reaction {
+    let .Some(driving) = screen.driving.clone() else { return core.Reaction.none() }
+    screen.driving = .None
+    match driving.drive {
+        .Offering(_) => {}
+        .Entering(kept) => { let _ = screen.order(.PutBackInTheBox(kept)) }
+        .Holding { .. } | .Switching { .. } => { let _ = screen.order(.ReleaseChecks) }
+    }
+    refused(driving.asker, .Failed, words)
+}
+
+priv fn refused(asker: core.Asker, kind: contract.RefusalKind, words: str) -> core.Reaction {
+    core.Reaction.refusing(asker, core.refusal(kind, words.clone()))
+}

@@ -1,0 +1,202 @@
+namespace core.claude_feed
+
+@derive(Copy, Eq, Show, bind.Pack) priv enum Standing { Growing, Called }
+
+@derive(Eq, Show, bind.Pack) priv struct Block { author: conversation.Author, key: str, entry: conversation.EntryId, voice: conversation.Voice, standing: Standing }
+
+@derive(Copy, Eq, Show, bind.Pack) priv enum Dialog { Closed, Open }
+
+@derive(Eq, Show, bind.Pack) pub struct Ear {
+    epoch: str
+    blocks: Vec<Block>
+    last_prompt: Option<str>
+    dialog: Dialog
+    model: Option<conversation.Model>
+}
+
+pub fn Ear.of(epoch: str) -> Ear { Ear { epoch: epoch.clone(), blocks: [], last_prompt: .None, dialog: .Closed, model: .None } }
+
+pub fn Ear.hear(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    match text_or_nothing(line, "kind") {
+        "hello" => ear.introduced(line)
+        "turn-start" => ear.turn_began(line)
+        "turn-end" => ear.turn_ended(line)
+        "step-start" => ear.step_began(line)
+        "step-end" => {
+            let author = author_of(line)
+            ear.blocks.retain({ block => block.author != author })
+            []
+        }
+        "piece" => ear.piece(line)
+        "row" => ear.row(line)
+        "tool-start" => [happened(.CallBegan { author: author_of(line), entry: entry_named(text_or_nothing(line, "call")), tool: tool_of(text_or_nothing(line, "tool"), input_of(line)) })]
+        "tool-end" => tool_ended(line)
+        "request" => ear.requested(line)
+        "request-answered" => [.RequestSettled { request: ear.request_named(line), by: settler_named(text_or_nothing(line, "by")) }]
+        "mode" => [happened(.ModeIs(mode_named(text_or_nothing(line, "mode"))))]
+        "state" => ear.state_changed(line)
+        "hook" => if text_or_nothing(line, "name") == "UserPromptSubmit" { [.PromptTaken(text_or_nothing(input_named(line, "told"), "prompt"))] } else { [] }
+        "usage" => usage_told(line)
+        "done" => done(line)
+        _ => []
+    }
+}
+
+fn happened(move event: conversation.Event) -> core.conversations.Told { .Happened(move event) }
+
+fn entry_named(name: str) -> conversation.EntryId { conversation.EntryId { text: name.clone() } }
+
+fn author_of(line: std.json.Value) -> conversation.Author {
+    if text_in(line, "agent") is .Some(agent) { .Subagent(conversation.SubagentId { text: agent }) } else { .Main }
+}
+
+fn input_named(line: std.json.Value, name: str) -> std.json.Value { member(line, name) ?? .Null }
+
+fn input_of(line: std.json.Value) -> std.json.Value { input_named(line, "input") }
+
+priv fn Ear.introduced(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let told: Vec<core.conversations.Told> = [.Introduced(core.conversations.Introduction { session: text_or_nothing(line, "session"), model: text_in(line, "model") })]
+    if text_in(line, "mode") is .Some(mode) { told.push(happened(.ModeIs(mode_named(mode)))) }
+    if text_in(line, "model") is .Some(name) { told.append_move(ear.model_is(conversation.Model { name, effort: .None })) }
+    told
+}
+
+priv fn Ear.model_is(mut ear: Ear, model: conversation.Model) -> Vec<core.conversations.Told> {
+    if ear.model == .Some(model.clone()) { return [] }
+    ear.model = .Some(model.clone())
+    [happened(.ModelIs(model.clone()))]
+}
+
+priv fn Ear.step_began(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let author = author_of(line)
+    ear.blocks.retain({ block => block.author != author })
+    let .Some(name) = text_in(line, "model") else { return [] }
+    if author != .Main { return [] }
+    ear.model_is(conversation.Model { name, effort: text_in(line, "effort") })
+}
+
+priv fn Ear.turn_began(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    if author_of(line) != .Main { return [] }
+    let turn = text_or_nothing(line, "turn")
+    let text = text_or_nothing(line, "text")
+    let told: Vec<core.conversations.Told> = []
+    if ear.last_prompt != .Some(text.clone()) && !text.is_empty() {
+        told.push(happened(.Prompted { author: .Main, entry: entry_named("$turn.prompt"), prompt: conversation.Prompt { speaker: .Person, text, pictures: [] } }))
+    }
+    ear.last_prompt = .None
+    told.push(happened(.TurnBegan(conversation.TurnId { text: turn })))
+    told
+}
+
+priv fn Ear.turn_ended(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let author = author_of(line)
+    ear.blocks.retain({ block => block.author != author })
+    if author != .Main { return [] }
+    let reason = text_or_nothing(line, "reason")
+    let ending: conversation.TurnEnding = match reason {
+        "answer" => .Answered
+        "aborted" => .Stopped
+        _ => .Failed(reason.clone())
+    }
+    [happened(.TurnEnded { turn: conversation.TurnId { text: text_or_nothing(line, "turn") }, ending, lasted_ms: number_in(line, "duration") })]
+}
+
+priv fn Ear.piece(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let author = author_of(line)
+    let key = "${text_or_nothing(line, "turn")}.${number_in(line, "step") ?? 0}.${number_in(line, "block") ?? 0}"
+    let text = text_or_nothing(line, "text")
+    match text_or_nothing(line, "part") {
+        "tool" => {
+            let entry = entry_named(text_or_nothing(line, "call"))
+            ear.blocks.push(Block { author: author.clone(), key, entry: entry.clone(), voice: .Said, standing: .Called })
+            [happened(.CallPrepared { author, entry, name: text_or_nothing(line, "tool") })]
+        }
+        "input" => {
+            for block in ear.blocks {
+                if block.key == key && block.author == author && block.standing == .Called { return [happened(.CallInputGrew { entry: block.entry.clone(), by_bytes: text.len() })] }
+            }
+            []
+        }
+        part => {
+            let voice: conversation.Voice = if part == "thinking" { .Thought } else { .Said }
+            if !ear.blocks.any({ block => block.key == key && block.author == author }) {
+                ear.blocks.push(Block { author: author.clone(), key: key.clone(), entry: entry_named(key), voice, standing: .Growing })
+            }
+            [happened(.Wrote { author, entry: entry_named(key), voice, text })]
+        }
+    }
+}
+
+priv fn Ear.state_changed(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let dialog: Dialog = if text_in(line, "waitingFor") == .Some("dialog open") { .Open } else { .Closed }
+    if dialog == ear.dialog { return [] }
+    ear.dialog = dialog
+    [happened(if dialog == .Open { .PanelOpened } else { .PanelClosed })]
+}
+
+fn Ear.take_block(mut ear: Ear, author: conversation.Author, voice: conversation.Voice) -> Option<conversation.EntryId> {
+    let at = ear.blocks.find_index({ block => block.author == author && block.voice == voice && block.standing == .Growing })?
+    let entry = ear.blocks[at].entry.clone()
+    let _ = ear.blocks.try_remove(at)
+    .Some(entry)
+}
+
+fn Ear.request_named(ear: Ear, line: std.json.Value) -> str { "${ear.epoch}.${number_in(line, "request") ?? 0}" }
+
+priv fn Ear.requested(ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let name = text_or_nothing(line, "tool")
+    let input = input_of(line)
+    let id = ear.request_named(line)
+    let author = author_of(line)
+    let told: Vec<core.conversations.Told> = []
+    let tool = if text_in(line, "before") is .Some(before) { conversation.Tool.Change(difference_foreseen(input, before)) } else { tool_of(name, input) }
+    let call = text_in(line, "call")
+    let entry = entry_named(call ?? id)
+    if call.is_none() { told.push(happened(.CallBegan { author: author.clone(), entry: entry.clone(), tool: tool.clone() })) }
+    else if text_in(line, "before").is_some() { told.push(happened(.CallIs { entry: entry.clone(), tool: tool.clone() })) }
+    let asked: conversation.Asked = match name {
+        "AskUserQuestion" => .Questions(questions_in(input))
+        "ExitPlanMode" => .Plan(text_or_nothing(input, "plan"))
+        _ => .Permission { tool, standing_rules: rules_in(items_in(line, "suggestions")) }
+    }
+    told.push(happened(.Requested(conversation.Request { id: conversation.RequestId { text: id }, author, call: entry, asked })))
+    told
+}
+
+priv fn settler_named(name: str) -> core.conversations.SettledBy {
+    match name {
+        "vlad" => .Vlad
+        "own-hook" => .Agent
+        _ => .Terminal
+    }
+}
+
+priv fn tool_ended(line: std.json.Value) -> Vec<core.conversations.Told> {
+    let entry = entry_named(text_or_nothing(line, "call"))
+    let text = text_or_nothing(line, "text")
+    let told: Vec<core.conversations.Told> = []
+    if text_in(line, "denied") is .Some(words) { return [happened(.CallEnded { entry, outcome: .Refused(words) })] }
+    if is_set(line, "failed") { return [happened(.CallEnded { entry, outcome: .Failed(text) })] }
+    if difference_made(input_named(line, "result")) is .Some(difference) { told.push(happened(.CallIs { entry: entry.clone(), tool: .Change(difference) })) }
+    told.push(happened(.CallEnded { entry, outcome: .Succeeded { output: text, pictures: [] } }))
+    told
+}
+
+priv fn usage_told(line: std.json.Value) -> Vec<core.conversations.Told> {
+    let usage = input_named(line, "usage")
+    let context = input_named(usage, "context")
+    let .Some(context_tokens) = number_in(context, "tokens") else { return [] }
+    let cost = if member(input_named(usage, "cost"), "usd") is .Some(.Number(dollars)) { microdollars(dollars.text) } else { 0 }
+    [happened(.UsageIs(conversation.Usage { context_tokens, window_tokens: number_in(context, "window") ?? 0, cost_in_microdollars: cost }))]
+}
+
+priv fn microdollars(dollars: str) -> u64 {
+    let value: Option<f64> = try std.num.parse_f64(dollars)
+    if value is .Some(amount) && amount > 0.0 { (amount * 1_000_000.0).to_u64() } else { 0 }
+}
+
+priv fn done(line: std.json.Value) -> Vec<core.conversations.Told> {
+    let order = number_in(line, "order") ?? 0
+    if text_in(line, "refused") is .Some(words) { return [.NotCarried { order, words }] }
+    [.Carried { order, words: text_or_nothing(input_named(line, "answer"), "text") }]
+}
