@@ -1,0 +1,98 @@
+namespace conversation
+
+@derive(Copy, Eq, Show, bind.Pack) pub enum PermissionMode {
+    AskEach
+    AcceptChanges
+    Planning
+    Automatic
+    Unrestricted
+}
+
+@derive(Copy, Eq, Show, bind.Pack) pub enum Picking {
+    One
+    Several
+}
+
+@derive(Eq, Show, bind.Pack) pub struct Choice {
+    pub label: str
+    pub explanation: str
+}
+
+@derive(Eq, Show, bind.Pack) pub struct Question {
+    pub words: str
+    pub picking: Picking
+    pub choices: Vec<Choice>
+}
+
+@derive(Eq, Show, bind.Pack) pub enum Asked {
+    Permission { kind: ToolKind, standing_rules: Vec<str> }
+    Questions(Vec<Question>)
+    Plan { text: str }
+}
+
+@derive(Eq, Show, bind.Pack) pub struct Request {
+    pub id: RequestId
+    pub author: Author
+    pub call: CallId
+    pub asked: Asked
+}
+
+@derive(Eq, Show, bind.Pack) pub enum Reply {
+    Picked(Vec<u64>)
+    Worded(str)
+}
+
+@derive(Copy, Eq, Show, bind.Pack) pub enum AfterRefusal {
+    GoOn
+    Stop
+}
+
+@derive(Eq, Show, bind.Pack) pub enum Answer {
+    Allow { remark: Option<str> }
+    AllowFromNowOn { rule: u64 }
+    Refuse { words: str, after: AfterRefusal }
+    Replies(Vec<Reply>)
+    ApprovePlan { continue_in: PermissionMode }
+    SendPlanBack { words: str }
+}
+
+@derive(Copy, Eq, Show) pub enum Unfit {
+    AnswersSomethingElse
+    NoSuchRule
+    LeavesAQuestionOpen
+    NoSuchChoice
+    PicksTooMany
+    StaysInPlanning
+}
+
+pub fn Request.admit(request: Request, answer: Answer) fails { Unfit } {
+    match answer {
+        .Allow(_) => if !(request.asked is .Permission { .. }) { fail .AnswersSomethingElse },
+        .Refuse { .. } => if !(request.asked is .Permission { .. }) { fail .AnswersSomethingElse },
+        .AllowFromNowOn(rule) => {
+            let .Permission { standing_rules, .. } = request.asked else { fail .AnswersSomethingElse }
+            if rule >= standing_rules.len() { fail .NoSuchRule }
+        },
+        .Replies(replies) => {
+            let .Questions(questions) = request.asked else { fail .AnswersSomethingElse }
+            if replies.len() != questions.len() { fail .LeavesAQuestionOpen }
+            for i in 0..questions.len() { questions[i].admit(replies[i])? }
+        },
+        .ApprovePlan(mode) => {
+            if !(request.asked is .Plan(_)) { fail .AnswersSomethingElse }
+            if mode == .Planning { fail .StaysInPlanning }
+        },
+        .SendPlanBack(_) => if !(request.asked is .Plan(_)) { fail .AnswersSomethingElse },
+    }
+}
+
+priv fn Question.admit(question: Question, reply: Reply) fails { Unfit } {
+    match reply {
+        .Worded(words) => if words.trim().is_empty() { fail .LeavesAQuestionOpen },
+        .Picked(picks) => {
+            if picks.is_empty() { fail .LeavesAQuestionOpen }
+            if question.picking == .One && picks.len() > 1 { fail .PicksTooMany }
+            for pick in picks { if pick >= question.choices.len() { fail .NoSuchChoice } }
+        },
+    }
+}

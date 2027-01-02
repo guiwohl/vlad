@@ -81,6 +81,7 @@ compiler refuses any that touch a file, a clock, a process or the network.
 | `markdown` | Source to blocks, and editing rules of Markdown | nothing of ours |
 | `vim` | Keys to editing commands | `documents` |
 | `usage` | Meter readings, agent limits and token history, from text to figures | nothing of ours |
+| `conversation` | The conversation of an agent in our own words, and what each event makes of it | nothing of ours |
 | `cursor_request` | Whether a program has asked for a cursor shape, read from its output | nothing of ours |
 | `project` | Files, watching and git of one directory | `machine`, `ordering` |
 | `machine` | What the operating system tells and does: processes, private folders, shared memory, the trash; one form each for Linux, macOS and Windows | nothing of ours |

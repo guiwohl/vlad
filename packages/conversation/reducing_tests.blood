@@ -1,0 +1,165 @@
+namespace conversation
+
+priv fn told(move events: Vec<Event>) -> Conversation fails { Misplaced } {
+    let conversation = Conversation.of(SessionId { text: "one" })
+    for event in move events { conversation.hear(move event)? }
+    conversation
+}
+
+priv fn refusal(mut conversation: Conversation, move event: Event) -> Option<Misplaced> {
+    conversation.hear(move event) catch { problem => return .Some(problem) }
+    .None
+}
+
+priv fn turn(name: str) -> TurnId { TurnId { text: name.clone() } }
+
+priv fn call(name: str) -> CallId { CallId { text: name.clone() } }
+
+priv fn asks(words: str) -> Prompt { Prompt { speaker: .Person(0), text: words.clone() } }
+
+priv fn begins(name: str) -> Event { .TurnBegan { turn: turn(name), prompt: asks("dig") } }
+
+priv fn says(author: Author, part: str, text: str) -> Event {
+    .Wrote { author: author.clone(), part: PartId { text: part.clone() }, voice: .Said, text: text.clone() }
+}
+
+priv fn runs(author: Author, name: str) -> Event {
+    .CallBegan { author: author.clone(), call: call(name), kind: .Command("ls") }
+}
+
+priv fn permission(name: str, about: str) -> Request {
+    Request { id: RequestId { text: name.clone() }, author: .Main, call: call(about), asked: .Permission { kind: .Command("ls"), standing_rules: [] } }
+}
+
+priv fn child() -> Author { .Subagent(SubagentId { text: "child" }) }
+
+priv fn child_begins() -> Event {
+    .SubagentBegan { subagent: SubagentId { text: "child" }, call: call("c1"), description: "look" }
+}
+
+test "running text grows in its own part" {
+    let conversation = told([begins("t1"), says(.Main, "p1", "one "), says(.Main, "p1", "two"), says(.Main, "p2", "three")])?
+    assert conversation.turns[0].parts == [
+        .Written(Writing { id: PartId { text: "p1" }, voice: .Said, text: "one two" }),
+        .Written(Writing { id: PartId { text: "p2" }, voice: .Said, text: "three" }),
+    ]
+}
+
+test "whole text takes the place of the pieces before it" {
+    let whole: Event = .WroteWhole { author: .Main, part: PartId { text: "p1" }, voice: .Said, text: "all" }
+    let conversation = told([begins("t1"), says(.Main, "p1", "a"), move whole])?
+    assert conversation.turns[0].parts == [.Written(Writing { id: PartId { text: "p1" }, voice: .Said, text: "all" })]
+}
+
+test "a call prints while it runs and then ends" {
+    let conversation = told([begins("t1"), runs(.Main, "c1"), .CallPrinted { call: call("c1"), output: "a" }, .CallPrinted { call: call("c1"), output: "b" }])?
+    assert conversation.turns[0].parts == [.Called(ToolCall { id: call("c1"), kind: .Command("ls"), state: .Running("ab") })]
+    conversation.hear(.CallEnded { call: call("c1"), outcome: .Succeeded("ab") })?
+    assert conversation.turns[0].parts == [.Called(ToolCall { id: call("c1"), kind: .Command("ls"), state: .Ended(.Succeeded("ab")) })]
+    assert refusal(mut conversation, .CallEnded { call: call("c1"), outcome: .Stopped }) == .Some(.CallAlreadyEnded)
+}
+
+test "a turn that ends leaves no call running and no request open" {
+    let conversation = told([begins("t1"), runs(.Main, "c1"), .Requested(permission("r1", "c1"))])?
+    assert conversation.activity() == .Asking
+    conversation.hear(.TurnEnded { turn: turn("t1"), ending: .Stopped })?
+    assert conversation.activity() == .Idle
+    assert conversation.requests.is_empty()
+    assert conversation.turns[0].parts == [.Called(ToolCall { id: call("c1"), kind: .Command("ls"), state: .Ended(.Stopped) })]
+}
+
+test "a request settled anywhere is gone, and settling it again is refused" {
+    let conversation = told([begins("t1"), runs(.Main, "c1"), .Requested(permission("r1", "c1")), .RequestSettled(RequestId { text: "r1" })])?
+    assert conversation.activity() == .Working
+    assert refusal(mut conversation, .RequestSettled(RequestId { text: "r1" })) == .Some(.UnknownRequest)
+}
+
+test "a subagent keeps its own parts and outlives the turn that began it" {
+    let conversation = told([begins("t1"), runs(.Main, "c1"), child_begins(), .TurnEnded { turn: turn("t1"), ending: .Answered }])?
+    conversation.hear(says(child(), "p9", "found"))?
+    conversation.hear(runs(child(), "c2"))?
+    conversation.hear(.CallEnded { call: call("c2"), outcome: .Succeeded("ok") })?
+    assert conversation.turns[0].parts.len() == 1
+    assert conversation.subagents[0].parts.len() == 2
+    conversation.hear(.SubagentReported { subagent: SubagentId { text: "child" }, report: .Succeeded("done") })?
+    assert conversation.subagents[0].state == .Reported(.Succeeded("done"))
+}
+
+test "the request of a subagent stays open when the main turn ends" {
+    let request = Request { author: child(), ..permission("r1", "c2") }
+    let conversation = told([begins("t1"), runs(.Main, "c1"), child_begins(), runs(child(), "c2"), .Requested(move request), .TurnEnded { turn: turn("t1"), ending: .Answered }])?
+    assert conversation.activity() == .Asking
+}
+
+test "rewinding removes the turn and all after it" {
+    let conversation = told([begins("t1"), .TurnEnded { turn: turn("t1"), ending: .Answered }, begins("t2"), .TurnEnded { turn: turn("t2"), ending: .Answered }, .RewoundTo(turn("t2"))])?
+    assert conversation.turns.len() == 1
+    assert refusal(mut conversation, .RewoundTo(turn("t2"))) == .Some(.UnknownTurn)
+}
+
+test "rewinding takes along the subagents and requests of what it removes" {
+    let request = Request { author: child(), ..permission("r1", "c2") }
+    let conversation = told([begins("t1"), runs(.Main, "c1"), child_begins(), runs(child(), "c2"), .Requested(move request), .TurnEnded { turn: turn("t1"), ending: .Answered }, .RewoundTo(turn("t1"))])?
+    assert conversation == Conversation.of(SessionId { text: "one" })
+}
+
+test "another session begins empty and keeps mode and model" {
+    let model = Model { name: "large", effort: .Some("high") }
+    let conversation = told([begins("t1"), .ModeIs(.Planning), .ModelIs(model.clone()), .QueueIs(["later"]), .SessionBegan(SessionId { text: "two" })])?
+    let expected = Conversation.of(SessionId { text: "two" })
+    expected.mode = .Some(.Planning)
+    expected.model = .Some(move model)
+    assert conversation == expected
+}
+
+test "a task is told again with each change" {
+    let first = Task { id: TaskId { text: "1" }, subject: "dig", state: .Pending }
+    let conversation = told([.TaskIs(first.clone()), .TaskIs(Task { state: .Doing, ..first.clone() })])?
+    assert conversation.tasks == [Task { state: .Doing, ..first.clone() }]
+    conversation.hear(.TaskDropped(TaskId { text: "1" }))?
+    assert refusal(mut conversation, .TaskDropped(TaskId { text: "1" })) == .Some(.UnknownTask)
+}
+
+test "background work is listed until it ends" {
+    let work = Work { id: WorkId { text: "w1" }, call: call("c1"), command: "sleep" }
+    let conversation = told([.WorkBegan(work.clone())])?
+    assert conversation.works == [work.clone()]
+    assert refusal(mut conversation, .WorkBegan(move work)) == .Some(.WorkAlreadyKnown)
+    conversation.hear(.WorkEnded(WorkId { text: "w1" }))?
+    assert conversation.works.is_empty()
+}
+
+test "a compaction stands where it happened" {
+    let conversation = told([begins("t1"), says(.Main, "p1", "a"), .Compacted("short")])?
+    assert conversation.turns[0].parts[1] == .Compacted("short")
+}
+
+test "a panel in the terminal is an activity until it closes" {
+    let conversation = told([.PanelOpened])?
+    assert conversation.activity() == .PanelInTerminal
+    conversation.hear(.PanelClosed)?
+    assert conversation.activity() == .Idle
+}
+
+test "an ended session has nothing running and hears only a new one" {
+    let conversation = told([begins("t1"), runs(.Main, "c1"), child_begins(), runs(child(), "c2"), .SessionEnded])?
+    assert conversation.activity() == .Over
+    assert conversation.turns[0].state == .Over(.Stopped)
+    assert conversation.subagents[0].state == .Reported(.Stopped)
+    assert conversation.subagents[0].parts == [.Called(ToolCall { id: call("c2"), kind: .Command("ls"), state: .Ended(.Stopped) })]
+    assert refusal(mut conversation, begins("t2")) == .Some(.SessionIsOver)
+    conversation.hear(.SessionBegan(SessionId { text: "one" }))?
+    assert conversation.activity() == .Idle
+}
+
+test "what does not fit is refused and changes nothing" {
+    let conversation = told([begins("t1"), runs(.Main, "c1")])?
+    let before = conversation.clone()
+    assert refusal(mut conversation, begins("t2")) == .Some(.TurnStillOpen)
+    assert refusal(mut conversation, says(child(), "p1", "a")) == .Some(.UnknownSubagent)
+    assert refusal(mut conversation, runs(.Main, "c1")) == .Some(.CallAlreadyKnown)
+    assert refusal(mut conversation, .CallEnded { call: call("c7"), outcome: .Stopped }) == .Some(.UnknownCall)
+    assert refusal(mut conversation, .TurnEnded { turn: turn("t7"), ending: .Answered }) == .Some(.UnknownTurn)
+    assert refusal(mut conversation, .Requested(permission("r1", "c7"))) == .Some(.UnknownCall)
+    assert conversation == before
+}
