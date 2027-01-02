@@ -12,6 +12,9 @@ What is new in each version, in the words a person sees when it is ready. One li
 - The prefix of `vlad tui` may be a single character, and its look and keys have a section of their own in Settings.
 - A core that hangs is told within four seconds of typing, in the window and in `vlad tui`. What you type waits for it.
 - A terminal you also opened on a phone gets its full size back at once when you leave there or come back to the window.
+- Codex tabs no longer mix up their status and conversation: each Codex that Vlad starts or brings back runs on its own, when yours knows how.
+- A Codex you type yourself in a shell may share a server with your others. Vlad then saves no conversation rather than a wrong one.
+- `vlad tab send` now presses Enter for real in Codex too.
 
 ## 0.2.0 - 2026-12-31
 
