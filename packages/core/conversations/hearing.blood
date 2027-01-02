@@ -9,7 +9,10 @@ fn Screen.hear_lines(mut screen: Screen, visit: Visit, lines: Vec<str>, now_ms: 
         if is_known && heading.sequence <= screen.heard { continue }
         if heading.station == .Introducing { reaction.then(screen.begin_epoch(visit)) } else if !is_known { continue }
         screen.heard = heading.sequence
-        for told in screen.ear.hear(parsed) { reaction.then(screen.hear_told(told, heading.at_ms, now_ms)) }
+        for told in screen.ear.hear(parsed) {
+            reaction.then(screen.hear_told(told, heading.at_ms, now_ms))
+            if may_end_a_turn(told) { reaction.then(screen.rested(now_ms)) }
+        }
     }
     if !screen.is_busy() {
         for stopping in screen.stopping { reaction.then(core.Reaction.answering(stopping.asker, .Nothing)) }
@@ -17,6 +20,8 @@ fn Screen.hear_lines(mut screen: Screen, visit: Visit, lines: Vec<str>, now_ms: 
     }
     reaction
 }
+
+priv fn may_end_a_turn(told: Told) -> bool { told is .Rested || told is .AllRecalled || told is .Happened(.TurnEnded { .. }) }
 
 fn Screen.begin_epoch(mut screen: Screen, visit: Visit) -> core.Reaction {
     let is_the_same = screen.epoch == .Some(visit.epoch.clone())
@@ -33,13 +38,20 @@ fn Screen.hear_told(mut screen: Screen, told: Told, at_ms: u64, now_ms: u64) -> 
         .Introduced(introduction) => {
             let reaction = screen.set_feed(.Live)
             if screen.hearing is .NotYet(_) { screen.hearing = .Unattended(.Some(now_ms + LOST_AFTER_MS)) }
+            screen.hold_again(introduction.held)
             reaction.then(screen.hear_event(.SessionBegan(conversation.SessionId { text: introduction.session.clone() }), at_ms))
+            screen.number_the_queue()
             reaction
         }
         .Happened(event) => {
             let is_mode = event is .ModeIs(_)
+            let is_queue = event is .QueueIs(_)
             let is_showing = event is .PanelOpened || event is .TurnBegan(_)
             let reaction = screen.hear_event(event.clone(), at_ms)
+            if is_queue {
+                screen.number_the_queue()
+                reaction.events.push(screen.event(.QueueChanged(screen.queue())))
+            }
             if is_mode { reaction.then(screen.mode_told()) }
             if is_showing { reaction.then(screen.something_shows()) }
             reaction
@@ -58,6 +70,11 @@ fn Screen.hear_told(mut screen: Screen, told: Told, at_ms: u64, now_ms: u64) -> 
         }
         .Recalled(moments) => {
             for moment in moments { let _ = screen.hear_told(moment.told, moment.at_ms, now_ms) }
+            core.Reaction.none()
+        }
+        .Rested => core.Reaction.none()
+        .PictureCame { picture, letters } => {
+            screen.keep_picture(picture, letters)
             core.Reaction.none()
         }
         .AllRecalled => core.Reaction { renewed: [.Conversation(screen.terminal)], ..core.Reaction.none() }
