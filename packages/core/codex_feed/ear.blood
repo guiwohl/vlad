@@ -1,0 +1,153 @@
+namespace core.codex_feed
+
+priv const GREETING: str = "init"
+
+priv const JOINING: str = "join "
+
+priv const ORDERING: str = "order "
+
+@derive(Copy, Eq, Show) priv enum Joining { NotAsked, Asked, Joined }
+
+@derive(Eq, Show) pub struct Ear {
+    shown: Option<str>
+    joining: Joining
+    turn: Option<str>
+    told_entries: Vec<str>
+    pending: Vec<Pending>
+    changes: Vec<KnownChange>
+    model: Option<conversation.Model>
+    out: Vec<str>
+}
+
+pub fn Ear.fresh() -> Ear {
+    Ear { shown: .None, joining: .NotAsked, turn: .None, told_entries: [], pending: [], changes: [], model: .None, out: [] }
+}
+
+pub fn Ear.connected(mut ear: Ear) {
+    ear.call(GREETING, "initialize", "{\"clientInfo\":{\"name\":\"vlad\",\"title\":\"Vlad\",\"version\":\"1\"},\"capabilities\":{\"experimentalApi\":true,\"requiredHumanApproval\":true}}")
+}
+
+pub fn Ear.take_out(mut ear: Ear) -> Vec<str> { std.mem.take(mut ear.out) }
+
+pub fn Ear.shows(mut ear: Ear, thread: str) -> Vec<core.conversations.Told> {
+    if ear.shown == .Some(thread.clone()) { return [] }
+    ear.shown = .Some(thread.clone())
+    ear.joining = .NotAsked
+    ear.turn = .None
+    ear.told_entries = []
+    ear.pending = []
+    ear.changes = []
+    ear.join()
+    [happened(.SessionBegan(conversation.SessionId { text: thread.clone() }))]
+}
+
+pub fn Ear.hear(mut ear: Ear, line: str) -> Vec<core.conversations.Told> {
+    let message = core.json_fields.read_line(line)
+    let params = core.json_fields.child(message, "params")
+    let .Some(method) = core.json_fields.text_in(message, "method") else { return ear.replied(message) }
+    if method == "serverRequest/resolved" { return ear.resolved(params) }
+    if method == "thread/status/changed" { return ear.status_changed(params) }
+    if core.json_fields.text_in(params, "threadId") != ear.shown || ear.joining != .Joined { return [] }
+    if core.json_fields.member(message, "id") is .Some(id) { return ear.requested(method, id, params) }
+    ear.noticed(method, params)
+}
+
+priv fn Ear.noticed(mut ear: Ear, method: str, params: std.json.Value) -> Vec<core.conversations.Told> {
+    match method {
+        "turn/started" => ear.turn_began(core.json_fields.child(params, "turn"))
+        "turn/completed" => ear.turn_ended(core.json_fields.child(params, "turn"))
+        "item/started" => ear.item_began(core.json_fields.child(params, "item"))
+        "item/completed" => ear.item_ended(core.json_fields.child(params, "item"))
+        "item/agentMessage/delta" => [written(params, core.json_fields.text_or_nothing(params, "itemId"), .Said)]
+        "item/plan/delta" => [written(params, core.json_fields.text_or_nothing(params, "itemId"), .Said)]
+        "item/reasoning/summaryTextDelta" => [written(params, "${core.json_fields.text_or_nothing(params, "itemId")}.thought", .Thought)]
+        "item/commandExecution/outputDelta" => [happened(.CallPrinted { entry: entry_named(core.json_fields.text_or_nothing(params, "itemId")), output: core.json_fields.text_or_nothing(params, "delta") })]
+        "thread/settings/updated" => ear.settled_on(core.json_fields.child(params, "threadSettings"), "sandboxPolicy")
+        "thread/tokenUsage/updated" => usage_told(core.json_fields.child(params, "tokenUsage"))
+        _ => []
+    }
+}
+
+priv fn Ear.replied(mut ear: Ear, message: std.json.Value) -> Vec<core.conversations.Told> {
+    let .Some(id) = core.json_fields.text_in(message, "id") else { return [] }
+    let refusal = core.json_fields.member(message, "error").map { move error => core.json_fields.text_or_nothing(error, "message") }
+    let result = core.json_fields.child(message, "result")
+    if id == GREETING {
+        if refusal.is_some() { return [] }
+        ear.out.push("{\"method\":\"initialized\"}")
+        return [.Introduced(core.conversations.Introduction { session: "", held: [] })]
+    }
+    if id.starts_with(JOINING) {
+        if ear.shown != .Some(id[JOINING.len()..].clone()) { return [] }
+        if refusal.is_some() {
+            ear.joining = .NotAsked
+            return []
+        }
+        return ear.joined(result)
+    }
+    if !id.starts_with(ORDERING) { return [] }
+    let number: Option<u64> = try std.num.parse_u64(id[ORDERING.len()..].clone())
+    let .Some(number) = number else { return [] }
+    if refusal is .Some(words) { return [.NotCarried { order: number, words: .Some(words.clone()) }] }
+    [.Carried { order: number, given: .Nothing }]
+}
+
+priv fn Ear.status_changed(mut ear: Ear, params: std.json.Value) -> Vec<core.conversations.Told> {
+    let is_working = core.json_fields.text_in(core.json_fields.child(params, "status"), "type") == .Some("active")
+    if is_working && core.json_fields.text_in(params, "threadId") == ear.shown { ear.join() }
+    []
+}
+
+priv fn Ear.join(mut ear: Ear) {
+    let .Some(thread) = ear.shown.clone() else { return }
+    if ear.joining != .NotAsked { return }
+    ear.joining = .Asked
+    ear.call("${JOINING}$thread", "thread/resume", "{\"threadId\":${core.json_fields.quoted(thread)}}")
+}
+
+priv fn Ear.joined(mut ear: Ear, result: std.json.Value) -> Vec<core.conversations.Told> {
+    ear.joining = .Joined
+    let told = ear.settled_on(result, "sandbox")
+    for turn in core.json_fields.items_in(core.json_fields.child(result, "thread"), "turns") {
+        told.append_move(ear.turn_began(turn))
+        for item in core.json_fields.items_in(turn, "items") { told.append_move(ear.item_recalled(item)) }
+        if core.json_fields.text_in(turn, "status") != .Some("inProgress") { told.append_move(ear.turn_ended(turn)) }
+    }
+    told
+}
+
+priv fn Ear.turn_began(mut ear: Ear, turn: std.json.Value) -> Vec<core.conversations.Told> {
+    let id = core.json_fields.text_or_nothing(turn, "id")
+    if ear.turn == .Some(id.clone()) { return [] }
+    ear.turn = .Some(id.clone())
+    [happened(.TurnBegan(conversation.TurnId { text: id }))]
+}
+
+priv fn Ear.turn_ended(mut ear: Ear, turn: std.json.Value) -> Vec<core.conversations.Told> {
+    let id = core.json_fields.text_or_nothing(turn, "id")
+    if ear.turn != .Some(id.clone()) { return [] }
+    ear.turn = .None
+    let ending: conversation.TurnEnding = match core.json_fields.text_or_nothing(turn, "status") {
+        "completed" => .Answered
+        "interrupted" => .Stopped
+        _ => .Failed(core.json_fields.text_or_nothing(core.json_fields.child(turn, "error"), "message"))
+    }
+    [happened(.TurnEnded { turn: conversation.TurnId { text: id }, ending, lasted_ms: core.json_fields.number_in(turn, "durationMs") })]
+}
+
+fn Ear.call(mut ear: Ear, id: str, method: str, params: str) {
+    ear.out.push("{\"id\":${core.json_fields.quoted(id)},\"method\":\"$method\",\"params\":$params}")
+}
+
+priv fn written(params: std.json.Value, entry: str, voice: conversation.Voice) -> core.conversations.Told {
+    happened(.Wrote { author: .Main, entry: entry_named(entry), voice, text: core.json_fields.text_or_nothing(params, "delta") })
+}
+
+priv fn usage_told(usage: std.json.Value) -> Vec<core.conversations.Told> {
+    let .Some(context_tokens) = core.json_fields.number_in(core.json_fields.child(usage, "last"), "totalTokens") else { return [] }
+    [happened(.UsageIs(conversation.Usage { context_tokens, window_tokens: core.json_fields.number_in(usage, "modelContextWindow") ?? 0, cost_in_microdollars: 0 }))]
+}
+
+fn happened(move event: conversation.Event) -> core.conversations.Told { .Happened(move event) }
+
+fn entry_named(name: str) -> conversation.EntryId { conversation.EntryId { text: name.clone() } }

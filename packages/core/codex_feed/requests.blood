@@ -1,0 +1,115 @@
+namespace core.codex_feed
+
+priv const AMENDMENT: str = "acceptWithExecpolicyAmendment"
+
+priv const FOR_THE_SESSION: str = "acceptForSession"
+
+@derive(Eq, Show) priv enum Wanted {
+    Decision { rules: Vec<str> }
+    Answers { questions: Vec<str>, choices: Vec<Vec<str>> }
+}
+
+@derive(Copy, Eq, Show) priv enum Answerer { Nobody, Vlad }
+
+@derive(Eq, Show) priv struct Pending { request: str, server_id: str, wanted: Wanted, answered_by: Answerer }
+
+fn Ear.requested(mut ear: Ear, method: str, id: std.json.Value, params: std.json.Value) -> Vec<core.conversations.Told> {
+    let item = core.json_fields.text_or_nothing(params, "itemId")
+    let server_id = core.json_fields.written(id)
+    let request = "$item.$server_id"
+    let asked: conversation.Asked = match method {
+        "item/commandExecution/requestApproval" => {
+            let offered = rules_offered(params)
+            ear.pending.push(Pending { request: request.clone(), server_id, wanted: .Decision(offered.decisions), answered_by: .Nobody })
+            let tool: conversation.Tool = .Command { line: core.json_fields.text_or_nothing(params, "command"), explanation: core.json_fields.text_or_nothing(params, "reason") }
+            .Permission { tool, standing_rules: offered.names }
+        }
+        "item/fileChange/requestApproval" => {
+            let .Some(difference) = ear.change_of(item) else { return [] }
+            ear.pending.push(Pending { request: request.clone(), server_id, wanted: .Decision([core.json_fields.quoted(FOR_THE_SESSION)]), answered_by: .Nobody })
+            .Permission { tool: .Change(difference), standing_rules: ["Do not ask again for these files in this session"] }
+        }
+        "item/tool/requestUserInput" => {
+            let questions = core.json_fields.items_in(params, "questions")
+            let wanted: Wanted = .Answers {
+                questions: [core.json_fields.text_or_nothing(question, "id") for question in questions],
+                choices: [[core.json_fields.text_or_nothing(option, "label") for option in core.json_fields.items_in(question, "options")] for question in questions],
+            }
+            ear.pending.push(Pending { request: request.clone(), server_id, wanted, answered_by: .Nobody })
+            .Questions([question_of(question) for question in questions])
+        }
+        _ => return []
+    }
+    [happened(.Requested(conversation.Request { id: conversation.RequestId { text: request }, author: .Main, call: entry_named(item), asked }))]
+}
+
+pub fn Ear.answer(mut ear: Ear, request: conversation.RequestId, answer: conversation.Answer) {
+    let .Some(at) = ear.pending.find_index({ pending => pending.request == request.text }) else { return }
+    let result = match ear.pending[at].wanted {
+        .Decision(rules) => "{\"decision\":${decision_for(answer, rules)}}"
+        .Answers { questions, choices } => "{\"answers\":{${answers_to(answer, questions, choices)}}}"
+    }
+    ear.pending[at].answered_by = .Vlad
+    ear.out.push("{\"id\":${ear.pending[at].server_id},\"result\":$result}")
+}
+
+fn Ear.resolved(mut ear: Ear, params: std.json.Value) -> Vec<core.conversations.Told> {
+    let server_id = core.json_fields.written(core.json_fields.child(params, "requestId"))
+    let .Some(at) = ear.pending.find_index({ pending => pending.server_id == server_id }) else { return [] }
+    let request = ear.pending[at].request.clone()
+    let by: core.conversations.SettledBy = if ear.pending[at].answered_by == .Vlad { .Vlad } else { .Terminal }
+    let _ = ear.pending.try_remove(at)
+    [.RequestSettled { request, by }]
+}
+
+priv fn Ear.change_of(ear: Ear, item: str) -> Option<conversation.Difference> {
+    let at = ear.changes.find_index({ change => change.item == item })?
+    .Some(ear.changes[at].difference.clone())
+}
+
+priv struct Offered { decisions: Vec<str>, names: Vec<str> }
+
+priv fn rules_offered(params: std.json.Value) -> Offered {
+    let offered = Offered { decisions: [], names: [] }
+    for decision in core.json_fields.items_in(params, "availableDecisions") {
+        if decision is .Str(name) && name == FOR_THE_SESSION {
+            offered.names.push("Do not ask again in this session")
+            offered.decisions.push(core.json_fields.written(decision))
+        }
+        if core.json_fields.member(decision, AMENDMENT) is .Some(amendment) {
+            let words = [word.clone() for word in texts_of(amendment, "execpolicy_amendment")]
+            offered.names.push("Do not ask again for ${std.text.join(words, " ")}")
+            offered.decisions.push(core.json_fields.written(decision))
+        }
+    }
+    offered
+}
+
+priv fn decision_for(answer: conversation.Answer, rules: Vec<str>) -> str {
+    match answer {
+        .AllowFromNowOn(rule) => rules.get_cloned(rule) ?? "\"accept\""
+        .Refuse { after, .. } => if after == .Stop { "\"cancel\"" } else { "\"decline\"" }
+        _ => "\"accept\""
+    }
+}
+
+priv fn answers_to(answer: conversation.Answer, questions: Vec<str>, choices: Vec<Vec<str>>) -> str {
+    let .Replies(replies) = answer else { return "" }
+    let told: Vec<str> = []
+    for at in 0..std.num.min(replies.len(), questions.len()) {
+        let words: Vec<str> = match replies[at] {
+            .Worded(words) => [words.clone()]
+            .Picked(picks) => [choices[at][pick].clone() for pick in picks if pick < choices[at].len()]
+        }
+        told.push("${core.json_fields.quoted(questions[at])}:{\"answers\":[${std.text.join([core.json_fields.quoted(word) for word in words], ",")}]}")
+    }
+    std.text.join(told, ",")
+}
+
+priv fn question_of(question: std.json.Value) -> conversation.Question {
+    let choices = [
+        conversation.Choice { label: core.json_fields.text_or_nothing(option, "label"), explanation: core.json_fields.text_or_nothing(option, "description"), preview: .None }
+        for option in core.json_fields.items_in(question, "options")
+    ]
+    conversation.Question { heading: core.json_fields.text_or_nothing(question, "header"), words: core.json_fields.text_or_nothing(question, "question"), picking: .One, choices }
+}

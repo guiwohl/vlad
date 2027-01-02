@@ -1,0 +1,190 @@
+namespace core.codex_feed
+
+priv const GREETED: str = r#"{"id":"init","result":{"userAgent":"made-up"}}"#
+
+priv const ACTIVE: str = r#"{"method":"thread/status/changed","params":{"threadId":"th-1","status":{"type":"active","activeFlags":[]}}}"#
+
+priv const RESUMED: str = r#"{"id":"join th-1","result":{"thread":{"id":"th-1","turns":[{"id":"t0","status":"completed","items":[{"type":"userMessage","id":"u0","content":[{"type":"text","text":"earlier"}]},{"type":"agentMessage","id":"m0","text":"long ago"}]}]},"model":"gpt-made-up","reasoningEffort":"high","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite"},"collaborationMode":{"mode":"default"}}}"#
+
+priv const TURN: str = r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t1","status":"inProgress"}}}"#
+
+priv const ASKED: str = r#"{"method":"item/started","params":{"threadId":"th-1","turnId":"t1","item":{"type":"userMessage","id":"u1","content":[{"type":"text","text":"please dig"}]}}}"#
+
+priv const RUNS: str = r#"{"method":"item/started","params":{"threadId":"th-1","turnId":"t1","item":{"type":"commandExecution","id":"call-1","command":"touch made.txt","status":"inProgress"}}}"#
+
+priv const ALLOWS: str = r#"{"method":"item/commandExecution/requestApproval","id":0,"params":{"threadId":"th-1","turnId":"t1","itemId":"call-1","command":"touch made.txt","reason":"Make a file","availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["touch"]}},"cancel"]}}"#
+
+priv const PATCHES: str = r#"{"method":"item/started","params":{"threadId":"th-1","turnId":"t1","item":{"type":"fileChange","id":"call-2","status":"inProgress","changes":[{"path":"/p/a.txt","kind":{"type":"update","move_path":null},"diff":"@@ -3,2 +3,2 @@\n same\n-old\n+new\n"},{"path":"/p/b.txt","kind":{"type":"add"},"diff":"first\nsecond\n"}]}}}"#
+
+priv const ALLOWS_PATCH: str = r#"{"method":"item/fileChange/requestApproval","id":"seven","params":{"threadId":"th-1","turnId":"t1","itemId":"call-2","reason":null}}"#
+
+priv const ASKS: str = r#"{"method":"item/tool/requestUserInput","id":2,"params":{"threadId":"th-1","turnId":"t1","itemId":"call-3","questions":[{"id":"first","header":"Head","question":"Proceed?","options":[{"label":"Yes","description":"go"},{"label":"No","description":"stop"}]}]}}"#
+
+priv fn met() -> Ear {
+    let ear = Ear.fresh()
+    ear.connected()
+    let _ = ear.hear(GREETED)
+    let _ = ear.take_out()
+    ear
+}
+
+priv fn joined() -> Ear {
+    let ear = met()
+    let _ = ear.shows("th-1")
+    let _ = ear.hear(RESUMED)
+    let _ = ear.take_out()
+    ear
+}
+
+priv fn events(told: Vec<core.conversations.Told>) -> Vec<conversation.Event> {
+    [event.clone() for heard in told if heard is .Happened(event)]
+}
+
+priv fn heard_in(mut ear: Ear, line: str) -> Vec<conversation.Event> { events(ear.hear(line)) }
+
+priv fn request_in(told: Vec<conversation.Event>) -> conversation.Request fails { std.NotFound } {
+    for event in told { if event is .Requested(request) { return request.clone() } }
+    fail std.NotFound {}
+}
+
+priv fn entry(name: str) -> conversation.EntryId { conversation.EntryId { text: name.clone() } }
+
+test "the server is greeted and then counts as introduced" {
+    let ear = Ear.fresh()
+    ear.connected()
+    assert ear.take_out()[0].contains("\"method\":\"initialize\"")
+    let told = ear.hear(GREETED)
+    assert told[0] is .Introduced { .. }
+    assert ear.take_out() == ["{\"method\":\"initialized\"}"]
+}
+
+test "the thread shown is joined and what was said before is told" {
+    let ear = met()
+    assert events(ear.shows("th-1")) == [conversation.Event.SessionBegan(conversation.SessionId { text: "th-1" })]
+    assert ear.take_out()[0].contains("\"method\":\"thread/resume\"")
+    let told = heard_in(mut ear, RESUMED)
+    assert told.contains(.Prompted { author: .Main, entry: entry("u0"), prompt: conversation.Prompt { speaker: .Person, text: "earlier", pictures: [] } })
+    assert told.contains(.WroteWhole { author: .Main, entry: entry("m0"), voice: .Said, text: "long ago" })
+    assert told.contains(.TurnEnded { turn: conversation.TurnId { text: "t0" }, ending: .Answered, lasted_ms: .None })
+    assert told.contains(.ModeIs(.AskEach))
+    assert told.contains(.ModelIs(conversation.Model { name: "gpt-made-up", effort: .Some("high") }))
+}
+
+test "a thread without a turn is joined once it works" {
+    let ear = met()
+    let _ = ear.shows("th-1")
+    let _ = ear.take_out()
+    let _ = ear.hear(r#"{"id":"join th-1","error":{"code":-1,"message":"no rollout found"}}"#)
+    assert ear.take_out().is_empty()
+    let _ = ear.hear(ACTIVE)
+    assert ear.take_out()[0].contains("thread/resume")
+    let _ = ear.hear(ACTIVE)
+    assert ear.take_out().is_empty()
+}
+
+test "text comes as it is written and then whole" {
+    let ear = joined()
+    assert heard_in(mut ear, TURN) == [conversation.Event.TurnBegan(conversation.TurnId { text: "t1" })]
+    let piece = r#"{"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"t1","itemId":"m1","delta":"hel"}}"#
+    assert heard_in(mut ear, piece) == [conversation.Event.Wrote { author: .Main, entry: entry("m1"), voice: .Said, text: "hel" }]
+    let whole = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"t1","item":{"type":"agentMessage","id":"m1","text":"hello"}}}"#
+    assert heard_in(mut ear, whole) == [conversation.Event.WroteWhole { author: .Main, entry: entry("m1"), voice: .Said, text: "hello" }]
+    let over = r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t1","status":"interrupted","durationMs":90}}}"#
+    assert heard_in(mut ear, over) == [conversation.Event.TurnEnded { turn: conversation.TurnId { text: "t1" }, ending: .Stopped, lasted_ms: .Some(90) }]
+}
+
+test "what another thread does is not told" {
+    let ear = joined()
+    assert heard_in(mut ear, TURN.replace("th-1", "th-2")).is_empty()
+}
+
+test "a command begins, prints and ends" {
+    let ear = joined()
+    assert heard_in(mut ear, RUNS) == [conversation.Event.CallBegan { author: .Main, entry: entry("call-1"), tool: .Command { line: "touch made.txt", explanation: "" } }]
+    let out = r#"{"method":"item/commandExecution/outputDelta","params":{"threadId":"th-1","turnId":"t1","itemId":"call-1","delta":"done"}}"#
+    assert heard_in(mut ear, out) == [conversation.Event.CallPrinted { entry: entry("call-1"), output: "done" }]
+    let ended = RUNS.replace("item/started", "item/completed").replace("\"inProgress\"", "\"failed\",\"aggregatedOutput\":\"no\"")
+    assert heard_in(mut ear, ended) == [conversation.Event.CallEnded { entry: entry("call-1"), outcome: .Failed("no") }]
+}
+
+test "a change to files shows the difference of each" {
+    let ear = joined()
+    let told = heard_in(mut ear, PATCHES)
+    let first = conversation.Difference { path: "/p/a.txt", former: .Shown, hunks: [conversation.Hunk { first_line_before: 3, first_line_after: 3, lines: [.Kept("same"), .Removed("old"), .Added("new")] }] }
+    let second = conversation.Difference { path: "/p/b.txt", former: .NotThere, hunks: [conversation.Hunk { first_line_before: 1, first_line_after: 1, lines: [.Added("first"), .Added("second")] }] }
+    assert told == [
+        conversation.Event.CallBegan { author: .Main, entry: entry("call-2"), tool: .Change(first) },
+        .CallBegan { author: .Main, entry: entry("call-2#1"), tool: .Change(second) },
+    ]
+}
+
+test "a permission is asked, answered and settled by Vlad" {
+    let ear = joined()
+    let _ = heard_in(mut ear, RUNS)
+    let told = heard_in(mut ear, ALLOWS)
+    let request = request_in(told)?
+    assert request.call == entry("call-1")
+    assert request.asked == .Permission { tool: .Command { line: "touch made.txt", explanation: "Make a file" }, standing_rules: ["Do not ask again for touch"] }
+    ear.answer(request.id, .AllowFromNowOn(0))
+    assert ear.take_out() == [r#"{"id":0,"result":{"decision":{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["touch"]}}}}"#]
+    let settled = ear.hear(r#"{"method":"serverRequest/resolved","params":{"threadId":"th-1","requestId":0}}"#)
+    assert settled == [core.conversations.Told.RequestSettled { request: request.id.text.clone(), by: .Vlad }]
+}
+
+test "what the terminal answers is settled by the terminal" {
+    let ear = joined()
+    let _ = heard_in(mut ear, RUNS)
+    let told = heard_in(mut ear, ALLOWS)
+    let request = request_in(told)?
+    let settled = ear.hear(r#"{"method":"serverRequest/resolved","params":{"threadId":"th-1","requestId":0}}"#)
+    assert settled == [core.conversations.Told.RequestSettled { request: request.id.text.clone(), by: .Terminal }]
+}
+
+test "a refusal of a change ends the turn or goes on, as asked" {
+    let ear = joined()
+    let _ = heard_in(mut ear, PATCHES)
+    let request = request_in(heard_in(mut ear, ALLOWS_PATCH))?
+    ear.answer(request.id, .Refuse { words: "", after: .Stop })
+    assert ear.take_out() == [r#"{"id":"seven","result":{"decision":"cancel"}}"#]
+}
+
+test "a question is answered with the labels picked" {
+    let ear = joined()
+    let request = request_in(heard_in(mut ear, ASKS))?
+    assert request.asked is .Questions(_)
+    ear.answer(request.id, .Replies([.Picked([1])]))
+    assert ear.take_out() == [r#"{"id":2,"result":{"answers":{"first":{"answers":["No"]}}}}"#]
+}
+
+test "a request Vlad has no answer for is left to the terminal" {
+    let ear = joined()
+    assert ear.hear(r#"{"method":"mcpServer/elicitation/request","id":9,"params":{"threadId":"th-1"}}"#).is_empty()
+    assert ear.take_out().is_empty()
+}
+
+test "words start a turn, and steer the one that runs" {
+    let ear = joined()
+    let _ = ear.order(1, .Send(core.conversations.Saying { words: "go", paths: [] }))
+    assert ear.take_out() == [r#"{"id":"order 1","method":"turn/start","params":{"threadId":"th-1","input":[{"type":"text","text":"go","text_elements":[]}]}}"#]
+    assert ear.hear(r#"{"id":"order 1","result":{}}"#) == [core.conversations.Told.Carried { order: 1, given: .Nothing }]
+    let _ = heard_in(mut ear, TURN)
+    let _ = ear.order(2, .Send(core.conversations.Saying { words: "left", paths: [] }))
+    let sent = ear.take_out()[0].clone()
+    assert sent.contains("turn/steer") && sent.contains("\"expectedTurnId\":\"t1\"")
+}
+
+test "the running turn is interrupted and a refusal of the server is passed on" {
+    let ear = joined()
+    let _ = heard_in(mut ear, TURN)
+    let _ = ear.order(3, .Interrupt)
+    assert ear.take_out()[0].contains("turn/interrupt")
+    assert ear.hear(r#"{"id":"order 3","error":{"code":-1,"message":"no active turn"}}"#) == [core.conversations.Told.NotCarried { order: 3, words: .Some("no active turn") }]
+}
+
+test "a mode is set on the thread and told back by the server" {
+    let ear = joined()
+    let _ = ear.order(4, .SetMode(.Planning))
+    assert ear.take_out()[0].contains("\"method\":\"thread/settings/update\"")
+    let told = r#"{"method":"thread/settings/updated","params":{"threadId":"th-1","threadSettings":{"model":"gpt-made-up","effort":"high","approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":{"type":"workspaceWrite"},"collaborationMode":{"mode":"plan"}}}}"#
+    assert heard_in(mut ear, told) == [conversation.Event.ModeIs(.Planning)]
+}

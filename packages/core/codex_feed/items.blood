@@ -1,0 +1,82 @@
+namespace core.codex_feed
+
+@derive(Eq, Show) priv struct KnownChange { item: str, difference: conversation.Difference }
+
+fn Ear.item_began(mut ear: Ear, item: std.json.Value) -> Vec<core.conversations.Told> {
+    let id = core.json_fields.text_or_nothing(item, "id")
+    if ear.told_entries.contains(id) { return [] }
+    let tools: Vec<conversation.Tool> = match core.json_fields.text_or_nothing(item, "type") {
+        "userMessage" => {
+            ear.told_entries.push(id.clone())
+            let prompt = conversation.Prompt { speaker: .Person, text: words_of(item), pictures: [] }
+            return [happened(.Prompted { author: .Main, entry: entry_named(id), prompt })]
+        }
+        "commandExecution" => [.Command { line: core.json_fields.text_or_nothing(item, "command"), explanation: "" }]
+        "fileChange" => [.Change(difference.clone()) for difference in differences_of(item)]
+        "mcpToolCall" => [.Borrowed { server: core.json_fields.text_or_nothing(item, "server"), tool: core.json_fields.text_or_nothing(item, "tool"), input: core.json_fields.written(core.json_fields.child(item, "arguments")) }]
+        "webSearch" => [.Search(core.json_fields.text_or_nothing(item, "query"))]
+        _ => return []
+    }
+    ear.told_entries.push(id.clone())
+    let told: Vec<core.conversations.Told> = []
+    for at in 0..tools.len() {
+        if tools[at] is .Change(difference) { ear.changes.push(KnownChange { item: id.clone(), difference: difference.clone() }) }
+        told.push(happened(.CallBegan { author: .Main, entry: entry_named(part_of(id, at)), tool: tools[at].clone() }))
+    }
+    told
+}
+
+fn Ear.item_ended(mut ear: Ear, item: std.json.Value) -> Vec<core.conversations.Told> {
+    let id = core.json_fields.text_or_nothing(item, "id")
+    match core.json_fields.text_or_nothing(item, "type") {
+        "agentMessage" | "plan" => [whole(id, .Said, core.json_fields.text_or_nothing(item, "text"))]
+        "reasoning" => {
+            let summary = std.text.join([part.clone() for part in texts_of(item, "summary")], "\n\n")
+            if summary.is_empty() { [] } else { [whole("$id.thought", .Thought, summary)] }
+        }
+        "commandExecution" => {
+            let output = core.json_fields.text_or_nothing(item, "aggregatedOutput")
+            [ended(id, outcome_of(item, output))]
+        }
+        "fileChange" | "mcpToolCall" | "webSearch" => {
+            let parts = std.num.max(core.json_fields.items_in(item, "changes").len(), 1)
+            [ended(part_of(id, at), outcome_of(item, "")) for at in 0..parts]
+        }
+        _ => []
+    }
+}
+
+fn Ear.item_recalled(mut ear: Ear, item: std.json.Value) -> Vec<core.conversations.Told> {
+    let told = ear.item_began(item)
+    if core.json_fields.text_in(item, "status") != .Some("inProgress") { told.append_move(ear.item_ended(item)) }
+    told
+}
+
+priv fn outcome_of(item: std.json.Value, output: str) -> conversation.Outcome {
+    match core.json_fields.text_or_nothing(item, "status") {
+        "failed" => .Failed(output.clone())
+        "declined" => .Refused("")
+        _ => .Succeeded { output: output.clone(), pictures: [] }
+    }
+}
+
+priv fn whole(entry: str, voice: conversation.Voice, text: str) -> core.conversations.Told {
+    happened(.WroteWhole { author: .Main, entry: entry_named(entry), voice, text: text.clone() })
+}
+
+priv fn ended(entry: str, outcome: conversation.Outcome) -> core.conversations.Told {
+    happened(.CallEnded { entry: entry_named(entry), outcome: outcome.clone() })
+}
+
+priv fn part_of(item: str, at: u64) -> str { if at == 0 { item.clone() } else { "$item#$at" } }
+
+priv fn words_of(item: std.json.Value) -> str {
+    let words = [core.json_fields.text_or_nothing(part, "text") for part in core.json_fields.items_in(item, "content") if core.json_fields.text_in(part, "type") == .Some("text")]
+    std.text.join(words, "\n")
+}
+
+priv fn texts_of(item: std.json.Value, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for part in core.json_fields.items_in(item, name) { if part is .Str(text) { found.push(text.clone()) } }
+    found
+}
