@@ -6,11 +6,12 @@ struct Conversing {
     priv earliest: Option<contract.conversation.EntryId>
     priv clock_ahead: i64
     priv faces: Map<client.OnMachine<contract.TerminalId>, gui.conversation.Face>
+    pub pictures_sought: Vec<str>
     priv composers: Map<client.OnMachine<contract.TerminalId>, gui.conversation.Composer>
 }
 
 fn Conversing.nowhere() -> Conversing {
-    Conversing { screen: .None, watched: .None, earliest: .None, clock_ahead: 0, faces: Map.new(), composers: Map.new() }
+    Conversing { screen: .None, watched: .None, earliest: .None, clock_ahead: 0, faces: Map.new(), pictures_sought: [], composers: Map.new() }
 }
 
 fn Conversing.forget(mut talking: Conversing) {
@@ -54,7 +55,10 @@ priv fn State.agent_terminal(state: State) -> Option<contract.TerminalId> {
 
 fn State.leave_conversation(mut state: State) {
     let .Some(terminal) = std.mem.take(mut state.talking.watched) else { return }
-    if std.mem.take(mut state.talking.screen) is .Some(screen) { let _ = state.talking.composers.insert(state.on_hand(terminal), screen.composer.clone()) }
+    if std.mem.take(mut state.talking.screen) is .Some(screen) {
+        let _ = state.talking.composers.insert(state.on_hand(terminal), screen.composer.clone())
+        state.release_talk_pictures(screen)
+    }
     state.talking.earliest = .None
     state.unfollow(.Conversation(terminal))
 }
@@ -103,6 +107,7 @@ fn State.dress_conversation(mut state: State) {
     let .Some(terminal) = state.talking.watched else { return }
     let .Some(held) = std.mem.take(mut state.talking.screen) else { return }
     let _ = state.talking.composers.insert(state.on_hand(terminal), held.composer.clone())
+    state.release_talk_pictures(held)
     state.open_conversation(terminal)
 }
 
@@ -119,6 +124,7 @@ fn State.fit_conversation(mut state: State, window: ui.Window) needs { ui.Window
     }
     state.talking.screen = .Some(screen)
     state.read_back()
+    state.seek_pictures()
 }
 
 priv fn State.read_back(mut state: State) {
@@ -191,10 +197,12 @@ priv fn State.show_face(mut state: State, terminal: contract.TerminalId, face: g
 
 fn State.attach_to_draft(mut state: State, terminal: client.OnMachine<contract.TerminalId>, picture: contract.conversation.Attachment) {
     if !state.is_watched(terminal) { return }
+    let name = ""
     state.change_talk { mut screen, _ =>
-        screen.attach(picture.clone())
+        name = screen.attach(picture.clone())
         .None
     }
+    if !name.is_empty() { state.effects.push(.ShowTalkPicture { wanted: .Attached { terminal, name }, bytes: picture.bytes.clone() }) }
 }
 
 fn State.turn_face(mut state: State) {
@@ -216,6 +224,7 @@ fn State.take_conversation_answer(mut state: State, terminal: contract.TerminalI
             screen.take_difference_of(talk, entry, difference)
             .None
         }
+        (.ReadPicture(picture), .ImageRead(bytes)) => state.effects.push(.ShowTalkPicture { wanted: .Sent { terminal: state.on_hand(terminal), picture: picture.clone() }, bytes: bytes.clone() })
         (.ListCommands, .Conversation(.Commands(commands))) => state.change_talk { mut screen, _ =>
             screen.take_commands(commands.clone())
             .None
