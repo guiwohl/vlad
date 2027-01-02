@@ -116,6 +116,44 @@ test "a subagent keeps its own entries and outlives the turn that began it" {
     assert conversation.subagents[0].state == .Reported(.Succeeded { output: "done", pictures: [] })
 }
 
+priv fn child_heard(sign: Sign, words: str) -> Event { .SubagentHeard { subagent: SubagentId { text: "child" }, sign, words: words.clone() } }
+
+priv fn child_rests() -> Event { .SubagentRested { subagent: SubagentId { text: "child" }, report: .Succeeded { output: "done", pictures: [] } } }
+
+test "a subagent nobody saw begin is at work once it is heard, and is named by its first words" {
+    for sign in [Sign.AtWork, .Echo] {
+        let Told { conversation, changes } = told([child_heard(sign, "look twice"), says(child(), "p9", "found")])?
+        assert conversation.subagents[0].description == "look twice"
+        assert conversation.subagents[0].call == .None && conversation.subagents[0].state == .Working && conversation.subagents[0].since_ms == 10
+        assert changes == [.Added { author: child(), entry: entry("p9") }]
+    }
+}
+
+test "a subagent that goes on after its end is at work again and keeps its name and its past" {
+    let Told { conversation, changes } = told([begins("t1"), runs(.Main, "c1"), child_begins(), says(child(), "p9", "found"), child_rests(), child_heard(.AtWork, "once more")])?
+    assert changes == [.SubagentBegan(SubagentId { text: "child" })]
+    let known = conversation.subagents[0].clone()
+    assert conversation.subagents.len() == 1 && known.description == "look" && known.state == .Working && known.since_ms == 60 && known.entries.len() == 1
+    assert conversation.hear(child_heard(.AtWork, ""), 70)?.is_empty()
+}
+
+test "what comes late from a subagent that ended does not put it to work" {
+    let Told { conversation, changes } = told([begins("t1"), runs(.Main, "c1"), child_begins(), child_rests(), child_heard(.Echo, "")])?
+    assert changes.is_empty() && conversation.subagents[0].state is .Reported(_)
+    assert conversation.hear(child_rests(), 90)?.is_empty()
+}
+
+test "a subagent that is called again is bound to that call" {
+    let again: Event = .SubagentBegan { subagent: SubagentId { text: "child" }, call: entry("c2"), description: "look" }
+    let Told { conversation, .. } = told([begins("t1"), runs(.Main, "c1"), child_begins(), child_rests(), runs(.Main, "c2"), child_heard(.AtWork, "x"), move again])?
+    assert conversation.subagents.len() == 1 && conversation.subagents[0].call == .Some(entry("c2")) && conversation.subagents[0].state == .Working
+}
+
+test "a subagent whose call was never told begins all the same" {
+    let Told { conversation, .. } = told([child_begins()])?
+    assert conversation.subagents[0].call == .None && conversation.subagents[0].description == "look"
+}
+
 test "the request of a subagent stays open when the main turn ends" {
     let request = Request { author: child(), ..permission("r1", "c2") }
     let Told { conversation, .. } = told([begins("t1"), runs(.Main, "c1"), child_begins(), runs(child(), "c2"), .Requested(move request), answered("t1")])?

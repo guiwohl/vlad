@@ -32,6 +32,7 @@ def scenes_in(project):
         "plan-now": [[("tool", "ExitPlanMode", {})]],
         "agent": [[("tool", "Agent", {"description": "Look around", "prompt": "scene:child", "subagent_type": "general-purpose"})]],
         "agent-behind": [[("tool", "Agent", {"description": "Look behind", "prompt": "scene:child", "subagent_type": "general-purpose", "run_in_background": True})]],
+        "agent-again": [[("tool", "SendMessage", {"to": "LASTAGENT", "summary": "Look once more", "message": "scene:child"})]],
         "agent-asks": [[("tool", "Agent", {"description": "Look around", "prompt": "scene:child-asks", "subagent_type": "general-purpose"})]],
         "child-asks": [[("tool", "Bash", {"command": "touch child.txt", "description": "Child makes a file"})]],
         "child": [[("text", words[:12], 0.1), ("tool", "Bash", {"command": "echo from the child", "description": "Child says hello"})],

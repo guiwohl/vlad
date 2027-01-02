@@ -1,0 +1,109 @@
+namespace gui.conversation
+
+priv const HELPER_ROW: f32 = 34.0
+
+priv const MOST_HELPER_ROWS: f32 = 5.0
+
+priv const PART_OF_A_ROW: f32 = 0.5
+
+priv const ROOM_OF_TIME: f32 = 76.0
+
+priv const NARROWEST_WITH_TIME: f32 = 440.0
+
+fn Screen.height_of_helpers(screen: Screen, talk: contract.conversation.Snapshot) -> f32 {
+    let count = screen.helpers.in_sight(talk).len()
+    if count == 0 { return 0.0 }
+    HELPER_ROW + if screen.helpers.fold == .Open { height_of_rows(count) } else { 0.0 }
+}
+
+priv fn height_of_rows(count: u64) -> f32 {
+    let rows = count.to_f32()
+    gui.tokens.SPACE_TIGHT + HELPER_ROW * if rows > MOST_HELPER_ROWS { MOST_HELPER_ROWS + PART_OF_A_ROW } else { rows }
+}
+
+fn show_helpers(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    v.col("helpers", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        if screen.helpers.fold == .Open { show_helper_rows(screen, talk, mut v) }
+        show_summary(screen, talk, mut v)
+    }
+    v.on_input { move event => swallow(event) }
+}
+
+priv fn show_summary(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let look = screen.look
+    let count = helpers_at_work(talk)
+    let id = v.scope_id().child("summary")
+    v.row("summary", row_box(v.style(helper_row_style(look).with_focus_for(id)), SUMMARY_END)) { mut v =>
+        v.on_click(.Helper(.FoldTurned))
+        v.describe_click_label(if screen.helpers.fold == .Open { "Hide the helpers" } else { "Show the helpers" })
+        if count > 0 { show_working(mut v, screen, talk) } else { show_end(mut v, .Done, look) }
+        gui.parts.words(mut v, "count", if count > 0 { "${counted(count, "helper", "helpers")} at work" } else { "No helper is at work" }, .Label, look.theme.text, look.theme.measure)
+        if screen.helpers.fold == .Closed && last_moved(talk) is .Some(at) {
+            gui.parts.words_in(mut v, "latest", name_of_helper(talk.subagents[at]), .Body, look.theme.quiet_text, screen.places.dock.width - ROOM_OF_THE_COUNT, look.theme.measure)
+        }
+        v.space()
+        icons.show(mut v, "turn", .View(if screen.helpers.fold == .Open { .Down } else { .Up }), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+    }
+}
+
+priv const SUMMARY_END: f32 = COMPOSER_PAD
+
+priv const ROOM_OF_THE_COUNT: f32 = 210.0
+
+priv fn show_helper_rows(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let shown = screen.helpers.in_sight(talk)
+    v.scroll("rows", ui.Box { h: .Fixed(height_of_rows(shown.len())) }) { mut v =>
+        v.col("content", ui.Box { pad: ui.Insets { top: gui.tokens.SPACE_TIGHT } }) { mut v =>
+            for at in shown { show_helper_row(screen, talk, talk.subagents[at], mut v) }
+        }
+    }
+}
+
+priv fn show_helper_row(screen: Screen, talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent, mut v: ui.View<Message>) {
+    let look = screen.look
+    let width = screen.places.dock.width
+    let is_working = helper.state == .Working
+    v.row("helper ${helper.subagent.text}", row_box(v.style(ui.Style {}), gui.tokens.SPACE_TIGHT)) { mut v =>
+        if helper.state is .Ended(outcome) { show_end(mut v, standing_after(outcome), look) } else { show_working(mut v, screen, talk) }
+        let name_room = std.f32.floor(width * NAME_SHARE)
+        v.row("who", ui.Box { w: .Fixed(name_room) }) { mut v => gui.parts.words_in(mut v, "name", name_of_helper(helper), .Label, look.theme.text, name_room, look.theme.measure) }
+        if screen.helpers.stopping == .Some(helper.subagent.clone()) { return show_stop_question(helper, look, mut v) }
+        let time_room = if width < NARROWEST_WITH_TIME { 0.0 } else { ROOM_OF_TIME }
+        let ink = if waits_for_an_answer(talk, helper) { look.theme.waiting } else { look.theme.quiet_text }
+        gui.parts.words_in(mut v, "doing", doing_of_helper(talk, helper, screen.beside.folder), .Body, ink, width - name_room - time_room - ROOM_BESIDE_THE_WORDS, look.theme.measure)
+        v.space()
+        if !is_working { return }
+        if time_room > 0.0 { gui.parts.words(mut v, "time", duration(seconds_between(helper.since, screen.clock)), .Body, look.theme.quiet_text, look.theme.measure) }
+        show_stop(mut v, "stop", "Stop ${name_of_helper(helper)}", look, .Helper(.StopWanted(helper.subagent.clone())))
+    }
+}
+
+priv const NAME_SHARE: f32 = 0.4
+
+priv const ROOM_BESIDE_THE_WORDS: f32 = COMPOSER_PAD + gui.tokens.SPACE_TIGHT + gui.tokens.ICON_SMALL + FOOT + 4.0 * gui.tokens.SPACE_SMALL
+
+priv fn show_stop_question(helper: contract.conversation.Subagent, look: gui.parts.Look, mut v: ui.View<Message>) {
+    v.space()
+    gui.parts.button(mut v, "keep", "Keep", .Quiet, look, .Helper(.StopLeft))
+    gui.parts.button(mut v, "stop it", "Stop it", .Destructive, look, .Helper(.StopDecided(helper.subagent.clone())))
+}
+
+priv fn row_box(style: ui.StyleId, end: f32) -> ui.Box {
+    ui.Box { h: .Fixed(HELPER_ROW), align: .Center, gap: gui.tokens.SPACE_SMALL, style, pad: ui.Insets { left: COMPOSER_PAD, right: end } }
+}
+
+priv fn helper_row_style(look: gui.parts.Look) -> ui.Style { ui.Style { radius: gui.tokens.RADIUS_LARGE, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) } }
+
+priv fn show_working(mut v: ui.View<Message>, screen: Screen, talk: contract.conversation.Snapshot) {
+    icons.show(mut v, "mark", .Agent(.Working), gui.tokens.ICON_SMALL, icons.Brush { ink: screen.working_ink(talk).ink(), movement: gui.tokens.working_movement(screen.look.motion) })
+}
+
+priv fn show_end(mut v: ui.View<Message>, standing: Standing, look: gui.parts.Look) {
+    let (name, ink): (icons.ActionIcon, gui.theme.Rgb) = match standing {
+        .Done | .Going => (.Confirm, look.theme.finished)
+        .Failed => (.Failure, look.theme.danger)
+        .Refused => (.Lock, look.theme.waiting)
+        .Stopped => (.Stop, look.theme.quiet_text)
+    }
+    icons.show(mut v, "mark", .Action(name), gui.tokens.ICON_SMALL, icons.Brush { ink: ink.ink() })
+}
