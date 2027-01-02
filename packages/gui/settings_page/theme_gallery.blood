@@ -1,0 +1,110 @@
+namespace gui.settings_page
+
+@derive(Copy, Eq, Show)
+pub enum ShownThemes { All, Dark, Light }
+
+@derive(Eq, Show)
+pub enum ThemeEvent {
+    Opened { key: str },
+    Shown { shown: ShownThemes },
+    Sought { query: str },
+    Continued { text: str },
+    Erased,
+    Pointed { name: str },
+    Stepped { name: str, top: f32, height: f32 },
+    Kept { name: str },
+    Left,
+}
+
+@derive(Eq, Show)
+struct ThemeGallery { key: str, tried: str, query: str = "", shown: ShownThemes = .All, came_from: f32 }
+
+@derive(Eq, Show)
+struct ThemeTile { name: str, title: str, shade: Option<themes.Shade> }
+
+fn picks_a_theme(key: str) -> bool { key == settings.THEME_KEY || key == settings.DARK_THEME_KEY || key == settings.LIGHT_THEME_KEY }
+
+fn theme_tiles(line: Line) -> Vec<ThemeTile> {
+    let .Choice { options, .. } = line.setting.kind else { return [] }
+    let known = themes.all()
+    [ThemeTile { name: option.name.clone(), title: option.title.clone(), shade: shade_in(known, option.name) } for option in options]
+}
+
+priv fn shade_in(known: Vec<themes.Theme>, name: str) -> Option<themes.Shade> {
+    for theme in known { if theme.name == name { return .Some(theme.shade) } }
+    .None
+}
+
+fn ThemeGallery.tiles(gallery: ThemeGallery, line: Line) -> Vec<ThemeTile> {
+    let words = sought_words(gallery.query)
+    [tile.clone() for tile in theme_tiles(line) if gallery.shown.holds(tile.shade) && holds_every(std.text.ascii_lower_str("${tile.title} ${tile.name}"), words)]
+}
+
+priv fn ShownThemes.holds(shown: ShownThemes, shade: Option<themes.Shade>) -> bool {
+    match shown {
+        .All => true,
+        .Dark => shade != .Some(.Light),
+        .Light => shade != .Some(.Dark),
+    }
+}
+
+pub fn State.tried_theme(state: State) -> Option<str> { if state.themes is .Some(gallery) { .Some(gallery.tried.clone()) } else { state.keeping.clone() } }
+
+pub fn State.settle_theme(mut state: State) { state.keeping = .None }
+
+pub fn State.leave_themes(mut state: State) { state.themes = .None }
+
+fn State.on_themes(mut state: State, lines: Vec<Line>, event: ThemeEvent) -> Vec<Request> {
+    if event is .Opened(key) {
+        state.themes = .Some(ThemeGallery { key: key.clone(), tried: value_of(lines, key).text(), came_from: state.place.offset })
+        return [.FocusOn(.Themes), .Scroll(0.0)]
+    }
+    let .Some(gallery) = state.themes.clone() else { return [] }
+    let .Some(line) = line_named(lines, gallery.key) else { return [] }
+    match event {
+        .Opened { .. } => [],
+        .Shown { shown } => state.browse(line, ThemeGallery { shown, ..gallery }),
+        .Sought { query } => state.browse(line, ThemeGallery { query: query.clone(), ..gallery }),
+        .Continued { text } => state.browse(line, ThemeGallery { query: "${gallery.query}$text", ..gallery }),
+        .Erased => state.browse(line, ThemeGallery { query: without_last(gallery.query), ..gallery }),
+        .Pointed { name } => {
+            state.themes = .Some(ThemeGallery { tried: name.clone(), ..gallery })
+            []
+        }
+        .Stepped { name, top, height } => {
+            state.themes = .Some(ThemeGallery { tried: name.clone(), ..gallery })
+            if state.place.revealing(top, height) is .Some(offset) { [.Scroll(offset)] } else { [] }
+        }
+        .Kept { name } => {
+            let requests = state.change(lines, gallery.key, { _ => .Some(.Choice(name.clone())) })
+            if !requests.is_empty() { state.keeping = .Some(name.clone()) }
+            requests.append_move(state.return_from(gallery))
+            requests
+        }
+        .Left => state.return_from(gallery),
+    }
+}
+
+priv fn State.browse(mut state: State, line: Line, move gallery: ThemeGallery) -> Vec<Request> {
+    let tiles = gallery.tiles(line)
+    let is_shown = tiles.any({ tile => tile.name == gallery.tried })
+    if gallery.query.trim().is_empty() {
+        if !is_shown { gallery.tried = line.value.text() }
+    } else if !tiles.is_empty() && !is_shown {
+        gallery.tried = tiles[0].name.clone()
+    }
+    state.themes = .Some(gallery)
+    [.Scroll(0.0)]
+}
+
+priv fn State.return_from(mut state: State, gallery: ThemeGallery) -> Vec<Request> {
+    state.themes = .None
+    [.FocusOn(.ThemeLine(gallery.key.clone())), .ScrollOnceDrawn(gallery.came_from)]
+}
+
+priv fn without_last(text: str) -> str {
+    let letters = [std.text.Char.check(code) ?? '?' for code in text.chars()]
+    let shorter = ""
+    for at in 0..letters.len().saturating_sub(1) { shorter.push_char(letters[at]) }
+    shorter
+}
