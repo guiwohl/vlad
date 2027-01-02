@@ -32,7 +32,9 @@ class Terminal:
     def submit(self, text):
         self.type(text)
         time.sleep(0.4)
+        entered = time.monotonic()
         self.press("Enter")
+        return entered
 
     def title(self):
         return self._run("display-message", "-p", "-t", self.name, "#{pane_title}").strip()

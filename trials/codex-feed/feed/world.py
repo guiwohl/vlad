@@ -10,6 +10,7 @@ from feed.mock_model import MockModel
 from feed.terminal import Terminal
 
 CODEX = "/usr/bin/codex"
+BINARY = "/usr/lib/openai-codex/bin/codex"
 MODEL = "gpt-5.2-codex"
 
 
@@ -73,9 +74,9 @@ trust_level = "trusted"
         _wait_for_socket(socket, process)
         return Server(process, socket)
 
-    def terminal(self, *words, **extra):
+    def terminal(self, *words, program=CODEX, **extra):
         self.terminals += 1
-        return Terminal(self.run / "tmux.sock", f"t{self.terminals}", [CODEX, *words], self.environment(**extra), self.project)
+        return Terminal(self.run / "tmux.sock", f"t{self.terminals}", [program, *words], self.environment(**extra), self.project)
 
     def client(self, socket, name="vlad"):
         client = Client(socket, name)

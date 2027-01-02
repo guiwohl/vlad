@@ -43,7 +43,7 @@ def last_prompt(items):
 
 def _escalation(label):
     return {
-        "cmd": f"touch /tmp/escalated-{label}",
+        "cmd": f"touch ../escalated-{label}",
         "sandbox_permissions": "require_escalated",
         "justification": f"write {label} outside the workspace",
     }
