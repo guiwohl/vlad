@@ -1,0 +1,117 @@
+namespace gui.conversation
+
+@derive(Copy, Eq, Show)
+pub struct Caret { pub anchor: u64, pub head: u64 }
+
+pub fn Caret.at(place: u64) -> Caret { Caret { anchor: place, head: place } }
+
+pub fn Caret.range(caret: Caret) -> markdown.Range {
+    markdown.Range { start: std.num.min<u64>(caret.anchor, caret.head), end: std.num.max<u64>(caret.anchor, caret.head) }
+}
+
+priv struct Kept { text: str, caret: Caret }
+
+pub struct Draft { priv text: str, priv caret: Caret, priv undone: Vec<Kept>, priv done: Vec<Kept>, priv typing: Typing }
+
+@derive(Copy, Eq, Show)
+priv enum Typing { Fresh, Running }
+
+@derive(Copy, Eq, Show)
+pub enum Edit { Backspace, Delete, BackspaceWord, DeleteWord, NewLine }
+
+@derive(Copy, Eq, Show)
+pub enum Stride { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Start, End }
+
+pub fn Draft.empty() -> Draft { Draft.of("") }
+
+pub fn Draft.of(text: str) -> Draft { Draft { text: text.clone(), caret: Caret.at(text.len()), undone: [], done: [], typing: .Fresh } }
+
+pub fn Draft.text(draft: Draft) -> view str { draft.text }
+
+pub fn Draft.caret(draft: Draft) -> Caret { draft.caret }
+
+pub fn Draft.is_empty(draft: Draft) -> bool { draft.text.trim_view().is_empty() }
+
+pub fn Draft.chosen(draft: Draft) -> str {
+    let range = draft.caret.range()
+    draft.text[range.start..range.end].clone()
+}
+
+pub fn Draft.type_in(mut draft: Draft, written: str) {
+    if draft.typing == .Fresh || !draft.caret.range().is_empty() || written.len() > 4 { draft.keep() }
+    draft.put(draft.caret.range(), written)
+    draft.typing = .Running
+}
+
+pub fn Draft.put(mut draft: Draft, range: markdown.Range, written: str) {
+    draft.text = "${draft.text[..range.start]}$written${draft.text[range.end..]}"
+    draft.caret = Caret.at(range.start + written.len())
+}
+
+pub fn Draft.edit(mut draft: Draft, edit: Edit) {
+    let range = draft.caret.range()
+    let at = draft.caret.head
+    let gone = if !range.is_empty() && edit != .NewLine { range } else {
+        match edit {
+            .Backspace => markdown.Range { start: gui.markdown.letter_start(draft.text, at), end: at }
+            .BackspaceWord => markdown.Range { start: gui.markdown.word_before(draft.text, at), end: at }
+            .Delete => markdown.Range { start: at, end: if at < draft.text.len() { gui.markdown.letter_end(draft.text, at) } else { at } }
+            .DeleteWord => markdown.Range { start: at, end: gui.markdown.word_after(draft.text, at) }
+            .NewLine => range
+        }
+    }
+    if gone.is_empty() && edit != .NewLine { return }
+    if draft.typing == .Running || draft.done.is_empty() || edit == .NewLine { draft.keep() }
+    draft.typing = .Fresh
+    draft.put(gone, if edit == .NewLine { "\n" } else { "" })
+}
+
+priv const MOST_KEPT: u64 = 200
+
+priv fn Draft.keep(mut draft: Draft) {
+    draft.undone = []
+    if draft.done.len() >= MOST_KEPT { draft.done.drop_front(1) }
+    draft.done.push(Kept { text: draft.text.clone(), caret: draft.caret })
+}
+
+pub fn Draft.undo(mut draft: Draft) {
+    let .Some(kept) = draft.done.try_pop() else { return }
+    draft.undone.push(Kept { text: draft.text.clone(), caret: draft.caret })
+    draft.restore(move kept)
+}
+
+pub fn Draft.redo(mut draft: Draft) {
+    let .Some(kept) = draft.undone.try_pop() else { return }
+    draft.done.push(Kept { text: draft.text.clone(), caret: draft.caret })
+    draft.restore(move kept)
+}
+
+priv fn Draft.restore(mut draft: Draft, move kept: Kept) {
+    draft.caret = kept.caret
+    draft.text = kept.text
+    draft.typing = .Fresh
+}
+
+pub fn Draft.place(mut draft: Draft, head: u64, reach: gui.flow.Reach) {
+    draft.caret = Caret { anchor: if reach == .Extend { draft.caret.anchor } else { head }, head }
+    draft.typing = .Fresh
+}
+
+pub fn Draft.step(mut draft: Draft, step: Stride, reach: gui.flow.Reach) {
+    let range = draft.caret.range()
+    let at = draft.caret.head
+    let text = draft.text
+    let to = match step {
+        .Left => if !range.is_empty() && reach == .Place { range.start } else { gui.markdown.letter_start(text, at) }
+        .Right => if !range.is_empty() && reach == .Place { range.end } else if at < text.len() { gui.markdown.letter_end(text, at) } else { at }
+        .WordLeft => gui.markdown.word_before(text, at)
+        .WordRight => gui.markdown.word_after(text, at)
+        .LineStart => gui.markdown.line_start(text, at)
+        .LineEnd => gui.markdown.line_end(text, at)
+        .Start => 0
+        .End => text.len()
+    }
+    draft.place(to, reach)
+}
+
+pub fn Draft.choose_all(mut draft: Draft) { draft.caret = Caret { anchor: 0, head: draft.text.len() } }

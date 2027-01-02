@@ -1,0 +1,226 @@
+namespace gui.conversation
+
+const SUMMARY: u64 = 0
+
+const PARTS_OF_A_STEP: u64 = 3
+
+const ICON_ROOM: f32 = 24.0
+
+priv const ROW_LINE: f32 = 28.0
+
+priv const MOST_OUTPUT: u64 = 12
+
+priv const MOST_CHANGE: u64 = 400
+
+priv const MOST_SENT: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Opening { Closed, Open }
+
+pub struct Openings { priv open: Vec<gui.flow.Key> }
+
+pub fn Openings.none() -> Openings { Openings { open: [] } }
+
+pub fn Openings.of(openings: Openings, key: gui.flow.Key) -> Opening { if openings.open.contains(key) { .Open } else { .Closed } }
+
+pub fn Openings.turn(mut openings: Openings, key: gui.flow.Key) {
+    if openings.of(key) == .Open { openings.open.retain { open => open != key } } else { openings.open.push(key) }
+}
+
+priv struct Writer { item: u64, entries: Vec<gui.flow.Entry>, theme: gui.theme.Theme }
+
+priv fn Writer.add(mut writer: Writer, part: u64, manner: gui.flow.Manner, move content: gui.flow.Content) {
+    writer.entries.push(gui.flow.Entry { key: gui.flow.Key { item: writer.item, part }, manner, content })
+}
+
+pub fn entries_of(item: u64, shown: Item, openings: Openings, theme: gui.theme.Theme) -> Vec<gui.flow.Entry> {
+    let writer = Writer { item, entries: [], theme }
+    match shown {
+        .Sent(sent) => writer.sent(sent, openings)
+        .Said { text, .. } => if !text.is_empty() { writer.add(0, gui.flow.Manner { above: gui.tokens.SPACE_LARGE }, .Prose(text.clone())) }
+        .Work { steps, course } => writer.work(steps, course, openings)
+        .Trouble { title, advice } => writer.trouble(title, advice)
+        .Closing(closing) => writer.closing(closing)
+    }
+    writer.entries
+}
+
+priv const PICTURES: u64 = 0
+
+priv const BUBBLE: u64 = 1
+
+const MORE: u64 = 2
+
+pub const TILE: f32 = 96.0
+
+priv fn Writer.sent(mut writer: Writer, sent: Sent, openings: Openings) {
+    let above = gui.tokens.SPACE_VAST
+    if !sent.pictures.is_empty() { writer.add(PICTURES, gui.flow.Manner { above }, .Room(TILE)) }
+    if sent.text.is_empty() { return }
+    let voice = gui.markdown.Voice.plain(READING_SIZE)
+    let whole = gui.flow.Written.plain(sent.text, voice)
+    let long = whole.count() > MOST_SENT
+    let open = openings.of(gui.flow.Key { item: writer.item, part: MORE }) == .Open
+    let written = if long && !open { gui.flow.Written.plain(first_lines(sent.text, MOST_SENT), voice) } else { move whole }
+    writer.add(BUBBLE, gui.flow.Manner {
+        above: if sent.pictures.is_empty() { above } else { gui.tokens.SPACE_SMALL }, across: gui.tokens.SPACE_LARGE, down: gui.tokens.SPACE_MEDIUM - gui.tokens.SPACE_HAIR,
+        size: READING_SIZE, line: READING_LINE, side: .Right, ground: .Some(bubble_ground(writer.theme)),
+    }, .Lines(move written))
+    if long {
+        let words = if open { "Show less" } else { "Show all ${gui.flow.Written.plain(sent.text, voice).count()} lines" }
+        writer.add(MORE, gui.flow.Manner { above: gui.tokens.SPACE_TIGHT, line: gui.tokens.SPACE_WIDE, side: .Right, answer: .Press }, .Lines(gui.flow.Written.one(words, plain(.Quiet))))
+    }
+}
+
+priv fn bubble_ground(theme: gui.theme.Theme) -> gui.flow.Ground {
+    gui.flow.Ground { ink: .Given(theme.surface.stepped(theme.share_by_light(0.085, 0.055)).ink()), radius: gui.tokens.RADIUS_LARGE }
+}
+
+priv fn panel_ground(theme: gui.theme.Theme) -> gui.flow.Ground {
+    gui.flow.Ground { ink: .Given(theme.surface.stepped(theme.share_by_light(0.035, 0.03)).ink()), radius: gui.tokens.RADIUS_MEDIUM }
+}
+
+priv fn first_lines(text: str, most: u64) -> str {
+    let lines = text.lines()
+    lines.truncate(most)
+    std.text.join(lines, "\n")
+}
+
+priv fn last_lines(text: str, most: u64) -> str {
+    let lines = text.lines()
+    if lines.len() > most { lines.drop_front(lines.len() - most) }
+    std.text.join(lines, "\n")
+}
+
+priv fn quiet_mark(name: icons.Name) -> gui.flow.Mark { gui.flow.Mark { name, ink: .Quiet, size: gui.tokens.ICON_SMALL } }
+
+priv fn turning_mark(opening: Opening) -> gui.flow.Mark {
+    gui.flow.Mark { name: .View(if opening == .Open { .Down } else { .Right }), ink: .Quiet, size: gui.tokens.SPACE_MEDIUM }
+}
+
+priv fn Writer.work(mut writer: Writer, steps: [Step], course: Course, openings: Openings) {
+    if steps.len == 0 { return }
+    let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
+    let written = gui.flow.Written.blank()
+    written.start_line(.None)
+    let mark = if course == .Going {
+        let now = steps[steps.len - 1]
+        written.write(present_of(now), plain(.Text))
+        if now.seconds > 1 { written.write("  ${duration(now.seconds)}", plain(.Quiet)) }
+        gui.flow.Mark { name: .Agent(.Working), ink: .Given(writer.theme.working.ink()), size: gui.tokens.ICON_SMALL, movement: .Working }
+    } else {
+        written.write(sentence_of(steps), plain(.Quiet))
+        quiet_mark(.Action(.Confirm))
+    }
+    writer.add(SUMMARY, gui.flow.Manner {
+        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: .Press, mark: .Some(mark), tail: .Some(turning_mark(opening)),
+    }, .Lines(move written))
+    if opening == .Closed { return }
+    for at in 0..steps.len { writer.step(1 + at * PARTS_OF_A_STEP, steps[at], openings) }
+}
+
+priv fn icon_of(deed: Deed) -> icons.Name {
+    match deed {
+        .Thought { .. } => .Space(.Bulb)
+        .Read { .. } => .View(.Show)
+        .Searched { .. } => .Action(.Search)
+        .Ran { .. } => .Agent(.Shell)
+        .Changed { .. } => .Action(.Edit)
+        .Fetched { .. } => .Space(.Globe)
+        .Used { .. } => .Space(.Wrench)
+        .Helped { .. } => .Space(.People)
+    }
+}
+
+priv fn has_more(deed: Deed) -> bool {
+    match deed {
+        .Read { .. } | .Searched { .. } | .Fetched { .. } => false
+        .Ran { output, .. } => !output.is_empty()
+        .Thought { .. } | .Changed { .. } | .Used { .. } | .Helped { .. } => true
+    }
+}
+
+priv fn Writer.step(mut writer: Writer, part: u64, step: Step, openings: Openings) {
+    let opening = openings.of(gui.flow.Key { item: writer.item, part })
+    let more = has_more(step.deed)
+    let going = gui.flow.Mark { name: .Agent(.Working), ink: .Given(writer.theme.working.ink()), size: gui.tokens.ICON_SMALL, movement: .Working }
+    writer.add(part, gui.flow.Manner {
+        indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if more { .Press } else { .Nothing },
+        mark: .Some(if step.outcome == .Going { going } else { quiet_mark(icon_of(step.deed)) }), tail: if more { .Some(turning_mark(opening)) } else { .None },
+    }, .Lines(writer.told(step)))
+    if more && opening == .Open { writer.detail(part, step.deed, openings) }
+}
+
+priv fn Writer.told(writer: Writer, step: Step) -> gui.flow.Written {
+    let written = gui.flow.Written.blank()
+    written.start_line(.None)
+    written.write("${verb_of(step.deed)} ", plain(.Quiet))
+    written.write(object_of(step.deed), if step.deed is .Ran { .. } { mono(.Text) } else { plain(.Text) })
+    match step.deed {
+        .Thought { .. } => written.write("for ${duration(step.seconds)}", plain(.Quiet))
+        .Read { lines, .. } => written.write("  ${counted(lines, "line", "lines")}", plain(.Quiet))
+        .Searched { found, .. } => written.write("  ${counted(found, "place", "places")}", plain(.Quiet))
+        .Helped { steps, .. } => written.write("  ${counted(steps, "step", "steps")}", plain(.Quiet))
+        .Changed { difference, .. } => {
+            let (added, removed) = lines_changed(difference)
+            written.write("  +$added", plain(.Given(writer.theme.code.added.ink())))
+            written.write(" −$removed", plain(.Given(writer.theme.code.removed.ink())))
+        }
+        .Ran { .. } | .Fetched { .. } | .Used { .. } => if step.seconds > 2 { written.write("  ${duration(step.seconds)}", plain(.Quiet)) }
+    }
+    match step.outcome {
+        .Failed => written.write("  failed", strong(.Given(writer.theme.danger.ink())))
+        .Refused => written.write("  not allowed", strong(.Given(writer.theme.waiting.ink())))
+        .Going | .Done => {}
+    }
+    written
+}
+
+priv fn Writer.panel(writer: Writer) -> gui.flow.Manner {
+    gui.flow.Manner {
+        above: gui.tokens.SPACE_HAIR, indent: ICON_ROOM * 2.0, across: gui.tokens.SPACE_MEDIUM, down: gui.tokens.SPACE_SMALL, size: CODE_SIZE, line: 20.0, fit: .Letters,
+        ground: .Some(panel_ground(writer.theme)),
+    }
+}
+
+priv fn Writer.detail(mut writer: Writer, part: u64, deed: Deed, openings: Openings) {
+    let open = openings.of(gui.flow.Key { item: writer.item, part: part + 2 }) == .Open
+    match deed {
+        .Thought { text } => writer.add(part + 1, gui.flow.Manner { indent: ICON_ROOM * 2.0 }, .Lines(gui.flow.Written.plain(text, plain(.Quiet))))
+        .Ran { output, .. } => writer.output(part, output, open)
+        .Used { input, output, .. } => writer.output(part, if output.is_empty() { input.clone() } else { "$input\n\n$output" }, open)
+        .Helped { task, now, .. } => writer.add(part + 1, gui.flow.Manner { indent: ICON_ROOM * 2.0 }, .Lines(gui.flow.Written.plain("$task\n$now", plain(.Quiet))))
+        .Changed { path, difference } => {
+            writer.add(part + 1, gui.flow.Manner { margin: CHANGE_MARGIN, ..writer.panel() }, .Lines(written_change(path, difference, MOST_CHANGE, writer.theme)))
+        }
+        .Read { .. } | .Searched { .. } | .Fetched { .. } => {}
+    }
+}
+
+priv fn Writer.output(mut writer: Writer, part: u64, text: str, open: bool) {
+    let lines = text.lines().len()
+    let shown = if open { text.clone() } else { last_lines(text, MOST_OUTPUT) }
+    writer.add(part + 1, writer.panel(), .Lines(gui.flow.Written.plain(shown, mono(.Mixed(0.82)))))
+    if lines <= MOST_OUTPUT { return }
+    let words = if open { "Show the last $MOST_OUTPUT lines" } else { "Show all $lines lines" }
+    writer.add(part + 2, gui.flow.Manner { above: gui.tokens.SPACE_HAIR, indent: ICON_ROOM * 2.0, line: 24.0, answer: .Press }, .Lines(gui.flow.Written.one(words, plain(.Quiet))))
+}
+
+priv fn Writer.trouble(mut writer: Writer, title: str, advice: str) {
+    let danger = gui.markdown.Ink.Given(writer.theme.danger.ink())
+    let written = gui.flow.Written.one(title, strong(.Text))
+    written.start_line(.None)
+    written.write(advice, plain(.Quiet))
+    let mark = gui.flow.Mark { name: .Action(.Failure), ink: danger, size: gui.tokens.ICON_SMALL }
+    writer.add(0, gui.flow.Manner { above: gui.tokens.SPACE_LARGE, inset: ICON_ROOM, line: 22.0, mark: .Some(mark) }, .Lines(move written))
+}
+
+priv fn Writer.closing(mut writer: Writer, closing: Closing) {
+    let written = gui.flow.Written.one(duration(closing.seconds), plain(.Quiet))
+    if closing.files > 0 {
+        written.write("  ·  ${counted(closing.files, "file", "files")} changed ", plain(.Quiet))
+        written.write(" +${closing.added}", plain(.Given(writer.theme.code.added.ink())))
+        written.write(" −${closing.removed}", plain(.Given(writer.theme.code.removed.ink())))
+    }
+    writer.add(0, gui.flow.Manner { above: gui.tokens.SPACE_MEDIUM }, .Lines(move written))
+}
