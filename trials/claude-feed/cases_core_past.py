@@ -25,7 +25,7 @@ def core_lost(rig):
     rig.follower = rig.live()
     came(rig, 0, "askings: \\[Asking")
     after = lasting(rig.talk("show"))
-    expect(after[:len(before) - 1] == before[:-1], "the past changed")
+    expect(after[:len(before) - 1] == before[:-1], "the past changed\n%s\n%s" % ("\n".join(before), "\n".join(after)))
     since = rig.follower.mark()
     rig.talk("allow")
     turn_over(rig, since)

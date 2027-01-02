@@ -3,6 +3,7 @@ namespace core.claude_feed
 priv const PAST: str = r#"const MOST_ROWS = 4096
 const LARGEST_PAST = 4 * 1024 * 1024
 const INTERRUPTED = '[Request interrupted by user'
+const CONTINUED = 'This session is being continued from a previous conversation'
 const NEWER_MESSAGE = '<system-reminder>\nThe user sent a new message'
 const FROM_THE_COMMAND_LINE = /^<(bash-input|bash-stdout|command-name|command-message|local-command-stdout|local-command-stderr)>/
 const SAID_BY_THE_PROGRAM = /^<(system-reminder|local-command-caveat)>/
@@ -54,7 +55,7 @@ function eventsOf(rows, times) {
     if (turn) tell('turn-end', { turn, reason })
     turn = undefined
   }
-  const row = (door, { uuid, text }, origin) => tell('row', { door, row: uuid, origin, message: { content: text } })
+  const row = (door, { uuid, text }, origin) => tell('row', { door, row: uuid, origin, message: { type: 'user', content: text } })
 
   for (const message of rows) {
     const { uuid, role, text, toolUses, toolResults = [] } = message
@@ -64,19 +65,20 @@ function eventsOf(rows, times) {
       turn = turn ?? begin(uuid)
       if (text) tell('row', { door: 'response', row: uuid, message: { content: [{ type: 'text', text }] } })
       for (const { tool_use_id: call, tool, input } of toolUses) {
-        calls.set(call, tool)
+        calls.set(call, { tool, input })
         tell('tool-start', { call, tool, input })
       }
       continue
     }
     for (const { tool_use_id: call, text: output, isError, result } of toolResults) {
-      if (calls.has(call)) tell('tool-end', { call, tool: calls.get(call), text: output, failed: isError === true, result })
+      if (calls.has(call)) tell('tool-end', { call, ...calls.get(call), text: output, failed: isError === true, result: { ...result, backgroundTaskId: undefined } })
     }
     if (!text) continue
     if (text.startsWith(INTERRUPTED)) end('aborted')
     else if (toolResults.length) continue
     else if (text.startsWith(NEWER_MESSAGE)) row('delivery', message)
     else if (FROM_THE_COMMAND_LINE.test(text)) row('command', message)
+    else if (text.startsWith(CONTINUED)) row('compaction', message)
     else if (text.startsWith('<task-notification>')) row('prompt', message, { kind: 'task-notification' })
     else if (!SAID_BY_THE_PROGRAM.test(text)) {
       row('prompt', message)

@@ -18,7 +18,7 @@ INSTANCE = "feed-trial"
 
 
 class CoreRig:
-    def __init__(self, screen=True, flags=()):
+    def __init__(self, screen=True, flags=(), environment=None):
         self.folder = tempfile.mkdtemp(prefix="cf-", dir=os.environ.get("TRIAL_FOLDER"))
         refuse_what_others_own(self.folder)
         self.project = os.path.join(self.folder, "garden")
@@ -41,7 +41,7 @@ class CoreRig:
             "XDG_STATE_HOME": self.state, "XDG_DATA_HOME": self.home + "/.local/share", "XDG_CACHE_HOME": self.home + "/.cache",
             "ANTHROPIC_BASE_URL": self.api.address, "ANTHROPIC_AUTH_TOKEN": "made-up-local-token",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_UPDATES": "1", "DISABLE_INSTALLATION_CHECKS": "1",
-            "VLAD_INSTANCE": INSTANCE,
+            "VLAD_INSTANCE": INSTANCE, **(environment or {}),
         }
         self.screen = screen
         self.flags = list(flags) or ["--permission-mode", "manual"]
