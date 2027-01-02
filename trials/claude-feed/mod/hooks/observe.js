@@ -2,7 +2,7 @@ const TOLD_ELSEWHERE = new Set([
   'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PostToolBatch', 'PermissionRequest', 'MessageDisplay',
 ])
 
-export function observe(on, feed, session) {
+export function observe(on, feed, session, remarks) {
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) session.turn = e.turnId
     feed.report('turn-start', { turn: e.turnId, agent: e.agentId, text: e.text })
@@ -41,14 +41,6 @@ export function observe(on, feed, session) {
     return kept
   })
 
-  on('tool.check', async ($, e, next) => {
-    const verdict = await next(e)
-    feed.report('tool-check', {
-      call: e.tool_use_id, tool: e.tool, input: e.input, agent: e.agentId, decision: verdict.decision, reason: verdict.reason,
-    })
-    return verdict
-  })
-
   on('tool.call', async ($, e, next) => {
     const { tool, tool_use_id: call, agentId: agent, ...input } = e
     feed.report('tool-start', { call, tool, agent, input })
@@ -56,7 +48,10 @@ export function observe(on, feed, session) {
     feed.report('tool-end', {
       call, tool, agent, result: answer.result, text: answer.text, failed: answer.isError === true, denied: answer.deny,
     })
-    return answer
+    const remark = remarks.get(call)
+    if (!remark || answer.deny) return answer
+    remarks.delete(call)
+    return { ...answer, context: [...(answer.context ?? []), remark] }
   })
 
   on('agent.spawn', async ($, e, next) => {

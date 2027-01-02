@@ -13,6 +13,7 @@ class VladSide:
         self.events = []
         self.seen = {}
         self.orders = []
+        self.handed = 0
         self.answers = {}
         self.owners = {}
         self.repeated = 0
@@ -59,9 +60,12 @@ class VladSide:
             self.changed.notify_all()
             return order["id"]
 
-    def answer(self, request, decision):
+    def waiting_orders(self):
+        return self.orders[self.handed:]
+
+    def answer(self, request, decision, remark=None):
         with self.changed:
-            self.answers[(request["epoch"], request["request"])] = {"decision": decision}
+            self.answers[(request["epoch"], request["request"])] = {"decision": decision, "remark": remark}
             self.changed.notify_all()
 
     def find(self, kind, since=0, **fields):
@@ -124,11 +128,14 @@ def handler_for(side):
             query = self.query()
             kind = urlparse(self.path).path.strip("/")
             if kind == "orders":
-                self.hold(lambda: [order for order in side.orders if order["id"] > int(query["after"])])
+                self.hold(side.waiting_orders, side_effect=self.hand_over)
             elif kind == "answer":
                 self.hold(lambda: side.answers.get((query["epoch"], int(query["request"]))))
 
-        def hold(self, look):
+        def hand_over(self, orders):
+            side.handed += len(orders)
+
+        def hold(self, look, side_effect=lambda found: None):
             server = side.server
             with side.changed:
                 while not look():
@@ -136,6 +143,7 @@ def handler_for(side):
                     if side.server is not server:
                         return
                 found = look()
+                side_effect(found)
             self.say(json.dumps(found))
 
         def say(self, text):

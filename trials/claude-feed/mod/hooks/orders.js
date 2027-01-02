@@ -5,17 +5,13 @@ export function followOrders(feed, actions) {
   void follow()
 
   async function follow() {
-    let after = 0
     while (feed.isOpen()) {
-      const text = await feed.ask(`orders?after=${after}`, { timeoutMs: LONGEST_WAIT })
+      const text = await feed.ask('orders', { timeoutMs: LONGEST_WAIT })
       if (text === undefined) {
         await feed.pause(PAUSE_WITHOUT_VLAD)
         continue
       }
-      for (const order of JSON.parse(text)) {
-        after = order.id
-        void carryOut(order)
-      }
+      for (const order of JSON.parse(text)) void carryOut(order)
     }
   }
 

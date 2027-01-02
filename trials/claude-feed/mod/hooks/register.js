@@ -5,7 +5,8 @@ import { followOrders } from './orders.js'
 
 export function register(on) {
   const feed = createFeed()
-  const session = { turn: undefined }
+  const remarks = new Map()
+  const session = { turn: undefined, switching: false }
 
   on('session.start', async ($, e, next) => {
     const socketPath = await $.env.get('VLAD_FEED_SOCKET')
@@ -30,6 +31,10 @@ export function register(on) {
       commands: commands.map(({ name, source }) => ({ name, source })),
     })
     followOrders(feed, {
+      model: async ({ model }) => {
+        session.switching = true
+        return $.command.run({ command: 'model', args: model }).finally(() => { session.switching = false })
+      },
       command: ({ command, args }) => $.command.run({ command, args: args ?? '' }),
       prompt: ({ text, wait }) => $.prompt.submit({ text, wait }),
       stop: () => $.turn.abort({ turnId: session.turn }),
@@ -43,13 +48,18 @@ export function register(on) {
       config: () => $.config.list(),
       configure: ({ key, value }) => $.config.set({ key, value }),
       session: () => $.session.id(),
-      model: () => $.session.model(),
+      modelNow: () => $.session.model(),
       info: () => $.session.info(),
       breakdown: () => $.session.usage({ breakdown: 'summary' }),
     })
     return next(e)
   })
 
-  observe(on, feed, session)
-  answerRequests(on, feed)
+  on('classic.PreModelSwitch', async ($, e, next) => {
+    const answer = await next(e)
+    return session.switching && !answer?.permissionDecision ? { ...answer, permissionDecision: 'allow' } : answer
+  })
+
+  observe(on, feed, session, remarks)
+  answerRequests(on, feed, remarks)
 }
