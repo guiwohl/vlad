@@ -35,6 +35,10 @@ each new version of it. What it taught:
 - The permission mode is a value the agent keeps for its mods. Each change of it is told at once, also one made by a key
   in the terminal. Vlad shows a mode only after the agent has said it.
 - Orders go to the newest session of a tab alone.
+- An agent that goes on after its end, or that the mod no longer remembers, is at work again at its first line. Its name
+  and description come from the record Claude keeps of it beside the session, which is written a moment after it begins,
+  so the core looks up to five times. Until then, or without a record, it is called by its first words or by a number.
+- What an agent used is told step by step, so its tokens reach only as far back as what the mod remembers.
 
 `trials/codex-feed` does the same for Codex. What it taught:
 

@@ -69,6 +69,7 @@ number of the terminal, and every terminal has one: where nothing can be followe
 
 - **Entries.** The conversation is one list in the order of time: prompts, answers, thoughts, calls of tools, a mark where
   it was compacted and a mark where a turn ended. Each subagent has a list of its own; `Thread` says which one is meant.
+  It has the name it was given, what it was sent for, since when it works and its tokens, which `SubagentSpent` renews.
   The identity of an entry says nothing to a client and lasts as long as the session.
 - **Pages.** A snapshot holds the newest entries of the main list and a few of each subagent, and `earlier` counts
   those before them. `ReadEarlier` brings the page before an entry. A page ends within a turn when the turn is long.
