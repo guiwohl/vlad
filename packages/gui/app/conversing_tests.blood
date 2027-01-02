@@ -1,0 +1,150 @@
+namespace gui.app
+
+priv fn hour(milliseconds: u64) -> contract.Timestamp { contract.Timestamp { unix_milliseconds: 9_000_000 + milliseconds } }
+
+fn living_talk() -> contract.conversation.Snapshot {
+    contract.conversation.Snapshot {
+        taken_at: hour(0), feed: .Live, agent: .Some(.Claude), session: .None, activity: .Idle, panel: .Closed, mode: .Some(.AskEach), model: .None, usage: .None
+        newest: contract.conversation.Page { entries: [], earlier: 0 }, subagents: [], askings: [], tasks: [], works: [], queue: [],
+    }
+}
+
+priv fn barred_talk(hindrance: contract.conversation.Hindrance) -> contract.conversation.Snapshot {
+    contract.conversation.Snapshot { feed: .NotOffered { hindrance, explanation: "" }, ..living_talk() }
+}
+
+priv fn spoken(name: str) -> contract.conversation.Entry {
+    contract.conversation.Entry { entry: contract.conversation.EntryId { text: name.clone() }, at: hour(0), content: .Said { text: name.clone(), writing: .Finished(.None) } }
+}
+
+fn Stage.talks(mut stage: Stage, number: u64, snapshot: contract.conversation.Snapshot)
+    needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed }
+{
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Conversation { terminal: terminal_of(number), snapshot: snapshot.clone() } })?
+}
+
+priv fn Stage.with_an_agent() -> Stage needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_tabs([tab(1, 0, .Agent(.Claude), .Idle), tab(2, 1, .Agent(.Claude), .Idle), tab(3, 2, .Shell, .Idle)])?
+    stage.replays(1, "the terminal")?
+    stage
+}
+
+priv fn Stage.writes(mut stage: Stage, text: str) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.send(.ConversationUsed(.Draft(.Typed(text.clone()))))?
+}
+
+priv fn Stage.draft(stage: Stage) -> str {
+    let .Some(screen) = stage.state.talking.screen else { assert false }
+    screen.composer.draft.text().clone()
+}
+
+priv fn commands_to(stage: Stage, number: u64) -> Vec<contract.conversation.Command> {
+    let heard: Vec<contract.conversation.Command> = []
+    for message in stage.told {
+        if message is .Command { command: .Conversation { terminal, command }, .. } && terminal == terminal_of(number) { heard.push(command.clone()) }
+    }
+    heard
+}
+
+test "a session of an agent shows its conversation once its feed lives, and one key turns it to the terminal and back" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        assert stage.told.contains(.Subscribe(.Conversation(terminal_of(1))))
+        assert stage.state.face() == .Terminal && stage.state.keyboard_reach() == .Terminal
+        stage.talks(1, living_talk())?
+        assert stage.state.face() == .Conversation && stage.state.writes_to_agent() && stage.state.keyboard_reach() == .Window
+        stage.writes("half a thought")?
+        stage.send(.Pressed(.TurnConversation))?
+        assert stage.state.face() == .Terminal && !stage.state.writes_to_agent() && stage.state.keyboard_reach() == .Terminal
+        stage.send(.Pressed(.TurnConversation))?
+        assert stage.state.face() == .Conversation && stage.draft() == "half a thought"
+    }
+}
+
+test "a session without a feed keeps its terminal, and the key says why" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, barred_talk(.StartedWithoutIt))?
+        stage.send(.Pressed(.TurnConversation))?
+        assert stage.state.face() == .Terminal && stage.state.switch_place() == .Barred
+        assert stage.state.jump_reply is .Some(reply) && reply.text == "This session began without its screen. Start it again to have one."
+        stage.talks(1, barred_talk(.SettingIsOff))?
+        assert stage.state.switch_place() == .Away
+    }
+}
+
+test "what is written goes to the agent in view, and comes back to the box when it is refused" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        stage.writes("find it")?
+        stage.send(.TextPasted(" now"))?
+        stage.send(.ConversationUsed(.Submitted))?
+        assert stage.asked(.Conversation { terminal: terminal_of(1), command: .Say { words: "find it now", pictures: [], moment: .AfterThisTurn } })
+        assert stage.draft().is_empty()
+        stage.answer(.Refused(contract.Refusal { kind: .Failed, explanation: "It is closing" }))?
+        assert stage.draft() == "find it now"
+    }
+}
+
+test "each session keeps its own unsent words, and a shell has no conversation" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        stage.writes("first")?
+        stage.send(.Pressed(.GoToTab(2)))?
+        assert stage.told.contains(.Unsubscribe(.Conversation(terminal_of(1)))) && stage.told.contains(.Subscribe(.Conversation(terminal_of(2))))
+        stage.talks(2, living_talk())?
+        assert stage.draft().is_empty()
+        stage.send(.Pressed(.GoToTab(3)))?
+        assert !stage.told.contains(.Subscribe(.Conversation(terminal_of(3)))) && stage.state.face() == .Terminal
+        stage.send(.Pressed(.GoToTab(1)))?
+        stage.talks(1, living_talk())?
+        assert stage.draft() == "first"
+    }
+}
+
+test "a change whose difference came cut is allowed only after the whole of it came" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        let entry = contract.conversation.EntryId { text: "call" }
+        let name = contract.conversation.AskingId { text: "may I" }
+        let change = contract.conversation.Change { path: path("/work/vlad/a.rs"), added_lines: 1, removed_lines: 0, hunks: [], completeness: .Cut }
+        let asking = contract.conversation.Asking { asking: name.clone(), thread: .Main, entry: entry.clone(), asked: .Permission { tool: .Change(change), rules: [] } }
+        stage.tells(.Conversation { terminal: terminal_of(1), event: .AskingOpened(asking) })?
+        assert commands_to(stage, 1) == [contract.conversation.Command.ReadDifference(entry)]
+        stage.send(.ConversationUsed(.Decided(.Allow(.None))))?
+        assert commands_to(stage, 1).len() == 1
+        let hunk = contract.git.Hunk { old_first_line: 1, new_first_line: 1, lines: [contract.git.Line { kind: .Added, text: "let a = 1;" }] }
+        stage.answer(.Done(.Difference(.Text([hunk]))))?
+        stage.send(.ConversationUsed(.Decided(.Allow(.None))))?
+        assert commands_to(stage, 1)[1] == contract.conversation.Command.Answer { asking: name, decision: .Allow(.None) }
+    }
+}
+
+test "the permissions of the session are chosen from what its agent offers" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        stage.send(.ConversationUsed(.ChoiceWanted(.Mode)))?
+        stage.answer(.Done(.Conversation(.Choices { models: [], chosen_model: .None, modes: [.AskEach, .Planning] })))?
+        stage.send(.ConversationUsed(.OfferTaken(1)))?
+        assert commands_to(stage, 1) == [contract.conversation.Command.ListChoices, .SetMode(.Planning)]
+    }
+}
+
+test "what an agent says arrives in the conversation in view, and an earlier page goes before it" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, contract.conversation.Snapshot { newest: contract.conversation.Page { entries: [spoken("b")], earlier: 1 }, ..living_talk() })?
+        stage.tells(.Conversation { terminal: terminal_of(1), event: .EntryAdded { thread: .Main, entry: spoken("c") } })?
+        stage.state.change_connection { mut connection => connection.read_earlier(terminal_of(1), .Main) catch { contract.FrameTooLarge { .. } => assert false } }
+        stage.exchange()?
+        let page = contract.conversation.Page { entries: [spoken("a")], earlier: 0 }
+        stage.answer(.Done(.Conversation(.Entries { thread: .Main, before: contract.conversation.EntryId { text: "b" }, page })))?
+        stage.send(.ConversationUsed(.AllWanted))?
+        stage.send(.ConversationUsed(.CopyWanted))?
+        assert stage.effects.any { effect => effect is .CopyForPerson { text, .. } && text == "a\n\nb\n\nc" }
+    }
+}
