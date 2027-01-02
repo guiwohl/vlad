@@ -1,0 +1,97 @@
+namespace core.edges
+
+priv const FINAL_FRAME: u8 = 0x80
+
+priv const TEXT_FRAME: u8 = 0x1
+
+priv const CONTINUED_FRAME: u8 = 0x0
+
+priv const CLOSING_FRAME: u8 = 0x8
+
+priv const PING_FRAME: u8 = 0x9
+
+priv const PONG_FRAME: u8 = 0xA
+
+priv const MASKED: u8 = 0x80
+
+priv const SHORT_LENGTH: u64 = 126
+
+priv const LONG_LENGTH: u64 = 127
+
+priv const MASK: [u8; 4] = [0x76, 0x6c, 0x61, 0x64]
+
+const UPGRADE_REQUEST: str = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dmxhZC1hcHAtc2VydmVyIQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+@derive(Copy, Eq, Show) enum Upgrade {
+    Coming
+    Taken { length: u64 }
+    Refused
+}
+
+struct Frames { messages: Vec<str>, part: std.bytes.Bytes, used: u64, pongs: u64, is_closed: bool }
+
+fn upgrade_answer(received: [u8]) -> Upgrade {
+    let text = std.text.from_utf8_lossy(received)
+    let head = text.split("\r\n\r\n")
+    if head.len() < 2 { return .Coming }
+    if !head[0].starts_with("HTTP/1.1 101") { return .Refused }
+    .Taken(head[0].len() + 4)
+}
+
+fn client_frame(text: str) -> std.bytes.Bytes { framed(TEXT_FRAME, std.bytes.of_str(text)) }
+
+fn pong_frame() -> std.bytes.Bytes { framed(PONG_FRAME, std.bytes.of_str("")) }
+
+priv fn framed(kind: u8, payload: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(FINAL_FRAME | kind)
+    let length = payload.len()
+    if length < SHORT_LENGTH { frame.push_byte(MASKED | length.to_u8()) }
+    else if length < 65_536 {
+        frame.push_byte(MASKED | SHORT_LENGTH.to_u8())
+        push_big_endian(mut frame, length, 2)
+    } else {
+        frame.push_byte(MASKED | LONG_LENGTH.to_u8())
+        push_big_endian(mut frame, length, 8)
+    }
+    for byte in MASK { frame.push_byte(byte) }
+    for at in 0..length { frame.push_byte(payload[at] ^ MASK[at % 4]) }
+    frame
+}
+
+priv fn push_big_endian(mut frame: std.bytes.Bytes, value: u64, width: u64) {
+    let left = width
+    while left > 0 {
+        left -= 1
+        frame.push_byte(((value >> (left * 8)) & 0xFF).to_u8())
+    }
+}
+
+fn read_frames(received: [u8], move part: std.bytes.Bytes) -> Frames {
+    let frames = Frames { messages: [], part: move part, used: 0, pongs: 0, is_closed: false }
+    loop {
+        let rest = received[frames.used..]
+        if rest.len() < 2 { return frames }
+        let marked = (rest[1] & 0x7F).to_u64()
+        let width: u64 = if marked == SHORT_LENGTH { 2 } else if marked == LONG_LENGTH { 8 } else { 0 }
+        let start = 2 + width
+        if rest.len() < start { return frames }
+        let length = if width == 0 { marked } else { 0 }
+        for at in 0..width { length = length * 256 + rest[2 + at].to_u64() }
+        if rest.len() - start < length { return frames }
+        let payload = rest[start..start + length]
+        match rest[0] & 0x0F {
+            CLOSING_FRAME => frames.is_closed = true
+            PING_FRAME => frames.pongs += 1
+            TEXT_FRAME | CONTINUED_FRAME => {
+                frames.part.push_bytes(payload)
+                if rest[0] & FINAL_FRAME != 0 {
+                    frames.messages.push(std.text.from_utf8_lossy(frames.part.view_of()))
+                    frames.part = std.bytes.Bytes.new()
+                }
+            }
+            _ => {}
+        }
+        frames.used += start + length
+    }
+}
