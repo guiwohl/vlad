@@ -1,0 +1,54 @@
+namespace core.edges
+
+priv fn bytes_of(values: Vec<u8>) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for value in values { bytes.push_byte(value) }
+    bytes
+}
+
+priv fn served(text: str) -> std.bytes.Bytes {
+    let frame = bytes_of([0x81, text.len().to_u8()])
+    frame.push_str(text)
+    frame
+}
+
+test "a client frame is masked and read back by the server" {
+    let frame = client_frame("hi")
+    assert frame.len() == 8
+    assert frame.byte(0) == 0x81 && frame.byte(1) == 0x82
+    assert frame.byte(6) == (104 ^ frame.byte(2)) && frame.byte(7) == (105 ^ frame.byte(3))
+}
+
+test "a long text is told with its length in two bytes" {
+    let frame = client_frame("x".repeat(300))
+    assert frame.byte(1) == 0xFE && frame.byte(2) == 1 && frame.byte(3) == 44
+}
+
+test "whole messages are taken and the rest is kept" {
+    let buffer = served("one")
+    buffer.push_bytes(served("two").view_of()[..3])
+    let reading = read_frames(buffer.view_of(), std.bytes.Bytes.new())
+    assert reading.messages == ["one"]
+    assert reading.used == 5
+}
+
+test "a message in two frames is put together" {
+    let first = read_frames(bytes_of([0x01, 1, 97]).view_of(), std.bytes.Bytes.new())
+    assert first.messages.is_empty()
+    let second = read_frames(bytes_of([0x80, 1, 98]).view_of(), first.part)
+    assert second.messages == ["ab"]
+}
+
+test "a ping is answered and a close is told" {
+    let pinged = read_frames(bytes_of([0x89, 0]).view_of(), std.bytes.Bytes.new())
+    assert pinged.pongs == 1
+    assert !pinged.is_closed
+    assert read_frames(bytes_of([0x88, 0]).view_of(), std.bytes.Bytes.new()).is_closed
+}
+
+test "the answer to the upgrade ends at the empty line" {
+    let answer = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nrest")
+    assert upgrade_answer(answer) == .Taken(answer.len() - 4)
+    assert upgrade_answer(std.bytes.of_str("HTTP/1.1 101 Sw")) == .Coming
+    assert upgrade_answer(std.bytes.of_str("HTTP/1.1 403 Forbidden\r\n\r\n")) == .Refused
+}
