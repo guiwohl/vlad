@@ -16,7 +16,7 @@ class Call:
 
 
 def reply_to(request):
-    items = request.get("input", [])
+    items = [item for item in request.get("input", []) if item.get("role") != "developer"]
     if items and items[-1].get("type") in ("function_call_output", "custom_tool_call_output"):
         return Say(("tool finished",), 0.0)
     prompt = last_prompt(items)
@@ -30,6 +30,9 @@ def reply_to(request):
         return Call("request_user_input", _question(prompt.split()[1]))
     if prompt.startswith("patch "):
         return Call("exec_command", _patch(prompt.split()[1]))
+    if prompt.startswith("serve "):
+        seconds = prompt.split()[1]
+        return Call("exec_command", {**_escalation(seconds), "cmd": f"sleep {seconds}", "yield_time_ms": 250})
     if prompt.startswith("plan "):
         return Say((f"<proposed_plan>\n# Plan {prompt.split()[1]}\n- step one\n</proposed_plan>\n",), 0.0)
     return Say((f"answer to {prompt}",), 0.0)
