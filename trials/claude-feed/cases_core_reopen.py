@@ -145,6 +145,26 @@ def not_back(rig):
     return Proof("the tab stands ended, and no other conversation is begun in its place")
 
 
+@began_without_the_screen("Core: every session is reopened by one act")
+def all_of_them(rig):
+    talked(rig)
+    first = rig.tab
+    rig.vlad("tab", "open", "garden", "--agent", "claude")
+    time.sleep(2)
+    turned_on(rig)
+    typed(rig, "please scene:stream")
+    time.sleep(1)
+    asked = rig.try_vlad("agents", "reopen")
+    expect(asked.returncode == 1 and "1 session at rest would be reopened now, and 1 when they finish." in asked.stderr, asked.stderr)
+    counted = json.loads(rig.vlad("agents", "reopen", "--yes", "--json"))
+    expect(counted == {"at_rest": 1, "when_they_finish": 1, "left_alone": 0}, counted)
+    for tab in (first, first + 1):
+        rig.tab = tab
+        until(lambda: "Feed.Live" in rig.talk("show"), "the screen of tab %d" % tab)
+    expect("nothing to reopen" in rig.vlad("agents", "reopen"), "something is left")
+    return Proof("one at rest at once, the one that worked when it had finished, and nothing is left")
+
+
 @shell_case("Core: a Claude typed in a shell before the setting is reopened by it")
 def through_the_shell(rig):
     in_a_shell(rig, "false")
