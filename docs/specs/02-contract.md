@@ -11,7 +11,7 @@ colours or layout. One exception: a window tells how its terminals look, because
 - **Snapshot**: the full state of one subject at a revision. Sent on subscribe and after a gap.
 
 Subjects: `organisation` (spaces and tabs), `terminal`, `glimpse`, `document`, `tree`, `git`, `settings`,
-`meters`, `usage`, `jumping`, `editor folders`, `machines`, and `folder tree` and `folder git` for each of those. A client subscribes to what it shows and pays for nothing else.
+`meters`, `usage`, `jumping`, `editor folders`, `machines`, `conversation`, and `folder tree` and `folder git` for each of those. A client subscribes to what it shows and pays for nothing else.
 
 ## Rules
 
@@ -61,6 +61,36 @@ asks to look, to put the ready version in place, to keep it, or to bring the for
 `Machines` came with 2.7: the list of other machines, sent whole at once, then each change alone. Clients read it from the
 core of this machine only. The same subject hands out the published program for another system, fetched and checked by
 the core: `ObtainProgram` is asked again while it answers `ProgramArriving`, then `ReadProgram` gives it in pieces.
+
+## Conversations
+
+`Conversation` came with 2.8: what an agent and a person say in one terminal, in Vlad's own words. It is asked for by the
+number of the terminal, and every terminal has one: where nothing can be followed, `feed` says so and why.
+
+- **Entries.** The conversation is one list in the order of time: prompts, answers, thoughts, calls of tools, a mark where
+  it was compacted and a mark where a turn ended. Each subagent has a list of its own; `Thread` says which one is meant.
+  The identity of an entry says nothing to a client and lasts as long as the session.
+- **Pages.** A snapshot holds the newest entries of the main list and a few of each subagent, and `earlier` counts
+  those before them. `ReadEarlier` brings the page before an entry. A page ends within a turn when the turn is long.
+  An answer that is not yet complete is always whole in the snapshot.
+- **Growth.** Running text and running output arrive as what was added. `EntryChanged` carries one entry anew and is
+  used where something ends or becomes known, never for each piece.
+- **Excerpts.** A prompt, an output or an input may be megabytes long. An `Excerpt` is at most 8 KiB of it, says where it
+  begins and how long the whole is. `Excerpt.append` is the one rule by which core and client let a running output grow,
+  so both hold the same text. `ReadText` brings the rest in pieces, `ReadDifference` a whole difference, `ReadPicture` a
+  picture. A difference that says `Cut` shows only its first lines. What a person is answered is never cut.
+- **Anew.** Another session, a rewind, and news that was lost are told by a new snapshot, never by taking entries back.
+- **Feed.** `Coming`: the agent starts and has not spoken. `Live`. `Lost`: it spoke and is silent; what was heard stays.
+  `NotOffered`: it will not speak, with the reason.
+- **Panel.** `OpenInTerminal` says that the agent shows something of its own there and waits for keys.
+
+A command answers once the agent has taken it, and is refused in words when it was not taken or nobody can tell. `Say`
+names the moment: at the next step of a running turn, after the turn, or in place of it. With no turn running all three
+mean now. A prompt that has to wait is answered with its number in the queue. `Keeper` says who holds it: one that Vlad
+holds can be taken back alone, those the agent holds only together.
+
+A request of the agent is settled once. The first answer wins, whether it came from a client or from the terminal;
+`AskingSettled` tells everyone by whom, and a later answer is refused as stale.
 
 ## Documents
 

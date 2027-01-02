@@ -1,0 +1,76 @@
+namespace client
+
+priv const TALKING: contract.TerminalId = contract.TerminalId { number: 4 }
+
+priv fn named(text: str) -> contract.conversation.EntryId { contract.conversation.EntryId { text: text.clone() } }
+
+priv fn said(name: str, text: str) -> contract.conversation.Entry {
+    contract.conversation.Entry { entry: named(name), at: contract.Timestamp { unix_milliseconds: 1 }, content: .Said(text.clone()) }
+}
+
+priv fn page(names: [str], earlier: u64) -> contract.conversation.Page {
+    contract.conversation.Page { entries: [said(name, name) for name in names], earlier }
+}
+
+priv fn talk(move newest: contract.conversation.Page) -> contract.conversation.Snapshot {
+    contract.conversation.Snapshot {
+        feed: .Live, agent: .Some(.Claude), session: .Some(contract.conversation.SessionId { text: "s" }), activity: .Idle, panel: .Closed,
+        mode: .None, model: .None, usage: .None, newest, subagents: [], askings: [], tasks: [], works: [], queue: [],
+    }
+}
+
+priv fn names_in(page: contract.conversation.Page) -> Vec<str> { [entry.entry.text.clone() for entry in page.entries] }
+
+test "running text is laid on the end of its entry" {
+    let held = talk(page(["a", "b"], 0))
+    assert absorb_conversation(mut held, .TextAppended { thread: .Main, entry: named("a"), text: "!" }) == .Fits
+    assert held.newest.entries[0] == said("a", "a!")
+}
+
+test "news of an entry on an earlier page is no contradiction, of an unknown one it is" {
+    let partial = talk(page(["b"], 1))
+    assert absorb_conversation(mut partial, .EntryChanged { thread: .Main, entry: said("a", "x") }) == .Fits
+    let whole = talk(page(["b"], 0))
+    assert absorb_conversation(mut whole, .EntryChanged { thread: .Main, entry: said("a", "x") }) == .Contradicts
+}
+
+test "running output grows by the rule of the contract" {
+    let held = talk(page([], 0))
+    let call = contract.conversation.Content.Call { tool: .Command { line: "ls", explanation: "" }, state: .Preparing(0) }
+    let entry = contract.conversation.Entry { content: call, ..said("c", "") }
+    let _ = absorb_conversation(mut held, .EntryAdded { thread: .Main, entry })
+    let _ = absorb_conversation(mut held, .OutputAppended { thread: .Main, entry: named("c"), skipped_bytes: 0, text: "one" })
+    let _ = absorb_conversation(mut held, .OutputAppended { thread: .Main, entry: named("c"), skipped_bytes: 7, text: "two" })
+    let .Call { state: .Running(output), .. } = held.newest.entries[0].content else { assert false }
+    assert output == contract.conversation.Excerpt { text: "two", first_byte: 10, whole_bytes: 13 }
+}
+
+test "a new snapshot keeps the earlier entries a client has read, and drops what was rewound" {
+    let joined = joined_conversation(talk(page(["a", "b", "c", "d"], 3)), talk(page(["c", "e"], 5)))
+    assert names_in(joined.newest) == ["a", "b", "c", "e"] && joined.newest.earlier == 3
+    let apart = joined_conversation(talk(page(["a", "b"], 0)), talk(page(["x", "y"], 9)))
+    assert names_in(apart.newest) == ["x", "y"] && apart.newest.earlier == 9
+}
+
+test "earlier entries are asked for once and put before the others" {
+    provide { ByteStream.Memory } {
+        let connection = connected()?
+        connection.follow(.Conversation(TALKING))
+        core_message(.Snapshot { revision: contract.Revision { number: 3 }, state: .Conversation { terminal: TALKING, snapshot: talk(page(["c"], 2)) } })?
+        let _ = connection.step(NOON) { => already_started() }
+        let _ = heard_by_core()?
+        connection.read_earlier(TALKING, .Main)?
+        connection.read_earlier(TALKING, .Main)?
+        let _ = connection.step(NOON) { => already_started() }
+        let asked = heard_by_core()?
+        assert asked.len() == 1 && connection.is_reading_earlier(TALKING)
+        let .Command { request, .. } = asked[0] else { assert false }
+        let answer = contract.conversation.Answer.Entries { thread: .Main, before: named("c"), page: page(["a", "b"], 0) }
+        core_message(.Reply { request, outcome: .Done(.Conversation(answer)) })?
+        assert connection.step(NOON) { => already_started() } == [Change.Loaded(.Conversation(TALKING))]
+        let .Some(held) = connection.mirror().conversation(TALKING) else { assert false }
+        assert names_in(held.newest) == ["a", "b", "c"] && !connection.is_reading_earlier(TALKING)
+        connection.read_earlier(TALKING, .Main)?
+        assert !connection.is_reading_earlier(TALKING)
+    }
+}

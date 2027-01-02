@@ -38,6 +38,13 @@ No file of the person is changed for this. A status line of their own goes on wo
 The core owns the feed, since it is where the agent runs: the same screen works for a machine over SSH. It keeps a
 conversation in Vlad's own words, and clients know nothing of Claude or Codex.
 
+A client meets the conversation as the subject `Conversation` of the contract (see `02-contract.md`): the newest entries
+at once, earlier ones by pages, running text as it is added, large outputs, differences and pictures when asked for. So
+a slow line carries only what is new, and no client has to take a whole conversation because one letter was added.
+
+`agents.screen` decides whether a session is given the feed. It is off by default, and off means that the agent is
+started exactly as without the screen. A session that runs when it is turned on shows its conversation from its next start.
+
 ## Everything the terminal can do
 
 Every item of the terminal is in one of three classes, and the list is kept in this repository and checked by a test
