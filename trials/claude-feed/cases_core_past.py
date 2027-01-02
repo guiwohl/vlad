@@ -65,8 +65,8 @@ def very_long(rig):
     rig.follower = rig.live()
     came(rig, 0, "streamed-29")
     time.sleep(4)
-    renewed = len(rig.follower.find("Snapshot"))
-    expect(renewed <= 3, "\n".join("%.2f %s" % (at, line[:330] + " ... " + line[line.find("earlier:"):][:60]) for at, line in rig.follower.lines if re.match(r"\d{13} ", line)))
+    renewed = len(rig.follower.find("Snapshot.*Feed.Live"))
+    expect(renewed <= 2, "\n".join("%.2f %s" % (at, line[:330] + " ... " + line[line.find("earlier:"):][:60]) for at, line in rig.follower.lines if re.match(r"\d{13} ", line)))
     turn_over(rig, say(rig, "stream"))
     return Proof("9 MB in two lives: the newest came back once, and it goes on")
 
