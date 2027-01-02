@@ -1,0 +1,170 @@
+namespace client
+
+priv fn absorb_conversation(mut held: contract.conversation.Snapshot, event: contract.conversation.Event) -> Fit {
+    match event {
+        .EntryAdded { thread, entry } => return change_page(mut held, thread) { mut page => page.entries.push(entry.clone()) }
+        .EntryChanged { thread, entry } => return change_entry(mut held, thread, entry.entry) { mut stale => { stale = entry.clone() } }
+        .TextAppended { thread, entry, text } => return change_entry(mut held, thread, entry) { mut grown => lengthen(mut grown, text) }
+        .InputGrew { thread, entry, received_bytes } => {
+            return change_entry(mut held, thread, entry) { mut grown => change_call(mut grown, .Preparing(received_bytes)) }
+        }
+        .OutputAppended { thread, entry, skipped_bytes, text } => {
+            return change_entry(mut held, thread, entry) { mut grown => lengthen_output(mut grown, skipped_bytes, text) }
+        }
+        .SubagentBegan(subagent) => {
+            held.subagents.retain { known => known.subagent != subagent.subagent }
+            held.subagents.push(subagent.clone())
+        }
+        .SubagentEnded { subagent, outcome } => {
+            for known in mut held.subagents { if known.subagent == subagent { known.state = .Ended(outcome.clone()) } }
+        }
+        .AskingOpened(asking) => held.askings.push(asking.clone())
+        .AskingSettled { asking, .. } => held.askings.retain { open => open.asking != asking }
+        .TasksChanged(tasks) => { held.tasks = tasks.clone() }
+        .WorksChanged(works) => { held.works = works.clone() }
+        .QueueChanged(queue) => { held.queue = queue.clone() }
+        .ActivityChanged(activity) => { held.activity = activity }
+        .PanelChanged(panel) => { held.panel = panel }
+        .ModeChanged(mode) => { held.mode = .Some(mode.clone()) }
+        .ModelChanged(model) => { held.model = .Some(model.clone()) }
+        .UsageChanged(usage) => { held.usage = .Some(usage) }
+        .FeedChanged(feed) => { held.feed = feed.clone() }
+    }
+    .Fits
+}
+
+priv fn change_page(
+    mut held: contract.conversation.Snapshot, thread: contract.conversation.Thread, change: (mut contract.conversation.Page) -> (),
+) -> Fit {
+    match thread {
+        .Main => {
+            change(mut held.newest)
+            .Fits
+        }
+        .Subagent(subagent) => {
+            for known in mut held.subagents {
+                if known.subagent != subagent { continue }
+                change(mut known.newest)
+                return .Fits
+            }
+            .Contradicts
+        }
+    }
+}
+
+priv fn change_entry(
+    mut held: contract.conversation.Snapshot, thread: contract.conversation.Thread, entry: contract.conversation.EntryId,
+    change: (mut contract.conversation.Entry) -> (),
+) -> Fit {
+    let fit = Fit.Contradicts
+    let found = change_page(mut held, thread) { mut page =>
+        let at = page.entries.len()
+        while at > 0 {
+            at -= 1
+            if page.entries[at].entry != entry { continue }
+            change(mut page.entries[at])
+            fit = .Fits
+            return
+        }
+        if page.earlier > 0 { fit = .Fits }
+    }
+    if found == .Contradicts { .Contradicts } else { fit }
+}
+
+priv fn lengthen(mut entry: contract.conversation.Entry, text: str) {
+    match move std.mem.replace(mut entry.content, .Said("")) {
+        .Said(said) => { entry.content = .Said("$said$text") }
+        .Thought(thought) => { entry.content = .Thought("$thought$text") }
+        other => { entry.content = other }
+    }
+}
+
+priv fn change_call(mut entry: contract.conversation.Entry, move next: contract.conversation.CallState) {
+    match move std.mem.replace(mut entry.content, .Said("")) {
+        .Call { tool, .. } => { entry.content = .Call { tool, state: next } }
+        other => { entry.content = other }
+    }
+}
+
+priv fn lengthen_output(mut entry: contract.conversation.Entry, skipped_bytes: u64, text: str) {
+    let .Call { state, .. } = entry.content else { return }
+    let output = if state is .Running(running) { running.clone() } else { contract.conversation.Excerpt.nothing() }
+    output.append(skipped_bytes, text)
+    change_call(mut entry, .Running(output))
+}
+
+priv fn joined_conversation(
+    move held: contract.conversation.Snapshot, fresh: contract.conversation.Snapshot,
+) -> contract.conversation.Snapshot {
+    let joined = fresh.clone()
+    if held.session != fresh.session { return joined }
+    keep_earlier(held.newest, mut joined.newest)
+    for subagent in mut joined.subagents {
+        for known in held.subagents { if known.subagent == subagent.subagent { keep_earlier(known.newest, mut subagent.newest) } }
+    }
+    joined
+}
+
+priv fn keep_earlier(held: contract.conversation.Page, mut fresh: contract.conversation.Page) {
+    let .Some(first) = first_entry(fresh) else { return }
+    let .Some(at) = held.entries.find_index({ entry => entry.entry == first }) else { return }
+    let earlier = held.entries.view_of()[..at].to_vec()
+    put_before(mut fresh, contract.conversation.Page { entries: earlier, earlier: held.earlier })
+}
+
+priv fn put_before(mut page: contract.conversation.Page, move earlier: contract.conversation.Page) {
+    let entries = earlier.entries
+    entries.append_move(std.mem.take(mut page.entries))
+    page = contract.conversation.Page { entries, earlier: earlier.earlier }
+}
+
+priv fn Mirror.put_earlier(
+    mut mirror: Mirror, terminal: contract.TerminalId, thread: contract.conversation.Thread,
+    before: contract.conversation.EntryId, move earlier: contract.conversation.Page,
+) {
+    let subject = contract.Subject.Conversation(terminal)
+    if mirror.conversation(terminal) is .None { return }
+    let .Held { revision, freshness, state } = mirror.followed.take_or(subject, .Awaiting) else { return }
+    let .Conversation(snapshot) = move state else { return }
+    let held = snapshot
+    let _ = change_page(mut held, thread) { mut page =>
+        if first_entry(page) == .Some(before.clone()) { put_before(mut page, earlier.clone()) }
+    }
+    mirror.followed.insert(subject, .Held { revision, freshness, state: .Conversation(held) })
+}
+
+pub fn Connection.read_earlier(
+    mut connection: Connection, terminal: contract.TerminalId, thread: contract.conversation.Thread,
+) fails { contract.FrameTooLarge } {
+    if connection.is_reading_earlier(terminal) { return }
+    let .Some(before) = first_of_what_is_left(connection.mirror, terminal, thread) else { return }
+    let asked = contract.conversation.Command.ReadEarlier { thread: thread.clone(), before }
+    let request = connection.requests.issue(.Paging(terminal), .Conversation { terminal, command: asked })?
+    enqueue_request(mut connection, request)
+}
+
+pub fn Connection.is_reading_earlier(connection: Connection, terminal: contract.TerminalId) -> bool {
+    connection.requests.unanswered().any { unanswered => unanswered.sender == .Paging(terminal) }
+}
+
+priv fn first_of_what_is_left(
+    mirror: Mirror, terminal: contract.TerminalId, thread: contract.conversation.Thread,
+) -> Option<contract.conversation.EntryId> {
+    let held = mirror.conversation(terminal)?
+    let page = match thread {
+        .Main => held.newest.clone()
+        .Subagent(subagent) => held.subagents.find({ known => known.subagent == subagent })?.newest.clone()
+    }
+    if page.earlier == 0 { .None } else { first_entry(page) }
+}
+
+priv fn first_entry(page: contract.conversation.Page) -> Option<contract.conversation.EntryId> {
+    if page.entries.is_empty() { .None } else { .Some(page.entries[0].entry.clone()) }
+}
+
+priv fn hear_earlier(mut connection: Connection, terminal: contract.TerminalId, outcome: contract.Outcome) {
+    if outcome is .Done(.Conversation(.Entries { thread, before, page })) {
+        connection.mirror.put_earlier(terminal, thread, before, page.clone())
+    }
+    connection.changes.push(.Loaded(.Conversation(terminal)))
+}
