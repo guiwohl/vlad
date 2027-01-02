@@ -29,7 +29,7 @@ pub fn Screen.update(mut screen: Screen, talk: contract.conversation.Snapshot, m
     match move message {
         .Flow(event) => return screen.answer_flow(talk, event)
         .Card(event) => { let _ = screen.card.update(event) }
-        .Draft(event) => screen.write(talk, event)
+        .Draft(event) => return screen.write(talk, event)
         .Submitted => return screen.submit(talk)
         .OfferMoved(rows) => if screen.composer.offer is .Some(offer) { screen.move_offer(offer.clone(), rows) }
         .OfferTaken(at) => return screen.take_offer(at)
@@ -59,7 +59,7 @@ pub fn Screen.update(mut screen: Screen, talk: contract.conversation.Snapshot, m
         .CutWanted => {
             let chosen = screen.composer.draft.chosen()
             if chosen.is_empty() { return .None }
-            screen.write(talk, .Edited(.Delete))
+            let _ = screen.write(talk, .Edited(.Delete))
             return .Some(.Copy(chosen))
         }
         .AgainWanted => return screen.say_again(talk)
@@ -114,16 +114,50 @@ priv fn Screen.send_replies(mut screen: Screen, talk: contract.conversation.Snap
     screen.decide(talk, .Reply(screen.replying.replies.clone()))
 }
 
-priv fn Screen.write(mut screen: Screen, talk: contract.conversation.Snapshot, event: DraftMessage) {
-    if screen.choice_typed(talk, event) is .Some(at) { return screen.pick(talk, at) }
+priv fn Screen.write(mut screen: Screen, talk: contract.conversation.Snapshot, event: DraftMessage) -> Option<Request> {
+    if screen.choice_typed(talk, event) is .Some(at) {
+        screen.pick(talk, at)
+        return .None
+    }
     if event is .Typed(_) | .Edited(_) { screen.typed = .Some(screen.now) }
-    if event is .Climbed { rows, .. } && screen.composer.offer is .Some(offer) { return screen.move_offer(offer.clone(), rows) }
+    if event is .Climbed { rows, .. } && screen.composer.offer is .Some(offer) {
+        screen.move_offer(offer.clone(), rows)
+        return .None
+    }
     screen.composer.update(event)
     if event is .Typed(_) | .Edited(_) | .Undone | .Redone {
         screen.leave_offer()
         screen.composer.offer = offer_for(screen.composer.draft, screen.beside)
+        return screen.missing_offer()
     }
     if event is .Strode { .. } | .Pressed { .. } { screen.leave_offer() }
+    .None
+}
+
+priv fn Screen.missing_offer(screen: Screen) -> Option<Request> {
+    let named = named_at_the_caret(screen.composer.draft)?
+    match named.kind {
+        .Commands => if screen.beside.commands.is_empty() { .Some(.Tell(.ListCommands)) } else { .None }
+        .Files => .Some(.SeekFiles(named.query))
+        .Setting(_) => .None
+    }
+}
+
+pub fn Screen.take_commands(mut screen: Screen, move commands: Vec<contract.conversation.Offered>) {
+    screen.beside.commands = commands
+    screen.offer_named(.Commands)
+}
+
+pub fn Screen.take_files(mut screen: Screen, query: str, paths: Vec<contract.Path>) {
+    let .Some(named) = named_at_the_caret(screen.composer.draft) else { return }
+    if named.kind != .Files || named.query != query { return }
+    screen.beside.files = [path_from(screen.beside.folder, path) for path in paths]
+    screen.offer_named(.Files)
+}
+
+priv fn Screen.offer_named(mut screen: Screen, kind: OfferKind) {
+    let .Some(named) = named_at_the_caret(screen.composer.draft) else { return }
+    if named.kind == kind && screen.wanted is .None { screen.composer.offer = offer_for(screen.composer.draft, screen.beside) }
 }
 
 priv fn Screen.move_offer(mut screen: Screen, offer: Offer, rows: i64) {
