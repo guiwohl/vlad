@@ -79,10 +79,29 @@ number of the terminal, and every terminal has one: where nothing can be followe
   begins and how long the whole is. `Excerpt.append` is the one rule by which core and client let a running output grow,
   so both hold the same text. `ReadText` brings the rest in pieces, `ReadDifference` a whole difference, `ReadPicture` a
   picture. A difference that says `Cut` shows only its first lines. What a person is answered is never cut.
+- **Lasting.** A finished text, thought, call and turn says how long it took, and `None` where the history of a returned
+  session does not tell. For what still runs, a client counts from `at` and `since`, both by the clock of the core:
+  `taken_at` in the snapshot is that clock, so the difference to the client's own is known and never guessed.
+- **Changes of a turn.** `TurnEnded` counts the files and lines changed by the tools that change files, subagents
+  included. What a command of a shell changed is not known and not counted.
 - **Anew.** Another session, a rewind, and news that was lost are told by a new snapshot, never by taking entries back.
 - **Feed.** `Coming`: the agent starts and has not spoken. `Live`. `Lost`: it spoke and is silent; what was heard stays.
   `NotOffered`: it will not speak, with the reason.
 - **Panel.** `OpenInTerminal` says that the agent shows something of its own there and waits for keys.
+- **Activity.** `Compacting` is a state of its own, whether the person asked for it or the agent began it.
+
+Before a client offers to allow a change whose difference says `Cut`, it fetches the whole with `ReadDifference`, which
+is answered by `Difference`, also while the request is open. Nobody is asked to allow what they could not see.
+
+`ListChoices` tells the models with the efforts of each, which of them is chosen, and the modes of this session. The name
+of a choice may be a short one, such as `opus`, while `model` in the snapshot names the one that answers. A mode the session forbids is not
+among them, and setting a name that is not among them is refused. `RewindConversation` takes back what was said, never
+what was written to files: those go back by the agent's own panel in the terminal. `StopSubagent` and `StopWork` end one
+subagent and one command in the background, and nothing else.
+
+A picture of a prompt holds at most 5 MiB, all pictures of one prompt 20 MiB. Beyond that the prompt is refused whole, in
+words, and nothing is sent to the agent. A client makes a picture smaller before it sends it. Everything typed after it on
+the same connection waits until it has passed.
 
 A command answers once the agent has taken it, and is refused in words when it was not taken or nobody can tell. `Say`
 names the moment: at the next step of a running turn, after the turn, or in place of it. With no turn running all three
