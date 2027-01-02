@@ -1,0 +1,61 @@
+namespace gui.app
+
+priv const CELL: ui.terminal.CellMetrics = ui.terminal.CellMetrics { cell_w: 8.0, cell_h: 18.0, ascent: 14.0, descent: 4.0, pad_x: 8.0, pad_y: 8.0 }
+
+priv const HEAD: f32 = 40.0
+
+test "a panel that fits below the head of the sheet begins at its first row" {
+    assert sheet_place(448.0, HEAD, 10, CELL).grid == 0.0
+}
+
+test "a terminal written to its end shows its last rows in the sheet, cut between two rows" {
+    let place = sheet_place(448.0, HEAD, 24, CELL)
+    let end_of_rows = place.top + place.head + place.grid + CELL.pad_y + 24.0 * CELL.cell_h
+    assert end_of_rows <= 448.0 && end_of_rows > 448.0 - CELL.cell_h - CELL.pad_y
+    assert (-place.grid - CELL.pad_y) % CELL.cell_h == 0.0
+}
+
+@tag("processes")
+test "keys and presses go to the terminal in the sheet, Escape too, and its button leaves the sheet" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_sheet")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), client.Lines.ByOneStream, Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Conversation { terminal: terminal_of(1), snapshot: living_talk() } })?
+            let area = room.shell.state.screen.area
+            room.says(core, .Event { revision: contract.Revision { number: 2 }, event: .Conversation { terminal: terminal_of(1), event: .PanelChanged(.OpenInTerminal) } })?
+            let _ = room.rest(400)
+            assert room.shell.state.screen.area == area
+            room.shell.take_event(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: ui.engine.HOST_KEY_ESCAPE, b: 0, t_ns: now().ns })
+            room.turn(core)?
+            assert room.asked(.Terminal { terminal: terminal_of(1), command: .Input([27]) })
+
+            let .Some(window) = room.shell.scene.rect_of(room.shell.state.terminal_window_id()) else { assert false }
+            let .Some(whole) = room.shell.scene.rect_of(terminal_id()) else { assert false }
+            assert window.y > whole.y && window.bottom() <= whole.bottom()
+            room.points_at(window)
+            assert room.shell.ground_under_pointer() == .Terminal
+            room.points_at(ui.Rect.new(whole.x, whole.y, whole.w, 20.0))
+            assert room.shell.ground_under_pointer() == .Chrome
+
+            let back = gui.parts.face_id(terminal_id().child("sheet").child("place").child("surface")).child("head").child("back")
+            let .Some(button) = room.shell.scene.rect_of(back) else { assert false }
+            room.press(button, 0)
+            room.turn(core)?
+            let _ = room.rest(400)
+            assert room.shell.state.sheet_presence() == .Away && room.shell.scene.focused() == draft_id()
+            assert room.shell.scene.rect_of(back) is .None
+            close_shell(mut room.shell)
+        }
+    }
+}

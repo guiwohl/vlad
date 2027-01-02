@@ -1,0 +1,96 @@
+namespace gui.app
+
+@derive(Copy, Eq, Show)
+priv struct Awaited { terminal: contract.TerminalId, until: std.time.Instant }
+
+@derive(Copy, Eq, Show)
+priv struct Beginning { terminal: contract.TerminalId, slow_from: std.time.Instant }
+
+struct TerminalSheet {
+    priv standing: gui.motion.Presence
+    priv set_aside: Vec<client.OnMachine<contract.TerminalId>>
+    priv awaited: Option<Awaited>
+    priv beginning: Option<Beginning>
+}
+
+priv const PANEL_FOLLOWS_WITHIN: u64 = 1_500_000_000
+
+priv const AGENT_BEGINS_WITHIN: u64 = 4_000_000_000
+
+fn TerminalSheet.away() -> TerminalSheet { TerminalSheet { standing: .Away, set_aside: [], awaited: .None, beginning: .None } }
+
+fn TerminalSheet.await_nothing(mut sheet: TerminalSheet) { sheet.awaited = .None }
+
+fn State.sheet_presence(state: State) -> gui.motion.Presence {
+    let .Some(terminal) = state.talking.watched else { return .Away }
+    let .Some(talk) = state.talk() else { return .Away }
+    if state.face() != .Conversation || state.sheet.set_aside.contains(state.on_hand(terminal)) { return .Away }
+    let is_awaited = state.sheet.awaited is .Some(awaited) && awaited.terminal == terminal && state.now < awaited.until
+    let begins_slowly = state.sheet.beginning is .Some(beginning) && beginning.terminal == terminal && state.now >= beginning.slow_from
+    if talk.panel == .OpenInTerminal || is_awaited || begins_slowly { .Here } else { .Away }
+}
+
+fn State.face_in_hand(state: State) -> gui.conversation.Face { if state.sheet_presence() == .Here { .Terminal } else { state.face() } }
+
+fn State.follow_sheet(mut state: State) {
+    state.forget_what_passed()
+    let presence = state.sheet_presence()
+    if presence == state.sheet.standing { return }
+    state.sheet.standing = presence
+    let holds_keys = state.face_in_hand() == .Terminal && state.focus == .Focused
+    if state.screen.pane.focused == holds_keys { return }
+    let actions = state.screen.take_input(.Focus(holds_keys), state.now)
+    state.carry_out(move actions)
+}
+
+priv fn State.forget_what_passed(mut state: State) {
+    if state.sheet.awaited is .Some(awaited) && (state.talking.watched != .Some(awaited.terminal) || state.now >= awaited.until) { state.sheet.awaited = .None }
+    let .Some(terminal) = state.talking.watched else {
+        state.sheet.beginning = .None
+        return
+    }
+    let .Some(talk) = state.talk() else { return }
+    let (panel, feed) = (talk.panel, talk.feed.clone())
+    if panel == .OpenInTerminal { state.sheet.awaited = .None }
+    if feed != .Coming { state.sheet.beginning = .None }
+    else if !(state.sheet.beginning is .Some(beginning) && beginning.terminal == terminal) { state.sheet.beginning = .Some(Beginning { terminal, slow_from: after(state.now, AGENT_BEGINS_WITHIN) }) }
+    let here = state.on_hand(terminal)
+    if panel == .Closed && feed != .Coming { state.sheet.set_aside.retain({ known => known != here }) }
+}
+
+fn State.set_sheet_aside(mut state: State, terminal: contract.TerminalId) {
+    let here = state.on_hand(terminal)
+    state.sheet.awaited = .None
+    if !state.sheet.set_aside.contains(here) { state.sheet.set_aside.push(here) }
+}
+
+fn State.show_terminal_of(mut state: State, terminal: contract.TerminalId) {
+    if !(state.talk() is .Some(talk) && talk.panel == .OpenInTerminal) { return state.show_face(terminal, .Terminal) }
+    let here = state.on_hand(terminal)
+    state.sheet.set_aside.retain({ known => known != here })
+}
+
+fn State.await_panel(mut state: State, terminal: contract.TerminalId, command: contract.conversation.Command) {
+    let .Some(name) = name_of_command(command) else { return }
+    let .Some(screen) = state.talking.screen else { return }
+    let opens_a_panel = screen.beside.commands.any({ known => known.name == name && known.place == .InTheTerminal })
+    let is_idle = state.talk() is .Some(talk) && talk.activity is .Idle
+    if opens_a_panel && is_idle { state.sheet.awaited = .Some(Awaited { terminal, until: after(state.now, PANEL_FOLLOWS_WITHIN) }) }
+}
+
+priv fn name_of_command(command: contract.conversation.Command) -> Option<str> {
+    match command {
+        .Run { command: name, .. } => .Some(name.clone())
+        .Say { words, .. } if words.starts_with("/") => {
+            let past = words.find(" ") ?? words.len()
+            .Some(words[1..past].clone())
+        }
+        _ => .None
+    }
+}
+
+fn State.sheet_wakes_at(state: State) -> Option<std.time.Instant> {
+    let awaited: Option<std.time.Instant> = if state.sheet.awaited is .Some(awaited) { .Some(awaited.until) } else { .None }
+    let beginning: Option<std.time.Instant> = if state.sheet.beginning is .Some(beginning) && state.now < beginning.slow_from { .Some(beginning.slow_from) } else { .None }
+    gui.terminal.earliest(awaited, beginning)
+}
