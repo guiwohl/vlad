@@ -1,0 +1,174 @@
+namespace gui.conversation
+
+priv struct HelperPage {
+    helper: contract.conversation.SubagentId
+    flow: gui.flow.Flow
+    openings: Openings
+    releasing: Option<Releasing>
+    earliest: Option<contract.conversation.EntryId>
+}
+
+priv const PAGE_TOP: f32 = 44.0
+
+fn Screen.use_helper(mut screen: Screen, talk: contract.conversation.Snapshot, message: HelperMessage) -> Option<Request> {
+    match message {
+        .Opened(helper) => screen.open_helper(talk, helper)
+        .Left => screen.page = .None
+        _ => return screen.helpers.update(message)
+    }
+    .None
+}
+
+priv fn Screen.open_helper(mut screen: Screen, talk: contract.conversation.Snapshot, helper: contract.conversation.SubagentId) {
+    screen.helpers.fold = .Closed
+    screen.page = .Some(HelperPage { helper: helper.clone(), flow: gui.flow.Flow.empty(reading_look(screen.look.motion), screen.look.theme), openings: Openings.none(), releasing: .None, earliest: earliest_of(talk, helper) })
+    screen.lay_page(talk)
+}
+
+priv fn Screen.lay_page(mut screen: Screen, talk: contract.conversation.Snapshot) {
+    let _ = screen.on_page(talk) { mut page, seen =>
+        page.lay_entries(seen)
+        .None
+    }
+}
+
+fn Screen.on_page(mut screen: Screen, talk: contract.conversation.Snapshot, act: (mut Screen, contract.conversation.Snapshot) -> Option<Request>) -> Option<Request> {
+    let .Some(HelperPage { helper, flow, openings, releasing, earliest }) = std.mem.take(mut screen.page) else { return .None }
+    let at = talk.subagents.find_index({ known => known.subagent == helper })?
+    let main_flow = std.mem.replace(mut screen.flow, flow)
+    let main_openings = std.mem.replace(mut screen.openings, openings)
+    let main_releasing = std.mem.replace(mut screen.releasing, releasing)
+    let pending = std.mem.take(mut screen.pending)
+    let request = act(mut screen, talk_of_helper(talk, at))
+    screen.pending = pending
+    screen.page = .Some(HelperPage {
+        helper, earliest, flow: std.mem.replace(mut screen.flow, main_flow), openings: std.mem.replace(mut screen.openings, main_openings),
+        releasing: std.mem.replace(mut screen.releasing, main_releasing),
+    })
+    request
+}
+
+fn talk_of_helper(talk: contract.conversation.Snapshot, at: u64) -> contract.conversation.Snapshot {
+    let helper = talk.subagents[at]
+    contract.conversation.Snapshot {
+        taken_at: talk.taken_at, feed: talk.feed.clone(), agent: talk.agent.clone(), session: talk.session.clone(), panel: .Closed, mode: .None, model: .None, usage: .None,
+        activity: if helper.state == .Working { .Working(helper.since) } else { .Idle },
+        newest: helper.newest.clone(),
+        subagents: [other.clone() for other in talk.subagents if helper.newest.entries.any { entry => entry.entry == other.begun_by }],
+        askings: [], tasks: [], works: [], queue: [],
+    }
+}
+
+fn Screen.hear_on_page(mut screen: Screen, talk: contract.conversation.Snapshot, event: contract.conversation.Event) {
+    let .Some(page) = screen.page else { return }
+    let helper = page.helper.clone()
+    if event is .SubagentBegan(begun) && begun.subagent == helper { return screen.lay_page(talk) }
+    let .Some(seen_event) = event_on_page(event, helper) else { return }
+    let _ = screen.on_page(talk) { mut page, seen =>
+        let _ = page.hear(seen, seen_event)
+        if event is .SubagentEnded { .. } { page.show_tail(seen, .Softly) }
+        .None
+    }
+}
+
+fn event_on_page(event: contract.conversation.Event, helper: contract.conversation.SubagentId) -> Option<contract.conversation.Event> {
+    let own = contract.conversation.Thread.Subagent(helper.clone())
+    match event {
+        .EntryAdded { thread, entry } if thread == own => .Some(.EntryAdded { thread: .Main, entry: entry.clone() })
+        .EntryChanged { thread, entry } if thread == own => .Some(.EntryChanged { thread: .Main, entry: entry.clone() })
+        .TextAppended { thread, entry, text } if thread == own => .Some(.TextAppended { thread: .Main, entry: entry.clone(), text: text.clone() })
+        .WritingFinished { thread, entry, lasted_milliseconds } if thread == own => .Some(.WritingFinished { thread: .Main, entry: entry.clone(), lasted_milliseconds })
+        .InputGrew { thread, entry, received_bytes } if thread == own => .Some(.InputGrew { thread: .Main, entry: entry.clone(), received_bytes })
+        .OutputAppended { thread, entry, skipped_bytes, text } if thread == own => .Some(.OutputAppended { thread: .Main, entry: entry.clone(), skipped_bytes, text: text.clone() })
+        .EntryAdded { thread: .Subagent(_), .. } | .EntryChanged { thread: .Subagent(_), .. } | .TextAppended { thread: .Subagent(_), .. } | .SubagentBegan(_) | .SubagentEnded { .. } => .Some(event.clone())
+        _ => .None
+    }
+}
+
+fn is_of_the_page(message: Message) -> bool { message is .Flow(_) | .EndWanted | .CopyWanted | .AllWanted }
+
+fn Screen.flow_in_sight(screen: Screen) -> view gui.flow.Flow { if screen.page is .Some(page) { page.flow } else { screen.flow } }
+
+fn Screen.page_is_moving(screen: Screen) -> bool { screen.page is .Some(page) && page.flow.is_moving() }
+
+fn Screen.page_is_writing(screen: Screen) -> bool { screen.page is .Some(page) && page.releasing is .Some(_) }
+
+fn Screen.arrange_page(mut screen: Screen, talk: contract.conversation.Snapshot, pace: Pace, below: gui.flow.Frame) needs { gui.markdown.Ruler } {
+    if pace == .Ticked || screen.page_is_writing() {
+        let _ = screen.on_page(talk) { mut page, seen =>
+            page.show_tail(seen, .Softly)
+            .None
+        }
+    }
+    let .Some(page) = std.mem.take(mut screen.page) else { return }
+    let shown = page
+    shown.flow.arrange(gui.flow.Frame { top: PAGE_TOP + gui.tokens.SPACE_WIDE, ..below }, screen.now)
+    screen.page = .Some(shown)
+}
+
+pub fn Screen.take_earlier_of_helper(mut screen: Screen, talk: contract.conversation.Snapshot) -> Loaded {
+    let .Some(page) = std.mem.take(mut screen.page) else { return .Main }
+    let shown = page
+    let first = earliest_of(talk, shown.helper)
+    let count = index_in(talk, shown.helper, shown.earliest)
+    shown.earliest = first
+    screen.page = .Some(shown)
+    if count == 0 {
+        screen.lay_page(talk)
+        return .Main
+    }
+    let _ = screen.on_page(talk) { mut page, seen =>
+        page.hear_earlier(seen, count)
+        .None
+    }
+    .Helper
+}
+
+@derive(Copy, Eq, Show)
+pub enum Loaded { Main, Helper }
+
+@derive(Copy, Eq, Show)
+enum Pace { Ticked, Between }
+
+priv fn entries_of_helper(talk: contract.conversation.Snapshot, helper: contract.conversation.SubagentId) -> Vec<contract.conversation.EntryId> {
+    for known in talk.subagents { if known.subagent == helper { return [entry.entry.clone() for entry in known.newest.entries] } }
+    []
+}
+
+priv fn earliest_of(talk: contract.conversation.Snapshot, helper: contract.conversation.SubagentId) -> Option<contract.conversation.EntryId> { entries_of_helper(talk, helper).get_cloned(0) }
+
+priv fn index_in(talk: contract.conversation.Snapshot, helper: contract.conversation.SubagentId, entry: Option<contract.conversation.EntryId>) -> u64 {
+    let .Some(wanted) = entry else { return 0 }
+    entries_of_helper(talk, helper).find_index({ known => known == wanted }) ?? 0
+}
+
+pub fn Screen.thread_reaching_back(screen: Screen, talk: contract.conversation.Snapshot) -> Option<contract.conversation.Thread> {
+    let .Some(page) = screen.page else { return if screen.reaches_back(talk) { .Some(.Main) } else { .None } }
+    let at = talk.subagents.find_index({ known => known.subagent == page.helper })?
+    if talk.subagents[at].newest.earlier > 0 && page.flow.is_near_its_start() { .Some(.Subagent(page.helper.clone())) } else { .None }
+}
+
+fn Screen.hint_in_sight(screen: Screen, talk: contract.conversation.Snapshot) -> str {
+    if screen.page is .Some(_) && screen.asked == .Held && screen.can_send(talk) { "Write to the main agent" } else { screen.hint(talk) }
+}
+
+fn show_page_top(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let .Some(page) = screen.page else { return }
+    let .Some(at) = talk.subagents.find_index({ known => known.subagent == page.helper }) else { return }
+    let helper = talk.subagents[at]
+    let look = screen.look
+    let dock = screen.places.dock
+    let is_wide = dock.width >= NARROWEST_WITH_TIME
+    let style = gui.motion.moving(ui.Style { bg: .Some(look.theme.surface.ink()) }, .Leave, look.motion)
+    v.col("page top", ui.Box { h: .Fixed(PAGE_TOP), style: v.style(style) }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(PAGE_TOP - gui.tokens.BORDER_WIDTH), align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets { left: dock.left, right: dock.left + COMPOSER_PAD } }) { mut v =>
+            gui.parts.button_with_icon(mut v, "back", if is_wide { "Back to the main conversation" } else { "Back" }, .View(.Back), .Quiet, look, .Helper(.Left))
+            v.space()
+            show_standing(screen, talk, helper, mut v)
+            gui.parts.words_in(mut v, "name", name_of_helper(helper), .Label, look.theme.text, dock.width * if is_wide { 0.4 } else { 0.5 }, look.theme.measure)
+            gui.parts.words(mut v, "time", if helper.state is .Ended(outcome) { end_of_helper(outcome) } else { duration(seconds_between(helper.since, screen.clock)) }, .Body, look.theme.quiet_text, look.theme.measure)
+        }
+        v.rect("edge", ui.Box { h: .Fixed(gui.tokens.BORDER_WIDTH), style: v.style(ui.Style { bg: .Some(look.theme.surface.stepped(gui.theme.HAIRLINE_SHARE).ink()) }) })
+    }
+    v.on_input { move event => swallow(event) }
+}
