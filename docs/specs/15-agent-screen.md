@@ -108,6 +108,12 @@ of Vlad, one typed in a shell is typed again by that shell with the words it was
 - A first prompt given at the start is not sent again. Words that Vlad does not know, or that may hold a secret, are not
   typed: it says so, and the person starts it again.
 
+All such sessions are reopened by one act, `vlad agents reopen` or the button under the agent screen in Settings, which is
+there only while the setting is on. The core first looks at each of them and tells three numbers: at rest and reopened now,
+reopened when they finish, and left alone because the conversation or the start is not known for sure. Nothing is ended
+before the person has agreed to the numbers. Each session then follows the rules above, and at most three are ended at the
+same time.
+
 A shell tab is given the socket and, by `CLAUDE_CODE_PLUGIN_DIRS`, the folder of the mod, so a Claude the person types
 there has the screen as well. Folders the person names in that variable stay, before the one of Vlad. The variable is not
 documented by its maker; `run.py "in a shell"` proves it. Only the Claude in front of the shell is heard: not one that
