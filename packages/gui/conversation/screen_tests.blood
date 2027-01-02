@@ -10,7 +10,7 @@ struct Room { talk: contract.conversation.Snapshot, screen: Screen }
 
 priv fn silent_talk() -> contract.conversation.Snapshot {
     contract.conversation.Snapshot {
-        feed: .Live, agent: .Some(.Claude), session: .None, activity: .Idle, panel: .Closed, mode: .None, model: .None, usage: .None
+        taken_at: hour(0), feed: .Live, agent: .Some(.Claude), session: .None, activity: .Idle, panel: .Closed, mode: .None, model: .None, usage: .None
         newest: contract.conversation.Page { entries: [], earlier: 0 }, subagents: [], askings: [], tasks: [], works: [], queue: [],
     }
 }
@@ -59,8 +59,10 @@ priv fn Room.top_of(room: Room, item: u64, part: u64) -> Option<f32> { .Some(roo
 priv fn spoken(count: u64) -> contract.conversation.Content {
     let text = ""
     for i in 0..count { text.push("paragraph $i\n\n") }
-    .Said(text)
+    .Said { text, writing: .Finished(.None) }
 }
+
+priv fn thought(text: str) -> contract.conversation.Content { .Thought { text: text.clone(), writing: .Growing } }
 
 priv fn prompt(text: str) -> contract.conversation.Content { .Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of(text), pictures: [] } }
 
@@ -181,8 +183,8 @@ test "a file and a command are offered where they are written" {
 
 test "a row that is opened stays where it was pressed" {
     provide { gui.markdown.EvenRuler } {
-        let call: contract.conversation.Content = .Call { tool: .Command { line: "x", explanation: "" }, state: .Ended(.Failed(contract.conversation.Excerpt.end_of("one\ntwo"))) }
-        let room = Room.holding([spoken(40), call, .Thought("long"), spoken(2)], .Reduced)
+        let call: contract.conversation.Content = .Call { tool: .Command { line: "x", explanation: "" }, state: .Ended { outcome: .Failed(contract.conversation.Excerpt.end_of("one\ntwo")), lasted_milliseconds: .None } }
+        let room = Room.holding([spoken(40), call, thought("long"), spoken(2)], .Reduced)
         let .Some(before) = room.screen.flow.place_of(gui.flow.Key { item: 1 }) else { assert false }
         let _ = room.do(.Flow(.Pressed { x: before.x + 30.0, y: before.y + 6.0, clicks: 1, reach: .Place }))
         let _ = room.do(.Flow(.Released))
@@ -198,7 +200,7 @@ test "the screen always shows that the agent works, in one line" {
         room.become(.Working(hour(0)))
         room.pass(20)
         assert room.top_of(PULSE, 0) is .Some(_)
-        room.hear(.Thought("so"))
+        room.hear(thought("so"))
         room.pass(40)
         assert room.top_of(PULSE, 0) is .None
     }
@@ -206,7 +208,7 @@ test "the screen always shows that the agent works, in one line" {
 
 test "an earlier page comes in above what is read, which does not move" {
     provide { gui.markdown.EvenRuler } {
-        let room = Room.holding([.Thought("b"), spoken(40)], .Reduced)
+        let room = Room.holding([thought("b"), spoken(40)], .Reduced)
         room.talk.newest.earlier = 2
         room.screen.begin(room.talk)
         room.pass(20)
@@ -214,7 +216,7 @@ test "an earlier page comes in above what is read, which does not move" {
         room.pass(40)
         assert room.screen.reaches_back(room.talk)
         let .Some(before) = room.top_of(3, 0) else { assert false }
-        let older: Vec<contract.conversation.Entry> = [written(room.talk, prompt("a")), written(room.talk, .Thought("a"))]
+        let older: Vec<contract.conversation.Entry> = [written(room.talk, prompt("a")), written(room.talk, thought("a"))]
         older.append_move(std.mem.take(mut room.talk.newest.entries))
         room.talk.newest = contract.conversation.Page { entries: older, earlier: 0 }
         room.screen.hear_earlier(room.talk, 2)
@@ -222,4 +224,68 @@ test "an earlier page comes in above what is read, which does not move" {
         assert room.top_of(3, 0) == .Some(before)
         assert room.top_of(2, 0) is .None && room.top_of(1, 0) is .Some(_)
     }
+}
+
+priv fn choices() -> Choices {
+    Choices { models: [contract.conversation.ModelChoice { name: "opus", efforts: ["low", "high"] }, contract.conversation.ModelChoice { name: "haiku", efforts: ["low", "high"] }], chosen_model: .Some("opus"), modes: [.AskEach, .Planning] }
+}
+
+test "a setting is chosen from what the agent offers, and a refused one is told in words" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([], .Reduced)
+        assert room.do(.ChoiceWanted(.Effort)) == .Some(.Tell(.ListChoices))
+        assert room.screen.composer.offer is .None
+        room.screen.take_choices(room.talk, choices())
+        let .Some(offer) = room.screen.composer.offer else { assert false }
+        assert [row.label.clone() for row in offer.rows] == ["Low", "High"]
+        let _ = room.do(.OfferMoved(1))
+        let asked: contract.conversation.Command = .SetEffort("high")
+        assert room.do(.Submitted) == .Some(.Tell(asked.clone()))
+        room.screen.hear_refusal(room.talk, asked, "haiku has no efforts")
+        assert room.screen.refusal == .Some(Refusal { title: "The effort stays as it was", words: "haiku has no efforts" })
+        let _ = room.do(.RefusalRead)
+        assert room.screen.refusal is .None
+    }
+}
+
+test "a message that is refused comes back into the box" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([], .Reduced)
+        room.type_words("first")
+        let .Some(.Tell(command)) = room.do(.Submitted) else { assert false }
+        room.pass(20)
+        assert room.top_of(PENDING, 1) is .Some(_)
+        room.screen.hear_refusal(room.talk, command, "The picture is too large")
+        room.pass(40)
+        assert room.top_of(PENDING, 1) is .None && room.screen.composer.draft.text() == "first"
+    }
+}
+
+test "text that arrives is shown in whole parts, and the rest when it is finished" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([prompt("a")], .Reduced)
+        room.become(.Working(hour(0)))
+        room.hear(.Said { text: "one\n\ntw", writing: .Growing })
+        room.pass(20)
+        assert room.screen.copied_all() == "a\n\none\n\nWorking"
+        let entry = room.talk.newest.entries[1].entry.clone()
+        room.talk.newest.entries[1].content = .Said { text: "one\n\ntwo", writing: .Finished(.Some(10)) }
+        let _ = room.screen.hear(room.talk, .WritingFinished { thread: .Main, entry, lasted_milliseconds: 10 })
+        room.pass(40)
+        assert room.screen.copied_all() == "a\n\none\n\ntwo\n\nWorking"
+    }
+}
+
+priv fn Screen.copied_all(mut screen: Screen) -> str {
+    screen.flow.select_all()
+    screen.flow.copied().trim()
+}
+
+test "a time that is not known is not told" {
+    let light = Light { theme: gui.theme.Theme.light(), working: gui.theme.Theme.light().text, clock: hour(0), doing: .Resting }
+    let talk = silent_talk()
+    talk.newest.entries.push(written(talk, .TurnEnded { ending: .Stopped, lasted_milliseconds: .None, changes: contract.conversation.FileChanges { files: 0, added_lines: 0, removed_lines: 0 } }))
+    let entries = entries_of(talk, .Alone(0), Openings.none(), light)
+    let .Lines(written) = entries[0].content else { assert false }
+    assert written.text() == "You stopped this"
 }

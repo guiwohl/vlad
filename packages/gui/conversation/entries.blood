@@ -41,19 +41,19 @@ priv fn Writer.add(mut writer: Writer, part: u64, manner: gui.flow.Manner, move 
     writer.entries.push(gui.flow.Entry { key: gui.flow.Key { item: writer.item, part }, manner, content })
 }
 
-pub fn entries_of(talk: contract.conversation.Snapshot, beside: Beside, section: Section, openings: Openings, light: Light) -> Vec<gui.flow.Entry> {
+pub fn entries_of(talk: contract.conversation.Snapshot, section: Section, openings: Openings, light: Light) -> Vec<gui.flow.Entry> {
     let writer = Writer.at(talk.newest.earlier + section.first(), light)
     let is_last = section.past() == talk.newest.entries.len()
     let .Alone(at) = section else {
-        writer.work(talk, beside, section, if is_last && light.doing != .Resting { .Going } else { .Finished }, openings)
+        writer.work(talk, section, if is_last && light.doing != .Resting { .Going } else { .Finished }, openings)
         return writer.entries
     }
     match talk.newest.entries[at].content {
         .Prompt { speaker, words, pictures } => writer.prompt(speaker, words.text, pictures.len(), openings)
-        .Said(text) => return prose_entries(writer.item, text)
+        .Said { text, .. } => return prose_entries(writer.item, text)
         .Compacted(summary) => writer.shortened(summary.text, openings)
-        .TurnEnded { ending, lasted_milliseconds } => writer.ending(ending, lasted_milliseconds / MILLISECONDS, sums_before(talk.newest.entries, at), is_last)
-        .Thought(_) | .Call { .. } => {}
+        .TurnEnded { ending, lasted_milliseconds, changes } => writer.ending(ending, lasted_milliseconds, changes, is_last && light.doing == .Resting)
+        .Thought { .. } | .Call { .. } => {}
     }
     writer.entries
 }
@@ -152,13 +152,13 @@ priv fn Writer.mark_of(writer: Writer, standing: Standing, done: icons.Name) -> 
         .Done => quiet_mark(done)
         .Failed => gui.flow.Mark { ink: .Given(writer.theme.danger.ink()), ..quiet_mark(.Action(.Failure)) }
         .Refused => gui.flow.Mark { ink: .Given(writer.theme.waiting.ink()), ..quiet_mark(.Action(.Lock)) }
-        .Stopped => quiet_mark(.Action(.Stop))
+        .Stopped => quiet_mark(.Action(.Close))
     }
 }
 
-priv fn Writer.work(mut writer: Writer, talk: contract.conversation.Snapshot, beside: Beside, section: Section, course: Course, openings: Openings) {
+priv fn Writer.work(mut writer: Writer, talk: contract.conversation.Snapshot, section: Section, course: Course, openings: Openings) {
     let entries = talk.newest.entries
-    let steps: Vec<Step> = [step_of(talk, beside, at, course, writer.light.clock) for at in section.first()..section.past()]
+    let steps: Vec<Step> = [step_of(talk, at, writer.light.clock) for at in section.first()..section.past()]
     let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
     let lone = steps.len() == 1
     let opens = !lone || has_more(talk, entries[section.first()])
@@ -167,7 +167,7 @@ priv fn Writer.work(mut writer: Writer, talk: contract.conversation.Snapshot, be
         writer.going_line(if writer.light.doing == .Waiting { waiting_phrase() } else { live_phrase(steps) }, .Some(seconds_between(entries[section.first()].at, writer.light.clock)))
     } else if lone { writer.told(talk, entries[section.first()], steps[0]) } else { writer.summary(steps) }
     writer.add(SUMMARY, gui.flow.Manner {
-        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if opens { .Press } else { .Nothing },
+        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if opens { .Press } else { .Nothing }, aside: if lone { room_of_stopping(talk, entries[section.first()]) } else { 0.0 },
         mark: .Some(mark), tail: if opens { .Some(turning_mark(opening)) } else { .None },
     }, .Lines(move line))
     if opening == .Closed { return }
@@ -226,6 +226,18 @@ priv fn icon_of(clause: Clause) -> icons.Name {
     }
 }
 
+pub const ROOM_OF_STOPPING: f32 = 28.0
+
+priv fn room_of_stopping(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> f32 {
+    let .Some(helper) = helper_of(talk, entry.entry) else { return 0.0 }
+    if helper.state is .Working { ROOM_OF_STOPPING } else { 0.0 }
+}
+
+pub fn part_of_step(section: Section, at: u64) -> u64 {
+    if section.past() - section.first() == 1 { return SUMMARY }
+    1 + (at - section.first()) * PARTS_OF_A_STEP
+}
+
 priv fn has_more(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> bool {
     if entry.content is .Call { tool: .Change(change), .. } && !change.hunks.is_empty() { return true }
     !told_by(talk, entry).trim().is_empty()
@@ -235,7 +247,7 @@ priv fn Writer.step(mut writer: Writer, part: u64, talk: contract.conversation.S
     let opening = openings.of(gui.flow.Key { item: writer.item, part })
     let more = has_more(talk, entry)
     writer.add(part, gui.flow.Manner {
-        indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if more { .Press } else { .Nothing },
+        indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if more { .Press } else { .Nothing }, aside: room_of_stopping(talk, entry),
         mark: .Some(writer.mark_of(step.standing, icon_of(step.clause))), tail: if more { .Some(turning_mark(opening)) } else { .None },
     }, .Lines(writer.told(talk, entry, step)))
     if more && opening == .Open { writer.detail(part, talk, entry, openings, ICON_ROOM * 2.0) }
@@ -279,7 +291,7 @@ priv fn Writer.detail(mut writer: Writer, part: u64, talk: contract.conversation
     }
     let text = told_by(talk, entry)
     if text.trim().is_empty() { return }
-    if entry.content is .Thought(_) || helper_of(talk, entry.entry).is_some() {
+    if entry.content is .Thought { .. } || helper_of(talk, entry.entry).is_some() {
         return writer.add(part + 1, gui.flow.Manner { indent, down: gui.tokens.SPACE_TIGHT }, .Lines(gui.flow.Written.plain(text, plain(.Quiet))))
     }
     writer.output(part, text, openings.of(gui.flow.Key { item: writer.item, part: part + 2 }) == .Open, indent)
@@ -294,22 +306,24 @@ priv fn Writer.output(mut writer: Writer, part: u64, text: str, open: bool, inde
     writer.add(part + 2, gui.flow.Manner { above: gui.tokens.SPACE_HAIR, indent, line: 24.0, answer: .Press }, .Lines(gui.flow.Written.one(words, plain(.Quiet))))
 }
 
-priv fn Writer.ending(mut writer: Writer, ending: contract.conversation.TurnEnding, seconds: u64, sums: Sums, is_last: bool) {
+priv fn Writer.ending(mut writer: Writer, ending: contract.conversation.TurnEnding, lasted_milliseconds: Option<u64>, changes: contract.conversation.FileChanges, is_last: bool) {
     let written = gui.flow.Written.blank()
     written.start_line(.None)
+    let lasted: Option<str> = if lasted_milliseconds is .Some(known) { .Some(duration(known / MILLISECONDS)) } else { .None }
     let mark = match ending {
         .Answered => if is_last { Option<gui.flow.Mark>.None } else { Option<gui.flow.Mark>.Some(quiet_mark(.Action(.Confirm))) }
         .Stopped => {
-            written.write("You stopped this after ", plain(.Quiet))
-            Option<gui.flow.Mark>.Some(quiet_mark(.Action(.Stop)))
+            written.write(if lasted.is_some() { "You stopped this after " } else { "You stopped this" }, plain(.Quiet))
+            Option<gui.flow.Mark>.Some(quiet_mark(.Action(.Close)))
         }
         .Failed(words) => return writer.trouble(words, is_last)
     }
-    written.write(duration(seconds), plain(.Quiet))
-    if sums.files > 0 {
-        written.write("  ·  ${counted(sums.files, "file", "files")} changed ", plain(.Quiet))
-        written.write(" +${sums.added}", plain(.Given(writer.theme.code.added.ink())))
-        written.write(" −${sums.removed}", plain(.Given(writer.theme.code.removed.ink())))
+    if lasted is .Some(words) { written.write(words, plain(.Quiet)) }
+    if changes.files > 0 {
+        if lasted.is_some() || ending is .Stopped { written.write("  ·  ", plain(.Quiet)) }
+        written.write("${counted(changes.files, "file", "files")} changed ", plain(.Quiet))
+        written.write(" +${changes.added_lines}", plain(.Given(writer.theme.code.added.ink())))
+        written.write(" −${changes.removed_lines}", plain(.Given(writer.theme.code.removed.ink())))
     }
     writer.add(0, gui.flow.Manner { above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, mark }, .Lines(move written))
 }

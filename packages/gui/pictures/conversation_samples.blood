@@ -26,6 +26,8 @@ const SHORT_ANSWER: str = "The tests pass again. I looked at the queue under loa
 
 const TEST_OUTPUT: str = "   Compiling harbour v0.4.0\n    Finished test profile in 3.41s\n     Running unittests src/lib.rs\n\nrunning 18 tests\ntest queue::keeps_order ... ok\ntest queue::one_reader ... ok\ntest watch::folder_moved ... ok\ntest watch::folder_removed ... ok\ntest watch::hears_a_new_file ... ok\ntest watch::hears_a_rename ... ok\ntest watch::tells_every_listener ... ok\ntest watch::tells_once_within_20_ms ... ok\ntest window::shows_the_last_change ... ok\n\ntest result: ok. 18 passed; 0 failed; finished in 0.62s"
 
+const UNCHANGED: contract.conversation.FileChanges = contract.conversation.FileChanges { files: 0, added_lines: 0, removed_lines: 0 }
+
 const BEGAN: u64 = 1_767_259_200_000
 
 struct Story { talk: contract.conversation.Snapshot, beside: gui.conversation.Beside, at: u64 }
@@ -34,8 +36,8 @@ fn Story.clock(story: Story) -> contract.Timestamp { contract.Timestamp { unix_m
 
 fn Story.beside_again(story: Story) -> gui.conversation.Beside {
     gui.conversation.Beside {
-        place: story.beside.place.clone(), link: story.beside.link, compaction: story.beside.compaction, files: story.beside.files.clone(), commands: story.beside.commands.clone()
-        images: story.beside.images.clone(), lasted: story.beside.lasted.clone(),
+        place: story.beside.place.clone(), link: story.beside.link, files: story.beside.files.clone(), commands: story.beside.commands.clone()
+        choices: story.beside.choices.clone(), images: story.beside.images.clone(),
     }
 }
 
@@ -46,10 +48,14 @@ fn Story.begun() -> Story {
         offered("compact", "Make the conversation shorter and go on", .InTheScreen), offered("review", "Look through the changes for mistakes", .InTheScreen)
         offered("plan", "Plan first, change nothing", .InTheScreen), offered("model", "Choose another model", .InTheScreen), offered("config", "Change the settings of the agent", .InTheTerminal)
     ]
+    let efforts: Vec<str> = ["low", "medium", "high", "max"]
+    beside.choices = .Some(gui.conversation.Choices {
+        models: [contract.conversation.ModelChoice { name: name.clone(), efforts: efforts.clone() } for name in ["opus", "sonnet", "haiku"]], chosen_model: .Some("opus"), modes: [.AskEach, .AcceptChanges, .Planning]
+    })
     Story {
         talk: contract.conversation.Snapshot {
-            feed: .Live, agent: .Some(.Claude), session: .Some(contract.conversation.SessionId { text: "made up" }), activity: .Idle, panel: .Closed, mode: .Some(.AskEach)
-            model: .Some(contract.conversation.Model { name: "Opus 5.6", effort: .Some("High") }), usage: .Some(contract.conversation.Usage { context_tokens: 84_200, window_tokens: 200_000, cost_in_microdollars: 1_240_000 })
+            taken_at: contract.Timestamp { unix_milliseconds: BEGAN }, feed: .Live, agent: .Some(.Claude), session: .Some(contract.conversation.SessionId { text: "made up" }), activity: .Idle, panel: .Closed, mode: .Some(.AskEach)
+            model: .Some(contract.conversation.Model { name: "Opus 5.6", effort: .Some("high") }), usage: .Some(contract.conversation.Usage { context_tokens: 84_200, window_tokens: 200_000, cost_in_microdollars: 1_240_000 })
             newest: contract.conversation.Page { entries: [], earlier: 0 }, subagents: [], askings: [], tasks: [], works: [], queue: [],
         }, beside, at: 0,
     }
@@ -59,10 +65,18 @@ priv fn offered(name: str, explanation: str, place: contract.conversation.Place)
 
 fn Story.tell(mut story: Story, move content: contract.conversation.Content, milliseconds: u64) -> contract.conversation.EntryId {
     let entry = contract.conversation.EntryId { text: "entry ${story.talk.newest.entries.len()}" }
-    story.talk.newest.entries.push(contract.conversation.Entry { entry: entry.clone(), at: story.clock(), content })
-    story.beside.lasted.insert(entry.text.clone(), milliseconds)
+    story.talk.newest.entries.push(contract.conversation.Entry { entry: entry.clone(), at: story.clock(), content: lasting(content, milliseconds) })
     story.at += milliseconds
     entry
+}
+
+priv fn lasting(move content: contract.conversation.Content, milliseconds: u64) -> contract.conversation.Content {
+    if content is .Call { tool, state: .Ended { outcome, .. } } { return .Call { tool: tool.clone(), state: .Ended { outcome: outcome.clone(), lasted_milliseconds: .Some(milliseconds) } } }
+    match move content {
+        .Said { text, writing: .Finished(_) } => .Said { text, writing: .Finished(.Some(milliseconds)) }
+        .Thought { text, writing: .Finished(_) } => .Thought { text, writing: .Finished(.Some(milliseconds)) }
+        other => other
+    }
 }
 
 fn Story.ask(mut story: Story, text: str) {
@@ -70,16 +84,18 @@ fn Story.ask(mut story: Story, text: str) {
     let _ = story.tell(.Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of(text), pictures: [] }, 400)
 }
 
-fn Story.say(mut story: Story, text: str) { let _ = story.tell(.Said(text.clone()), 2_000) }
+fn Story.say(mut story: Story, text: str) { let _ = story.tell(.Said { text: text.clone(), writing: .Finished(.None) }, 2_000) }
 
-fn Story.end(mut story: Story, move ending: contract.conversation.TurnEnding, lasted_milliseconds: u64) {
-    let _ = story.tell(.TurnEnded { ending, lasted_milliseconds }, 0)
+fn Story.end(mut story: Story, move ending: contract.conversation.TurnEnding, lasted_milliseconds: u64, changes: contract.conversation.FileChanges) {
+    let _ = story.tell(.TurnEnded { ending, lasted_milliseconds: .Some(lasted_milliseconds), changes }, 0)
     story.talk.activity = .Idle
 }
 
 priv fn output(text: str) -> contract.conversation.Excerpt { contract.conversation.Excerpt.end_of(text) }
 
-fn worked(text: str) -> contract.conversation.CallState { .Ended(.Succeeded { output: output(text), pictures: [] }) }
+fn worked(text: str) -> contract.conversation.CallState { ended(.Succeeded { output: output(text), pictures: [] }) }
+
+fn ended(move outcome: contract.conversation.Outcome) -> contract.conversation.CallState { .Ended { outcome, lasted_milliseconds: .None } }
 
 fn command(line: str) -> contract.conversation.Tool { .Command { line: line.clone(), explanation: "" } }
 
@@ -104,15 +120,15 @@ const STEPS: u64 = 9
 
 fn Story.take_steps(mut story: Story, count: u64) {
     let steps: Vec<(contract.conversation.Content, u64)> = [
-        (.Thought("Two readers on one queue would explain why it only happens under load. First see who calls next, then write a test that fails."), 9_000)
+        (.Thought { text: "Two readers on one queue would explain why it only happens under load. First see who calls next, then write a test that fails.", writing: .Finished(.None) }, 9_000)
         (.Call { tool: .Search("Watcher::next"), state: worked("src/watch/watcher.rs:42\nsrc/window/list.rs:17\nsrc/main.rs:88\ntests/watch.rs:9") }, 300)
         (.Call { tool: .Reading(contract.Path { text: "src/watch/watcher.rs" }), state: worked("") }, 200)
         (.Call { tool: .Fetch("docs.example.org/notify/events"), state: worked("") }, 1_400)
-        (.Call { tool: command("cargo test watch::tells_every_listener"), state: .Ended(.Failed(output("test watch::tells_every_listener ... FAILED\n\nassertion failed: second.recv_timeout(SHORT).is_ok()"))) }, 6_000)
+        (.Call { tool: command("cargo test watch::tells_every_listener"), state: ended(.Failed(output("test watch::tells_every_listener ... FAILED\n\nassertion failed: second.recv_timeout(SHORT).is_ok()"))) }, 6_000)
         (.Call { tool: .Change(queue_change(.Whole)), state: worked("") }, 900)
         (.Call { tool: command("cargo test"), state: worked(TEST_OUTPUT) }, 4_000)
         (.Call { tool: .Borrowed { server: "tracker", tool: "find issue", input: output("query: lost events") }, state: worked("#112 Changes are missed while many files are written") }, 800)
-        (.Call { tool: command("git push"), state: .Ended(.Refused("")) }, 500)
+        (.Call { tool: command("git push"), state: ended(.Refused("")) }, 500)
     ]
     steps.truncate(count)
     for (content, milliseconds) in steps { let _ = story.tell(content.clone(), milliseconds) }
@@ -125,7 +141,7 @@ fn finished_turn() -> Story {
     story.ask(FIRST_REQUEST)
     story.take_steps(STEPS)
     story.say(ANSWER)
-    story.end(.Answered, 134_000)
+    story.end(.Answered, 134_000, contract.conversation.FileChanges { files: 1, added_lines: 6, removed_lines: 4 })
     story
 }
 
@@ -135,7 +151,7 @@ fn two_turns() -> Story {
     let _ = story.tell(.Call { tool: command("cargo bench queue"), state: worked(TEST_OUTPUT) }, 31_000)
     let _ = story.tell(.Call { tool: .Reading(contract.Path { text: "benches/queue.rs" }), state: worked("") }, 200)
     story.say(SHORT_ANSWER)
-    story.end(.Answered, 41_000)
+    story.end(.Answered, 41_000, UNCHANGED)
     story
 }
 

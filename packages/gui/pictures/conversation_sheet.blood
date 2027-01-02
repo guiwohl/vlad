@@ -2,7 +2,7 @@ namespace gui.pictures.conversation_sheet
 
 @derive(Copy, Eq, Show)
 pub enum Shown {
-    Empty, Finished, Working, Thinking, Writing, Tools, Difference, Plan, Helpers, PermissionChange, PermissionCommand, PermissionCut, Held, Question, Questions, PlanAsked, Trouble, Stopped, Lost, Queue, Background, LongDraft, Pictures, Commands, Files, Selection, Above, Fullness
+    Empty, Finished, Working, Thinking, Writing, Tools, Difference, Plan, Helpers, PermissionChange, PermissionCommand, PermissionCut, Held, Question, Questions, PlanAsked, Trouble, Stopped, Lost, Queue, Background, LongDraft, Pictures, Commands, Files, Selection, Above, Fullness, Choices, Refused, Compacting
 }
 
 @derive(Copy, Eq, Show)
@@ -38,6 +38,9 @@ pub fn Shown.name(shown: Shown) -> str {
         .Selection => "selection"
         .Above => "above"
         .Fullness => "fullness"
+        .Choices => "choices"
+        .Refused => "refused"
+        .Compacting => "compacting"
     }
 }
 
@@ -76,13 +79,9 @@ fn Staged.hear(mut staged: Staged, event: contract.conversation.Event) { let _ =
 
 pub fn render(theme: gui.theme.Theme, shown: Shown, width: Width) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
     let size = width.size()
-    if shown != .Fullness {
-        return gui.pictures.render(size, theme, { mut window => prepared(shown, size, theme, mut window) }) { staged, mut v => show(staged, mut v) }?
-    }
-    let frames = gui.pictures.Film { frames: 1, step_milliseconds: 16, columns: 1, motion: .Reduced }
-    gui.pictures.render_staged_film(size, theme, frames, Staged.of(story_of(shown), theme, .Reduced), { _ => .Some(.Move { x: size.w - 210.0, y: size.h - 38.0 }) }, { _, mut staged, mut window =>
-        settle(mut staged, mut window, shown, size)
-    }) { staged, mut v => show(staged, mut v) }?
+    if shown != .Fullness { return gui.pictures.render(size, theme, { mut window => prepared(shown, size, theme, mut window) }) { staged, mut v => show(staged, mut v) }? }
+    let still = gui.pictures.Film { frames: 1, step_milliseconds: 16, columns: 1, motion: .Reduced }
+    gui.pictures.render_prepared_film(size, theme, still, { mut window => prepared(shown, size, theme, mut window) }, { _ => .Some(.Move { x: size.w - 210.0, y: size.h - 38.0 }) }, { _, mut _, mut _ => }) { staged, mut v => show(staged, mut v) }?
 }
 
 priv fn prepared(shown: Shown, size: ui.Size, theme: gui.theme.Theme, mut window: ui.Window) -> Staged needs { ui.WindowHost } {
@@ -131,9 +130,15 @@ priv fn story_of(shown: Shown) -> gui.pictures.conversation_samples.Story {
             story
         }
         .Pictures => gui.pictures.conversation_samples.Story.begun()
-        .Finished | .LongDraft | .Commands | .Files | .Selection | .Above | .Fullness => gui.pictures.conversation_samples.two_turns()
+        .Finished | .LongDraft | .Commands | .Files | .Selection | .Above | .Fullness | .Choices | .Refused => gui.pictures.conversation_samples.two_turns()
         .Tools | .Difference => gui.pictures.conversation_samples.finished_turn()
         .Working => gui.pictures.conversation_samples.working_turn()
+        .Compacting => {
+            let story = gui.pictures.conversation_samples.finished_turn()
+            story.talk.activity = .Compacting(story.clock())
+            story.at += 6_000
+            story
+        }
         .Plan => {
             let story = gui.pictures.conversation_samples.working_turn()
             story.talk.tasks = gui.pictures.conversation_samples.tasks()
@@ -165,14 +170,14 @@ priv fn story_of(shown: Shown) -> gui.pictures.conversation_samples.Story {
         .Thinking => {
             let story = gui.pictures.conversation_samples.Story.begun()
             story.ask(gui.pictures.conversation_samples.FIRST_REQUEST)
-            let _ = story.tell(.Thought("Two readers on one queue would explain why it only happens under load.\nFirst see who calls next, then write a test that fails."), 7_000)
+            let _ = story.tell(.Thought { text: "Two readers on one queue would explain why it only happens under load.\nFirst see who calls next, then write a test that fails.", writing: .Growing }, 7_000)
             story
         }
         .Writing => {
             let story = gui.pictures.conversation_samples.Story.begun()
             story.ask(gui.pictures.conversation_samples.FIRST_REQUEST)
             story.take_steps(gui.pictures.conversation_samples.STEPS)
-            story.say(gui.pictures.conversation_samples.ANSWER[..WRITTEN_SO_FAR])
+            let _ = story.tell(.Said { text: gui.pictures.conversation_samples.ANSWER[..WRITTEN_SO_FAR].clone(), writing: .Growing }, 2_000)
             story
         }
         .Helpers => gui.pictures.conversation_samples.helpers_turn()
@@ -180,7 +185,7 @@ priv fn story_of(shown: Shown) -> gui.pictures.conversation_samples.Story {
             let story = gui.pictures.conversation_samples.Story.begun()
             story.ask(gui.pictures.conversation_samples.FIRST_REQUEST)
             story.take_steps(3)
-            story.end(if shown == .Trouble { .Failed("The service did not answer. Nothing was changed.") } else { .Stopped }, 14_000)
+            story.end(if shown == .Trouble { .Failed("The service did not answer. Nothing was changed.") } else { .Stopped }, 14_000, gui.pictures.conversation_samples.UNCHANGED)
             story
         }
     }
@@ -230,6 +235,8 @@ priv fn Staged.act(mut staged: Staged, shown: Shown) {
             staged.type_words("@wat")
         }
         .Above => staged.update(.Flow(.Scrolled { down: -600.0 }))
+        .Choices => staged.update(.ChoiceWanted(.Model))
+        .Refused => staged.screen.hear_refusal(staged.story.talk, .SetEffort("max"), "haiku answers with one effort only. Choose another model first, or go on with high.")
         _ => {}
     }
 }
@@ -246,7 +253,7 @@ priv fn Staged.give_pictures(mut staged: Staged, mut window: ui.Window) needs { 
     let pictures = [contract.conversation.Picture { picture: contract.conversation.PictureId { text: name.clone() }, format: .Png, byte_count: 1 } for name in names]
     let _ = staged.story.tell(.Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of("The list looks like this before and after a large copy. Why is it so different?"), pictures }, 400)
     staged.story.say("The second picture was taken while the copy was still running. The list had drawn the new rows with the old colours, and it only caught up at the next change.")
-    staged.story.end(.Answered, 9_000)
+    staged.story.end(.Answered, 9_000, gui.pictures.conversation_samples.UNCHANGED)
     staged.screen.begin(staged.story.talk)
     staged.screen.composer.attachments = [attached("night.png", (try staged.screen.beside.images.get("night")).ok()), attached("trace.png", .None)]
     staged.type_words("And this one, with the trace")

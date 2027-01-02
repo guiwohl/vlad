@@ -8,6 +8,8 @@ pub enum Message {
     OfferMoved(i64)
     OfferTaken(u64)
     OfferLeft
+    ChoiceWanted(Setting)
+    RefusalRead
     TasksTurned
     EndWanted
     Picked(u64)
@@ -31,8 +33,10 @@ pub fn Screen.update(mut screen: Screen, talk: contract.conversation.Snapshot, m
             let count = offer.rows.len().to_i64()
             screen.composer.offer = .Some(Offer { chosen: ((offer.chosen.to_i64() + rows + count) % count).to_u64(), ..offer.clone() })
         }
-        .OfferTaken(at) => screen.take_offer(at)
-        .OfferLeft => screen.composer.offer = .None
+        .OfferTaken(at) => return screen.take_offer(at)
+        .OfferLeft => screen.leave_offer()
+        .ChoiceWanted(setting) => return screen.want_choices(talk, setting)
+        .RefusalRead => screen.refusal = .None
         .TasksTurned => screen.tasks = if screen.tasks == .Open { .Closed } else { .Open }
         .EndWanted => screen.flow.go_to_end()
         .Picked(at) => screen.pick(talk, at)
@@ -63,6 +67,7 @@ priv fn Screen.decide(mut screen: Screen, talk: contract.conversation.Snapshot, 
     let asking = screen.asking(talk)?
     if decision is .Allow(_) | .AllowFromNowOn(_) && !screen.is_whole(asking) { return .None }
     let name = asking.asking.clone()
+    screen.refusal = .None
     screen.settled = .Some(name.clone())
     screen.show_card(talk)
     screen.show_tail(talk, .Softly)
@@ -107,34 +112,37 @@ priv fn Screen.write(mut screen: Screen, talk: contract.conversation.Snapshot, e
     if screen.choice_typed(talk, event) is .Some(at) { return screen.pick(talk, at) }
     if event is .Typed(_) | .Edited(_) { screen.typed = .Some(screen.now) }
     screen.composer.update(event)
-    if event is .Typed(_) | .Edited(_) | .Undone | .Redone { screen.composer.offer = offer_for(screen.composer.draft, screen.beside) }
-    if event is .Strode { .. } | .Pressed { .. } { screen.composer.offer = .None }
+    if event is .Typed(_) | .Edited(_) | .Undone | .Redone {
+        screen.leave_offer()
+        screen.composer.offer = offer_for(screen.composer.draft, screen.beside)
+    }
+    if event is .Strode { .. } | .Pressed { .. } { screen.leave_offer() }
 }
 
-priv fn Screen.take_offer(mut screen: Screen, at: u64) {
-    let .Some(offer) = std.mem.take(mut screen.composer.offer) else { return }
+priv fn Screen.take_offer(mut screen: Screen, at: u64) -> Option<Request> {
+    let offer = std.mem.take(mut screen.composer.offer)?
+    if offer.kind is .Setting(setting) { return screen.choose(setting, at) }
     screen.composer.draft.put(offer.word, Offer { chosen: at, ..offer.clone() }.taken())
+    .None
 }
 
 fn Screen.can_send(screen: Screen, talk: contract.conversation.Snapshot) -> bool { screen.beside.link == .Living && talk.feed is .Live | .Coming }
 
 priv fn Screen.submit(mut screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
-    if screen.composer.offer is .Some(offer) {
-        screen.take_offer(offer.chosen)
-        return .None
-    }
+    if screen.composer.offer is .Some(offer) { return screen.take_offer(offer.chosen) }
     if !screen.can_send(talk) { return .None }
     if screen.composer.draft.is_empty() && screen.composer.attachments.is_empty() {
         if screen.asked == .Held || screen.replying.picks.is_empty() { return .None }
         screen.replying.settle_picks()
         return screen.send_replies(talk)
     }
+    screen.refusal = .None
     let text = screen.composer.draft.text().trim()
     screen.composer.draft = Draft.empty()
     if screen.asked == .Shown && screen.asking(talk) is .Some(asking) { return screen.answer_in_words(talk, asking.asked, text) }
     let attachments = std.mem.replace(mut screen.composer.attachments, [])
     let pictures = [attachment.picture.clone() for attachment in attachments]
-    let moment: contract.conversation.Moment = if talk.activity is .Working { .. } { .AtTheNextStep } else { .AfterThisTurn }
+    let moment: contract.conversation.Moment = if busy_since(talk.activity).is_some() { .AtTheNextStep } else { .AfterThisTurn }
     if moment == .AfterThisTurn { screen.show_pending(talk, text, attachments) }
     .Some(.Tell(.Say { words: text, pictures, moment }))
 }
@@ -169,9 +177,13 @@ priv fn Screen.answer_flow(mut screen: Screen, talk: contract.conversation.Snaps
     match request {
         .Open(address) => return .Some(.Open(address.clone()))
         .Press(key) => {
-            screen.flow.keep_in_place(key)
-            screen.open(talk, key)
+            screen.turn_in_place(talk, key)
         }
     }
     .None
+}
+
+pub fn Screen.turn_in_place(mut screen: Screen, talk: contract.conversation.Snapshot, key: gui.flow.Key) {
+    screen.flow.keep_in_place(key)
+    screen.open(talk, key)
 }

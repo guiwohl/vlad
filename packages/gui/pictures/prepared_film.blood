@@ -1,0 +1,40 @@
+namespace gui.pictures
+
+priv const REST_BEFORE: u64 = 1_500_000_000
+
+priv const EARLY_FRAMES: u64 = 3
+
+pub fn render_prepared_film<State, Message: std.Storable + std.Clone>(
+    size: ui.Size,
+    theme: gui.theme.Theme,
+    film: Film,
+    prepare: |mut ui.Window| -> State from { prepare },
+    pointer: u64 -> Option<ui.Input>,
+    act: |u64, mut State, mut ui.Window| -> (),
+    draw: |State, mut ui.View<Message>| -> () from { draw },
+) -> image.Image needs { ui.WindowHost } fails { RenderError } {
+    let window = ui.Window.open(size.w, size.h, "film", if theme.appearance == .Dark { .Dark } else { .Light }, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !window.is_open() { fail RenderError.NoGraphics }
+    defer window.close()
+    load_picture_fonts(mut window)?
+    let state = prepare(mut window)
+    let scene = ui.Scene.new<Message>(size.w, size.h)
+    scene.prefer(film.motion.preference())
+    for early in 0..EARLY_FRAMES {
+        let moment = film.moment(0) - REST_BEFORE + early * REST_BEFORE / EARLY_FRAMES
+        scene.input_with(mut state, .Tick { now_ns: moment }, draw, { mut _, move _, move commands => commands })
+        scene.invalidate()
+        let _ = scene.step_host_with(state, mut window, draw)
+    }
+    let shots: Vec<image.Image> = []
+    for frame in 0..film.frames {
+        scene.input_with(mut state, .Tick { now_ns: film.moment(frame) }, draw, { mut _, move _, move commands => commands })
+        if pointer(frame) is .Some(input) { scene.input_with(mut state, input, draw, { mut _, move _, move commands => commands }) }
+        act(frame, mut state, mut window)
+        scene.invalidate()
+        let kind = scene.step_host_with(state, mut window, draw)
+        let _ = window.present_offscreen(mut scene, kind, false)
+        shots.push(photograph(window)?)
+    }
+    side_by_side(shots, film.columns)
+}
