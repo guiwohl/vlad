@@ -16,11 +16,22 @@ one to the other at any moment, also in the middle of an answer. This document s
 | | Claude Code | Codex |
 |---|---|---|
 | Live text, thinking, tools, subagents | A mod of Vlad, given to this session alone by `--plugin-dir` | The app server the terminal program is connected to |
-| Permissions, questions, plans | Hooks, given by `--settings` | Requests of the app server |
-| Prompts | Pasted into the terminal, as a person does | `turn/start` and `turn/steer` |
-| Commands, stop, model | The mod, or keys | The app server |
-| History of a session that returns | Its transcript, read tolerantly | `thread/resume` |
-| Without the feed | Hooks alone: whole lines instead of running text | Terminal only |
+| Permissions, questions, plans | The same mod, which waits for the answer while the dialog stays in the terminal | Requests of the app server |
+| Prompts | The mod fills the box, the key Enter sends | `turn/start` and `turn/steer` |
+| Commands, model, effort, compaction | The mod | The app server |
+| Stop, permission mode | The keys Esc and Shift+Tab | The app server |
+| History of a session that returns | Asked of the mod | `thread/resume` |
+| The end of the program | The terminal | The app server and the terminal |
+| Without the feed | Terminal only | Terminal only |
+
+`trials/claude-feed` proves every line for Claude Code, and is run against each new version of it. What it taught:
+
+- Text pasted from four lines on reaches the model as pasted content, not as the words of the person. Hence the box.
+- A prompt the mod submits by itself is told to the model as the word of a plugin. It is never used.
+- A plan is approved only together with its input. Without it the answer is dropped in silence.
+- A mod whose file changes is loaded again at once. Each version of Vlad gives its own folder.
+- No event tells a change of the permission mode. The next hook does, and after Shift+Tab the foot of the terminal.
+- Orders go to the newest session of a tab alone.
 
 No file of the person is changed for this. A status line of their own goes on working.
 
