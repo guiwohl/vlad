@@ -18,7 +18,7 @@ INSTANCE = "feed-trial"
 
 
 class CoreRig:
-    def __init__(self, screen=True, flags=(), environment=None):
+    def __init__(self, screen=True, flags=(), environment=None, person=None, trusted=True):
         self.folder = tempfile.mkdtemp(prefix="cf-", dir=os.environ.get("TRIAL_FOLDER"))
         refuse_what_others_own(self.folder)
         self.project = os.path.join(self.folder, "garden")
@@ -32,7 +32,10 @@ class CoreRig:
         with open(os.path.join(self.project, "notes.txt"), "w") as file:
             file.write("one\ntwo\nthree\n")
         with open(os.path.join(self.claude_home, ".claude.json"), "w") as file:
-            json.dump({"hasCompletedOnboarding": True, "theme": "dark", "projects": {self.project: {"hasTrustDialogAccepted": True}}}, file)
+            json.dump({"hasCompletedOnboarding": True, "theme": "dark", "projects": {self.project: {"hasTrustDialogAccepted": trusted}}}, file)
+        with open(os.path.join(self.claude_home, "settings.json"), "w") as file:
+            json.dump(person or {}, file)
+        shutil.copytree(os.path.join(HERE, "neighbour"), os.path.join(self.folder, "neighbour"))
         self.api = MockApi(scenes_in(self.project))
         self.environment = {
             "PATH": "/usr/bin:/bin", "HOME": self.home, "SHELL": "/bin/sh", "CLAUDE_CONFIG_DIR": self.claude_home,
@@ -44,16 +47,17 @@ class CoreRig:
             "VLAD_INSTANCE": INSTANCE, **(environment or {}),
         }
         self.screen = screen
-        self.flags = list(flags) or ["--permission-mode", "manual"]
+        given = list(flags) or ["--permission-mode", "manual"]
+        self.flags = [flag.replace("HERE", HERE).replace("NEIGHBOUR", self.folder + "/neighbour") for flag in given]
         self.core = None
         self.followers = []
 
-    def start(self):
+    def start(self, ready=True):
         if self.screen:
             self.vlad("config", "set", "agents.screen", "true")
         self.start_the_core()
         self.vlad("space", "add", "garden", self.project)
-        self.open_claude()
+        self.open_claude(ready=ready)
         return self
 
     def lose_the_core(self):
@@ -64,10 +68,12 @@ class CoreRig:
         self.core = subprocess.Popen([VLAD, "core", "run"], env=self.environment, cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         until(lambda: self.try_vlad("core", "status").returncode == 0, "the core to answer")
 
-    def open_claude(self, *flags):
+    def open_claude(self, *flags, ready=True):
         self.vlad("config", "set", "agents.claude_command", ",".join([CLAUDE, "--debug-file", self.folder + "/debug.log", *self.flags, *flags]))
         self.tab = json.loads(self.vlad("tab", "open", "garden", "--agent", "claude", "--json"))["tab"]
-        if self.screen:
+        if not ready:
+            self.follower = self.follow()
+        elif self.screen:
             self.follower = self.live()
         else:
             until(self.agent, "the agent to start")
