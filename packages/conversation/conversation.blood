@@ -1,17 +1,5 @@
 namespace conversation
 
-@derive(Eq, Show, bind.Pack) pub enum TurnState {
-    Open
-    Over(TurnEnding)
-}
-
-@derive(Eq, Show, bind.Pack) pub struct Turn {
-    pub id: TurnId
-    pub prompt: Prompt
-    pub parts: Vec<Part>
-    pub state: TurnState
-}
-
 @derive(Eq, Show, bind.Pack) pub enum SubagentState {
     Working
     Reported(Outcome)
@@ -19,29 +7,35 @@ namespace conversation
 
 @derive(Eq, Show, bind.Pack) pub struct Subagent {
     pub id: SubagentId
-    pub call: CallId
+    pub call: EntryId
     pub description: str
-    pub parts: Vec<Part>
+    pub entries: Vec<Entry>
     pub state: SubagentState
 }
 
-@derive(Copy, Eq, Show, bind.Pack) pub enum Stage {
-    Talking
-    PanelInTerminal
-    Over
+@derive(Copy, Eq, Show, bind.Pack) pub enum Panel {
+    Closed
+    OpenInTerminal
 }
 
 @derive(Copy, Eq, Show) pub enum Activity {
     Idle
-    Working
-    Asking
-    PanelInTerminal
-    Over
+    Working { since_ms: u64 }
+    Compacting { since_ms: u64 }
+    Ended
 }
+
+@derive(Eq, Show, bind.Pack) pub struct OpenTurn {
+    pub id: TurnId
+    pub since_ms: u64
+    pub first_entry: u64
+}
+
+@derive(Copy, Eq, Show, bind.Pack) enum Stage { Talking, Over }
 
 @derive(Eq, Show, bind.Pack) pub struct Conversation {
     pub session: SessionId
-    pub turns: Vec<Turn>
+    pub entries: Vec<Entry>
     pub subagents: Vec<Subagent>
     pub requests: Vec<Request>
     pub tasks: Vec<Task>
@@ -50,28 +44,55 @@ namespace conversation
     pub mode: Option<PermissionMode>
     pub model: Option<Model>
     pub usage: Option<Usage>
-    pub stage: Stage
+    pub panel: Panel
+    pub open_turn: Option<OpenTurn>
+    compacting_since_ms: Option<u64>
+    stage: Stage
 }
 
 pub fn Conversation.of(session: SessionId) -> Conversation {
     Conversation {
-        session: session.clone(), turns: [], subagents: [], requests: [], tasks: [], works: [], queue: [],
-        mode: .None, model: .None, usage: .None, stage: .Talking,
+        session: session.clone(), entries: [], subagents: [], requests: [], tasks: [], works: [], queue: [],
+        mode: .None, model: .None, usage: .None, panel: .Closed, open_turn: .None, compacting_since_ms: .None, stage: .Talking,
     }
 }
 
 pub fn Conversation.activity(conversation: Conversation) -> Activity {
-    match conversation.stage {
-        .Over => return .Over,
-        .PanelInTerminal => return .PanelInTerminal,
-        .Talking => (),
-    }
-    if !conversation.requests.is_empty() { return .Asking }
-    if conversation.open_turn().is_some() { .Working } else { .Idle }
+    if conversation.stage == .Over { return .Ended }
+    if conversation.compacting_since_ms is .Some(since_ms) { return .Compacting { since_ms } }
+    if conversation.open_turn is .Some(turn) { return .Working { since_ms: turn.since_ms } }
+    .Idle
 }
 
-fn Conversation.open_turn(conversation: Conversation) -> Option<u64> {
-    if conversation.turns.is_empty() { return .None }
-    let last = conversation.turns.len() - 1
-    if conversation.turns[last].state is .Open { .Some(last) } else { .None }
+pub fn Conversation.waits_for_the_person(conversation: Conversation) -> bool { !conversation.requests.is_empty() }
+
+pub fn Conversation.entries_of(conversation: Conversation, author: Author) -> Option<view Vec<Entry>> {
+    match author {
+        .Main => .Some(conversation.entries)
+        .Subagent(id) => {
+            let at = conversation.subagent_index(id)?
+            .Some(conversation.subagents[at].entries)
+        }
+    }
+}
+
+pub fn Conversation.subagent(conversation: Conversation, id: SubagentId) -> Option<view Subagent> {
+    let at = conversation.subagent_index(id)?
+    .Some(conversation.subagents[at])
+}
+
+pub fn Conversation.entry(conversation: Conversation, id: EntryId) -> Option<view Entry> {
+    match conversation.place_of(id)? {
+        .InMain(at) => .Some(conversation.entries[at])
+        .InSubagent { subagent, at } => .Some(conversation.subagents[subagent].entries[at])
+    }
+}
+
+pub fn index_of(entries: [Entry], id: EntryId) -> Option<u64> {
+    let at = entries.len()
+    while at > 0 {
+        at -= 1
+        if entries[at].id == id { return .Some(at) }
+    }
+    .None
 }

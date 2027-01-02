@@ -33,6 +33,17 @@ one to the other at any moment, also in the middle of an answer. This document s
 - No event tells a change of the permission mode. The next hook does, and after Shift+Tab the foot of the terminal.
 - Orders go to the newest session of a tab alone.
 
+`trials/codex-feed` does the same for Codex. What it taught:
+
+- The agent lives in the server of its tab, not in the terminal, and outlives it. The core starts both and ends both.
+- The title of the terminal is the only sign of which conversation it shows. It is set to begin with the thread, and a
+  session that runs this way does not carry the title the person chose.
+- A new conversation tells nothing until it is joined, and it can be joined only after its first turn began.
+- A rewind asked for by Vlad leaves the removed turn on the terminal. Rewinding is done in the terminal.
+- The question whether to carry out a plan, an aside by `/side` and the queue of the terminal are known to the terminal
+  alone. They are shown by the living terminal over the conversation.
+- The daemon all tabs share is never used, since nothing tells which of its conversations belongs to which tab.
+
 No file of the person is changed for this. A status line of their own goes on working.
 
 The core owns the feed, since it is where the agent runs: the same screen works for a machine over SSH. It keeps a

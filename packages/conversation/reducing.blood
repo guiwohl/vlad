@@ -2,13 +2,15 @@ namespace conversation
 
 @derive(Copy, Eq, Show) pub enum Misplaced {
     SessionIsOver
-    NoTurnYet
     TurnStillOpen
     UnknownTurn
     TurnNotOpen
+    AlreadyFinished
     UnknownCall
     CallAlreadyKnown
+    CallAlreadyBegan
     CallAlreadyEnded
+    NotCompacting
     RequestAlreadyOpen
     UnknownRequest
     UnknownSubagent
@@ -18,71 +20,120 @@ namespace conversation
     WorkAlreadyKnown
 }
 
-pub fn Conversation.hear(mut conversation: Conversation, move event: Event) fails { Misplaced } {
+pub fn Conversation.hear(mut conversation: Conversation, move event: Event, at_ms: u64) -> Vec<Change> fails { Misplaced } {
     if conversation.stage == .Over && !(event is .SessionBegan(_)) { fail .SessionIsOver }
+    let activity_before = conversation.activity()
+    let panel_before = conversation.panel
+    let changes = conversation.reduce(move event, at_ms)?
+    if changes.contains(.Everything) { return changes }
+    if conversation.activity() != activity_before { changes.push(.Activity) }
+    if conversation.panel != panel_before { changes.push(.Panel) }
+    changes
+}
+
+priv fn Conversation.reduce(mut conversation: Conversation, move event: Event, at_ms: u64) -> Vec<Change> fails { Misplaced } {
     match move event {
-        .SessionBegan(session) => conversation.begin_session(session),
-        .SessionEnded => conversation.end_session()?,
-        .TurnBegan { turn, prompt } => conversation.begin_turn(move turn, move prompt)?,
-        .TurnEnded { turn, ending } => conversation.end_turn(turn, move ending)?,
-        .RewoundTo(turn) => conversation.rewind_to(turn)?,
-        .Wrote { author, part, voice, text } => {
-            conversation.change(conversation.place_of(author)?, .Write(Writing { id: move part, voice, text: move text }))?
+        .SessionBegan(session) => {
+            conversation.begin_session(session)
+            [.Everything]
         },
-        .WroteWhole { author, part, voice, text } => {
-            conversation.change(conversation.place_of(author)?, .Rewrite(Writing { id: move part, voice, text: move text }))?
+        .SessionEnded => conversation.end_session(at_ms),
+        .TurnBegan(turn) => {
+            conversation.begin_turn(turn, at_ms)?
+            []
         },
-        .CallBegan { author, call, kind } => {
-            if conversation.place_of_call(call).is_some() { fail .CallAlreadyKnown }
-            conversation.change(conversation.place_of(author)?, .Begin { call: move call, kind: move kind })?
+        .TurnEnded { turn, ending, lasted_ms } => conversation.end_turn(turn, move ending, lasted_ms, at_ms)?,
+        .Prompted { author, entry, prompt } => [conversation.append(author, Entry { id: move entry, at_ms, content: .Prompt(move prompt) })?],
+        .Wrote { author, entry, voice, text } => [conversation.write(author, entry, voice, text, at_ms)?],
+        .WroteWhole { author, entry, voice, text } => [conversation.write_whole(author, entry, voice, move text, at_ms)?],
+        .CallPrepared { author, entry, name } => [conversation.prepare_call(author, entry, name, at_ms)?],
+        .CallInputGrew { entry, by_bytes } => [conversation.grow_input(entry, by_bytes)?],
+        .CallBegan { author, entry, tool } => [conversation.begin_call(author, entry, move tool, at_ms)?],
+        .CallPrinted { entry, output } => [conversation.print(entry, output)?],
+        .CallIs { entry, tool } => [conversation.refine_call(entry, move tool)?],
+        .CallEnded { entry, outcome } => [conversation.end_call(entry, move outcome, at_ms)?],
+        .CompactionBegan => {
+            conversation.compacting_since_ms = .Some(at_ms)
+            []
         },
-        .CallPrinted { call, output } => {
-            conversation.change(conversation.place_of_known_call(call)?, .Print { call: move call, output: move output })?
+        .CompactionGivenUp => {
+            if conversation.compacting_since_ms.is_none() { fail .NotCompacting }
+            conversation.compacting_since_ms = .None
+            []
         },
-        .CallEnded { call, outcome } => {
-            conversation.change(conversation.place_of_known_call(call)?, .End { call: move call, outcome: move outcome })?
-        },
-        .Compacted(summary) => {
-            if conversation.turns.is_empty() { fail .NoTurnYet }
-            conversation.change(.InTurn(conversation.turns.len() - 1), .Compact(move summary))?
+        .Compacted { entry, summary } => {
+            conversation.compacting_since_ms = .None
+            [conversation.append(.Main, Entry { id: move entry, at_ms, content: .Compacted(move summary) })?]
         },
         .Requested(request) => conversation.ask(move request)?,
         .RequestSettled(request) => {
             let .Some(at) = conversation.requests.find_index({ open => open.id == request }) else { fail .UnknownRequest }
             let _ = conversation.requests.try_remove(at)
+            [.RequestSettled(move request)]
         },
         .SubagentBegan { subagent, call, description } => {
             if conversation.subagent_index(subagent).is_some() { fail .SubagentAlreadyKnown }
-            if conversation.place_of_call(call).is_none() { fail .UnknownCall }
-            conversation.subagents.push(Subagent { id: move subagent, call: move call, description: move description, parts: [], state: .Working })
+            let _ = conversation.place_of_call(call)?
+            conversation.subagents.push(Subagent { id: subagent.clone(), call: move call, description: move description, entries: [], state: .Working })
+            [.SubagentBegan(move subagent)]
         },
         .SubagentReported { subagent, report } => {
-            let .Some(at) = conversation.subagent_index(subagent) else { fail .UnknownSubagent }
-            conversation.close_subagent(at, move report)?
+            if conversation.subagent_index(subagent).is_none() { fail .UnknownSubagent }
+            conversation.close_subagent(subagent, move report, at_ms)
         },
         .TaskIs(task) => {
             match conversation.tasks.find_index({ known => known.id == task.id }) {
                 .Some(at) => conversation.tasks[at] = move task,
                 .None => conversation.tasks.push(move task),
             }
+            [.Tasks]
         },
         .TaskDropped(task) => {
             let .Some(at) = conversation.tasks.find_index({ known => known.id == task }) else { fail .UnknownTask }
             let _ = conversation.tasks.try_remove(at)
+            [.Tasks]
         },
         .WorkBegan(work) => {
             if conversation.works.find_index({ known => known.id == work.id }).is_some() { fail .WorkAlreadyKnown }
             conversation.works.push(move work)
+            [.Works]
         },
         .WorkEnded(work) => {
             let .Some(at) = conversation.works.find_index({ known => known.id == work }) else { fail .UnknownWork }
             let _ = conversation.works.try_remove(at)
+            [.Works]
         },
-        .QueueIs(prompts) => conversation.queue = move prompts,
-        .ModeIs(mode) => conversation.mode = .Some(mode),
-        .ModelIs(model) => conversation.model = .Some(move model),
-        .UsageIs(usage) => conversation.usage = .Some(usage),
-        .PanelOpened => conversation.stage = .PanelInTerminal,
-        .PanelClosed => conversation.stage = .Talking,
+        .QueueIs(prompts) => {
+            conversation.queue = move prompts
+            [.Queue]
+        },
+        .ModeIs(mode) => {
+            conversation.mode = .Some(move mode)
+            [.Mode]
+        },
+        .ModelIs(model) => {
+            conversation.model = .Some(move model)
+            [.Model]
+        },
+        .UsageIs(usage) => {
+            conversation.usage = .Some(usage)
+            [.Usage]
+        },
+        .PanelOpened => {
+            conversation.panel = .OpenInTerminal
+            []
+        },
+        .PanelClosed => {
+            conversation.panel = .Closed
+            []
+        },
     }
+}
+
+priv fn Conversation.ask(mut conversation: Conversation, move request: Request) -> Vec<Change> fails { Misplaced } {
+    let _ = conversation.place_of_call(request.call)?
+    if conversation.requests.find_index({ open => open.id == request.id }).is_some() { fail .RequestAlreadyOpen }
+    let id = request.id.clone()
+    conversation.requests.push(move request)
+    [.RequestOpened(move id)]
 }
