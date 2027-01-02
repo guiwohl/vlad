@@ -1,9 +1,10 @@
+import os
 import re
 import struct
 import time
 import zlib
 
-from case import Proof, expect
+from case import Proof, expect, ms
 from cases_core import asked, came, core_case, say, turn_over
 
 
@@ -102,3 +103,28 @@ def pictures(rig):
     refused = rig.try_talk("say", "too much", "--picture", rig.folder + "/large.png")
     expect(refused.returncode == 1, refused)
     return Proof("two reached the model and can be read back; 5 MiB and a byte: %s" % refused.stderr.strip())
+
+
+def noise(path, side):
+    def part(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + os.urandom(side * 3) for _ in range(side))
+    data = b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows, 0)) + part(b"IEND", b"")
+    with open(path, "wb") as file:
+        file.write(data)
+    return len(data)
+
+
+@core_case("Core: a large picture in a prompt")
+def large_picture(rig):
+    size = noise(rig.folder + "/noise.png", 1250)
+    since = rig.follower.mark()
+    at = time.time()
+    rig.talk("say", "look at it", "--picture", rig.folder + "/noise.png")
+    taken = ms(time.time(), at)
+    turn_over(rig, since)
+    shown = rig.talk("show")
+    told = re.search(r"PictureId \{ text: ([^ ]+) \}, format: ImageFormat.(\w+), byte_count: (\d+)", shown)
+    expect(pictures_heard(rig) == 1 and told, shown[:600])
+    expect(rig.talk("picture", told.group(1)).count(",") > int(told.group(3)) / 2, "not read back")
+    return Proof("%d bytes sent; the agent made %s bytes %s of it, told and read back" % (size, told.group(3), told.group(2)), [taken])

@@ -1,0 +1,52 @@
+namespace core.conversations
+
+priv const STOPPED: str = r#"{"sequence":4,"at":400,"kind":"turn-end","turn":"t1","reason":"aborted","duration":9}"#
+
+priv const RESTS: str = r#"{"sequence":3,"at":390,"kind":"state","status":"idle"}"#
+
+priv fn prompt_for(words: str, moment: contract.conversation.Moment) -> contract.conversation.Command { .Say { words: words.clone(), pictures: [], moment } }
+
+priv fn working() -> State {
+    let state = listening()
+    let _ = told(mut state, [HELLO, TURN])
+    state
+}
+
+priv fn orders_given(mut state: State) -> str { page_given(state.visited(from(AGENT, .OfTheTerminal, 3, .Orders), 1_000)) }
+
+test "what is kept is sent although the agent rests before its turn is told as over" {
+    let state = working()
+    let kept = state.obey(HERE, prompt_for("water it", .AfterThisTurn), FIRST_LOOK, 1_000)
+    assert outcome_of(kept)? is .Done(.Conversation(.Queued(_)))
+    let _ = told(mut state, [RESTS])
+    assert !orders_given(mut state).contains("\"do\":\"fill\"")
+    let _ = told(mut state, [STOPPED])
+    assert orders_given(mut state).contains("water it")
+}
+
+test "what is kept is not sent while the past is recalled" {
+    let state = listening()
+    let hello = HELLO.replace("\"mode\":\"default\"", "\"mode\":\"default\",\"held\":[{\"words\":\"water it\",\"paths\":[]}]")
+    let _ = told(mut state, [hello, "{\"sequence\":2,\"at\":1,\"kind\":\"recall\",\"events\":[$TURN,$STOPPED]}"])
+    assert seen(state)?.queue.len() == 1
+    assert !orders_given(mut state).contains("water it")
+    let over = told(mut state, [r#"{"sequence":5,"at":500,"kind":"recalled"}"#])
+    assert over.requests.any({ request => request is .Feed(gift) && gift.given is .Page(page) && page.contains("water it") })
+}
+
+test "a kept prompt is taken back once" {
+    let state = working()
+    let _ = state.obey(HERE, prompt_for("water it", .AfterThisTurn), FIRST_LOOK, 1_000)
+    let queued = seen(state)?.queue[0].queued
+    assert outcome_of(state.obey(HERE, .TakeBack(queued), FIRST_LOOK, 1_000))? is .Done(_)
+    assert seen(state)?.queue.is_empty()
+    assert outcome_of(state.obey(HERE, .TakeBack(queued), SECOND_LOOK, 1_000))? is .Refused(contract.Refusal { kind: .Missing, .. })
+}
+
+test "a picture that is too large is refused before anything is saved" {
+    let state = working()
+    let bytes: Vec<u8> = Vec.filled(contract.conversation.LARGEST_PICTURE_BYTES + 1, 0)
+    let refused_one = state.obey(HERE, .Say { words: "", pictures: [contract.conversation.Attachment { bytes, format: .Png }], moment: .AtTheNextStep }, FIRST_LOOK, 1_000)
+    assert outcome_of(refused_one)? is .Refused(contract.Refusal { kind: .Invalid, .. })
+    assert refused_one.requests.is_empty()
+}
