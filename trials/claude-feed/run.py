@@ -8,7 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from statistics import median
 
 import cases_asking
+import cases_session
 import cases_talk
+import cases_work
 from case import CASES
 from rig import CLAUDE, Rig
 
