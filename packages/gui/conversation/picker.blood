@@ -1,0 +1,208 @@
+namespace gui.conversation
+
+@derive(Eq, Show)
+pub enum Risen {
+    Nothing
+    Models(ModelPicker)
+    Modes { at: u64 }
+    Context { by: Opener }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Opener { Focus, Press }
+
+@derive(Eq, Show)
+pub struct ModelPicker { pub sought: str, pub pointed: Option<str>, pub stepped: Option<str>, pub scrolled: f32, pub refused: Option<Refusal> }
+
+fn ModelPicker.begun() -> ModelPicker { ModelPicker { sought: "", pointed: .None, stepped: .None, scrolled: 0.0, refused: .None } }
+
+@derive(Eq, Show)
+struct Changing { model: Option<str>, effort: Option<str>, effort_to_ask: Option<str> }
+
+fn Changing.nothing() -> Changing { Changing { model: .None, effort: .None, effort_to_ask: .None } }
+
+const UNGRADED_EFFORT: str = "auto"
+
+pub fn Screen.is_choosing(screen: Screen) -> bool { screen.composer.offer is .Some(_) || screen.risen is .Models(_) | .Modes { .. } }
+
+fn Screen.turn_models(mut screen: Screen) -> Option<Request> {
+    if screen.risen is .Models(_) { return screen.sink() }
+    screen.leave_offer()
+    screen.risen = .Models(ModelPicker.begun())
+    .Some(.Tell(.ListChoices))
+}
+
+fn Screen.turn_modes(mut screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
+    if screen.risen is .Modes { .. } { return screen.sink() }
+    screen.leave_offer()
+    screen.risen = .Modes(screen.mode_now(talk))
+    .Some(.Tell(.ListChoices))
+}
+
+fn Screen.turn_context(mut screen: Screen) {
+    screen.leave_offer()
+    screen.risen = if screen.risen == .Context(.Press) { .Nothing } else { .Context(.Press) }
+}
+
+fn Screen.leave_offer(mut screen: Screen) { screen.composer.offer = .None }
+
+fn Screen.sink(mut screen: Screen) -> Option<Request> {
+    screen.risen = .Nothing
+    .None
+}
+
+pub fn Screen.take_choices(mut screen: Screen, talk: contract.conversation.Snapshot, move choices: Choices) {
+    screen.beside.choices = .Some(choices)
+    if screen.risen is .Modes { .. } { screen.risen = .Modes(screen.mode_now(talk)) }
+}
+
+priv fn Screen.mode_now(screen: Screen, talk: contract.conversation.Snapshot) -> u64 { screen.modes().find_index({ mode => talk.mode == .Some(mode.clone()) }) ?? 0 }
+
+fn Screen.modes(screen: Screen) -> Vec<contract.conversation.Mode> { if screen.beside.choices is .Some(choices) { choices.modes.clone() } else { [] } }
+
+priv fn Screen.models(screen: Screen) -> Vec<contract.conversation.ModelChoice> { if screen.beside.choices is .Some(choices) { choices.models.clone() } else { [] } }
+
+fn Screen.models_sought(screen: Screen, picker: ModelPicker) -> Vec<contract.conversation.ModelChoice> {
+    [model.clone() for model in screen.models() if words_of_model(model.name).hold(picker.sought)]
+}
+
+fn Screen.model_now(screen: Screen, talk: contract.conversation.Snapshot) -> Option<str> {
+    if screen.changing.model is .Some(_) { return screen.changing.model.clone() }
+    if screen.picked is .Some(_) { return screen.picked.clone() }
+    let model = talk.model?
+    offered_as(model.name, screen.models())
+}
+
+fn Screen.effort_now(screen: Screen, talk: contract.conversation.Snapshot) -> Option<str> {
+    if screen.changing.effort is .Some(_) { return screen.changing.effort.clone() }
+    let model = talk.model?
+    model.effort.clone()
+}
+
+fn Screen.pointed_model(screen: Screen, talk: contract.conversation.Snapshot, picker: ModelPicker) -> Option<u64> {
+    let sought = screen.models_sought(picker)
+    if sought.is_empty() { return .None }
+    let wanted = if picker.pointed is .Some(_) { picker.pointed.clone() } else { screen.model_now(talk) }
+    .Some(sought.find_index({ model => wanted == .Some(model.name.clone()) }) ?? 0)
+}
+
+fn Screen.efforts(screen: Screen, talk: contract.conversation.Snapshot, picker: ModelPicker) -> Vec<str> {
+    let models = screen.models_sought(picker)
+    if screen.pointed_model(talk, picker) is .Some(at) { models[at].efforts.clone() } else { [] }
+}
+
+fn Screen.steer(mut screen: Screen, talk: contract.conversation.Snapshot, event: DraftMessage) {
+    if screen.risen is .Modes(at) {
+        if event is .Climbed { rows, .. } { screen.risen = .Modes(around(at, rows, screen.modes().len())) }
+        return
+    }
+    let .Models(held) = screen.risen else { return }
+    let picker = held.clone()
+    match event {
+        .Typed(text) => picker.seek("${picker.sought}$text")
+        .Edited(.Backspace) => picker.seek(without_last_letter(picker.sought))
+        .Edited(.BackspaceWord) => picker.seek("")
+        .Climbed { rows, .. } => {
+            let sought = screen.models_sought(picker)
+            if screen.pointed_model(talk, picker) is .Some(at) { picker.pointed = .Some(sought[around(at, rows, sought.len())].name.clone()) }
+        }
+        .Strode { stride: .Left, .. } => picker.stepped = screen.effort_beside(talk, picker, .Less)
+        .Strode { stride: .Right, .. } => picker.stepped = screen.effort_beside(talk, picker, .More)
+        _ => {}
+    }
+    screen.risen = .Models(picker)
+    screen.reveal_pointed(talk)
+}
+
+priv fn ModelPicker.seek(mut picker: ModelPicker, sought: str) {
+    picker.sought = sought.trim_start().clone()
+    picker.pointed = .None
+    picker.scrolled = 0.0
+}
+
+priv fn without_last_letter(text: str) -> str { if text.is_empty() { "" } else { text[..gui.markdown.letter_start(text, text.len())].clone() } }
+
+priv fn around(at: u64, rows: i64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    ((at.to_i64() + rows + count.to_i64()) % count.to_i64()).to_u64()
+}
+
+@derive(Copy, Eq, Show)
+priv enum Side { Less, More }
+
+priv fn Screen.effort_beside(screen: Screen, talk: contract.conversation.Snapshot, picker: ModelPicker, side: Side) -> Option<str> {
+    let efforts = screen.efforts(talk, picker)
+    if efforts.is_empty() { return .None }
+    let wanted = if picker.stepped is .Some(_) { picker.stepped.clone() } else { screen.effort_now(talk) }
+    let at = efforts.find_index({ effort => wanted == .Some(effort.clone()) }) ?? 0
+    let beside = if side == .More { std.num.min<u64>(at + 1, efforts.len() - 1) } else { at.saturating_sub(1) }
+    .Some(efforts[beside].clone())
+}
+
+fn Screen.take_pointed(mut screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
+    if screen.risen is .Modes(at) { return screen.take_mode(at) }
+    let .Models(held) = screen.risen else { return .None }
+    let picker = held.clone()
+    let models = screen.models_sought(picker)
+    let at = screen.pointed_model(talk, picker)?
+    let model = if screen.model_now(talk) == .Some(models[at].name.clone()) { Option<str>.None } else { Option<str>.Some(models[at].name.clone()) }
+    let effort = if picker.stepped == screen.effort_now(talk) { Option<str>.None } else { picker.stepped.clone() }
+    if model is .Some(name) {
+        let request = screen.take_model(name)
+        screen.changing.effort = effort.clone()
+        screen.changing.effort_to_ask = effort
+        return request
+    }
+    if effort is .Some(name) { return screen.take_effort(name) }
+    screen.sink()
+}
+
+fn Screen.take_model(mut screen: Screen, name: str) -> Option<Request> {
+    let _ = screen.sink()
+    screen.refusal = .None
+    screen.changing = Changing { model: .Some(name.clone()), ..Changing.nothing() }
+    .Some(.Tell(.SetModel(name.clone())))
+}
+
+fn Screen.take_effort(mut screen: Screen, name: str) -> Option<Request> {
+    screen.refusal = .None
+    if screen.risen is .Models(picker) { screen.risen = .Models(ModelPicker { stepped: .None, refused: .None, ..picker.clone() }) }
+    screen.changing.effort = .Some(name.clone())
+    if screen.changing.model is .Some(_) {
+        screen.changing.effort_to_ask = .Some(name.clone())
+        return .None
+    }
+    .Some(.Tell(.SetEffort(name.clone())))
+}
+
+fn Screen.take_mode(mut screen: Screen, at: u64) -> Option<Request> {
+    let modes = screen.modes()
+    let _ = screen.sink()
+    if at >= modes.len() { return .None }
+    screen.refusal = .None
+    .Some(.Tell(.SetMode(modes[at].clone())))
+}
+
+pub fn Screen.hear_done(mut screen: Screen, command: contract.conversation.Command) -> Option<Request> {
+    if command is .SetEffort(name) && screen.changing.effort == .Some(name.clone()) { screen.changing.effort = .None }
+    let .SetModel(name) = command else { return .None }
+    screen.picked = .Some(name.clone())
+    if screen.changing.model != .Some(name.clone()) { return .None }
+    screen.changing.model = .None
+    let effort = std.mem.take(mut screen.changing.effort_to_ask)?
+    .Some(.Tell(.SetEffort(effort)))
+}
+
+fn Screen.model_changed(mut screen: Screen) { if screen.changing == Changing.nothing() { screen.picked = .None } }
+
+fn Screen.keep_choice_as_it_was(mut screen: Screen, command: contract.conversation.Command, refusal: Refusal) -> Told {
+    if command is .SetModel(_) { screen.changing = Changing.nothing() }
+    if command is .SetEffort(_) { screen.changing.effort = .None }
+    if !(command is .SetModel(_) | .SetEffort(_)) { return .Elsewhere }
+    let .Models(picker) = screen.risen else { return .Elsewhere }
+    screen.risen = .Models(ModelPicker { refused: .Some(refusal.clone()), ..picker.clone() })
+    .InThePanel
+}
+
+@derive(Copy, Eq, Show)
+enum Told { InThePanel, Elsewhere }

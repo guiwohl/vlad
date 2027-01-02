@@ -17,9 +17,10 @@ namespace core.claude_feed
     queue: Vec<str>
     compaction: Compaction
     model: Option<conversation.Model>
+    usage: Option<conversation.Usage>
 }
 
-pub fn Ear.of(epoch: str) -> Ear { Ear { epoch: epoch.clone(), blocks: [], last_prompt: .None, dialog: .Closed, works: [], queue: [], compaction: .Resting, model: .None } }
+pub fn Ear.of(epoch: str) -> Ear { Ear { epoch: epoch.clone(), blocks: [], last_prompt: .None, dialog: .Closed, works: [], queue: [], compaction: .Resting, model: .None, usage: .None } }
 
 pub fn Ear.hear(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
     match text_or_nothing(line, "kind") {
@@ -27,11 +28,7 @@ pub fn Ear.hear(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.To
         "turn-start" => ear.turn_began(line)
         "turn-end" => ear.turn_ended(line)
         "step-start" => ear.step_began(line)
-        "step-end" => {
-            let author = author_of(line)
-            ear.blocks.retain({ block => block.author != author })
-            []
-        }
+        "step-end" => ear.step_ended(line)
         "piece" => ear.piece(line)
         "row" => ear.row(line)
         "tool-start" => {
@@ -47,7 +44,7 @@ pub fn Ear.hear(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.To
         "hook" => ear.hooked(text_or_nothing(line, "name"), input_named(line, "told"))
         "recall" => [.Recalled(ear.recalled(line))]
         "recalled" => [.AllRecalled]
-        "usage" => usage_told(line)
+        "usage" => ear.usage_told(line)
         "model" => {
             let effort = text_in(line, "effort")
             ear.model_is(conversation.Model { name: text_or_nothing(line, "model"), effort: if effort.is_some() { effort } else { ear.effort() } })
@@ -218,12 +215,28 @@ priv fn Ear.tool_ended(mut ear: Ear, line: std.json.Value) -> Vec<core.conversat
     told
 }
 
-priv fn usage_told(line: std.json.Value) -> Vec<core.conversations.Told> {
+priv fn Ear.step_ended(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let author = author_of(line)
+    ear.blocks.retain({ block => block.author != author })
+    let .Some(known) = ear.usage else { return [] }
+    let usage = input_named(line, "usage")
+    let read = (number_in(usage, "input_tokens") ?? 0) + (number_in(usage, "cache_read_input_tokens") ?? 0) + (number_in(usage, "cache_creation_input_tokens") ?? 0)
+    if author != .Main || read == 0 { return [] }
+    ear.usage_is(conversation.Usage { context_tokens: read, ..known })
+}
+
+priv fn Ear.usage_is(mut ear: Ear, usage: conversation.Usage) -> Vec<core.conversations.Told> {
+    if ear.usage == .Some(usage) { return [] }
+    ear.usage = .Some(usage)
+    [happened(.UsageIs(usage))]
+}
+
+priv fn Ear.usage_told(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
     let usage = input_named(line, "usage")
     let context = input_named(usage, "context")
     let .Some(context_tokens) = number_in(context, "tokens") else { return [] }
     let cost = if member(input_named(usage, "cost"), "usd") is .Some(.Number(dollars)) { microdollars(dollars.text) } else { 0 }
-    [happened(.UsageIs(conversation.Usage { context_tokens, window_tokens: number_in(context, "window") ?? 0, cost_in_microdollars: cost }))]
+    ear.usage_is(conversation.Usage { context_tokens, window_tokens: number_in(context, "window") ?? 0, cost_in_microdollars: cost })
 }
 
 priv fn microdollars(dollars: str) -> u64 {
