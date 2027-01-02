@@ -15,7 +15,7 @@ Needed: Claude Code 2.1.358, tmux, Python 3. It takes about a minute.
 | Variable | Use |
 |---|---|
 | `CLAUDE_UNDER_TEST` | The program to try, `/usr/lib/claude-code/claude` if not given |
-| `TRIAL_FOLDER` | Where the temporary folders go |
+| `TRIAL_FOLDER` | Where the temporary folders go. A place below a `.claude` is refused, since the sessions would read it |
 | `TRIAL_AT_ONCE` | How many sessions run at once, 4 if not given; use 1 to measure latency |
 | `KEEP_TRIAL` | Keeps the temporary folders |
 

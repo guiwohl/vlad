@@ -120,6 +120,11 @@ def crash(rig):
     decide(rig, rig.vlad.wait("request", since=since), "allow")
     rig.vlad.wait("row", since=since, door="tool-result")
     session = rig.vlad.find("hello")[0]["session"]
+    told = time.time()
+    while not any("toolUseResult" in row for row in rig.transcripts()[session]):
+        expect(time.time() < told + 5, "the transcript never got the result")
+        time.sleep(0.01)
+    written = ms(time.time(), told)
     rig.terminal.kill_program()
     time.sleep(0.5)
     since = rig.mark()
@@ -129,7 +134,7 @@ def crash(rig):
     history = rig.vlad.carry_out("messages", query={"as": "api"})["answer"]
     kinds = [block["type"] for message in history for block in message["content"] if isinstance(block, dict)]
     expect(hello["session"] == session and "tool_use" in kinds and "tool_result" in kinds, (hello, kinds))
-    return Proof("same session id, new epoch, same tab; %d messages back with calls and results" % len(history), [ms(hello["received"], at)])
+    return Proof("same session id, new epoch, same tab; %d messages back; the transcript had the result %d ms after the feed" % (len(history), written), [ms(hello["received"], at)])
 
 
 @case("A process that ends without a word", "the PTY; the feed is only silent")

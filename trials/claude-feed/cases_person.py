@@ -225,9 +225,9 @@ def hooks_alone(rig):
     expect(rig.has("made.txt"), "did not run")
     since = rig.mark()
     rig.terminal.submit("please scene:stream")
-    rig.vlad.wait("settings-hook", since=since, name="Stop")
+    rig.vlad.wait("settings-hook", since=since, name="MessageDisplay", where=lambda event: "streamed-29" in json.dumps(event["told"]))
     shown = rig.vlad.find("settings-hook", since, name="MessageDisplay")
-    return Proof("permission answered; 30 pieces of text come as %d MessageDisplay hooks, a process each" % len(shown), [ms(done["received"], at)])
+    return Proof("permission answered; 30 pieces of text come as %d MessageDisplay hooks" % len(shown), [ms(done["received"], at)])
 
 
 @case("Mods switched off by the person", "--safe-mode", flags=["--safe-mode"], starts=False)

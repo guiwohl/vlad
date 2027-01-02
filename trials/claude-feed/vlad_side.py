@@ -15,6 +15,7 @@ class VladSide:
         self.seen = {}
         self.orders = []
         self.handed = 0
+        self.living = None
         self.answers = {}
         self.owners = {}
         self.repeated = 0
@@ -51,6 +52,8 @@ class VladSide:
                     self.repeated += 1
                     continue
                 self.seen[epoch] = event["sequence"]
+                if event["kind"] == "hello":
+                    self.living = epoch
                 if event["kind"] == "request-answered":
                     self.answers.setdefault((epoch, event["request"]), {"decision": None})
                 self.events.append({**event, "epoch": epoch, "terminal": terminal, "received": time.time()})
@@ -63,8 +66,8 @@ class VladSide:
             self.changed.notify_all()
             return order["id"]
 
-    def waiting_orders(self):
-        return self.orders[self.handed:]
+    def orders_for(self, epoch):
+        return self.orders[self.handed:] if epoch == self.living else []
 
     def answer(self, request, decision, remark=None):
         with self.changed:
@@ -135,7 +138,7 @@ def handler_for(side):
             query = self.query()
             kind = urlparse(self.path).path.strip("/")
             if kind == "orders":
-                self.hold(side.waiting_orders, side_effect=self.hand_over)
+                self.hold(lambda: side.orders_for(query["epoch"]), side_effect=self.hand_over)
             elif kind == "answer":
                 self.hold(lambda: side.answers.get((query["epoch"], int(query["request"]))))
 

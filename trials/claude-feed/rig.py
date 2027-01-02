@@ -16,6 +16,7 @@ CLAUDE = os.environ.get("CLAUDE_UNDER_TEST", "/usr/lib/claude-code/claude")
 class Rig:
     def __init__(self, mod=True, hooks=(), flags=(), person=None, trusted=True, environment=None):
         self.folder = tempfile.mkdtemp(prefix="cf-", dir=os.environ.get("TRIAL_FOLDER"))
+        refuse_what_others_own(self.folder)
         self.project = os.path.join(self.folder, "garden")
         self.home = os.path.join(self.folder, "home")
         self.config = os.path.join(self.home, ".claude")
@@ -91,6 +92,15 @@ class Rig:
         self.api.close()
         if not os.environ.get("KEEP_TRIAL"):
             shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def refuse_what_others_own(folder):
+    above = os.path.dirname(folder)
+    while above != "/":
+        if os.path.exists(os.path.join(above, ".claude")):
+            os.rmdir(folder)
+            raise SystemExit("%s holds a .claude the sessions would read: set TRIAL_FOLDER to a place outside it" % above)
+        above = os.path.dirname(above)
 
 
 def rows_of(path):
