@@ -1,0 +1,41 @@
+namespace core.claude_feed
+
+priv fn heard(lines: Vec<str>) -> Vec<conversation.Event> {
+    let ear = Ear.of("e1")
+    let events: Vec<conversation.Event> = []
+    for line in lines {
+        for told in ear.hear(parsed(line) ?? .Null) { if told is .Happened(event) { events.push(event.clone()) } }
+    }
+    events
+}
+
+priv const NOTICE: str = "<task-notification>\\n<task-id>b1</task-id>\\n<summary>It is over</summary>\\n</task-notification>"
+
+priv fn notice_by(door: str) -> str { "{\"kind\":\"row\",\"door\":\"$door\",\"row\":\"r-$door\",\"message\":{\"type\":\"user\",\"content\":\"$NOTICE\"}}" }
+
+priv const BEGUN: str = r#"{"kind":"tool-end","call":"c1","tool":"Bash","input":{"command":"sleep 9"},"result":{"backgroundTaskId":"b1"},"text":"behind"}"#
+
+test "work in the background ends once and its notice is told once" {
+    let events = heard([BEGUN, notice_by("queue"), notice_by("prompt"), "{\"kind\":\"turn-start\",\"turn\":\"t2\",\"text\":\"$NOTICE\"}"])
+    assert events.count({ event => event is .WorkBegan(_) }) == 1
+    assert events.count({ event => event is .WorkEnded(_) }) == 1
+    let prompts = [prompt.clone() for event in events if event is .Prompted { prompt, .. }]
+    assert prompts == [conversation.Prompt { speaker: .Notice, text: "It is over", pictures: [] }]
+}
+
+test "work that the agent no longer lists is over" {
+    let events = heard([BEGUN, r#"{"kind":"hook","name":"Stop","told":{"background_tasks":[]}}"#])
+    assert events.count({ event => event is .WorkEnded(_) }) == 1
+}
+
+test "what is given to a subagent is not a prompt of the person" {
+    assert heard([r#"{"kind":"row","door":"prompt","agent":"a1","row":"r1","message":{"content":"look around"}}"#]).is_empty()
+}
+
+test "a compaction that ends without a summary is given up" {
+    let idle = r#"{"kind":"state","status":"idle"}"#
+    let begun = r#"{"kind":"hook","name":"PreCompact","told":{}}"#
+    assert heard([begun.clone(), idle.clone()]) == [conversation.Event.CompactionBegan, .CompactionGivenUp]
+    let summary = r#"{"kind":"row","door":"compaction","row":"r1","message":{"type":"user","content":"In short"}}"#
+    assert heard([begun, summary, idle]).count({ event => event is .CompactionGivenUp }) == 0
+}

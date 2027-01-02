@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -17,7 +18,7 @@ INSTANCE = "feed-trial"
 
 
 class CoreRig:
-    def __init__(self, screen=True, flags=()):
+    def __init__(self, screen=True, flags=(), environment=None):
         self.folder = tempfile.mkdtemp(prefix="cf-", dir=os.environ.get("TRIAL_FOLDER"))
         refuse_what_others_own(self.folder)
         self.project = os.path.join(self.folder, "garden")
@@ -40,7 +41,7 @@ class CoreRig:
             "XDG_STATE_HOME": self.state, "XDG_DATA_HOME": self.home + "/.local/share", "XDG_CACHE_HOME": self.home + "/.cache",
             "ANTHROPIC_BASE_URL": self.api.address, "ANTHROPIC_AUTH_TOKEN": "made-up-local-token",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_UPDATES": "1", "DISABLE_INSTALLATION_CHECKS": "1",
-            "VLAD_INSTANCE": INSTANCE,
+            "VLAD_INSTANCE": INSTANCE, **(environment or {}),
         }
         self.screen = screen
         self.flags = list(flags) or ["--permission-mode", "manual"]
@@ -48,19 +49,28 @@ class CoreRig:
         self.followers = []
 
     def start(self):
-        words = [CLAUDE, "--debug-file", self.folder + "/debug.log", *self.flags]
-        self.vlad("config", "set", "agents.claude_command", ",".join(words))
         if self.screen:
             self.vlad("config", "set", "agents.screen", "true")
+        self.start_the_core()
+        self.vlad("space", "add", "garden", self.project)
+        self.open_claude()
+        return self
+
+    def lose_the_core(self):
+        os.kill(self.core.pid, signal.SIGKILL)
+        self.core.wait(10)
+
+    def start_the_core(self):
         self.core = subprocess.Popen([VLAD, "core", "run"], env=self.environment, cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         until(lambda: self.try_vlad("core", "status").returncode == 0, "the core to answer")
-        self.vlad("space", "add", "garden", self.project)
+
+    def open_claude(self, *flags):
+        self.vlad("config", "set", "agents.claude_command", ",".join([CLAUDE, "--debug-file", self.folder + "/debug.log", *self.flags, *flags]))
         self.tab = json.loads(self.vlad("tab", "open", "garden", "--agent", "claude", "--json"))["tab"]
         if self.screen:
             self.follower = self.live()
         else:
             until(self.agent, "the agent to start")
-        return self
 
     def try_vlad(self, *words):
         return subprocess.run([VLAD, *words], env=self.environment, cwd=self.project, capture_output=True, text=True, timeout=30)

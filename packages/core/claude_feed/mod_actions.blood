@@ -1,0 +1,108 @@
+namespace core.claude_feed
+
+priv const ACTIONS: str = r#"const EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'ultracode']
+const EFFORT_TAKEN = /^(Set effort level|Effort level set|Ultracode on)/
+const OPENS_IN_THE_TERMINAL = new Set([
+  'add-dir', 'agents', 'btw', 'config', 'context', 'cost', 'diff', 'export', 'feedback', 'bug', 'help', 'hooks', 'ide', 'login', 'logout', 'mcp',
+  'memory', 'mobile', 'passes', 'permissions', 'plugin', 'powerup', 'release-notes', 'resume', 'rewind', 'sandbox', 'skills', 'stats', 'status',
+  'statusline', 'tasks', 'terminal-setup', 'theme', 'upgrade', 'usage', 'workflows',
+])
+const LAST_WORDS = 1500
+const ROWS = 4096
+
+export class Refusal extends Error {}
+
+export function actionsOf($, { feed, session, gate, introduce }) {
+  return {
+    introduce,
+    hold: () => gate.hold(),
+    release: () => gate.release(),
+    offer: async ({ text }) => {
+      const kept = await $.prompt.read()
+      await $.prompt.fill({ text, mode: 'replace' })
+      return { text: kept.text }
+    },
+    fill: async ({ text }) => {
+      await $.prompt.fill({ text, mode: 'replace' })
+      return {}
+    },
+    draft: async () => ({ text: (await $.prompt.read()).text }),
+    model: async ({ name }) => {
+      if (!(await modelsOffered()).includes(name)) throw new Refusal(`This session offers no model "${name}".`)
+      session.switching = true
+      const words = await saidAfter('model', name).finally(() => { session.switching = false })
+      const model = await $.session.model()
+      feed.report('model', { model })
+      return { text: words ?? '' }
+    },
+    effort: async ({ name }) => {
+      if (!EFFORTS.includes(name)) throw new Refusal(`There is no effort "${name}". There are ${EFFORTS.join(', ')}.`)
+      const words = await saidAfter('effort', name)
+      if (words === undefined) throw new Refusal('The agent did not say whether it took the effort.')
+      if (!EFFORT_TAKEN.test(words)) throw new Refusal(words)
+      feed.report('model', { model: await $.session.model(), effort: name })
+      return { text: words }
+    },
+    choices: async () => {
+      const rows = await $.config.list()
+      const options = (key) => rows.find((row) => row.key === key)?.options ?? []
+      const { value: mode } = await $.state.get({ plugin: 'engine', key: 'mode' })
+      const modes = options('permissionMode').filter((name) => name !== 'dontAsk')
+      if (mode && !modes.includes(mode)) modes.push(mode)
+      return { models: options('model').map((name) => ({ name, efforts: EFFORTS })), chosen: session.chosenModel, modes }
+    },
+    commands: async () => ({
+      commands: (await $.command.list()).filter(({ name }) => !name.startsWith('__')).map(({ name, description }) => ({
+        name, explanation: description ?? '', opens: OPENS_IN_THE_TERMINAL.has(name),
+      })),
+    }),
+    run: async ({ command, args }) => {
+      if (!(await $.command.list()).some(({ name }) => name === command)) throw new Refusal(`There is no command /${command}.`)
+      await $.command.run({ command, args })
+      return {}
+    },
+    aside: async ({ question }) => {
+      const answer = await $.model.fork({ prompt: question })
+      if (!answer.isAnswered) throw new Refusal(`There is no answer: ${answer.reason}.`)
+      return { text: answer.text }
+    },
+    compact: async ({ instructions }) => {
+      if (session.turn !== undefined) throw new Refusal('The agent works. Stop it first.')
+      void $.session.compact(instructions ? { instructions } : {}).catch((error) => feed.report('compaction-failed', { words: String(error?.message ?? error) }))
+      return {}
+    },
+    stopTask: async ({ task }) => {
+      const answer = await $.tool.call({ tool: 'TaskStop', task_id: task })
+      if (answer.isError || answer.deny) throw new Refusal(answer.deny ?? answer.text)
+      feed.report('work-ended', { work: task })
+      return {}
+    },
+    rewind: async ({ row }) => {
+      if (session.turn !== undefined) throw new Refusal('The agent works. Stop it first.')
+      const id = await $.session.id()
+      const [named, whole] = await Promise.all([$.session.messages({ last: ROWS }), $.session.messages({ id })])
+      const at = named.findIndex(({ uuid }) => uuid === row)
+      if (at < 0 || named[at].role !== 'user') throw new Refusal('The agent does not know that prompt any more.')
+      const same = (message) => message.role === 'user' && message.text === named[at].text
+      const later = named.slice(at + 1).filter(same).length
+      const places = whole.flatMap((message, index) => (same(message) ? [index] : []))
+      const cut = places[places.length - 1 - later]
+      if (cut === undefined) throw new Refusal('The agent does not know that prompt any more.')
+      await $.session.load({ id, messages: whole.slice(0, cut) })
+      feed.startAnew()
+      await introduce()
+      return {}
+    },
+  }
+
+  async function modelsOffered() {
+    return (await $.config.list()).find(({ key }) => key === 'model')?.options ?? []
+  }
+
+  async function saidAfter(command, args) {
+    const said = new Promise((resolve) => { session.hearAnswer = resolve })
+    await $.command.run({ command, args })
+    return Promise.race([said, feed.pause(LAST_WORDS)])
+  }
+}
+"#

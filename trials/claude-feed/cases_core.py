@@ -274,3 +274,13 @@ def off(rig):
     with open("/proc/%d/environ" % rig.agent()[0]) as file:
         expect("VLAD_FEED_SOCKET" not in file.read(), "the variable was given")
     return Proof("no mod, no variable; the screen says why")
+
+
+@core_case("Core: a file that is replaced unseen says so")
+def replaced_unseen(rig):
+    with open(rig.project + "/new.txt", "wb") as file:
+        file.write(b"\x00\x01former")
+    asked(rig, "write")
+    expect("Former.NotShown" in rig.talk("show"), rig.talk("show"))
+    rig.talk("refuse", "No")
+    return Proof("the one who allows it learns that something is replaced")

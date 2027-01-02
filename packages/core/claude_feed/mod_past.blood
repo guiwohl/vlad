@@ -1,0 +1,97 @@
+namespace core.claude_feed
+
+priv const PAST: str = r#"const MOST_ROWS = 4096
+const LARGEST_PAST = 4 * 1024 * 1024
+const INTERRUPTED = '[Request interrupted by user'
+const CONTINUED = 'This session is being continued from a previous conversation'
+const NEWER_MESSAGE = '<system-reminder>\nThe user sent a new message'
+const FROM_THE_COMMAND_LINE = /^<(bash-input|bash-stdout|command-name|command-message|local-command-stdout|local-command-stderr)>/
+const SAID_BY_THE_PROGRAM = /^<(system-reminder|local-command-caveat)>/
+
+export async function readPast($, remembered) {
+  const rows = await $.session.messages({ last: MOST_ROWS })
+  if (!Array.isArray(rows)) return []
+  const known = rows.findIndex(({ uuid }) => remembered.has(uuid))
+  const older = known < 0 ? rows : rows.slice(0, known)
+  if (older.length === 0) return []
+  const { transcriptPath } = await $.session.info()
+  return eventsOf(newestOf(older), await timesIn($, transcriptPath))
+}
+
+function newestOf(rows) {
+  let size = 0
+  let first = rows.length
+  while (first > 0 && size <= LARGEST_PAST) {
+    first -= 1
+    size += JSON.stringify(rows[first]).length
+  }
+  return rows.slice(size > LARGEST_PAST ? first + 1 : first)
+}
+
+async function timesIn($, path) {
+  const times = new Map()
+  try {
+    const { size } = await $.fs.stat(path)
+    const offset = Math.max(0, size - LARGEST_PAST)
+    const text = await $.fs.read(path, { offset, length: size - offset })
+    for (const line of text.split('\n').slice(offset > 0 ? 1 : 0)) {
+      const row = line ? JSON.parse(line) : {}
+      if (row.uuid) times.set(row.uuid, Date.parse(row.timestamp))
+    }
+    return times
+  } catch {
+    return times
+  }
+}
+
+function eventsOf(rows, times) {
+  const events = []
+  const calls = new Map()
+  let at = times.get(rows.find(({ uuid }) => times.has(uuid))?.uuid) ?? 0
+  let turn
+
+  const tell = (kind, fields) => events.push({ at, kind, ...fields })
+  const end = (reason) => {
+    if (turn) tell('turn-end', { turn, reason })
+    turn = undefined
+  }
+  const row = (door, { uuid, text }, origin) => tell('row', { door, row: uuid, origin, message: { type: 'user', content: text } })
+
+  for (const message of rows) {
+    const { uuid, role, text, toolUses, toolResults = [] } = message
+    if (role === 'user' && text && !toolResults.length && !text.startsWith(NEWER_MESSAGE) && !text.startsWith(INTERRUPTED) && !SAID_BY_THE_PROGRAM.test(text)) end('answer')
+    at = times.get(uuid) ?? at
+    if (role === 'assistant') {
+      turn = turn ?? begin(uuid)
+      if (text) tell('row', { door: 'response', row: uuid, message: { content: [{ type: 'text', text }] } })
+      for (const { tool_use_id: call, tool, input } of toolUses) {
+        calls.set(call, { tool, input })
+        tell('tool-start', { call, tool, input })
+      }
+      continue
+    }
+    for (const { tool_use_id: call, text: output, isError, result } of toolResults) {
+      if (calls.has(call)) tell('tool-end', { call, ...calls.get(call), text: output, failed: isError === true, result: { ...result, backgroundTaskId: undefined } })
+    }
+    if (!text) continue
+    if (text.startsWith(INTERRUPTED)) end('aborted')
+    else if (toolResults.length) continue
+    else if (text.startsWith(NEWER_MESSAGE)) row('delivery', message)
+    else if (FROM_THE_COMMAND_LINE.test(text)) row('command', message)
+    else if (text.startsWith(CONTINUED)) row('compaction', message)
+    else if (text.startsWith('<task-notification>')) row('prompt', message, { kind: 'task-notification' })
+    else if (!SAID_BY_THE_PROGRAM.test(text)) {
+      row('prompt', message)
+      turn = begin(uuid, text)
+    }
+  }
+  end('answer')
+  return events
+
+  function begin(uuid, text = '') {
+    const begun = `past-${uuid}`
+    tell('turn-start', { turn: begun, text })
+    return begun
+  }
+}
+"#

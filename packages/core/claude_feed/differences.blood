@@ -2,27 +2,62 @@ namespace core.claude_feed
 
 priv const LINES_AROUND: u64 = 3
 
-fn difference_asked_for(input: std.json.Value) -> conversation.Difference {
-    let path = text_in(input, "file_path") ?? text_or_nothing(input, "notebook_path")
-    let edits = items_in(input, "edits")
-    if !edits.is_empty() {
-        return conversation.Difference { path, hunks: [hunk_between(text_or_nothing(edit, "old_string"), text_or_nothing(edit, "new_string"), 1) for edit in edits] }
-    }
-    let after = text_in(input, "new_string") ?? text_in(input, "content") ?? text_or_nothing(input, "new_source")
-    conversation.Difference { path, hunks: [hunk_between(text_or_nothing(input, "old_string"), after, 1)] }
+priv const TOO_LARGE: str = "The file is replaced. What it holds now is too large to be shown here."
+
+priv const NOT_TEXT: str = "The file is replaced. What it holds now is not text."
+
+priv const UNREADABLE: str = "What the file holds now could not be read, so nobody can tell what is replaced."
+
+priv const NOT_LOOKED_AT: str = "What the file held before was not looked at."
+
+@derive(Eq, Show) enum Before {
+    Text { text: str }
+    Missing
+    Unknown { explanation: str }
 }
 
-fn difference_foreseen(input: std.json.Value, before: str) -> conversation.Difference {
-    let path = text_or_nothing(input, "file_path")
-    if text_in(input, "content") is .Some(content) { return conversation.Difference { path, hunks: [hunk_between(before, content, 1)] } }
-    let .Some(old) = text_in(input, "old_string") else { return difference_asked_for(input) }
-    if old.is_empty() || !before.contains(old) { return difference_asked_for(input) }
-    let parts = before.split(old)
-    let new = text_or_nothing(input, "new_string")
-    let after = if is_set(input, "replace_all") { std.text.join(parts, new) } else {
-        "${parts[0]}$new${std.text.join(parts[1..].to_vec(), old)}"
+fn before_of(line: std.json.Value) -> Before {
+    if text_in(line, "before") is .Some(text) { return .Text(text) }
+    match text_or_nothing(line, "withoutBefore") {
+        "missing" => .Missing
+        "too-large" => .Unknown(TOO_LARGE)
+        "not-text" => .Unknown(NOT_TEXT)
+        "unreadable" => .Unknown(UNREADABLE)
+        _ => .Unknown(NOT_LOOKED_AT)
     }
-    conversation.Difference { path, hunks: [hunk_between(before, after, 1)] }
+}
+
+fn difference_asked_for(input: std.json.Value) -> conversation.Difference { difference_foreseen(input, .Unknown(NOT_LOOKED_AT)) }
+
+fn difference_foreseen(input: std.json.Value, before: Before) -> conversation.Difference {
+    let path = text_in(input, "file_path") ?? text_or_nothing(input, "notebook_path")
+    if text_in(input, "content") is .Some(content) { return difference_written(path, content, before) }
+    let edits = items_in(input, "edits")
+    if !edits.is_empty() {
+        return conversation.Difference { path, former: .Shown, hunks: [hunk_between(text_or_nothing(edit, "old_string"), text_or_nothing(edit, "new_string"), 1) for edit in edits] }
+    }
+    let .Some(old) = text_in(input, "old_string") else {
+        return conversation.Difference { path, former: .NotShown(NOT_LOOKED_AT), hunks: [hunk_between("", text_or_nothing(input, "new_source"), 1)] }
+    }
+    let new = text_or_nothing(input, "new_string")
+    if before is .Text(text) && !old.is_empty() && text.contains(old) {
+        return conversation.Difference { path, former: .Shown, hunks: [hunk_between(text, replaced(text, old, new, input), 1)] }
+    }
+    conversation.Difference { path, former: .Shown, hunks: [hunk_between(old, new, 1)] }
+}
+
+priv fn difference_written(path: str, content: str, before: Before) -> conversation.Difference {
+    match before {
+        .Text(text) => conversation.Difference { path: path.clone(), former: .Shown, hunks: [hunk_between(text, content, 1)] }
+        .Missing => conversation.Difference { path: path.clone(), former: .NotThere, hunks: [hunk_between("", content, 1)] }
+        .Unknown(explanation) => conversation.Difference { path: path.clone(), former: .NotShown(explanation.clone()), hunks: [hunk_between("", content, 1)] }
+    }
+}
+
+priv fn replaced(text: str, old: str, new: str, input: std.json.Value) -> str {
+    let parts = text.split(old)
+    if is_set(input, "replace_all") { return std.text.join(parts, new) }
+    "${parts[0]}$new${std.text.join(parts[1..].to_vec(), old)}"
 }
 
 fn difference_made(result: std.json.Value) -> Option<conversation.Difference> {
@@ -30,16 +65,16 @@ fn difference_made(result: std.json.Value) -> Option<conversation.Difference> {
     let patched = items_in(result, "structuredPatch")
     if patched.is_empty() {
         if text_or_nothing(result, "type") != "create" { return .None }
-        return .Some(conversation.Difference { path, hunks: [hunk_between("", text_or_nothing(result, "content"), 1)] })
+        return .Some(conversation.Difference { path, former: .NotThere, hunks: [hunk_between("", text_or_nothing(result, "content"), 1)] })
     }
-    .Some(conversation.Difference { path, hunks: [hunk_told(hunk) for hunk in patched] })
+    .Some(conversation.Difference { path, former: .Shown, hunks: [hunk_told(hunk) for hunk in patched] })
 }
 
 priv fn hunk_told(hunk: std.json.Value) -> conversation.Hunk {
     let lines: Vec<conversation.DifferenceLine> = []
     for item in items_in(hunk, "lines") {
         let .Str(line) = item else { continue }
-        if line.is_empty() { continue }
+        if line.is_empty() || line.starts_with("\\") { continue }
         let text = line[1..].clone()
         lines.push(if line.starts_with("+") { .Added(text) } else if line.starts_with("-") { .Removed(text) } else { .Kept(text) })
     }
