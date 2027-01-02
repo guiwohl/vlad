@@ -6,6 +6,8 @@ priv const JOINING: str = "join "
 
 priv const ORDERING: str = "order "
 
+const CHOOSING: str = "choices "
+
 const LOADED: str = "loaded"
 
 @derive(Copy, Eq, Show) priv enum Server { Unmet, Greeted }
@@ -21,13 +23,15 @@ const LOADED: str = "loaded"
     told_entries: Vec<str>
     pending: Vec<Pending>
     changes: Vec<KnownChange>
+    running: Vec<RunningCommand>
+    compaction: Option<str>
     model: Option<conversation.Model>
     mode: Option<conversation.PermissionMode>
     out: Vec<str>
 }
 
 pub fn Ear.fresh() -> Ear {
-    Ear { server: .Unmet, shown: .None, sought: .None, joining: .NotAsked, turn: .None, told_entries: [], pending: [], changes: [], model: .None, mode: .None, out: [] }
+    Ear { server: .Unmet, shown: .None, sought: .None, joining: .NotAsked, turn: .None, told_entries: [], pending: [], changes: [], running: [], compaction: .None, model: .None, mode: .None, out: [] }
 }
 
 pub fn Ear.connected(mut ear: Ear) {
@@ -56,6 +60,8 @@ pub fn Ear.shows(mut ear: Ear, thread: str) -> Vec<core.conversations.Told> {
     ear.told_entries = []
     ear.pending = []
     ear.changes = []
+    ear.running = []
+    ear.compaction = .None
     ear.join()
     [happened(.SessionBegan(conversation.SessionId { text: thread.clone() }))]
 }
@@ -108,6 +114,12 @@ priv fn Ear.replied(mut ear: Ear, message: std.json.Value) -> Vec<core.conversat
         }
         return ear.joined(result)
     }
+    if id.starts_with(CHOOSING) {
+        let asked: Option<u64> = try std.num.parse_u64(id[CHOOSING.len()..].clone())
+        let .Some(number) = asked else { return [] }
+        if refusal is .Some(words) { return [.NotCarried { order: number, words: .Some(words.clone()) }] }
+        return [ear.choices_listed(number, result)]
+    }
     if !id.starts_with(ORDERING) { return [] }
     let number: Option<u64> = try std.num.parse_u64(id[ORDERING.len()..].clone())
     let .Some(number) = number else { return [] }
@@ -155,7 +167,10 @@ priv fn Ear.turn_ended(mut ear: Ear, turn: std.json.Value) -> Vec<core.conversat
         "interrupted" => .Stopped
         _ => .Failed(core.json_fields.text_or_nothing(core.json_fields.child(turn, "error"), "message"))
     }
-    [happened(.TurnEnded { turn: conversation.TurnId { text: id }, ending, lasted_ms: core.json_fields.number_in(turn, "durationMs") })]
+    let told = ear.compaction_given_up()
+    told.push(happened(.TurnEnded { turn: conversation.TurnId { text: id }, ending, lasted_ms: core.json_fields.number_in(turn, "durationMs") }))
+    told.append_move(ear.left_behind())
+    told
 }
 
 fn Ear.call(mut ear: Ear, id: str, method: str, params: str) {

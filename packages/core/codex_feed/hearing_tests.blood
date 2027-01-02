@@ -222,3 +222,76 @@ test "a mode is set on the thread and told back by the server" {
     let told = r#"{"method":"thread/settings/updated","params":{"threadId":"th-1","threadSettings":{"model":"gpt-made-up","effort":"high","approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":{"type":"workspaceWrite"},"collaborationMode":{"mode":"plan"}}}}"#
     assert heard_in(mut ear, told) == [conversation.Event.ModeIs(.Planning)]
 }
+
+priv fn carried_in(told: Vec<core.conversations.Told>) -> Option<core.conversations.Told> {
+    for heard in told { if heard is .Carried { .. } { return .Some(heard.clone()) } }
+    .None
+}
+
+priv const MODELS: str = r#"{"id":"choices 4","result":{"data":[{"id":"a","model":"gpt-made-up","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]},{"id":"b","model":"gpt-unseen","hidden":true,"supportedReasoningEfforts":[]}],"nextCursor":null}}"#
+
+test "the choices are the models the server lists, hidden ones left out" {
+    let ear = joined()
+    assert ear.order(4, .ListChoices).is_empty()
+    assert ear.take_out()[0].contains("\"method\":\"model/list\"")
+    let told = ear.hear(MODELS)
+    let .Some(.Carried { order, given: .Choices { models, .. } }) = carried_in(told) else { fail std.NotFound {} }
+    assert order == 4
+    assert models == [contract.conversation.ModelChoice { name: "gpt-made-up", efforts: ["low", "high"] }]
+}
+
+test "a model, an effort and a compaction are asked of the thread" {
+    let ear = joined()
+    let _ = ear.order(1, .SetModel("gpt-other"))
+    let _ = ear.order(2, .SetEffort("low"))
+    let _ = ear.order(3, .Compact(""))
+    let sent = ear.take_out()
+    assert sent[0].contains("\"method\":\"thread/settings/update\"") && sent[0].contains("\"model\":\"gpt-other\"")
+    assert sent[1].contains("\"effort\":\"low\"")
+    assert sent[2].contains("\"method\":\"thread/compact/start\"") && sent[2].contains("\"threadId\":\"th-1\"")
+}
+
+test "instructions for a compaction are refused in words" {
+    let ear = joined()
+    let told = ear.order(1, .Compact("keep the names"))
+    assert told[0] is .NotCarried { .. }
+}
+
+test "what Vlad keeps for later is not refused" {
+    let ear = joined()
+    assert ear.order(1, .KeepHeld([])).is_empty()
+}
+
+priv const COMPACTS: str = r#"{"method":"item/started","params":{"threadId":"th-1","turnId":"t1","item":{"type":"contextCompaction","id":"c1"}}}"#
+
+priv const COMPACTED: str = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"t1","item":{"type":"contextCompaction","id":"c1"}}}"#
+
+priv const STOPPED: str = r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t1","status":"interrupted"}}}"#
+
+test "a compaction begins and ends, or is given up with its turn" {
+    let ear = joined()
+    let _ = ear.hear(TURN)
+    assert heard_in(mut ear, COMPACTS) == [conversation.Event.CompactionBegan]
+    assert heard_in(mut ear, COMPACTED) == [conversation.Event.Compacted { entry: entry("c1"), summary: "" }]
+    let cut = joined()
+    let _ = cut.hear(TURN)
+    let _ = cut.hear(COMPACTS)
+    assert heard_in(mut cut, STOPPED)[0] == .CompactionGivenUp
+}
+
+priv const SERVES: str = r#"{"method":"item/started","params":{"threadId":"th-1","turnId":"t1","item":{"type":"commandExecution","id":"call-9","processId":"71","command":"serve","status":"inProgress"}}}"#
+
+priv const ANSWERED: str = r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t1","status":"completed"}}}"#
+
+priv const SERVED: str = r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"t1","item":{"type":"commandExecution","id":"call-9","processId":"71","command":"serve","status":"completed","aggregatedOutput":"bye"}}}"#
+
+test "a command that outlives its turn is work in the background until it ends" {
+    let ear = joined()
+    let _ = ear.hear(TURN)
+    let _ = ear.hear(SERVES)
+    let after = heard_in(mut ear, ANSWERED)
+    assert after[after.len() - 1] == .WorkBegan(conversation.Work { id: conversation.WorkId { text: "71" }, call: entry("call-9"), command: "serve" })
+    let _ = ear.order(1, .StopTask("71"))
+    assert ear.take_out()[0].contains("thread/backgroundTerminals/terminate")
+    assert heard_in(mut ear, SERVED).contains(.WorkEnded { work: conversation.WorkId { text: "71" } })
+}
