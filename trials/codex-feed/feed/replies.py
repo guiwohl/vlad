@@ -28,6 +28,8 @@ def reply_to(request):
         return Call("exec_command", _escalation(prompt.split()[1]))
     if prompt.startswith("ask "):
         return Call("request_user_input", _question(prompt.split()[1]))
+    if prompt.startswith("patch "):
+        return Call("exec_command", _patch(prompt.split()[1]))
     if prompt.startswith("plan "):
         return Say((f"<proposed_plan>\n# Plan {prompt.split()[1]}\n- step one\n</proposed_plan>\n",), 0.0)
     return Say((f"answer to {prompt}",), 0.0)
@@ -47,6 +49,10 @@ def _escalation(label):
         "sandbox_permissions": "require_escalated",
         "justification": f"write {label} outside the workspace",
     }
+
+
+def _patch(name):
+    return {"cmd": f"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {name}\n+first line\n+second line\n*** End Patch\nEOF\n"}
 
 
 def _question(label):
