@@ -73,6 +73,55 @@ priv layer SlowToReplace: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
 }
 
 @target(os: "linux", os: "macos")
+test "a core that writes down its start or its answer does not bring a refused version back into the books" {
+    provide { TrialHost, std.tasks.PoolTasks } {
+        for told in [Told.Start, Told.Answer] {
+            let folder = std.r#test.TempDir.with_prefix("vlad-books")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let at = home_with(folder.path(), "0.1.0")?
+            at.house.put_in_place(receipt_for(at, "0.1.0"), staged(at, "0.2.0")?)?
+            scope {
+                let telling = fork { tell_slowly(at.house, told) }
+                wait_until_seen(at.house)
+                let brought: Option<()> = try at.house.bring_back_unanswered()
+                std.tasks.Task.join_ok(move telling)
+                assert brought is .Some(_)
+            }
+            assert runs(at, "0.1.0") && is_tidy(at) && at.house.fate_of("0.2.0") == .Refused
+        }
+    }
+}
+
+@derive(Copy, Eq) priv enum Told { Start, Answer }
+
+priv fn tell_slowly(house: Storehouse, told: Told) needs { std.sys.Fs, std.sys.Clock } {
+    provide { SlowAfterReading(house.change_path(), house.seen_path()) } {
+        match told {
+            .Start => { let _ = house.count_start("0.2.0") }
+            .Answer => { let _ = try house.has_answered() }
+        }
+    }
+}
+
+priv fn Storehouse.seen_path(house: Storehouse) -> str { "${house.state_folder}/seen" }
+
+priv fn wait_until_seen(house: Storehouse) needs { std.sys.Fs, std.sys.Clock } {
+    while !(std.sys.Fs.exists(house.seen_path()) ?? false) { std.sys.Clock.sleep(LOOKED_AT_EVERY) }
+}
+
+priv layer SlowAfterReading(slow: str, seen: str): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let text = std.sys.Fs.read_text(path)?
+        if path == slow {
+            std.sys.write_text(seen, "")?
+            std.sys.Clock.sleep(BETWEEN_TWO_PROGRAMS)
+        }
+        text
+    }
+    ..
+}
+
+@target(os: "linux", os: "macos")
 test "a change that cannot be read is not taken for one that is over, and its answer is not told as written" {
     provide { TrialHost } {
         let folder = std.r#test.TempDir.with_prefix("vlad-mind")?
