@@ -1,47 +1,67 @@
 namespace conversation
 
-@derive(Copy) enum Place {
-    InTurn(u64)
-    InSubagent(u64)
-}
-
-fn Conversation.place_of(conversation: Conversation, author: Author) -> Place fails { Misplaced } {
-    match author {
-        .Main => {
-            let .Some(at) = conversation.open_turn() else { fail .TurnNotOpen }
-            .InTurn(at)
-        },
-        .Subagent(id) => {
-            let .Some(at) = conversation.subagent_index(id) else { fail .UnknownSubagent }
-            .InSubagent(at)
-        },
-    }
+@derive(Copy, Eq) enum Place {
+    InMain(u64)
+    InSubagent { subagent: u64, at: u64 }
 }
 
 fn Conversation.subagent_index(conversation: Conversation, id: SubagentId) -> Option<u64> {
     conversation.subagents.find_index({ subagent => subagent.id == id })
 }
 
-fn Conversation.place_of_call(conversation: Conversation, call: CallId) -> Option<Place> {
-    let at = conversation.turns.len()
-    while at > 0 {
-        at -= 1
-        if call_index(conversation.turns[at].parts, call).is_some() { return .Some(.InTurn(at)) }
-    }
-    for subagent in 0..conversation.subagents.len() {
-        if call_index(conversation.subagents[subagent].parts, call).is_some() { return .Some(.InSubagent(subagent)) }
+fn Conversation.place_of(conversation: Conversation, entry: EntryId) -> Option<Place> {
+    if index_of(conversation.entries, entry) is .Some(at) { return .Some(.InMain(at)) }
+    let subagent = conversation.subagents.len()
+    while subagent > 0 {
+        subagent -= 1
+        if index_of(conversation.subagents[subagent].entries, entry) is .Some(at) { return .Some(.InSubagent { subagent, at }) }
     }
     .None
 }
 
-fn Conversation.place_of_known_call(conversation: Conversation, call: CallId) -> Place fails { Misplaced } {
-    let .Some(place) = conversation.place_of_call(call) else { fail .UnknownCall }
-    place
+fn Conversation.author_at(conversation: Conversation, place: Place) -> Author {
+    match place {
+        .InMain(_) => .Main
+        .InSubagent { subagent, .. } => .Subagent(conversation.subagents[subagent].id.clone())
+    }
 }
 
-fn Conversation.change(mut conversation: Conversation, place: Place, move change: PartChange) fails { Misplaced } {
+fn Conversation.append(mut conversation: Conversation, author: Author, move entry: Entry) -> Change fails { Misplaced } {
+    let added: Change = .Added { author: author.clone(), entry: entry.id.clone() }
+    match author {
+        .Main => conversation.entries.push(move entry)
+        .Subagent(id) => {
+            let .Some(at) = conversation.subagent_index(id) else { fail .UnknownSubagent }
+            conversation.subagents[at].entries.push(move entry)
+        }
+    }
+    added
+}
+
+fn Conversation.content_at(conversation: Conversation, place: Place) -> view Content {
     match place {
-        .InTurn(at) => change_parts(mut conversation.turns[at].parts, move change)?,
-        .InSubagent(at) => change_parts(mut conversation.subagents[at].parts, move change)?,
+        .InMain(at) => conversation.entries[at].content
+        .InSubagent { subagent, at } => conversation.subagents[subagent].entries[at].content
+    }
+}
+
+fn Conversation.begun_at(conversation: Conversation, place: Place) -> u64 {
+    match place {
+        .InMain(at) => conversation.entries[at].at_ms
+        .InSubagent { subagent, at } => conversation.subagents[subagent].entries[at].at_ms
+    }
+}
+
+fn Conversation.take_content(mut conversation: Conversation, place: Place) -> Content {
+    match place {
+        .InMain(at) => std.mem.replace(mut conversation.entries[at].content, .Compacted(""))
+        .InSubagent { subagent, at } => std.mem.replace(mut conversation.subagents[subagent].entries[at].content, .Compacted(""))
+    }
+}
+
+fn Conversation.put_content(mut conversation: Conversation, place: Place, move content: Content) {
+    match place {
+        .InMain(at) => conversation.entries[at].content = move content
+        .InSubagent { subagent, at } => conversation.subagents[subagent].entries[at].content = move content
     }
 }
