@@ -1,0 +1,238 @@
+namespace gui.conversation
+
+priv const PICKER_WIDTH: f32 = 336.0
+
+priv const MODES_WIDTH: f32 = 208.0
+
+priv const MOST_MODELS_SEEN: f32 = 10.0
+
+priv const BESIDE_THE_MODELS: f32 = 184.0
+
+priv const ABOVE_THE_PANEL: f32 = gui.tokens.SPACE_SMALL
+
+priv const INSIDE_A_ROW: f32 = gui.tokens.SPACE_SMALL
+
+fn panel_row(theme: gui.theme.Theme) -> f32 { theme.measure.row() + gui.tokens.SPACE_TIGHT }
+
+fn Screen.foot_of_panels(screen: Screen, talk: contract.conversation.Snapshot) -> f32 { screen.rise(talk) + gui.tokens.SPACE_SMALL + FOOT }
+
+priv fn Screen.place_of_models(screen: Screen, talk: contract.conversation.Snapshot, picker: ModelPicker) -> gui.parts.ScrollPlace {
+    let row = panel_row(screen.look.theme)
+    let content = std.num.max<f32>(screen.models_sought(picker).len().to_f32(), 1.0) * row
+    let room = screen.places.size.h - screen.foot_of_panels(talk) - BESIDE_THE_MODELS - ABOVE_THE_PANEL
+    let viewport = std.num.min<f32>(content, std.num.clamp<f32>(room, row, MOST_MODELS_SEEN * row))
+    gui.parts.ScrollPlace { offset: std.num.clamp<f32>(picker.scrolled, 0.0, content - viewport), content, viewport }
+}
+
+fn Screen.reveal_pointed(mut screen: Screen, talk: contract.conversation.Snapshot) {
+    let .Models(held) = screen.risen else { return }
+    let picker = held.clone()
+    let .Some(at) = screen.pointed_model(talk, picker) else { return }
+    let place = screen.place_of_models(talk, picker)
+    let row = panel_row(screen.look.theme)
+    picker.scrolled = place.revealing(at.to_f32() * row, row) ?? place.offset
+    screen.risen = .Models(picker)
+}
+
+fn show_risen(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let look = screen.look
+    let risen = gui.motion.presence(mut v, "panel risen", if screen.risen is .Nothing { .Away } else { .Here })
+    if !(screen.risen is .Nothing) {
+        v.rect("outside", ui.Box { h: .Fill })
+        v.on_click(.PanelLeft)
+        v.decorative()
+    }
+    let bottom = screen.foot_of_panels(talk) + gui.tokens.SPACE_TIGHT
+    match screen.risen {
+        .Models(picker) => {
+            let footing = gui.parts.Footing { left: screen.places.dock.left + LEFT_OF_MODEL, bottom, room: screen.places.size }
+            gui.parts.rising_panel(mut v, "models", footing, std.num.min<f32>(PICKER_WIDTH, screen.places.dock.width - LEFT_OF_MODEL), risen, look) { mut v => show_picker(screen, talk, picker, mut v) }
+        }
+        .Modes(at) => {
+            let left = std.num.min<f32>(LEFT_OF_MODEL + width_of_model(screen, talk, mut v), screen.places.dock.width - MODES_WIDTH)
+            let footing = gui.parts.Footing { left: screen.places.dock.left + left, bottom, room: screen.places.size }
+            gui.parts.rising_panel(mut v, "modes", footing, MODES_WIDTH, risen, look) { mut v => show_modes(screen, talk, at, mut v) }
+        }
+        .Context { .. } | .Nothing => show_context(screen, talk, risen, mut v)
+    }
+}
+
+priv fn show_picker(screen: Screen, talk: contract.conversation.Snapshot, picker: ModelPicker, mut v: ui.View<Message>) {
+    let look = screen.look
+    let models = screen.models_sought(picker)
+    show_sought(mut v, picker.sought, look)
+    let place = screen.place_of_models(talk, picker)
+    let pointed = screen.pointed_model(talk, picker)
+    gui.parts.rolled_area(mut v, "models", place, look, { offset => .ModelsScrolled(offset) }) { mut v =>
+        if models.is_empty() { show_nothing_found(screen, mut v) }
+        for at in 0..models.len() { show_model(screen, talk, models[at].name, if pointed == .Some(at) { .Pointed } else { .Plain }, mut v) }
+    }
+    show_efforts(screen, talk, picker, mut v)
+    if picker.refused is .Some(refusal) { show_refused_choice(mut v, refusal, look) } else {
+        v.row("note", ui.Box { pad: ui.Insets { left: INSIDE_A_ROW, top: gui.tokens.SPACE_TIGHT, right: INSIDE_A_ROW, bottom: gui.tokens.SPACE_TIGHT } }) { mut v =>
+            gui.parts.words(mut v, "words", "The agent keeps the choice for new sessions", .Caption, look.theme.quiet_text, look.theme.measure)
+        }
+    }
+}
+
+priv fn show_sought(mut v: ui.View<Message>, sought: str, look: gui.parts.Look) {
+    v.row("sought", ui.Box { h: .Fixed(panel_row(look.theme)), align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.xy(INSIDE_A_ROW, 0.0) }) { mut v =>
+        icons.show(mut v, "icon", .Action(.Search), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.quiet_text.ink() })
+        if sought.is_empty() { return gui.parts.words(mut v, "hint", "Type to find a model", .Body, look.theme.quiet_text, look.theme.measure) }
+        v.row("typed", ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+            gui.parts.words(mut v, "words", sought, .Body, look.theme.text, look.theme.measure)
+            v.rect("caret", ui.Box { w: .Fixed(gui.tokens.CARET_WIDTH), h: .Fixed(gui.tokens.ICON_MEDIUM), style: v.style(ui.Style { bg: .Some(look.theme.text.ink()) }) })
+        }
+    }
+}
+
+priv fn show_nothing_found(screen: Screen, mut v: ui.View<Message>) {
+    let look = screen.look
+    v.row("nothing", ui.Box { h: .Fixed(panel_row(look.theme)), align: .Center, pad: ui.Insets.xy(INSIDE_A_ROW, 0.0) }) { mut v =>
+        gui.parts.words(mut v, "words", if screen.beside.choices is .None { "Asking the agent for its models" } else { "No model has this name" }, .Body, look.theme.quiet_text, look.theme.measure)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Pointing { Pointed, Plain }
+
+priv fn row_style(pointing: Pointing, id: ui.Id, look: gui.parts.Look) -> ui.Style {
+    let resting = ui.Style { radius: gui.tokens.RADIUS_MEDIUM, hover_bg: .Some(look.theme.hover_ink()) }.with_focus_for(id)
+    if pointing == .Pointed { gui.parts.chosen_in_panel(resting, look.theme) } else { resting }
+}
+
+priv fn show_check(mut v: ui.View<Message>, look: gui.parts.Look) { icons.show(mut v, "chosen", .Action(.Confirm), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.text.ink() }) }
+
+priv fn show_model(screen: Screen, talk: contract.conversation.Snapshot, name: str, pointing: Pointing, mut v: ui.View<Message>) {
+    let look = screen.look
+    let words = words_of_model(name)
+    let is_chosen = screen.model_now(talk) == .Some(name.clone())
+    let style = v.style(row_style(pointing, v.scope_id().child(name), look))
+    v.row(name, ui.Box { h: .Fixed(panel_row(look.theme)), align: .Center, gap: gui.tokens.SPACE_SMALL, style, pad: ui.Insets.xy(INSIDE_A_ROW, 0.0) }) { mut v =>
+        v.on_click(.ModelTaken(name.clone()))
+        v.describe_click_label("${words.name} ${words.detail}".trim())
+        v.describe_radio(is_chosen)
+        show_mark(mut v, talk, if is_chosen { screen.working_ink(talk) } else { look.theme.quiet_text }, .Still)
+        gui.parts.words(mut v, "name", words.name, if is_chosen { .Label } else { .Body }, look.theme.text, look.theme.measure)
+        gui.parts.words(mut v, "detail", words.detail, .Body, look.theme.quiet_text, look.theme.measure)
+        v.space()
+        if is_chosen { show_check(mut v, look) }
+    }
+}
+
+priv fn show_mark(mut v: ui.View<Message>, talk: contract.conversation.Snapshot, ink: gui.theme.Rgb, movement: icons.Movement) {
+    let .Some(kind) = talk.agent else { return }
+    icons.show(mut v, "mark", gui.agents.program_icon(.Agent(kind.clone())), gui.tokens.ICON_SMALL, icons.Brush { ink: ink.ink(), movement })
+}
+
+priv fn show_efforts(screen: Screen, talk: contract.conversation.Snapshot, picker: ModelPicker, mut v: ui.View<Message>) {
+    let look = screen.look
+    let efforts = screen.efforts(talk, picker)
+    let steps = [effort.clone() for effort in efforts if effort != UNGRADED_EFFORT]
+    if steps.is_empty() { return }
+    let now = screen.effort_now(talk)
+    let shown = if picker.stepped is .Some(_) { picker.stepped.clone() } else { now.clone() }
+    let is_taken = screen.changing.effort is .None && shown == now
+    v.col("efforts", ui.Box { pad: ui.Insets { top: gui.tokens.SPACE_MEDIUM } }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.xy(INSIDE_A_ROW, 0.0) }) { mut v =>
+            gui.parts.words(mut v, "title", "Effort", .Body, look.theme.quiet_text, look.theme.measure)
+            if shown is .Some(name) { gui.parts.words(mut v, "name", effort_name(name), .Label, look.theme.text, look.theme.measure) }
+            v.space()
+            if screen.changing.effort is .Some(_) { gui.parts.words(mut v, "told", "On its way", .Caption, look.theme.quiet_text, look.theme.measure) }
+            else if !is_taken { gui.parts.words(mut v, "told", "Enter to take", .Caption, look.theme.quiet_text, look.theme.measure) }
+        }
+        v.row("scale", ui.Box { align: .End, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets { left: if steps.len() < efforts.len() { 0.0 } else { INSIDE_A_ROW }, right: INSIDE_A_ROW } }) { mut v =>
+            if steps.len() < efforts.len() { show_ungraded(mut v, if shown == .Some(UNGRADED_EFFORT) { .Pointed } else { .Plain }, look) }
+            let scale = gui.parts.GradedScale { names: [effort_name(step) for step in steps], reached: steps.find_index({ step => shown == .Some(step.clone()) }), grading: if is_taken { .Taken } else { .Awaited } }
+            gui.parts.graded_scale(mut v, "steps", "Effort", scale, look, { at => .EffortTaken(steps[at].clone()) })
+        }
+    }
+}
+
+priv fn show_ungraded(mut v: ui.View<Message>, pointing: Pointing, look: gui.parts.Look) {
+    let style = v.style(ui.Style { radius: gui.tokens.RADIUS_SMALL, ..row_style(pointing, v.scope_id().child("auto"), look) })
+    v.row("auto", ui.Box { w: .Hug, h: .Fixed(gui.parts.SCALE_HEIGHT), align: .Center, style, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
+        v.on_click(.EffortTaken(UNGRADED_EFFORT))
+        v.describe_click_label("Effort, the agent decides")
+        v.describe_radio(pointing == .Pointed)
+        gui.parts.words(mut v, "words", effort_name(UNGRADED_EFFORT), .Body, if pointing == .Pointed { look.theme.text } else { look.theme.quiet_text }, look.theme.measure)
+    }
+}
+
+priv fn show_refused_choice(mut v: ui.View<Message>, refusal: Refusal, look: gui.parts.Look) {
+    v.row("refused", ui.Box { gap: gui.tokens.SPACE_SMALL, pad: ui.Insets { left: INSIDE_A_ROW, top: gui.tokens.SPACE_SMALL, right: INSIDE_A_ROW, bottom: gui.tokens.SPACE_SMALL } }) { mut v =>
+        icons.show(mut v, "icon", .Action(.Failure), gui.tokens.ICON_SMALL, icons.Brush { ink: look.theme.danger.ink() })
+        v.col("told", ui.Box { gap: gui.tokens.SPACE_HAIR }) { mut v =>
+            gui.parts.words(mut v, "title", refusal.title, .Label, look.theme.text, look.theme.measure)
+            gui.parts.paragraph(mut v, "words", refusal.words, .Caption, look.theme.quiet_text, look.theme.measure)
+        }
+    }
+}
+
+priv fn show_modes(screen: Screen, talk: contract.conversation.Snapshot, pointed: u64, mut v: ui.View<Message>) {
+    let look = screen.look
+    let modes = screen.modes()
+    if modes.is_empty() {
+        v.row("asking", ui.Box { h: .Fixed(panel_row(look.theme)), align: .Center, pad: ui.Insets.xy(INSIDE_A_ROW, 0.0) }) { mut v =>
+            gui.parts.words(mut v, "words", "Asking the agent", .Body, look.theme.quiet_text, look.theme.measure)
+        }
+    }
+    for at in 0..modes.len() {
+        let is_chosen = talk.mode == .Some(modes[at].clone())
+        let style = v.style(row_style(if at == pointed { .Pointed } else { .Plain }, v.scope_id().index(at), look))
+        v.row_ix(at, ui.Box { h: .Fixed(panel_row(look.theme)), align: .Center, style, pad: ui.Insets.xy(INSIDE_A_ROW, 0.0) }) { mut v =>
+            v.on_click(.ModeTaken(at))
+            v.describe_click_label(mode_name(modes[at]))
+            v.describe_radio(is_chosen)
+            gui.parts.words(mut v, "name", mode_name(modes[at]), if is_chosen { .Label } else { .Body }, look.theme.text, look.theme.measure)
+            v.space()
+            if is_chosen { show_check(mut v, look) }
+        }
+    }
+}
+
+priv const LEFT_OF_MODEL: f32 = gui.tokens.SPACE_SMALL + FOOT + gui.tokens.SPACE_HAIR
+
+@derive(Eq)
+priv struct ModelFace { name: str, effort: str }
+
+priv fn face_of_model(screen: Screen, talk: contract.conversation.Snapshot) -> Option<ModelFace> {
+    let model = talk.model?
+    let effort = if screen.places.dock.width > NARROW_BOX { screen.effort_now(talk) } else { Option<str>.None }
+    .Some(ModelFace { name: words_of_model(screen.changing.model ?? model.name).name, effort: if effort is .Some(name) { effort_name(name) } else { "" } })
+}
+
+const NARROW_BOX: f32 = 440.0
+
+fn width_of_model(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) -> f32 {
+    let .Some(face) = face_of_model(screen, talk) else { return 0.0 }
+    let font = screen.look.theme.measure.font(.Body)
+    let effort = if face.effort.is_empty() { 0.0 } else { v.measure_text(face.effort, font) + gui.tokens.SPACE_SMALL }
+    gui.tokens.SPACE_SMALL * 3.0 + gui.tokens.ICON_SMALL + v.measure_text(face.name, screen.look.theme.measure.font(.Label)) + effort + SIGN_OF_OPENING + gui.tokens.SPACE_SMALL
+}
+
+fn show_model_control(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let .Some(face) = face_of_model(screen, talk) else { return }
+    let look = screen.look
+    let is_changing = screen.changing != Changing.nothing()
+    let rests = !is_changing && !(screen.risen is .Models(_))
+    show_control(mut v, "model", "Model and effort, ${face.name} ${face.effort}", if screen.risen is .Models(_) { .Open } else { .Closed }, look, .ModelsTurned) { mut v =>
+        show_mark(mut v, talk, if rests { look.theme.quiet_text } else { screen.working_ink(talk) }, if is_changing { gui.tokens.working_movement(look.motion) } else { .Still })
+        gui.parts.words(mut v, "name", face.name, .Label, if screen.changing.model is .None { look.theme.text } else { look.theme.quiet_text }, look.theme.measure)
+        if !face.effort.is_empty() { gui.parts.words(mut v, "effort", face.effort, .Body, look.theme.quiet_text, look.theme.measure) }
+    }
+}
+
+const SIGN_OF_OPENING: f32 = gui.tokens.SPACE_MEDIUM
+
+fn show_control(mut v: ui.View<Message>, key: str, label: str, state: gui.parts.DropdownState, look: gui.parts.Look, move message: Message, body: |mut ui.View<Message>| -> ()) {
+    let id = v.scope_id().child(key)
+    let resting = ui.Style { radius: gui.tokens.RADIUS_SMALL, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }.with_focus_for(id)
+    let style = v.style(gui.motion.recoloured(if state == .Open { ui.Style { bg: .Some(look.theme.hover_ink()), ..resting } } else { resting }))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(FOOT), align: .Center, gap: gui.tokens.SPACE_SMALL, style, pad: ui.Insets.xy(gui.tokens.SPACE_SMALL, 0.0) }) { mut v =>
+        v.on_click(message)
+        v.describe_click_label(label)
+        body(mut v)
+        icons.show(mut v, "opens", .View(.Down), SIGN_OF_OPENING, icons.Brush { ink: look.theme.quiet_text.ink() })
+    }
+}

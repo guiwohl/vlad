@@ -1,0 +1,161 @@
+namespace gui.conversation
+
+priv const EFFORTS: [str; 5] = ["auto", "low", "medium", "high", "max"]
+
+priv fn choices() -> Choices {
+    Choices { models: [contract.conversation.ModelChoice { name: name.clone(), efforts: EFFORTS.to_vec() } for name in ["opus", "opus[1m]", "haiku", "sonnet"]], chosen_model: .None, modes: [.AskEach, .Planning] }
+}
+
+priv fn Room.picking() -> Room needs { gui.markdown.Ruler } {
+    let room = Room.holding([], .Reduced)
+    room.talk.model = .Some(contract.conversation.Model { name: "claude-opus-5-6", effort: .Some("medium") })
+    assert room.do(.ModelsTurned) == .Some(.Tell(.ListChoices))
+    room.screen.take_choices(room.talk, choices())
+    room
+}
+
+priv fn Room.picker(room: Room) -> ModelPicker {
+    let .Models(picker) = room.screen.risen else { assert false }
+    picker.clone()
+}
+
+priv fn Room.press(mut room: Room, move event: DraftMessage) { assert room.do(.Draft(event)) is .None }
+
+priv fn Room.pointed(room: Room) -> str {
+    let picker = room.picker()
+    room.screen.models_sought(picker)[room.screen.pointed_model(room.talk, picker) ?? 99].name.clone()
+}
+
+priv fn asks(command: contract.conversation.Command) -> Option<Request> { .Some(.Tell(command.clone())) }
+
+test "the names of the agent's models are said as people say them" {
+    let expected: [(str, str, str); 6] = [("claude-opus-5-6", "Opus 5.6", ""), ("sonnet", "Sonnet", ""), ("opus[1m]", "Opus", "Long memory"), ("default", "The usual model", ""), ("opusplan", "Opus and Sonnet", "Opus plans, Sonnet works"), ("última", "última", "")]
+    for (name, words, detail) in expected { assert words_of_model(name) == ModelWords { name: if name == "última" { capitalised(words) } else { words.clone() }, detail: detail.clone() } }
+}
+
+test "the model in use is found among those offered, with its memory" {
+    let offered = choices().models
+    assert offered_as("claude-opus-5-6", offered) == .Some("opus") && offered_as("claude-opus-5-6[1m]", offered) == .Some("opus[1m]")
+    assert offered_as("haiku", offered) == .Some("haiku") && offered_as("gpt-5", offered) is .None
+}
+
+test "the panel opens at once on the model in use, and a second press closes it" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([], .Reduced)
+        room.talk.model = .Some(contract.conversation.Model { name: "claude-haiku-5", effort: .None })
+        let _ = room.do(.ModelsTurned)
+        assert room.screen.is_choosing() && room.screen.models_sought(room.picker()).is_empty()
+        room.screen.take_choices(room.talk, choices())
+        assert room.pointed() == "haiku"
+        let _ = room.do(.ModelsTurned)
+        assert !room.screen.is_choosing()
+    }
+}
+
+test "up and down go through the models, and enter takes one and closes the panel" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        room.press(.Climbed { rows: -1, reach: .Place })
+        assert room.pointed() == "sonnet"
+        room.press(.Climbed { rows: -1, reach: .Place })
+        assert room.pointed() == "haiku"
+        assert room.do(.Submitted) == asks(.SetModel("haiku")) && !room.screen.is_choosing()
+        assert room.screen.model_now(room.talk) == .Some("haiku")
+    }
+}
+
+test "left and right go through the efforts from least to most and stop at the ends, and taking one keeps the panel" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        for _ in 0..6 { room.press(.Strode { stride: .Right, reach: .Place }) }
+        assert room.picker().stepped == .Some("max")
+        room.press(.Strode { stride: .Left, reach: .Place })
+        assert room.do(.Submitted) == asks(.SetEffort("high")) && room.screen.is_choosing()
+        assert room.screen.effort_now(room.talk) == .Some("high")
+        assert room.do(.Submitted) is .None && !room.screen.is_choosing()
+    }
+}
+
+test "a model and an effort taken together are asked one after the other" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        room.press(.Strode { stride: .Right, reach: .Place })
+        room.press(.Typed("son"))
+        assert room.do(.Submitted) == asks(.SetModel("sonnet"))
+        assert room.screen.hear_done(.SetModel("sonnet")) == asks(.SetEffort("high"))
+        assert room.screen.hear_done(.SetEffort("high")) is .None && room.screen.changing == Changing.nothing()
+        assert room.screen.model_now(room.talk) == .Some("sonnet")
+    }
+}
+
+test "escape leaves everything as it was" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        room.press(.Climbed { rows: 1, reach: .Place })
+        room.press(.Strode { stride: .Right, reach: .Place })
+        assert room.do(.PanelLeft) is .None && !room.screen.is_choosing()
+        assert room.screen.model_now(room.talk) == .Some("opus") && room.screen.effort_now(room.talk) == .Some("medium")
+    }
+}
+
+test "what is typed seeks a model and does not reach the draft" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        room.press(.Typed("LONG"))
+        assert room.pointed() == "opus[1m]" && room.screen.composer.draft.text().is_empty()
+        room.press(.Typed("ção 🙂"))
+        assert room.screen.models_sought(room.picker()).is_empty() && room.do(.Submitted) is .None && room.screen.is_choosing()
+        for _ in 0..5 { room.press(.Edited(.Backspace)) }
+        assert room.picker().sought == "LONG"
+    }
+}
+
+test "a refused choice goes back and is told in the panel, and beside the box when the panel is gone" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        assert room.do(.EffortTaken("max")) == asks(.SetEffort("max"))
+        room.screen.hear_refusal(room.talk, .SetEffort("max"), "haiku has one effort")
+        assert room.screen.effort_now(room.talk) == .Some("medium") && room.screen.refusal is .None
+        assert room.picker().refused == .Some(Refusal { title: "The effort stays as it was", words: "haiku has one effort" })
+        let _ = room.do(.ModelTaken("haiku"))
+        room.screen.hear_refusal(room.talk, .SetModel("haiku"), "no")
+        assert room.screen.model_now(room.talk) == .Some("opus") && room.screen.refusal == .Some(Refusal { title: "The model stays as it was", words: "no" })
+    }
+}
+
+test "a model that was changed elsewhere is the one in use" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        let _ = room.do(.ModelTaken("haiku"))
+        let _ = room.screen.hear_done(.SetModel("haiku"))
+        let changed = contract.conversation.Model { name: "claude-sonnet-5", effort: .None }
+        room.talk.model = .Some(changed.clone())
+        let _ = room.screen.hear(room.talk, .ModelChanged(changed))
+        assert room.screen.model_now(room.talk) == .Some("sonnet")
+    }
+}
+
+test "a long list follows the model that is pointed at" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.picking()
+        let many = choices()
+        many.models = [contract.conversation.ModelChoice { name: "m$at", efforts: [] } for at in 0..30]
+        room.screen.take_choices(room.talk, many)
+        room.press(.Climbed { rows: -1, reach: .Place })
+        assert room.pointed() == "m29" && room.picker().scrolled > 0.0
+        room.press(.Climbed { rows: 1, reach: .Place })
+        assert room.picker().scrolled == 0.0
+    }
+}
+
+test "the permissions are chosen in a panel of their own" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([], .Reduced)
+        room.talk.mode = .Some(.Planning)
+        assert room.do(.ModesTurned) == .Some(.Tell(.ListChoices))
+        room.screen.take_choices(room.talk, choices())
+        assert room.screen.risen == .Modes(1)
+        room.press(.Climbed { rows: 1, reach: .Place })
+        assert room.do(.Submitted) == asks(.SetMode(.AskEach)) && !room.screen.is_choosing()
+    }
+}

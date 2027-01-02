@@ -1,0 +1,219 @@
+namespace gui.conversation
+
+pub fn course_of(talk: contract.conversation.Snapshot, section: Section, doing: Doing) -> Course {
+    if doing != .Resting && section.past() == talk.newest.entries.len() { .Going } else { .Finished }
+}
+
+pub fn stands_alone(section: Section, course: Course) -> bool { course == .Finished && section.past() - section.first() == 1 }
+
+pub fn part_of_step(section: Section, at: u64, course: Course) -> u64 {
+    if stands_alone(section, course) { SUMMARY } else { 1 + (at - section.first()) * PARTS_OF_A_STEP }
+}
+
+priv const MOST_AT_ONCE: u64 = 4
+
+priv struct Placed { at: u64, step: Step }
+
+fn Writer.work(mut writer: Writer, talk: contract.conversation.Snapshot, section: Section, openings: Openings) {
+    let course = course_of(talk, section, writer.light.doing)
+    if stands_alone(section, course) { return writer.lone(talk, section.first(), openings) }
+    let entries = talk.newest.entries
+    let placed: Vec<Placed> = [Placed { at, step: step_of(talk, at, writer.light) } for at in section.first()..section.past() if is_step(entries[at])]
+    let steps: Vec<Step> = [held.step.clone() for held in placed]
+    let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
+    let mark = if course == .Going { writer.live_mark() } else if count_of(steps, .Going) > 0 { writer.working_mark() } else { writer.mark_of(worst_of(steps), .Action(.Confirm)) }
+    writer.add(SUMMARY, gui.flow.Manner {
+        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: .Press, mark: .Some(mark), tail: .Some(turning_mark(opening)),
+    }, .Lines(writer.head(talk, section, course, steps)))
+    if opening == .Open {
+        for at in section.first()..section.past() {
+            if entries[at].content is .Prompt { words, .. } { writer.note(part_of_step(section, at, course), words.text) }
+            for held in placed { if held.at == at { writer.step(part_of_step(section, at, course), talk, entries[at], held.step, openings) } }
+        }
+        return
+    }
+    for shown in now_at_work(steps, course) { writer.step(part_of_step(section, placed[shown].at, course), talk, entries[placed[shown].at], placed[shown].step, openings) }
+}
+
+fn now_at_work(steps: [Step], course: Course) -> Vec<u64> {
+    let going: Vec<u64> = [at for at in 0..steps.len if steps[at].standing == .Going]
+    if going.len() > MOST_AT_ONCE { going.drop_front(going.len() - MOST_AT_ONCE) }
+    if going.is_empty() && course == .Going && steps.len > 0 { going.push(steps.len - 1) }
+    going
+}
+
+priv fn Writer.lone(mut writer: Writer, talk: contract.conversation.Snapshot, at: u64, openings: Openings) {
+    let entry = talk.newest.entries[at]
+    let step = step_of(talk, at, writer.light)
+    let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
+    let opens = has_more(talk, entry)
+    writer.add(SUMMARY, gui.flow.Manner {
+        above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if opens { .Press } else { .Nothing }, aside: room_of_stopping(talk, entry),
+        mark: .Some(writer.mark_of(step.standing, icon_of(step.clause))), tail: if opens { .Some(turning_mark(opening)) } else { .None },
+    }, .Lines(writer.told(talk, entry, step)))
+    if opening == .Open { writer.detail(1, talk, entry, openings, ICON_ROOM) }
+}
+
+priv fn Writer.note(mut writer: Writer, part: u64, text: str) {
+    writer.add(part, gui.flow.Manner { indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, mark: .Some(quiet_mark(.Action(.Notify))) }, .Lines(gui.flow.Written.one(text.replace("\n", " "), plain(.Quiet))))
+}
+
+priv fn Writer.head(writer: Writer, talk: contract.conversation.Snapshot, section: Section, course: Course, steps: [Step]) -> gui.flow.Written {
+    let count = counted(steps.len, "step", "steps")
+    let entries = talk.newest.entries
+    if course == .Going {
+        let words = if writer.light.doing == .Waiting { "Waits for your answer" } else { "Working" }
+        let written = writer.going_line(Phrase { verb: "", object: words }, .Some(seconds_between(entries[section.first()].at, writer.light.clock)))
+        written.write("  $count", plain(.Quiet))
+        return written
+    }
+    let written = gui.flow.Written.one(sentence_of(steps), plain(.Quiet))
+    for (standing, words, ink) in [(Standing.Failed, "failed", writer.theme.danger), (.Refused, "not allowed", writer.theme.waiting), (.Stopped, "stopped", writer.theme.quiet_text)] {
+        let held = count_of(steps, standing)
+        if held > 0 { written.write("  $held $words", strong(.Given(ink.ink()))) }
+    }
+    written
+}
+
+priv const CLAUSES: [Clause; 10] = [.Thought, .Changed, .Ran, .Read, .Searched, .Fetched, .Used, .Helped, .Asked, .Planned]
+
+priv const MOST_CLAUSES: u64 = 4
+
+pub fn sentence_of(steps: [Step]) -> str {
+    let clauses: Vec<str> = []
+    for clause in CLAUSES {
+        let count: u64 = 0
+        let seconds: u64 = 0
+        for step in steps {
+            if step.clause != clause || (step.standing != .Done && !(clause == .Ran && step.standing == .Failed)) { continue }
+            count += 1
+            seconds += step.seconds ?? 0
+        }
+        if count > 0 { clauses.push(said(clause, count, seconds)) }
+    }
+    if clauses.is_empty() { return "Nothing done" }
+    let more = clauses.len() > MOST_CLAUSES
+    clauses.truncate(MOST_CLAUSES)
+    if more { clauses.push("more") }
+    capitalised(std.text.join(clauses, ", "))
+}
+
+priv fn said(clause: Clause, count: u64, seconds: u64) -> str {
+    match clause {
+        .Thought => if seconds == 0 { "thought" } else { "thought for ${duration(seconds)}" }
+        .Changed => "changed ${counted(count, "file", "files")}"
+        .Ran => "ran ${counted(count, "command", "commands")}"
+        .Read => "read ${counted(count, "file", "files")}"
+        .Searched => if count == 1 { "searched once" } else { "searched $count times" }
+        .Fetched => "opened ${counted(count, "page", "pages")}"
+        .Used => "used ${counted(count, "tool", "tools")}"
+        .Helped => "sent ${counted(count, "helper", "helpers")}"
+        .Asked => "asked ${counted(count, "question", "questions")}"
+        .Planned => "made a plan"
+    }
+}
+
+priv fn write_phrase(mut written: gui.flow.Written, phrase: Phrase) {
+    if !phrase.verb.is_empty() { written.write(phrase.verb, plain(.Quiet)) }
+    if phrase.object.is_empty() { return }
+    if !phrase.verb.is_empty() { written.write(" ", plain(.Quiet)) }
+    written.write(phrase.object, if phrase.wording == .Code { mono(.Text) } else { plain(.Text) })
+}
+
+fn Writer.going_line(writer: Writer, phrase: Phrase, seconds: Option<u64>) -> gui.flow.Written {
+    let written = gui.flow.Written.blank()
+    written.start_line(.None)
+    write_phrase(mut written, phrase)
+    if seconds is .Some(known) && known > 1 { written.write("  ${duration(known)}", plain(.Quiet)) }
+    written
+}
+
+priv fn icon_of(clause: Clause) -> icons.Name {
+    match clause {
+        .Thought => .Space(.Bulb)
+        .Read => .View(.Show)
+        .Searched => .Action(.Search)
+        .Ran => .Agent(.Shell)
+        .Changed => .Action(.Edit)
+        .Fetched => .Space(.Globe)
+        .Used => .Space(.Wrench)
+        .Helped => .Space(.People)
+        .Asked => .Action(.Help)
+        .Planned => .Space(.Compass)
+    }
+}
+
+pub const ROOM_OF_STOPPING: f32 = 28.0
+
+priv fn room_of_stopping(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> f32 {
+    let .Some(helper) = helper_of(talk, entry.entry) else { return 0.0 }
+    if helper.state is .Working { ROOM_OF_STOPPING } else { 0.0 }
+}
+
+priv fn has_more(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> bool {
+    if entry.content is .Call { tool: .Change(change), .. } && !change.hunks.is_empty() { return true }
+    !told_by(talk, entry).trim().is_empty()
+}
+
+priv fn Writer.step(mut writer: Writer, part: u64, talk: contract.conversation.Snapshot, entry: contract.conversation.Entry, step: Step, openings: Openings) {
+    let opening = openings.of(gui.flow.Key { item: writer.item, part })
+    let more = has_more(talk, entry)
+    writer.add(part, gui.flow.Manner {
+        indent: ICON_ROOM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if more { .Press } else { .Nothing }, aside: room_of_stopping(talk, entry),
+        mark: .Some(writer.mark_of(step.standing, icon_of(step.clause))), tail: if more { .Some(turning_mark(opening)) } else { .None },
+    }, .Lines(writer.told(talk, entry, step)))
+    if more && opening == .Open { writer.detail(part, talk, entry, openings, ICON_ROOM * 2.0) }
+}
+
+priv fn Writer.told(writer: Writer, talk: contract.conversation.Snapshot, entry: contract.conversation.Entry, step: Step) -> gui.flow.Written {
+    let written = writer.going_line(step.phrase, .None)
+    let helper = helper_of(talk, entry.entry)
+    if step.standing == .Going {
+        if helper is .Some(known) && present_of_helper(known, writer.light.folder) is .Some(phrase) {
+            written.write("  ", plain(.Quiet))
+            written.write("${phrase.verb} ", plain(.Quiet))
+            written.write(phrase.object, if phrase.wording == .Code { mono(.Quiet) } else { plain(.Quiet) })
+        }
+        if entry.content is .Call { state: .Preparing(bytes), .. } && bytes >= 1_000 { written.write("  ${thousands(bytes)}B written", plain(.Quiet)) }
+    }
+    if helper is .Some(known) && step.standing != .Going && known.newest.earlier == 0 { written.write("  ${counted(known.newest.entries.len(), "step", "steps")}", plain(.Quiet)) }
+    if entry.content is .Call { tool: .Change(change), .. } && step.standing != .Refused {
+        written.write("  +${change.added_lines}", plain(.Given(writer.theme.code.added.ink())))
+        written.write(" −${change.removed_lines}", plain(.Given(writer.theme.code.removed.ink())))
+    }
+    if step.seconds is .Some(seconds) && seconds > 2 { written.write(if step.clause == .Thought { " for ${duration(seconds)}" } else { "  ${duration(seconds)}" }, plain(.Quiet)) }
+    match step.standing {
+        .Failed => if step.clause == .Ran || step.clause == .Helped { written.write("  failed", strong(.Given(writer.theme.danger.ink()))) }
+        .Refused => written.write("  not allowed", strong(.Given(writer.theme.waiting.ink())))
+        .Going | .Done | .Stopped => {}
+    }
+    written
+}
+
+priv fn Writer.panel(writer: Writer, indent: f32) -> gui.flow.Manner {
+    gui.flow.Manner {
+        above: gui.tokens.SPACE_HAIR, indent, across: gui.tokens.SPACE_MEDIUM, down: gui.tokens.SPACE_SMALL, size: CODE_SIZE, line: 20.0, fit: .Hanging,
+        ground: .Some(panel_ground(writer.theme)),
+    }
+}
+
+priv fn Writer.detail(mut writer: Writer, part: u64, talk: contract.conversation.Snapshot, entry: contract.conversation.Entry, openings: Openings, indent: f32) {
+    if entry.content is .Call { tool: .Change(change), .. } && !change.hunks.is_empty() {
+        return writer.add(part + 1, gui.flow.Manner { margin: CHANGE_MARGIN, ..writer.panel(indent) }, .Lines(written_change(change, MOST_CHANGE, writer.theme)))
+    }
+    let text = told_by(talk, entry)
+    if text.trim().is_empty() { return }
+    if entry.content is .Thought { .. } || helper_of(talk, entry.entry).is_some() {
+        return writer.add(part + 1, gui.flow.Manner { indent, down: gui.tokens.SPACE_TIGHT }, .Lines(gui.flow.Written.plain(text, plain(.Quiet))))
+    }
+    writer.output(part, text, openings.of(gui.flow.Key { item: writer.item, part: part + 2 }) == .Open, indent)
+}
+
+priv fn Writer.output(mut writer: Writer, part: u64, text: str, open: bool, indent: f32) {
+    let lines = text.lines().len()
+    let shown = if open { text.clone() } else { last_lines(text, MOST_OUTPUT) }
+    writer.add(part + 1, writer.panel(indent), .Lines(gui.flow.Written.plain(shown, mono(.Mixed(0.82)))))
+    if lines <= MOST_OUTPUT { return }
+    let words = if open { "Show the last $MOST_OUTPUT lines" } else { "Show all $lines lines" }
+    writer.add(part + 2, gui.flow.Manner { above: gui.tokens.SPACE_HAIR, indent, line: 24.0, answer: .Press }, .Lines(gui.flow.Written.one(words, plain(.Quiet))))
+}
