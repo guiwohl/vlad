@@ -19,7 +19,7 @@ class Rig:
         self.project = os.path.join(self.folder, "garden")
         self.home = os.path.join(self.folder, "home")
         self.config = os.path.join(self.home, ".claude")
-        self.flags = [flag.replace("HERE", HERE) for flag in flags]
+        self.flags = [flag.replace("HERE", HERE).replace("NEIGHBOUR", self.folder + "/neighbour") for flag in flags]
         self.with_mod = mod
         self.hooks = list(hooks)
         os.makedirs(self.config)
@@ -29,6 +29,7 @@ class Rig:
         self.vlad = VladSide(os.path.join(self.folder, "feed.sock"))
         self.mod = os.path.join(self.folder, "mod")
         shutil.copytree(os.path.join(HERE, "mod"), self.mod)
+        shutil.copytree(os.path.join(HERE, "neighbour"), os.path.join(self.folder, "neighbour"))
         trust = {"hasTrustDialogAccepted": True} if trusted else {}
         self.keep(".claude.json", {"hasCompletedOnboarding": True, "theme": "dark", "projects": {self.project: trust}})
         if person:

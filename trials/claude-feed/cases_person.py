@@ -42,7 +42,7 @@ def own_decision(rig):
     return Proof("it decided, Vlad was told by whom")
 
 
-@case("A plugin of the person with a mod of its own", "two --plugin-dir", flags=["--plugin-dir", "HERE/neighbour"])
+@case("A plugin of the person with a mod of its own", "two --plugin-dir", flags=["--plugin-dir", "NEIGHBOUR"])
 def own_plugin(rig):
     since = rig.mark()
     rig.terminal.submit("/greet")

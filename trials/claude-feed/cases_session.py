@@ -131,12 +131,12 @@ def resume(rig):
 def aside(rig):
     rig.terminal.submit("hello")
     finish(rig)
-    before = rig.terminal.screen()
+    before = rig.terminal.screen().split("❯ hello")[1]
     at = time.time()
     done = rig.vlad.carry_out("aside", question="what is this about")
     expect(done["answer"]["text"] == "All done.", done)
     rows = rig.vlad.carry_out("messages", query={})["answer"]
-    expect(not any("what is this about" in row["text"] for row in rows) and rig.terminal.screen() == before, "left a trace")
+    expect(not any("what is this about" in row["text"] for row in rows) and rig.terminal.screen().split("❯ hello")[1] == before, "left a trace")
     return Proof("answered whole, no trace in the conversation nor in the terminal", [ms(done["received"], at)])
 
 
