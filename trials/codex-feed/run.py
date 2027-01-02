@@ -11,7 +11,7 @@ from feed import sandbox
 from feed.stage import RECORDINGS
 from feed.table import Report
 
-CASES = ["join", "events", "turns", "requests", "modes", "tasks", "rewind", "threads", "lifecycle", "lacks", "daemon", "vlad", "screen"]
+CASES = ["join", "events", "turns", "requests", "modes", "tasks", "rewind", "threads", "lifecycle", "lacks", "daemon", "vlad", "screen", "screen_more"]
 REPOSITORY = HERE.parents[1]
 
 

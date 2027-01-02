@@ -11,6 +11,8 @@ class Screen:
         self.vlad, self.tab = vlad, str(tab)
 
     def __call__(self, action, *words):
+        if action == "say" and "--moment" not in words:
+            self.shows("activity: Activity.Idle")
         return self.vlad("conversation", action, self.tab, *words)
 
     def shows(self, *words, gone=()):
