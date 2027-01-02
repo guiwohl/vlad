@@ -1,18 +1,22 @@
 namespace core.claude_feed
 
-priv const REGISTER: str = r#"import { createFeed } from './feed.js'
+priv const REGISTER: str = r#"import { actionsOf } from './actions.js'
+import { createFeed } from './feed.js'
 import { observe } from './observe.js'
 import { answerRequests } from './requests.js'
 import { followOrders } from './orders.js'
+import { readPast } from './past.js'
 
+const OTHER_SESSION = new Set(['clear', 'resume', 'fork'])
 const LONGEST_HOLD = 5000
 const TIME_TO_ASK = 50
 
 export function register(on) {
-  const feed = createFeed()
+  let introduce = async () => {}
+  const feed = createFeed(() => void introduce())
   const remarks = new Map()
   const settling = { settle: () => {} }
-  const session = { turn: undefined, switching: false }
+  const session = { turn: undefined, switching: false, hearAnswer: () => {} }
   const gate = createGate(feed)
 
   on('session.start', async ($, e, next) => {
@@ -26,54 +30,31 @@ export function register(on) {
       fetch: (url, init) => $.http.fetch(url, { ...init, socketPath }),
       pause: (milliseconds) => $.clock.sleep(milliseconds),
     })
-    const [id, info, version, model, commands, mode] = await Promise.all([
-      $.session.id(), $.session.info(), $.session.version(), $.session.model(), $.command.list(),
-      $.state.get({ plugin: 'engine', key: 'mode' }),
-    ])
-    feed.report('hello', {
-      session: id,
-      transcript: info.transcriptPath,
-      version: version.version,
-      model,
-      mode: mode.value,
-      cwd: e.cwd,
-      commands: commands.map(({ name, source }) => ({ name, source })),
-    })
-    followOrders(feed, {
-      offer: async ({ text }) => {
-        const kept = await $.prompt.read()
-        await $.prompt.fill({ text, mode: 'replace' })
-        return { text: kept.text }
-      },
-      hold: () => gate.hold(),
-      release: () => gate.release(),
-      model: async ({ model }) => {
-        session.switching = true
-        return $.command.run({ command: 'model', args: model }).finally(() => { session.switching = false })
-      },
-      command: ({ command, args }) => $.command.run({ command, args: args ?? '' }),
-      prompt: ({ text, wait }) => $.prompt.submit({ text, wait }),
-      stop: () => $.turn.abort({ turnId: session.turn }),
-      compact: ({ instructions }) => $.session.compact({ instructions }),
-      draft: () => $.prompt.read(),
-      fill: ({ text, mode }) => $.prompt.fill({ text, mode }),
-      messages: ({ query }) => $.session.messages(query),
-      load: ({ conversation }) => $.session.load(conversation),
-      aside: ({ question }) => $.model.fork({ prompt: question }),
-      agents: () => $.agent.list(),
-      config: () => $.config.list(),
-      configure: ({ key, value }) => $.config.set({ key, value }),
-      session: () => $.session.id(),
-      modelNow: () => $.session.model(),
-      info: () => $.session.info(),
-      breakdown: () => $.session.usage({ breakdown: 'summary' }),
-    })
+    introduce = async () => {
+      const [id, version, model, mode] = await Promise.all([
+        $.session.id(), $.session.version(), $.session.model(), $.state.get({ plugin: 'engine', key: 'mode' }),
+      ])
+      const past = await readPast($, feed.remembers())
+      feed.introduce({ session: id, version: version.version, model, mode: mode.value }, past)
+      return {}
+    }
+    await introduce()
+    followOrders(feed, actionsOf($, { feed, session, gate, introduce: () => introduce() }))
     return next(e)
   })
 
   on('classic.PreModelSwitch', async ($, e, next) => {
     const answer = await next(e)
     return session.switching && !answer?.permissionDecision ? { ...answer, permissionDecision: 'allow' } : answer
+  })
+
+  on('classic.SessionStart', async ($, e, next) => {
+    const answer = await next(e)
+    if (feed.isOpen() && OTHER_SESSION.has(e.source)) {
+      feed.startAnew()
+      void introduce()
+    }
+    return answer
   })
 
   observe(on, feed, session, remarks, settling)

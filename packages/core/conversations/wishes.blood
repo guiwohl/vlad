@@ -1,0 +1,58 @@
+namespace core.conversations
+
+priv const WISHED_WITHIN_MS: u64 = 15_000
+
+priv const THOUGHT_OVER_WITHIN_MS: u64 = 180_000
+
+@derive(Copy, Eq, Show) priv enum Return { TheYield, OnlyThatItWasDone, WhenItShows }
+
+@derive(Copy, Eq, Show) priv struct Wish { order: u64, asker: core.Asker, returns: Return, until_ms: u64 }
+
+fn Screen.wish(mut screen: Screen, order: Order, returns: Return, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    let patience = if order is .AskAside(_) { THOUGHT_OVER_WITHIN_MS } else { WISHED_WITHIN_MS }
+    screen.wishes.push(Wish { order: screen.order(order), asker, returns, until_ms: now_ms + patience })
+    core.Reaction.none()
+}
+
+fn Screen.wish_granted(mut screen: Screen, order: u64, given: Yield) -> core.Reaction {
+    let .Some(wish) = screen.take_wish(order) else { return core.Reaction.none() }
+    core.Reaction.answering(wish.asker, if wish.returns == .TheYield { screen.answer_with(given) } else { .Nothing })
+}
+
+fn Screen.wish_denied(mut screen: Screen, order: u64, words: Option<str>) -> core.Reaction {
+    let .Some(wish) = screen.take_wish(order) else { return core.Reaction.none() }
+    refused(wish.asker, .Failed, words ?? "The agent did not take it.")
+}
+
+fn Screen.something_shows(mut screen: Screen) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for wish in screen.wishes { if wish.returns == .WhenItShows { reaction.then(core.Reaction.answering(wish.asker, .Nothing)) } }
+    screen.wishes.retain({ wish => wish.returns != .WhenItShows })
+    reaction
+}
+
+fn Screen.wishes_forgotten(mut screen: Screen, now_ms: u64) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    for wish in screen.wishes { if wish.until_ms <= now_ms { reaction.then(refused(wish.asker, .Failed, "The agent did not answer in time.")) } }
+    screen.wishes.retain({ wish => wish.until_ms > now_ms })
+    reaction
+}
+
+priv fn Screen.take_wish(mut screen: Screen, order: u64) -> Option<Wish> {
+    let at = screen.wishes.find_index({ wish => wish.order == order })?
+    let wish = screen.wishes[at]
+    let _ = screen.wishes.try_remove(at)
+    .Some(wish)
+}
+
+priv fn Screen.answer_with(screen: Screen, given: Yield) -> contract.Answer {
+    match given {
+        .Nothing => .Nothing
+        .Words(text) => .Conversation(.Words(text.clone()))
+        .Commands(commands) => .Conversation(.Commands(commands.clone()))
+        .Choices { models, modes } => .Conversation(.Choices {
+            models: models.clone(), chosen_model: if screen.talk.model is .Some(model) { .Some(model.name.clone()) } else { .None },
+            modes: [shown_mode(mode) for mode in modes],
+        })
+    }
+}

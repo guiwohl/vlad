@@ -82,13 +82,27 @@ pub fn State.program_ended(mut state: State, terminal: contract.TerminalId) -> c
 
 pub fn State.obey(mut state: State, terminal: contract.TerminalId, command: contract.conversation.Command, asker: core.Asker, now_ms: u64) -> core.Reaction {
     let .Some(at) = state.index_of(terminal) else { return refused(asker, .Failed, reason(.StartedWithoutIt)) }
+    if state.screens[at].reading(command, asker) is .Some(read) { return read.clone() }
     if state.screens[at].feed != .Live { return refused(asker, .Failed, "Vlad does not hear this agent at the moment. Use its terminal.") }
     let reaction = match command {
         .Say { words, pictures, .. } => if pictures.is_empty() { state.screens[at].say(words, asker, now_ms) } else { not_yet(asker) }
         .Stop => state.screens[at].stop(asker, now_ms)
         .Answer { asking, decision } => state.screens[at].answer(asking.text, decision, asker, now_ms)
         .SetMode(mode) => state.screens[at].set_mode(mode_wanted(mode), asker, now_ms)
-        _ => not_yet(asker)
+        .StopSubagent(subagent) => state.screens[at].wish(.StopTask(subagent.text.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .StopWork(work) => state.screens[at].wish(.StopTask(work.text.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .SetModel(name) => state.screens[at].wish(.SetModel(name.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .SetEffort(name) => state.screens[at].wish(.SetEffort(name.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .Compact(instructions) => state.screens[at].wish(.Compact(instructions.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .RewindConversation(prompt) => state.screens[at].wish(.RewindTo(prompt.text.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .Run { command: name, arguments } => state.screens[at].wish(.Run { command: name.clone(), arguments: arguments.clone() }, .WhenItShows, asker, now_ms)
+        .AskAside(question) => state.screens[at].wish(.AskAside(question.clone()), .TheYield, asker, now_ms)
+        .ListCommands => state.screens[at].wish(.ListCommands, .TheYield, asker, now_ms)
+        .ListChoices => state.screens[at].wish(.ListChoices, .TheYield, asker, now_ms)
+        .ReadDraft => state.screens[at].wish(.ReadTheBox, .TheYield, asker, now_ms)
+        .SetDraft(words) => state.screens[at].wish(.PutBackInTheBox(words.clone()), .OnlyThatItWasDone, asker, now_ms)
+        .TakeBack(_) | .ReadPicture(_) => not_yet(asker)
+        .ReadEarlier { .. } | .ReadText { .. } | .ReadDifference(_) => core.Reaction.none()
     }
     reaction.requests.append_move(state.screens[at].hand_over_orders())
     reaction
@@ -110,6 +124,15 @@ pub fn State.time_passed(mut state: State, now_ms: u64) -> core.Reaction {
 }
 
 fn State.index_of(state: State, terminal: contract.TerminalId) -> Option<u64> { state.screens.find_index({ screen => screen.terminal == terminal }) }
+
+fn Screen.reading(screen: Screen, command: contract.conversation.Command, asker: core.Asker) -> Option<core.Reaction> {
+    match command {
+        .ReadEarlier { thread, before } => .Some(screen.read_earlier(thread, before, asker))
+        .ReadText { entry, part, from_byte } => .Some(screen.read_text(entry, part, from_byte, asker))
+        .ReadDifference(entry) => .Some(screen.read_difference(entry, asker))
+        _ => .None
+    }
+}
 
 priv fn not_yet(asker: core.Asker) -> core.Reaction { refused(asker, .Failed, "Vlad cannot do that from here yet. Use the terminal of the agent.") }
 
@@ -133,6 +156,7 @@ fn Screen.next_deadline(screen: Screen) -> Option<u64> {
     if screen.driving is .Some(driving) { earliest = core.sooner(earliest, .Some(driving.until_ms)) }
     for answering in screen.answering { earliest = core.sooner(earliest, .Some(answering.until_ms)) }
     for stopping in screen.stopping { earliest = core.sooner(earliest, .Some(stopping.until_ms)) }
+    for wish in screen.wishes { earliest = core.sooner(earliest, .Some(wish.until_ms)) }
     earliest
 }
 
@@ -150,6 +174,7 @@ fn Screen.time_passed(mut screen: Screen, now_ms: u64) -> core.Reaction {
         }
         .Attended | .Unattended(.None) => {}
     }
+    reaction.then(screen.wishes_forgotten(now_ms))
     if screen.driving is .Some(driving) && driving.until_ms <= now_ms { reaction.then(screen.give_up("The agent did not take it in time.")) }
     for answering in screen.answering {
         if answering.until_ms <= now_ms { reaction.then(refused(answering.asker, .Failed, "Nobody can tell whether the agent took that answer.")) }
@@ -166,6 +191,8 @@ fn Screen.let_everyone_down(mut screen: Screen, words: str) -> core.Reaction {
     let reaction = screen.give_up(words)
     for answering in screen.answering { reaction.then(refused(answering.asker, .Failed, words)) }
     for stopping in screen.stopping { reaction.then(core.Reaction.answering(stopping.asker, .Nothing)) }
+    for wish in screen.wishes { reaction.then(refused(wish.asker, .Failed, words)) }
+    screen.wishes = []
     screen.answering = []
     screen.stopping = []
     screen.orders = []

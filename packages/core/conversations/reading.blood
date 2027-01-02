@@ -1,0 +1,68 @@
+namespace core.conversations
+
+priv const PAGE_ENTRIES: u64 = 60
+
+priv const LONGEST_READING: u64 = 262_144
+
+fn Screen.read_earlier(screen: Screen, thread: contract.conversation.Thread, before: contract.conversation.EntryId, asker: core.Asker) -> core.Reaction {
+    let .Some(entries) = screen.talk.entries_of(author_wanted(thread)) else { return not_known(asker) }
+    let .Some(end) = entries.find_index({ entry => entry.id.text == before.text }) else { return not_known(asker) }
+    core.Reaction.answering(asker, .Conversation(.Entries { thread: thread.clone(), before: before.clone(), page: page_until(entries, end, PAGE_ENTRIES) }))
+}
+
+fn Screen.read_text(screen: Screen, entry: contract.conversation.EntryId, part: contract.conversation.TextPart, from_byte: u64, asker: core.Asker) -> core.Reaction {
+    let .Some(found) = screen.talk.entry(conversation.EntryId { text: entry.text.clone() }) else { return not_known(asker) }
+    let .Some(whole) = text_in(found.content, part) else { return refused(asker, .Invalid, "That entry has no such text.") }
+    let start = whole.floor_char_boundary(std.num.min(from_byte, whole.len()))
+    let end = whole.floor_char_boundary(std.num.min(start + LONGEST_READING, whole.len()))
+    core.Reaction.answering(asker, .Conversation(.Text(contract.conversation.Excerpt { text: whole[start..end].clone(), first_byte: start, whole_bytes: whole.len() })))
+}
+
+fn Screen.read_difference(screen: Screen, entry: contract.conversation.EntryId, asker: core.Asker) -> core.Reaction {
+    let .Some(found) = screen.talk.entry(conversation.EntryId { text: entry.text.clone() }) else { return not_known(asker) }
+    let .Called(conversation.ToolCall { tool: .Change(difference), .. }) = found.content else { return refused(asker, .Invalid, "That entry changes no file.") }
+    core.Reaction.answering(asker, .Difference(.Text([shown_hunk(hunk) for hunk in difference.hunks])))
+}
+
+priv fn text_in(content: conversation.Content, part: contract.conversation.TextPart) -> Option<str> {
+    match content {
+        .Prompt(prompt) => if part == .Words { .Some(prompt.text.clone()) } else { .None }
+        .Written(writing) => if part == .Words { .Some(writing.text.clone()) } else { .None }
+        .Compacted(summary) => if part == .Words { .Some(summary.clone()) } else { .None }
+        .TurnEnded { .. } => .None
+        .Called(call) => match part {
+            .Words => .None
+            .Input => input_of(call.tool)
+            .Output => output_of(call.state)
+        }
+    }
+}
+
+priv fn input_of(tool: conversation.Tool) -> Option<str> {
+    match tool {
+        .Command { line, .. } => .Some(line.clone())
+        .Plan(text) => .Some(text.clone())
+        .Borrowed { input, .. } | .Other { input, .. } => .Some(input.clone())
+        _ => .None
+    }
+}
+
+priv fn output_of(state: conversation.CallState) -> Option<str> {
+    match state {
+        .Preparing(_) => .None
+        .Running(output) => .Some(output.clone())
+        .Ended { outcome, .. } => match outcome {
+            .Succeeded { output, .. } | .Failed(output) => .Some(output.clone())
+            .Refused(_) | .Stopped => .None
+        }
+    }
+}
+
+priv fn author_wanted(thread: contract.conversation.Thread) -> conversation.Author {
+    match thread {
+        .Main => .Main
+        .Subagent(id) => .Subagent(conversation.SubagentId { text: id.text.clone() })
+    }
+}
+
+priv fn not_known(asker: core.Asker) -> core.Reaction { refused(asker, .Missing, "The conversation no longer holds that.") }

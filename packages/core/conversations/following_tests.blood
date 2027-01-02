@@ -122,3 +122,56 @@ test "an agent that stops asking for orders is lost" {
     let _ = state.time_passed(2_000 + LOST_AFTER_MS)
     assert seen(state)?.feed is .Lost(_)
 }
+
+test "an agent that is heard in its midst is asked to introduce itself" {
+    let state = listening()
+    let given = state.visited(from(AGENT, .OfTheTerminal, 3, .Orders), 1_000)
+    assert page_given(given).contains("introduce")
+    let _ = told(mut state, [TURN, CALL])
+    assert seen(state)?.newest.entries.is_empty()
+}
+
+test "what an agent recalls comes as one snapshot" {
+    let state = listening()
+    let recalled = "{\"sequence\":2,\"at\":150,\"kind\":\"recall\",\"events\":[$TURN,$CALL,$ASKS]}"
+    let reaction = told(mut state, [HELLO, recalled, r#"{"sequence":3,"at":160,"kind":"recalled"}"#])
+    assert reaction.renewed.contains(.Conversation(HERE))
+    assert !reaction.events.any({ event => event is .Conversation { event: .EntryAdded { .. }, .. } })
+    let snapshot = seen(state)?
+    assert snapshot.newest.entries.len() == 2
+    assert snapshot.askings.len() == 1
+    assert snapshot.newest.entries[0].at.unix_milliseconds == 200
+}
+
+fn outcome_of(reaction: core.Reaction) -> contract.Outcome fails { std.NotFound } {
+    if reaction.replies.is_empty() { fail std.NotFound {} }
+    reaction.replies[0].outcome.clone()
+}
+
+test "a difference can be read whole while its permission is asked and after the feed is lost" {
+    let state = listening()
+    let writes = CALL.replace("Bash", "Write").replace("\"command\":\"touch made.txt\"", "\"file_path\":\"/a\",\"content\":\"x\"")
+    let _ = told(mut state, [HELLO, TURN, writes])
+    let read = state.obey(HERE, .ReadDifference(contract.conversation.EntryId { text: "call-1" }), FIRST_LOOK, 1_000)
+    assert outcome_of(read)? is .Done(.Difference(_))
+    let _ = state.program_ended(HERE)
+    let again = state.obey(HERE, .ReadDifference(contract.conversation.EntryId { text: "call-1" }), FIRST_LOOK, 1_000)
+    assert outcome_of(again)? is .Done(.Difference(_))
+}
+
+test "a wish is answered by what the agent says to its own order" {
+    let state = listening()
+    let _ = told(mut state, [HELLO])
+    let _ = state.obey(HERE, .SetEffort("high"), FIRST_LOOK, 1_000)
+    let _ = state.obey(HERE, .ReadDraft, SECOND_LOOK, 1_000)
+    let said = told(mut state, [r#"{"sequence":2,"at":1,"kind":"done","order":2,"answer":{"text":"half"}}"#, r#"{"sequence":3,"at":1,"kind":"done","order":1,"refused":"Not that one."}"#])
+    assert answered_to(said, SECOND_LOOK) == [contract.Outcome.Done(.Conversation(.Words("half")))]
+    assert answered_to(said, FIRST_LOOK) == [contract.Outcome.Refused(core.refusal(.Failed, "Not that one."))]
+}
+
+test "a wish nobody grants is refused in time" {
+    let state = listening()
+    let _ = told(mut state, [HELLO])
+    let _ = state.obey(HERE, .ReadDraft, FIRST_LOOK, 1_000)
+    assert answered_to(state.time_passed(1_000 + WISHED_WITHIN_MS), FIRST_LOOK).len() == 1
+}

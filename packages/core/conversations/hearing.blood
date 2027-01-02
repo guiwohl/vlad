@@ -5,11 +5,9 @@ fn Screen.hear_lines(mut screen: Screen, visit: Visit, lines: Vec<str>, now_ms: 
     for line in lines {
         let .Some(parsed) = core.claude_feed.parsed(line) else { continue }
         let heading = core.claude_feed.heading_of(parsed)
-        if screen.epoch != .Some(visit.epoch.clone()) {
-            if screen.epoch.is_some() && heading.sequence != 1 { continue }
-            screen.begin_epoch(visit)
-        }
-        if heading.sequence <= screen.heard { continue }
+        let is_known = screen.epoch == .Some(visit.epoch.clone())
+        if is_known && heading.sequence <= screen.heard { continue }
+        if heading.station == .Introducing { reaction.then(screen.begin_epoch(visit)) } else if !is_known { continue }
         screen.heard = heading.sequence
         for told in screen.ear.hear(parsed) { reaction.then(screen.hear_told(told, heading.at_ms, now_ms)) }
     }
@@ -20,13 +18,14 @@ fn Screen.hear_lines(mut screen: Screen, visit: Visit, lines: Vec<str>, now_ms: 
     reaction
 }
 
-fn Screen.begin_epoch(mut screen: Screen, visit: Visit) {
+fn Screen.begin_epoch(mut screen: Screen, visit: Visit) -> core.Reaction {
+    let is_the_same = screen.epoch == .Some(visit.epoch.clone())
+    let reaction = if is_the_same { core.Reaction.none() } else { screen.let_everyone_down("The agent began anew.") }
     screen.epoch = .Some(visit.epoch.clone())
     screen.process = .Some(visit.visitor.process)
     screen.heard = 0
     screen.ear = core.claude_feed.Ear.of(visit.epoch)
-    screen.orders = []
-    screen.decisions = []
+    reaction
 }
 
 fn Screen.hear_told(mut screen: Screen, told: Told, at_ms: u64, now_ms: u64) -> core.Reaction {
@@ -34,27 +33,40 @@ fn Screen.hear_told(mut screen: Screen, told: Told, at_ms: u64, now_ms: u64) -> 
         .Introduced(introduction) => {
             let reaction = screen.set_feed(.Live)
             if screen.hearing is .NotYet(_) { screen.hearing = .Unattended(.Some(now_ms + LOST_AFTER_MS)) }
-            if screen.talk.session.text != introduction.session {
-                reaction.then(screen.hear_event(.SessionBegan(conversation.SessionId { text: introduction.session.clone() }), at_ms))
-            }
+            reaction.then(screen.hear_event(.SessionBegan(conversation.SessionId { text: introduction.session.clone() }), at_ms))
             reaction
         }
         .Happened(event) => {
             let is_mode = event is .ModeIs(_)
+            let is_showing = event is .PanelOpened || event is .TurnBegan(_)
             let reaction = screen.hear_event(event.clone(), at_ms)
             if is_mode { reaction.then(screen.mode_told()) }
+            if is_showing { reaction.then(screen.something_shows()) }
             reaction
         }
         .RequestSettled { request, by } => screen.request_settled(request, by, at_ms)
         .PromptTaken(_) => screen.prompt_taken()
-        .Carried { order, words } => screen.carried(order, words)
-        .NotCarried { order, .. } => screen.not_carried(order)
+        .Carried { order, given } => {
+            let reaction = screen.wish_granted(order, given)
+            reaction.then(screen.carried(order, if given is .Words(text) { text.clone() } else { "" }))
+            reaction
+        }
+        .NotCarried { order, words } => {
+            let reaction = screen.wish_denied(order, words)
+            reaction.then(screen.not_carried(order))
+            reaction
+        }
+        .Recalled(moments) => {
+            for moment in moments { let _ = screen.hear_told(moment.told, moment.at_ms, now_ms) }
+            core.Reaction.none()
+        }
+        .AllRecalled => core.Reaction { renewed: [.Conversation(screen.terminal)], ..core.Reaction.none() }
     }
 }
 
 fn Screen.await_orders(mut screen: Screen, visit: Visit) -> core.Reaction {
     let exchange = visit.visitor.exchange
-    if screen.epoch != .Some(visit.epoch.clone()) { return core.Reaction.asking(giving(exchange, .Forbidden)) }
+    if screen.epoch != .Some(visit.epoch.clone()) { return core.Reaction.asking(giving(exchange, .Page("[${core.claude_feed.order_text(0, .IntroduceYourself)}]"))) }
     let reaction = core.Reaction.none()
     if screen.orders_at is .Some(older) { reaction.requests.push(giving(older, .Page("[]"))) }
     screen.orders_at = .Some(exchange)

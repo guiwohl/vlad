@@ -6,15 +6,19 @@ namespace core.claude_feed
 
 @derive(Copy, Eq, Show, bind.Pack) priv enum Dialog { Closed, Open }
 
+@derive(Copy, Eq, Show, bind.Pack) priv enum Compaction { Resting, Underway }
+
 @derive(Eq, Show, bind.Pack) pub struct Ear {
     epoch: str
     blocks: Vec<Block>
     last_prompt: Option<str>
     dialog: Dialog
+    works: Vec<str>
+    compaction: Compaction
     model: Option<conversation.Model>
 }
 
-pub fn Ear.of(epoch: str) -> Ear { Ear { epoch: epoch.clone(), blocks: [], last_prompt: .None, dialog: .Closed, model: .None } }
+pub fn Ear.of(epoch: str) -> Ear { Ear { epoch: epoch.clone(), blocks: [], last_prompt: .None, dialog: .Closed, works: [], compaction: .Resting, model: .None } }
 
 pub fn Ear.hear(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
     match text_or_nothing(line, "kind") {
@@ -30,16 +34,35 @@ pub fn Ear.hear(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.To
         "piece" => ear.piece(line)
         "row" => ear.row(line)
         "tool-start" => [happened(.CallBegan { author: author_of(line), entry: entry_named(text_or_nothing(line, "call")), tool: tool_of(text_or_nothing(line, "tool"), input_of(line)) })]
-        "tool-end" => tool_ended(line)
+        "tool-end" => ear.tool_ended(line)
         "request" => ear.requested(line)
         "request-answered" => [.RequestSettled { request: ear.request_named(line), by: settler_named(text_or_nothing(line, "by")) }]
         "mode" => [happened(.ModeIs(mode_named(text_or_nothing(line, "mode"))))]
         "state" => ear.state_changed(line)
-        "hook" => if text_or_nothing(line, "name") == "UserPromptSubmit" { [.PromptTaken(text_or_nothing(input_named(line, "told"), "prompt"))] } else { [] }
+        "hook" => ear.hooked(text_or_nothing(line, "name"), input_named(line, "told"))
+        "recall" => [.Recalled(ear.recalled(line))]
+        "recalled" => [.AllRecalled]
         "usage" => usage_told(line)
+        "model" => {
+            let effort = text_in(line, "effort")
+            ear.model_is(conversation.Model { name: text_or_nothing(line, "model"), effort: if effort.is_some() { effort } else { ear.effort() } })
+        }
+        "work-ended" => ear.work_over(text_or_nothing(line, "work"))
+        "compaction-failed" => [happened(.CompactionGivenUp)]
+        "agent" => subagent_began(line)
+        "agent-report" => subagent_reported(line)
         "done" => done(line)
         _ => []
     }
+}
+
+priv fn Ear.recalled(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Moment> {
+    let moments: Vec<core.conversations.Moment> = []
+    for event in items_in(line, "events") {
+        let at_ms = heading_of(event).at_ms
+        for told in ear.hear(event) { moments.push(core.conversations.Moment { at_ms, told: told.clone() }) }
+    }
+    moments
 }
 
 fn happened(move event: conversation.Event) -> core.conversations.Told { .Happened(move event) }
@@ -60,6 +83,8 @@ priv fn Ear.introduced(mut ear: Ear, line: std.json.Value) -> Vec<core.conversat
     if text_in(line, "model") is .Some(name) { told.append_move(ear.model_is(conversation.Model { name, effort: .None })) }
     told
 }
+
+priv fn Ear.effort(ear: Ear) -> Option<str> { if ear.model is .Some(model) { model.effort.clone() } else { .None } }
 
 priv fn Ear.model_is(mut ear: Ear, model: conversation.Model) -> Vec<core.conversations.Told> {
     if ear.model == .Some(model.clone()) { return [] }
@@ -129,9 +154,15 @@ priv fn Ear.piece(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.
 
 priv fn Ear.state_changed(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
     let dialog: Dialog = if text_in(line, "waitingFor") == .Some("dialog open") { .Open } else { .Closed }
-    if dialog == ear.dialog { return [] }
+    let told: Vec<core.conversations.Told> = []
+    if text_or_nothing(line, "status") == "idle" && ear.compaction == .Underway {
+        ear.compaction = .Resting
+        told.push(happened(.CompactionGivenUp))
+    }
+    if dialog == ear.dialog { return told }
     ear.dialog = dialog
-    [happened(if dialog == .Open { .PanelOpened } else { .PanelClosed })]
+    told.push(happened(if dialog == .Open { .PanelOpened } else { .PanelClosed }))
+    told
 }
 
 fn Ear.take_block(mut ear: Ear, author: conversation.Author, voice: conversation.Voice) -> Option<conversation.EntryId> {
@@ -149,11 +180,12 @@ priv fn Ear.requested(ear: Ear, line: std.json.Value) -> Vec<core.conversations.
     let id = ear.request_named(line)
     let author = author_of(line)
     let told: Vec<core.conversations.Told> = []
-    let tool = if text_in(line, "before") is .Some(before) { conversation.Tool.Change(difference_foreseen(input, before)) } else { tool_of(name, input) }
+    let was_looked_at = member(line, "before").is_some() || member(line, "withoutBefore").is_some()
+    let tool = if was_looked_at { conversation.Tool.Change(difference_foreseen(input, before_of(line))) } else { tool_of(name, input) }
     let call = text_in(line, "call")
     let entry = entry_named(call ?? id)
     if call.is_none() { told.push(happened(.CallBegan { author: author.clone(), entry: entry.clone(), tool: tool.clone() })) }
-    else if text_in(line, "before").is_some() { told.push(happened(.CallIs { entry: entry.clone(), tool: tool.clone() })) }
+    else if was_looked_at { told.push(happened(.CallIs { entry: entry.clone(), tool: tool.clone() })) }
     let asked: conversation.Asked = match name {
         "AskUserQuestion" => .Questions(questions_in(input))
         "ExitPlanMode" => .Plan(text_or_nothing(input, "plan"))
@@ -171,13 +203,14 @@ priv fn settler_named(name: str) -> core.conversations.SettledBy {
     }
 }
 
-priv fn tool_ended(line: std.json.Value) -> Vec<core.conversations.Told> {
+priv fn Ear.tool_ended(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
     let entry = entry_named(text_or_nothing(line, "call"))
     let text = text_or_nothing(line, "text")
     let told: Vec<core.conversations.Told> = []
     if text_in(line, "denied") is .Some(words) { return [happened(.CallEnded { entry, outcome: .Refused(words) })] }
     if is_set(line, "failed") { return [happened(.CallEnded { entry, outcome: .Failed(text) })] }
     if difference_made(input_named(line, "result")) is .Some(difference) { told.push(happened(.CallIs { entry: entry.clone(), tool: .Change(difference) })) }
+    told.append_move(ear.work_told(line))
     told.push(happened(.CallEnded { entry, outcome: .Succeeded { output: text, pictures: [] } }))
     told
 }
@@ -197,6 +230,25 @@ priv fn microdollars(dollars: str) -> u64 {
 
 priv fn done(line: std.json.Value) -> Vec<core.conversations.Told> {
     let order = number_in(line, "order") ?? 0
-    if text_in(line, "refused") is .Some(words) { return [.NotCarried { order, words }] }
-    [.Carried { order, words: text_or_nothing(input_named(line, "answer"), "text") }]
+    if is_set(line, "failed") { return [.NotCarried { order, words: .None }] }
+    if text_in(line, "refused") is .Some(words) { return [.NotCarried { order, words: .Some(words) }] }
+    [.Carried { order, given: yield_of(input_named(line, "answer")) }]
+}
+
+priv fn yield_of(answer: std.json.Value) -> core.conversations.Yield {
+    if text_in(answer, "text") is .Some(text) { return .Words(text) }
+    if member(answer, "commands").is_some() {
+        return .Commands([
+            contract.conversation.Offered {
+                name: text_or_nothing(command, "name"), explanation: text_or_nothing(command, "explanation"),
+                place: if is_set(command, "opens") { .InTheTerminal } else { .InTheScreen },
+            }
+            for command in items_in(answer, "commands")
+        ])
+    }
+    if member(answer, "models").is_none() { return .Nothing }
+    .Choices {
+        models: [contract.conversation.ModelChoice { name: text_or_nothing(model, "name"), efforts: texts_in(model, "efforts") } for model in items_in(answer, "models")],
+        modes: [mode_named(name) for name in texts_in(answer, "modes")],
+    }
 }
