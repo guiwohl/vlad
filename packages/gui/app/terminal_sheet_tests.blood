@@ -1,0 +1,167 @@
+namespace gui.app
+
+priv fn Stage.talking() -> Stage needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_tabs([tab(1, 0, .Agent(.Claude), .Idle), tab(2, 1, .Agent(.Claude), .Idle)])?
+    stage.replays(1, "the terminal")?
+    stage.talks(1, living_talk())?
+    stage
+}
+
+priv fn Stage.turns_panel(mut stage: Stage, panel: contract.conversation.Panel) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.tells(.Conversation { terminal: terminal_of(1), event: .PanelChanged(panel) })?
+}
+
+priv fn Stage.drafts(mut stage: Stage, text: str) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.send(.ConversationUsed(.Draft(.Typed(text.clone()))))?
+}
+
+priv fn Stage.drafted(stage: Stage) -> str {
+    let .Some(screen) = stage.state.talking.screen else { assert false }
+    screen.composer.draft.text().clone()
+}
+
+priv fn Stage.offers(mut stage: Stage, name: str, place: contract.conversation.Place) {
+    stage.state.change_talk { mut screen, _ =>
+        screen.beside.commands = [contract.conversation.Offered { name: name.clone(), explanation: "", place }]
+        .None
+    }
+}
+
+priv fn Stage.sizes_asked(stage: Stage) -> u64 {
+    let count: u64 = 0
+    for message in stage.told { if message is .Command { command: .Terminal { command: .Resize(_) | .Attach(_), .. }, .. } { count += 1 } }
+    count
+}
+
+test "a panel of the agent brings its terminal up over the conversation, which takes the keys and keeps its size" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.drafts("half a thought")?
+        let sizes = stage.sizes_asked()
+        stage.turns_panel(.OpenInTerminal)?
+        assert stage.state.sheet_presence() == .Here && stage.state.face() == .Conversation && stage.state.face_in_hand() == .Terminal
+        assert stage.state.keyboard_reach() == .Terminal && stage.state.terminal_is_open() && !stage.state.writes_to_agent()
+        stage.send(.Typed(.Commit { text: "q", composed: true }))?
+        assert stage.asked(.Terminal { terminal: terminal_of(1), command: .Input([113]) })
+        assert stage.drafted() == "half a thought" && stage.sizes_asked() == sizes
+    }
+}
+
+test "the sheet goes by itself when the panel closes, and the draft has the keys again" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.drafts("half a thought")?
+        let sizes = stage.sizes_asked()
+        stage.turns_panel(.OpenInTerminal)?
+        stage.turns_panel(.Closed)?
+        assert stage.state.sheet_presence() == .Away && stage.state.writes_to_agent() && stage.state.keyboard_reach() == .Window
+        assert stage.drafted() == "half a thought" && stage.sizes_asked() == sizes && !stage.state.screen.pane.focused
+    }
+}
+
+test "the key leaves the sheet without closing the panel, and the line in the conversation brings it back" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.turns_panel(.OpenInTerminal)?
+        stage.send(.Pressed(.TurnConversation))?
+        assert stage.state.sheet_presence() == .Away && stage.state.face() == .Conversation && stage.state.writes_to_agent()
+        assert stage.state.talk() is .Some(talk) && talk.panel == .OpenInTerminal
+        stage.send(.ConversationUsed(.Asked(.ShowTerminal)))?
+        assert stage.state.sheet_presence() == .Here && stage.state.face() == .Conversation && stage.state.screen.pane.focused
+    }
+}
+
+test "the next panel opens the sheet again after one was left" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.turns_panel(.OpenInTerminal)?
+        stage.send(.Pressed(.TurnConversation))?
+        stage.turns_panel(.Closed)?
+        stage.turns_panel(.OpenInTerminal)?
+        assert stage.state.sheet_presence() == .Here
+    }
+}
+
+test "turning from the whole terminal to the conversation shows the conversation, also while a panel is open" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.send(.Pressed(.TurnConversation))?
+        stage.turns_panel(.OpenInTerminal)?
+        assert stage.state.face() == .Terminal && stage.state.sheet_presence() == .Away
+        stage.send(.Pressed(.TurnConversation))?
+        assert stage.state.face_in_hand() == .Conversation
+    }
+}
+
+test "the sheet belongs to its session, and a session left with its panel open shows it on the return" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.turns_panel(.OpenInTerminal)?
+        stage.send(.Pressed(.GoToTab(2)))?
+        stage.talks(2, living_talk())?
+        assert stage.state.sheet_presence() == .Away && stage.state.writes_to_agent()
+        stage.send(.Pressed(.GoToTab(1)))?
+        stage.talks(1, contract.conversation.Snapshot { panel: .OpenInTerminal, ..living_talk() })?
+        assert stage.state.sheet_presence() == .Here
+    }
+}
+
+test "a command known to open a panel brings the sheet at once, and it goes again when no panel follows" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.offers("permissions", .InTheTerminal)
+        stage.drafts("/permissions ")?
+        stage.send(.ConversationUsed(.Submitted))?
+        assert stage.state.sheet_presence() == .Here
+        let .Some(moment) = stage.state.sheet_wakes_at() else { assert false }
+        stage.clock = (moment.ns - after_ms(0).ns) / 1_000_000
+        stage.send(.TimePassed)?
+        assert stage.state.sheet_presence() == .Away && stage.state.sheet_wakes_at() is .None
+    }
+}
+
+test "a panel that follows its command keeps the sheet until it closes" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.offers("permissions", .InTheTerminal)
+        stage.drafts("/permissions")?
+        stage.send(.ConversationUsed(.OfferLeft))?
+        stage.send(.ConversationUsed(.Submitted))?
+        stage.turns_panel(.OpenInTerminal)?
+        stage.clock = 60_000
+        stage.send(.TimePassed)?
+        assert stage.state.sheet_presence() == .Here
+        stage.turns_panel(.Closed)?
+        assert stage.state.sheet_presence() == .Away
+    }
+}
+
+test "words, a command Vlad draws itself and a refused command bring no sheet" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.offers("plan", .InTheScreen)
+        for words in ["the permissions", "/plan ", "/unheard-of "] {
+            stage.drafts(words)?
+            stage.send(.ConversationUsed(.Submitted))?
+            assert stage.state.sheet_presence() == .Away
+        }
+        stage.offers("permissions", .InTheTerminal)
+        stage.drafts("/permissions ")?
+        stage.send(.ConversationUsed(.Submitted))?
+        stage.answer(.Refused(contract.Refusal { kind: .Occupied, explanation: "The agent is busy" }))?
+        assert stage.state.sheet_presence() == .Away
+    }
+}
+
+test "an agent that asks before its conversation begins is shown in its terminal until the conversation lives" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.talking()?
+        stage.talks(1, contract.conversation.Snapshot { feed: .Coming, ..living_talk() })?
+        assert stage.state.sheet_presence() == .Away
+        stage.clock = 60_000
+        stage.send(.TimePassed)?
+        assert stage.state.sheet_presence() == .Here && stage.state.keyboard_reach() == .Terminal
+        stage.tells(.Conversation { terminal: terminal_of(1), event: .FeedChanged(.Live) })?
+        assert stage.state.sheet_presence() == .Away && stage.state.writes_to_agent()
+    }
+}

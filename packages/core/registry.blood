@@ -15,6 +15,7 @@ namespace core
 @derive(Eq) pub enum Errand {
     Store { record: Record, text: str }
     FindForeground { terminal: contract.TerminalId, process: u32 }
+    AskProgram { terminal: contract.TerminalId, words: Vec<str>, directory: str }
     LookAtPath { asker: Asker, path: str, machine: Option<str> }
     ConnectAgent { asker: Asker, provider: contract.usage.Provider }
     Settings { errand: core.settings.Errand }
@@ -29,12 +30,14 @@ namespace core
     Renewing { errand: core.renewing.Errand }
     Updates { errand: core.updates.Errand }
     Machines { errand: core.machines.Errand }
+    Reopening { errand: core.reopening.Errand }
 }
 
 @derive(Eq, Show) pub enum Happening {
     Terminal { happening: core.terminals.Happening }
     TerminalsFound { survivors: Vec<core.terminals.Survivor> }
     TerminalsLost { reason: str }
+    ProgramAsked { terminal: contract.TerminalId, flag: AloneFlag }
     ClientLeft { client: contract.ClientId }
     Stored { record: Record }
     StoringFailed { record: Record }
@@ -49,10 +52,11 @@ namespace core
     Pasts { happening: core.pasts.Happening }
     Renewing { happening: core.renewing.Happening }
     Updates { happening: core.updates.Happening }
+    Reopening { happening: core.reopening.Happening }
     Nothing
 }
 
-pub const LANES: u64 = 12
+pub const LANES: u64 = 13
 
 pub fn Errand.lane(errand: Errand) -> u64 {
     match errand {
@@ -68,9 +72,10 @@ pub fn Errand.lane(errand: Errand) -> u64 {
         .Meters { .. } => 7
         .Usage { .. } => 8
         .EditorFolders { .. } => 4
-        .FindForeground { .. } | .Pictures { .. } | .LookAtPath { .. } | .Renewing { .. } | .ConnectAgent { .. } => 9
+        .FindForeground { .. } | .Pictures { .. } | .LookAtPath { .. } | .Renewing { .. } | .ConnectAgent { .. } | .Reopening(_) => 9
         .Updates { .. } => 10
         .Machines { .. } => 11
+        .AskProgram { .. } => 12
     }
 }
 
@@ -88,6 +93,8 @@ pub struct Subjects {
     pub updates: core.updates.State
     pub machines: core.machines.State
     pub conversations: core.conversations.State
+    pub reopening: core.reopening.State
+    pub held_back: HeldBack
     pub audience: core.hub.Audience
 }
 
@@ -127,6 +134,7 @@ pub fn Subjects.obey(mut subjects: Subjects, command: contract.Command, asker: A
         .Machines(wish) => subjects.machines.obey(wish, asker, now_ms)
         .RefreshUsage => subjects.usage.refresh(core.usage.wanted_providers(subjects.settings), asker)
         .ReportStatusLine(document) => Reaction.asking(.Errand(.Usage(.HearClaude { asker, document: document.clone() })))
+        .ReopenAgents(act) => subjects.reopen_all(act, asker)
         .Conversation { terminal, command: wish } => subjects.obey_conversation(terminal, wish, asker, now_ms)
     }
 }
@@ -173,15 +181,18 @@ pub fn Subjects.happened(mut subjects: Subjects, happening: Happening, now_ms: u
             Reaction.none()
         }
         .Settings(file) => {
+            let gave_screens = wants_screens(subjects.settings)
             let reaction = subjects.settings.happened(file, now_ms)
             subjects.terminals.keep_history(history_lines(subjects.settings))
+            if wants_screens(subjects.settings) != gave_screens { reaction.renewed.append_move(subjects.without_a_screen()) }
             reaction
         }
         .Pictures(picture) => picture_happened(mut subjects, picture, now_ms)
         .Pasts(past) => subjects.past_happened(past, now_ms)
         .Renewing(noticed) => subjects.renewal_happened(noticed, now_ms)
+        .Reopening(seen) => subjects.claude_looked_at(seen, now_ms)
         .Updates(noticed) => subjects.update_happened(noticed, now_ms)
-        .Nothing => Reaction.none()
+        .ProgramAsked { .. } | .Nothing => Reaction.none()
     }
 }
 
@@ -252,6 +263,7 @@ pub fn Subjects.next_deadline(subjects: Subjects) -> Option<u64> {
         subjects.editor_folders.next_deadline(),
         subjects.machines.next_deadline(),
         subjects.conversations.next_deadline(),
+        subjects.reopening.next_deadline(),
         subjects.meters.next_deadline(),
         subjects.usage.next_deadline(interval_ms(subjects.settings, "usage.refresh_interval")),
     ] { earliest = sooner(earliest, deadline) }
@@ -270,6 +282,7 @@ pub fn Subjects.time_passed(mut subjects: Subjects, now_ms: u64) -> Reaction {
     reaction.then(subjects.editor_folders.time_passed(now_ms))
     reaction.then(subjects.machines.time_passed(now_ms))
     reaction.then(subjects.conversations.time_passed(now_ms))
+    reaction.then(subjects.look_at_reopening(now_ms))
     reaction.then(subjects.meters.time_passed(now_ms))
     let usage_interval_ms = interval_ms(subjects.settings, "usage.refresh_interval")
     reaction.then(subjects.usage.time_passed(core.usage.wanted_providers(subjects.settings), usage_interval_ms, now_ms))
@@ -327,7 +340,11 @@ pub fn Errand.run(errand: Errand, mut workshop: core.edges.Workshop, locations: 
         .Renewing(work) => .Renewing(core.renewing.run(work, locations))
         .Updates(work) => .Updates(core.updates.run(work, locations.state))
         .Machines(work) => .Documents(.Answered { asker: work.asker(), outcome: core.machines.run(work, locations.state) })
+        .Reopening(wanted) => .Reopening(core.edges.look_at_claude(wanted))
         .ConnectAgent { asker, provider } => .Documents(.Answered { asker, outcome: connect_agent_here(provider) })
+        .AskProgram { terminal, words, directory } => {
+            .ProgramAsked { terminal, flag: core.edges.ask_for_alone_flag(words, directory, mut workshop.answers) }
+        }
         .FindForeground { terminal, process } => match core.edges.look_at_foreground(process) {
             .Some(sighting) => .Terminal(core.terminals.Happening { terminal, occurrence: .Seen(sighting) })
             .None => .Nothing

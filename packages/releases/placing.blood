@@ -130,7 +130,16 @@ fn Change.found_on_disk(change: Change) -> Found needs { std.sys.Fs } {
     if former_ones == change.programs.len() { .AllFormer } else { .Mixed }
 }
 
+fn Storehouse.turn_at_the_change(house: Storehouse) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.make_dir_all(house.folder())?
+        std.sys.Fs.lock_path(house.change_path())?
+    } catch { error => fail trouble_with(house.change_path(), error) }
+}
+
 pub fn Storehouse.remember_change(house: Storehouse) -> Memory needs { std.sys.Fs } fails { Trouble } {
+    let turn = house.turn_at_the_change()?
+    defer std.sys.Fs.Lock.release(move turn)
     let .Some(change) = house.last_change() else { return .NothingChanged }
     match change.found_on_disk() {
         .AllNew => {
@@ -181,6 +190,8 @@ pub fn Storehouse.bring_back(house: Storehouse) needs { std.sys.Fs } fails { Tro
 }
 
 pub fn Storehouse.refuse_new(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
+    let turn = house.turn_at_the_change()?
+    defer std.sys.Fs.Lock.release(move turn)
     let .Some(change) = house.change_there()? else { return house.bring_back()? }
     write_kept(house.refused_path(), change.to) catch { error => fail trouble_with(house.refused_path(), error) }
     house.bring_back() catch {
@@ -206,7 +217,7 @@ pub fn Storehouse.count_start(house: Storehouse, own_version: str) -> Option<str
     let change = house.last_change()?
     if change.to != own_version || change.starts > MOST_STARTS { return .None }
     if change.starts < MOST_STARTS {
-        let counted: Option<()> = try write_kept(house.change_path(), Change { starts: change.starts + 1, ..change }.text())
+        let counted: Option<()> = try house.note_starts({ starts => starts + 1 })
         let _ = counted
         return .None
     }
@@ -224,7 +235,11 @@ pub fn Storehouse.give_up_new(house: Storehouse, own_version: str) needs { std.s
     if house.last_change() is .Some(change) && change.to != own_version { house.refuse_new()? }
 }
 
-pub fn Storehouse.has_answered(house: Storehouse) needs { std.sys.Fs } fails { Trouble } {
+pub fn Storehouse.has_answered(house: Storehouse) needs { std.sys.Fs } fails { Trouble } { house.note_starts({ _ => MOST_STARTS + 1 })? }
+
+priv fn Storehouse.note_starts(house: Storehouse, counted: fn(u64) -> u64) needs { std.sys.Fs } fails { Trouble } {
+    let turn = house.turn_at_the_change()?
+    defer std.sys.Fs.Lock.release(move turn)
     let .Some(change) = house.change_there()? else { return }
-    write_kept(house.change_path(), Change { starts: MOST_STARTS + 1, ..change }.text()) catch { error => fail trouble_with(house.change_path(), error) }
+    write_kept(house.change_path(), Change { starts: counted(change.starts), ..change }.text()) catch { error => fail trouble_with(house.change_path(), error) }
 }
