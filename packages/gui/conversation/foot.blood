@@ -6,21 +6,14 @@ pub fn show_composer(screen: Screen, talk: contract.conversation.Snapshot, mut v
         v.col("inside", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { bottom: gui.tokens.SPACE_SMALL } }) { mut v =>
             show_waiting(screen, talk, mut v)
             v.col("above", ui.Box { h: .Fixed(gui.tokens.SPACE_MEDIUM) }) { mut _ => }
-            if !screen.composer.attachments.is_empty() {
-                v.row("attachments", ui.Box { h: .Fixed(ATTACHMENT + gui.tokens.SPACE_MEDIUM), gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.xy(COMPOSER_PAD, 0.0) }) { mut v =>
-                    for at in 0..screen.composer.attachments.len() {
-                        let attached = screen.composer.attachments[at]
-                        show_tile(mut v, "attached $at", attached.name, attached.image, ATTACHMENT, look)
-                        gui.parts.icon_press(mut v, "detach $at", "Take ${attached.name} away", .Action(.Close), look, .Detached(at))
-                    }
-                }
-            }
-            v.row("written", ui.Box { pad: ui.Insets.xy(COMPOSER_PAD, 0.0) }) { mut v =>
+            show_attached(mut v, screen.composer, look)
+            v.row("written", ui.Box { pad: ui.Insets { left: COMPOSER_PAD } }) { mut v =>
                 v.scope("draft", { move event => .Draft(event) }) { mut v => show_draft(mut v, screen.composer, look) }
             }
             v.col("gap", ui.Box { h: .Fixed(gui.tokens.SPACE_SMALL) }) { mut _ => }
             show_foot(screen, talk, mut v)
         }
+        if screen.doing(talk) == .Working { show_vein(mut v, screen.places.dock.width - 2.0 * gui.tokens.BORDER_WIDTH, look) }
     }
     v.on_input { move event => swallow(event) }
 }
@@ -62,23 +55,49 @@ priv fn show_foot(screen: Screen, talk: contract.conversation.Snapshot, mut v: u
     }
 }
 
-@derive(Copy)
-priv enum Sign { Drawn(icons.Name), Filled }
+@derive(Copy, Eq, Show)
+pub enum Going { Send, Stop, Nowhere }
+
+pub fn Screen.going(screen: Screen, talk: contract.conversation.Snapshot) -> Going {
+    if !screen.can_send(talk) { return .Nowhere }
+    if !screen.composer.draft.is_empty() || !screen.composer.attachments.is_empty() { return .Send }
+    if busy_since(talk.activity).is_some() { .Stop } else { .Nowhere }
+}
+
+priv fn Screen.words_of_going(screen: Screen, talk: contract.conversation.Snapshot, going: Going) -> str {
+    if !screen.can_send(talk) { return "Wait for the connection" }
+    if going == .Stop { return "Stop the agent" }
+    if busy_since(talk.activity).is_some() { "Send for the next step" } else { "Send" }
+}
 
 priv fn show_going(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
     let look = screen.look
-    let empty = screen.composer.draft.is_empty() && screen.composer.attachments.is_empty()
-    let working = busy_since(talk.activity).is_some()
-    if working && screen.can_send(talk) && empty {
-        show_round(mut v, "stop", "Stop the agent", .Filled, look.theme.control(), look.theme.text, look, .Some(.Asked(.Tell(.Stop))))
-        return
+    let going = screen.going(talk)
+    let (ground, ink) = match going {
+        .Send => (look.theme.accent, look.theme.on_accent)
+        .Stop => (look.theme.control(), look.theme.text)
+        .Nowhere => (look.theme.surface.stepped(0.1), look.theme.quiet_text)
     }
-    let label = if !screen.can_send(talk) { "Wait for the connection" } else if working { "Send for the next step" } else { "Send" }
-    if empty || !screen.can_send(talk) {
-        show_round(mut v, "send", label, .Drawn(.View(.MoveUp)), look.theme.surface.stepped(0.1), look.theme.quiet_text, look, .None)
-        return
+    let stopping = gui.motion.travel(mut v, "stopping", if going == .Stop { 1.0 } else { 0.0 }, .Touch)
+    let style = v.style(ui.Style { radius: FOOT / 2.0, ..gui.parts.lit_control(ground, look.theme) }.with_focus_for(v.scope_id().child("going")))
+    v.stack("going", ui.Box { w: .Fixed(FOOT), h: .Fixed(FOOT), style }) { mut v =>
+        let words = screen.words_of_going(talk, going)
+        match going {
+            .Nowhere => v.describe(ui.DISABLED, words)
+            .Send => {
+                v.on_click(.Submitted)
+                v.describe_click_label(words)
+            }
+            .Stop => {
+                v.on_click(.Asked(.Tell(.Stop)))
+                v.describe_click_label(words)
+            }
+        }
+        v.row("sending", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 1.0 - stopping }) }) { mut v => icons.show(mut v, "icon", .View(.MoveUp), gui.tokens.ICON_MEDIUM, icons.Brush { ink: ink.ink() }) }
+        v.row("stopping", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: stopping }) }) { mut v =>
+            v.rect("icon", ui.Box { w: .Fixed(FILLED_SIGN), h: .Fixed(FILLED_SIGN), style: v.style(ui.Style { bg: .Some(ink.ink()), radius: gui.tokens.SPACE_HAIR }) })
+        }
     }
-    show_round(mut v, "send", label, .Drawn(.View(.MoveUp)), look.theme.accent, look.theme.on_accent, look, .Some(.Submitted))
 }
 
 priv const FILLED_SIGN: f32 = 10.0
@@ -93,23 +112,5 @@ fn show_stop(mut v: ui.View<Message>, key: str, label: str, look: gui.parts.Look
         v.on_click(message)
         v.describe_click_label(label)
         v.rect("icon", ui.Box { w: .Fixed(SMALL_FILLED_SIGN), h: .Fixed(SMALL_FILLED_SIGN), style: v.style(ui.Style { bg: .Some(ink.ink()), radius: gui.tokens.SPACE_HAIR }) })
-    }
-}
-
-priv fn show_round(mut v: ui.View<Message>, key: str, label: str, sign: Sign, ground: gui.theme.Rgb, ink: gui.theme.Rgb, look: gui.parts.Look, move message: Option<Message>) {
-    let id = v.scope_id().child(key)
-    let style = v.style(ui.Style { radius: FOOT / 2.0, ..gui.parts.lit_control(ground, look.theme) }.with_focus_for(id))
-    v.row(key, ui.Box { w: .Fixed(FOOT), h: .Fixed(FOOT), align: .Center, justify: .Center, style }) { mut v =>
-        match move message {
-            .Some(pressed) => {
-                v.on_click(pressed)
-                v.describe_click_label(label)
-            }
-            .None => v.describe(ui.DISABLED, label)
-        }
-        match sign {
-            .Drawn(icon) => icons.show(mut v, "icon", icon, gui.tokens.ICON_MEDIUM, icons.Brush { ink: ink.ink() })
-            .Filled => v.rect("icon", ui.Box { w: .Fixed(FILLED_SIGN), h: .Fixed(FILLED_SIGN), style: v.style(ui.Style { bg: .Some(ink.ink()), radius: gui.tokens.SPACE_HAIR }) })
-        }
     }
 }

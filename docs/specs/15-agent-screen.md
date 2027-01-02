@@ -136,6 +136,22 @@ against the commands the installed agent names:
 
 A command Vlad has never heard of is set in, so a new version of an agent never lacks anything.
 
+## The box where the person writes
+
+It is one surface. From top to bottom: what waits, the pictures, the draft, and one row of controls.
+
+- **What waits.** One line for each message, four at most before they scroll, and how many there are. A message Vlad keeps
+  can be taken back.
+- **Pictures.** Two rows at most before they scroll. Backspace in an empty draft takes the last one away.
+- **Model and effort.** One control and one panel. Up and Down go through models, Left and Right through efforts, Enter takes,
+  Escape leaves, and typing looks for a model. A choice shows as on its way until the agent confirms it. The agent does
+  not tell which efforts a model knows, so a refusal is told in the panel.
+- **Context.** A ring that follows every step of the main agent. It turns amber from 75 % and red from 90 %, and only then
+  has a number. Nothing is drawn while the agent has not told how much there is room for.
+- **Send and stop.** One control in one place. It sends when there is something to send, and else stops the agent.
+- **The vein.** While the agent works, a beat in the red of Vlad runs along the upper rim from its middle. With reduced
+  motion it only fades. At rest it is not there.
+
 ## What the screen does better
 
 - The place on the page never jumps. It follows the end only while the person is at the end.
