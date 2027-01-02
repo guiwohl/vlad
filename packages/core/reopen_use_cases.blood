@@ -1,0 +1,88 @@
+namespace core
+
+priv const END_OF_INPUT_TWICE: [u8; 2] = [4, 4]
+
+fn Subjects.reopen(mut subjects: Subjects, terminal: contract.TerminalId, when: contract.conversation.WhenToReopen, asker: Asker, now_ms: u64) -> Reaction {
+    if subjects.conversations.holds(terminal) { return Reaction.refusing(asker, refusal(.Failed, "This agent has its screen already.")) }
+    if subjects.hindrance_at(terminal) != .StartedWithoutIt { return Reaction.refusing(asker, refusal(.Failed, core.conversations.reason(subjects.hindrance_at(terminal)))) }
+    subjects.reopening.ask(terminal, when, asker, now_ms)
+    subjects.look_at_reopening(now_ms)
+}
+
+fn Subjects.look_at_reopening(mut subjects: Subjects, now_ms: u64) -> Reaction {
+    let reaction = Reaction.none()
+    for terminal in subjects.reopening.due(now_ms) {
+        let .Some(process) = subjects.terminals.process_of(terminal) else {
+            reaction.then(subjects.reopening.finish(terminal, core.reopening.hindered(.Uncertain)))
+            continue
+        }
+        reaction.requests.push(.Errand(.Reopening(core.reopening.Errand { terminal, process })))
+    }
+    reaction
+}
+
+fn Subjects.claude_looked_at(mut subjects: Subjects, happening: core.reopening.Happening, now_ms: u64) -> Reaction {
+    let terminal = happening.terminal
+    match subjects.reopening.step_of(terminal) {
+        .None => Reaction.none()
+        .Some(.Looking) => subjects.end_if_at_rest(terminal, happening.in_front, now_ms)
+        .Some(.Ending { claude, until_ms }) => {
+            if happening.in_front == .OwnShell && subjects.organisation.is_shell(terminal) { return subjects.type_claude_again(terminal, claude) }
+            if now_ms < until_ms {
+                subjects.reopening.look_later(terminal, now_ms)
+                return Reaction.none()
+            }
+            subjects.reopening.finish(terminal, core.reopening.hindered(.DidNotEnd))
+        }
+    }
+}
+
+priv fn Subjects.end_if_at_rest(mut subjects: Subjects, terminal: contract.TerminalId, in_front: core.reopening.InFront, now_ms: u64) -> Reaction {
+    let .Claude(claude) = in_front else { return subjects.reopening.finish(terminal, core.reopening.hindered(.Uncertain)) }
+    let obstacle = subjects.obstacle_at(terminal, claude)
+    if obstacle is .Some(found) {
+        if !core.reopening.passes_by_itself(found) || !subjects.reopening.waits_for_rest(terminal) { return subjects.reopening.finish(terminal, core.reopening.hindered(found)) }
+        subjects.reopening.look_later(terminal, now_ms)
+        return subjects.reopening.tell(terminal, .WillFollow)
+    }
+    subjects.reopening.end(terminal, claude, now_ms)
+    Reaction.asking(.Terminal(core.terminals.Request { terminal, action: .Input(END_OF_INPUT_TWICE.to_vec()) }))
+}
+
+priv fn Subjects.obstacle_at(subjects: Subjects, terminal: contract.TerminalId, claude: core.reopening.Claude) -> Option<contract.conversation.Obstacle> {
+    if subjects.hindrance_at(terminal) != .StartedWithoutIt { return .Some(.Uncertain) }
+    if claude.said is .Kept(conversation) && subjects.converses_elsewhere(terminal, conversation) { return .Some(.Uncertain) }
+    if subjects.organisation.is_shell(terminal) && subjects.line_to(claude).is_none() { return .Some(.StartedItsOwnWay) }
+    core.reopening.obstacle_to(claude, core.reopening.box_in(subjects.terminals.shown_rows(terminal)))
+}
+
+fn Subjects.start_claude_again(mut subjects: Subjects, terminal: contract.TerminalId, now_ms: u64) -> Option<Reaction> {
+    let .Ending { claude, .. } = subjects.reopening.step_of(terminal)? else { return .None }
+    if subjects.organisation.is_shell(terminal) { return .None }
+    let conversation: Option<str> = if claude.said is .Kept(id) { .Some(id.clone()) } else { .None }
+    let launch = subjects.organisation.go_on_with(terminal, conversation, start_commands(subjects.settings), now_ms)?
+    let reaction = subjects.terminals.start_again(terminal, launch)
+    reaction.then(subjects.reopening.finish(terminal, .Reopened))
+    .Some(reaction)
+}
+
+priv fn Subjects.type_claude_again(mut subjects: Subjects, terminal: contract.TerminalId, claude: core.reopening.Claude) -> Reaction {
+    let .Some(line) = subjects.line_to(claude) else { return subjects.reopening.finish(terminal, core.reopening.hindered(.StartedItsOwnWay)) }
+    let reaction = Reaction.asking(.Terminal(core.terminals.Request { terminal, action: .Input(std.bytes.of_str(line)) }))
+    reaction.then(subjects.reopening.finish(terminal, .Reopened))
+    reaction
+}
+
+priv fn Subjects.line_to(subjects: Subjects, claude: core.reopening.Claude) -> Option<str> {
+    let equipment = subjects.conversations.equipment()?
+    let options = core.reopening.words_that_stay(claude.options)?
+    let started = claude.program.clone()
+    started.append_move(options)
+    if core.terminals.words_without_secrets(started) != started { return .None }
+    let socket = socket_of_feed(equipment)
+    let words: Vec<str> = ["env", "${socket.name}=${socket.value}"]
+    words.append_move(started)
+    words.append_move(["--plugin-dir", equipment.folder.clone()])
+    if claude.said is .Kept(conversation) { words.append_move(["--resume", conversation.clone()]) }
+    typed_line(words)
+}

@@ -1,0 +1,110 @@
+namespace core.reopening
+
+pub const MOST_TIME_TO_END_MS: u64 = 8_000
+
+priv const BETWEEN_LOOKS_MS: u64 = 1_000
+
+priv const BETWEEN_LOOKS_AT_THE_END_MS: u64 = 250
+
+@derive(Copy, Eq, Show) pub enum Standing { Resting, Working, WaitingForThePerson, RunningCommands, Untold }
+
+@derive(Eq, Show) pub enum Said {
+    Kept { conversation: str }
+    Nothing
+    Untold
+}
+
+@derive(Eq, Show) pub struct Claude { pub program: Vec<str>, pub options: Vec<str>, pub standing: Standing, pub said: Said }
+
+@derive(Eq, Show) pub enum InFront {
+    Claude { claude: Claude }
+    OwnShell
+    SomethingElse
+}
+
+@derive(Copy, Eq) pub struct Errand { pub terminal: contract.TerminalId, pub process: u32 }
+
+@derive(Eq, Show) pub struct Happening { pub terminal: contract.TerminalId, pub in_front: InFront }
+
+@derive(Eq) pub enum Step {
+    Looking
+    Ending { claude: Claude, until_ms: u64 }
+}
+
+pub struct Act {
+    pub terminal: contract.TerminalId
+    pub askers: Vec<core.Asker>
+    pub when: contract.conversation.WhenToReopen
+    pub step: Step
+    priv look_at_ms: Option<u64>
+}
+
+pub struct State { priv acts: Vec<Act> }
+
+pub fn State.idle() -> State { State { acts: [] } }
+
+pub fn State.ask(mut state: State, terminal: contract.TerminalId, when: contract.conversation.WhenToReopen, asker: core.Asker, now_ms: u64) {
+    let .Some(at) = state.place_of(terminal) else {
+        state.acts.push(Act { terminal, askers: [asker], when, step: .Looking, look_at_ms: .Some(now_ms) })
+        return
+    }
+    state.acts[at].askers.push(asker)
+    if when == .WhenItRests { state.acts[at].when = when }
+    if state.acts[at].step is .Looking { state.acts[at].look_at_ms = .Some(now_ms) }
+}
+
+pub fn State.step_of(state: State, terminal: contract.TerminalId) -> Option<Step> {
+    let at = state.place_of(terminal)?
+    .Some(state.acts[at].step.clone())
+}
+
+pub fn State.waits_for_rest(state: State, terminal: contract.TerminalId) -> bool {
+    let .Some(at) = state.place_of(terminal) else { return false }
+    state.acts[at].when == .WhenItRests
+}
+
+pub fn State.end(mut state: State, terminal: contract.TerminalId, claude: Claude, now_ms: u64) {
+    let .Some(at) = state.place_of(terminal) else { return }
+    state.acts[at].step = .Ending { claude: claude.clone(), until_ms: now_ms + MOST_TIME_TO_END_MS }
+    state.acts[at].look_at_ms = .Some(now_ms + BETWEEN_LOOKS_AT_THE_END_MS)
+}
+
+pub fn State.look_later(mut state: State, terminal: contract.TerminalId, now_ms: u64) {
+    let .Some(at) = state.place_of(terminal) else { return }
+    let pause = if state.acts[at].step is .Looking { BETWEEN_LOOKS_MS } else { BETWEEN_LOOKS_AT_THE_END_MS }
+    state.acts[at].look_at_ms = .Some(now_ms + pause)
+}
+
+pub fn State.tell(mut state: State, terminal: contract.TerminalId, told: contract.conversation.Reopening) -> core.Reaction {
+    let reaction = core.Reaction.none()
+    let .Some(at) = state.place_of(terminal) else { return reaction }
+    for asker in std.mem.take(mut state.acts[at].askers) {
+        reaction.then(core.Reaction.answering(asker, .Conversation(.Reopening(told.clone()))))
+    }
+    reaction
+}
+
+pub fn State.finish(mut state: State, terminal: contract.TerminalId, told: contract.conversation.Reopening) -> core.Reaction {
+    let reaction = state.tell(terminal, told)
+    state.acts.retain { act => act.terminal != terminal }
+    reaction
+}
+
+pub fn State.next_deadline(state: State) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for act in state.acts { earliest = core.sooner(earliest, act.look_at_ms) }
+    earliest
+}
+
+pub fn State.due(mut state: State, now_ms: u64) -> Vec<contract.TerminalId> {
+    let due: Vec<contract.TerminalId> = []
+    for act in mut state.acts {
+        let .Some(at_ms) = act.look_at_ms else { continue }
+        if at_ms > now_ms { continue }
+        act.look_at_ms = .None
+        due.push(act.terminal)
+    }
+    due
+}
+
+priv fn State.place_of(state: State, terminal: contract.TerminalId) -> Option<u64> { state.acts.find_index { act => act.terminal == terminal } }

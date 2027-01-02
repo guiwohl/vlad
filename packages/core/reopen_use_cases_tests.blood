@@ -1,0 +1,200 @@
+namespace core
+
+priv const ENDS: str = "\u{4}\u{4}"
+
+priv const EMPTY_BOX: str = "\x1b[2J\x1b[H────────────\r\n❯\u{a0}\r\n────────────\r\n"
+
+priv const FULL_BOX: str = "\x1b[2J\x1b[H────────────\r\n❯\u{a0}half a thought\r\n────────────\r\n"
+
+priv struct Tab { core: Core, offset: u64, asked: u64 }
+
+priv fn resting() -> core.reopening.Claude {
+    core.reopening.Claude { program: ["claude"], options: ["--dangerously-skip-permissions"], standing: .Resting, said: .Kept(TOLD) }
+}
+
+priv fn a_tab(program: contract.organisation.Program, settings_text: str) -> Tab {
+    let (process, _) = tab_of(program, settings_text, true)
+    let _ = process.happened(occurred(2, .Opened { process: 7 }), 0)
+    process.subjects.conversations.forget(terminal(2))
+    let tab = Tab { core: process, offset: 0, asked: 50 }
+    tab.shows(EMPTY_BOX)
+    tab
+}
+
+priv fn a_shell_with_claude(settings_text: str) -> Tab {
+    let tab = a_tab(.Shell, settings_text)
+    let _ = tab.core.happened(guest_seen(["claude"], .Some(TOLD)), 500)
+    tab
+}
+
+priv fn Tab.shows(mut tab: Tab, text: str) {
+    let _ = prints(mut tab.core, tab.offset, text, 100)
+    tab.offset += text.len()
+}
+
+priv fn Tab.reopen(mut tab: Tab, when: contract.conversation.WhenToReopen, now_ms: u64) -> Vec<Request> {
+    tab.asked += 1
+    ask(mut tab.core, FIRST, tab.asked, .Conversation { terminal: terminal(2), command: .Reopen(when) }, now_ms)
+}
+
+priv fn Tab.sees(mut tab: Tab, in_front: core.reopening.InFront, now_ms: u64) -> Vec<Request> {
+    tab.core.happened(.Reopening(core.reopening.Happening { terminal: terminal(2), in_front: in_front.clone() }), now_ms)
+}
+
+priv fn Tab.told(mut tab: Tab) -> Vec<contract.conversation.Reopening> {
+    let told: Vec<contract.conversation.Reopening> = []
+    for message in heard(mut tab.core, FIRST) {
+        if message is .Reply { outcome: .Done(.Conversation(.Reopening(found))), .. } { told.push(found.clone()) }
+    }
+    told
+}
+
+priv fn looks_in(requests: Vec<Request>) -> u64 { requests.count { request => request is .Errand(.Reopening(_)) } }
+
+priv fn words_started(requests: Vec<Request>) -> Vec<str> {
+    for request in requests {
+        if request is .Terminal(asked) && asked.action is .StartAgain(launch) && launch.program is .Command(words) { return words.clone() }
+    }
+    []
+}
+
+test "a Claude at rest is ended as a person would, and goes on in its tab with its conversation and the mod" {
+    let tab = a_tab(.Agent(.Claude), ON)
+    assert looks_in(tab.reopen(.Now, 1_000)) == 1
+    assert typed_in(tab.sees(.Claude(resting()), 1_010)) == .Some(ENDS)
+    assert tab.told().is_empty()
+    let again = tab.core.happened(occurred(2, .Ended(.Exited(0))), 1_500)
+    let words = words_started(again)
+    assert words[words.len() - 4..].to_vec() == ["--resume", TOLD, "--plugin-dir", "/run/mod"]
+    assert tab.told() == [contract.conversation.Reopening.Reopened]
+    assert tab.core.subjects.conversation_of(terminal(2)).feed == .Coming
+}
+
+test "a Claude that does not come back leaves its tab as it ended, and its conversation is the one that is started again" {
+    let tab = a_tab(.Agent(.Claude), ON)
+    let _ = tab.reopen(.Now, 1_000)
+    let _ = tab.sees(.Claude(resting()), 1_010)
+    let _ = tab.core.happened(occurred(2, .Ended(.Exited(0))), 1_500)
+    let failed = tab.core.happened(occurred(2, .Ended(.Exited(1))), 2_000)
+    assert words_started(failed).is_empty() && tab.core.subjects.terminals.has_ended(terminal(2))
+    let words = words_started(ask(mut tab.core, FIRST, 90, .Terminal { terminal: terminal(2), command: .Restart }, 3_000))
+    assert words.contains("--resume") && words.contains(TOLD)
+}
+
+test "a Claude typed in a shell is brought back by the shell, with the words it was started with" {
+    let tab = a_shell_with_claude(ON)
+    let _ = tab.reopen(.Now, 1_000)
+    assert typed_in(tab.sees(.Claude(resting()), 1_010)) == .Some(ENDS)
+    let typed = typed_in(tab.sees(.OwnShell, 1_400))
+    assert typed == .Some("env 'VLAD_FEED_SOCKET=/run/feed.sock' claude --dangerously-skip-permissions --plugin-dir /run/mod --resume $TOLD\r")
+    assert tab.told() == [contract.conversation.Reopening.Reopened]
+}
+
+test "a Claude to which nothing was said begins anew" {
+    let tab = a_tab(.Agent(.Claude), ON)
+    let _ = tab.reopen(.Now, 1_000)
+    let _ = tab.sees(.Claude(core.reopening.Claude { said: .Nothing, ..resting() }), 1_010)
+    let words = words_started(tab.core.happened(occurred(2, .Ended(.Exited(0))), 1_500))
+    assert words.contains("--session-id") && !words.contains("--resume")
+}
+
+test "nothing is ended while something is in the way, and it is said" {
+    let cases: Vec<(core.reopening.InFront, contract.conversation.Obstacle)> = [
+        (.Claude(core.reopening.Claude { standing: .Working, ..resting() }), .Working)
+        (.Claude(core.reopening.Claude { standing: .WaitingForThePerson, ..resting() }), .WaitingForThePerson)
+        (.Claude(core.reopening.Claude { standing: .RunningCommands, ..resting() }), .RunningCommands)
+        (.Claude(core.reopening.Claude { standing: .Untold, ..resting() }), .Uncertain)
+        (.Claude(core.reopening.Claude { said: .Untold, ..resting() }), .Uncertain)
+        (.SomethingElse, .Uncertain)
+    ]
+    for (in_front, obstacle) in cases {
+        let tab = a_tab(.Agent(.Claude), ON)
+        let _ = tab.reopen(.Now, 1_000)
+        assert tab.sees(in_front, 1_010).is_empty()
+        assert tab.told() == [core.reopening.hindered(obstacle)]
+    }
+}
+
+test "unsent words in the box are never lost" {
+    let tab = a_tab(.Agent(.Claude), ON)
+    tab.shows(FULL_BOX)
+    let _ = tab.reopen(.Now, 1_000)
+    assert tab.sees(.Claude(resting()), 1_010).is_empty()
+    assert tab.told() == [core.reopening.hindered(.UnsentWords)]
+}
+
+test "a Claude typed with words Vlad does not know, or with a secret, is left alone" {
+    for options in [["--made-up", "x"], ["--settings", "{\"token\":1}"]] {
+        let tab = a_shell_with_claude(ON)
+        let _ = tab.reopen(.Now, 1_000)
+        assert tab.sees(.Claude(core.reopening.Claude { options: options.to_vec(), ..resting() }), 1_010).is_empty()
+        assert tab.told() == [core.reopening.hindered(.StartedItsOwnWay)]
+    }
+}
+
+test "one that works is reopened when it finishes, if that was asked" {
+    let tab = a_tab(.Agent(.Claude), ON)
+    let _ = tab.reopen(.WhenItRests, 1_000)
+    let works = core.reopening.Claude { standing: .Working, ..resting() }
+    assert tab.sees(.Claude(works.clone()), 1_010).is_empty()
+    assert tab.told() == [contract.conversation.Reopening.WillFollow]
+    assert looks_in(tab.core.time_passed(1_500)) == 0 && looks_in(tab.core.time_passed(2_010)) == 1
+    assert tab.sees(.Claude(works), 2_020).is_empty() && tab.told().is_empty()
+    assert looks_in(tab.core.time_passed(3_020)) == 1
+    assert typed_in(tab.sees(.Claude(resting()), 3_030)) == .Some(ENDS)
+}
+
+test "two acts at once count as one" {
+    let tab = a_tab(.Agent(.Claude), ON)
+    let _ = tab.reopen(.Now, 1_000)
+    let _ = tab.sees(.Claude(resting()), 1_010)
+    assert looks_in(tab.reopen(.Now, 1_020)) == 0
+    let _ = tab.core.happened(occurred(2, .Ended(.Exited(0))), 1_500)
+    assert tab.told() == [contract.conversation.Reopening.Reopened, .Reopened]
+    assert tab.sees(.Claude(resting()), 1_600).is_empty()
+}
+
+test "a Claude that does not end is left as it is" {
+    let tab = a_tab(.Agent(.Claude), ON)
+    let _ = tab.reopen(.Now, 1_000)
+    let _ = tab.sees(.Claude(resting()), 1_010)
+    assert tab.sees(.Claude(resting()), 5_000).is_empty() && tab.told().is_empty()
+    assert tab.sees(.Claude(resting()), 9_010).is_empty()
+    assert tab.told() == [core.reopening.hindered(.DidNotEnd)]
+    assert words_started(tab.core.happened(occurred(2, .Ended(.Exited(0))), 12_000)).is_empty()
+}
+
+test "with the setting off, or for a program that is no Claude, nothing is looked at" {
+    for (program, settings_text) in [(contract.organisation.Program.Agent(.Claude), ""), (.Agent(.Codex), ON), (.Shell, ON)] {
+        let tab = a_tab(program, settings_text)
+        assert looks_in(tab.reopen(.Now, 1_000)) == 0
+    }
+}
+
+test "a conversation another tab holds is left alone" {
+    let tab = a_shell_with_claude(ON)
+    let place = contract.organisation.TabPlace { space: contract.SpaceId { number: 1 }, index: 1 }
+    let _ = organise(mut tab.core, 3, .CreateTab { place, program: .Shell })
+    let _ = tab.core.happened(occurred(3, .Opened { process: 8 }), 0)
+    let _ = tab.core.happened(occurred(3, seen(.Guest, 43, ["claude"], .Some(SEEN_ELSEWHERE))), 0)
+    let _ = tab.reopen(.Now, 1_000)
+    assert tab.sees(.Claude(core.reopening.Claude { said: .Kept(SEEN_ELSEWHERE), ..resting() }), 1_010).is_empty()
+    assert tab.told() == [core.reopening.hindered(.Uncertain)]
+}
+
+priv const SEEN_ELSEWHERE: str = "0199a1b2-0000-7000-8000-00000000000e"
+
+test "a shell with a Claude that began without the screen says so, and is plain again when it leaves" {
+    let tab = a_shell_with_claude(ON)
+    assert tab.core.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .StartedWithoutIt, .. }
+    let _ = tab.core.happened(shell_seen(), 3_000)
+    assert tab.core.subjects.conversation_of(terminal(2)).feed is .NotOffered { hindrance: .NoAgent, .. }
+}
+
+test "who looks at a shell is told when a Claude without the screen comes and goes" {
+    let tab = a_shell_with_claude(ON)
+    let _ = say(mut tab.core, FIRST, .Subscribe(.Conversation(terminal(2))), 600)
+    let _ = heard(mut tab.core, FIRST)
+    let _ = tab.core.happened(shell_seen(), 3_000)
+    assert heard(mut tab.core, FIRST).any({ message => message is .Snapshot { state: .Conversation { snapshot, .. }, .. } && snapshot.feed is .NotOffered { hindrance: .NoAgent, .. } })
+}
