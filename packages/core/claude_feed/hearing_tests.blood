@@ -46,3 +46,53 @@ test "a compaction that ends without a summary is given up" {
     let summary = r#"{"kind":"row","door":"compaction","row":"r1","message":{"type":"user","content":"In short"}}"#
     assert heard([begun, summary, idle]).count({ event => event is .CompactionGivenUp }) == 0
 }
+
+priv fn row_by(door: str, words: str) -> str { "{\"kind\":\"row\",\"door\":\"$door\",\"row\":\"r-$door\",\"message\":{\"type\":\"user\",\"content\":\"$words\"}}" }
+
+priv const ENDED_SCRIPT: str = "<event kind='repl-eval' eval='1' status='settled'></event>"
+
+priv const WORDS_OF_A_HELPER: str = "Another Claude session sent a message:\\n<agent-message from='tests'>\\nAll green\\n</agent-message>\\n\\nNot typed by the person."
+
+test "only what the person wrote waits in the queue" {
+    let events = heard([row_by("queue", ENDED_SCRIPT), row_by("queue", WORDS_OF_A_HELPER), row_by("queue", "and the tests")])
+    assert events == [conversation.Event.QueueIs(["and the tests"])]
+}
+
+test "what a program told the agent is not a prompt of the person" {
+    let began = "{\"kind\":\"turn-start\",\"turn\":\"t2\",\"text\":\"$ENDED_SCRIPT\"}"
+    assert heard([row_by("prompt", ENDED_SCRIPT)]).is_empty()
+    assert heard([began]).count({ event => event is .Prompted { .. } }) == 0
+}
+
+test "words of another session are told as a notice without their wrapping" {
+    for door in ["prompt", "delivery"] {
+        let prompts = [prompt.clone() for event in heard([row_by(door, WORDS_OF_A_HELPER)]) if event is .Prompted { prompt, .. }]
+        assert prompts == [conversation.Prompt { speaker: .Notice, text: "All green", pictures: [] }]
+    }
+}
+
+test "a compaction is given up when the agent takes up a tool again" {
+    let begun = r#"{"kind":"hook","name":"PreCompact","told":{}}"#
+    let tool = r#"{"kind":"tool-start","call":"c2","tool":"Bash","input":{"command":"ls"}}"#
+    let of_a_helper = r#"{"kind":"tool-start","agent":"a1","call":"c3","tool":"Bash","input":{"command":"ls"}}"#
+    assert heard([begun.clone(), of_a_helper]).count({ event => event is .CompactionGivenUp }) == 0
+    assert heard([begun, tool.clone(), tool]).count({ event => event is .CompactionGivenUp }) == 1
+}
+
+priv const ASKED_POLL: str = r#"{"kind":"piece","turn":"t1","step":1,"block":1,"part":"tool","call":"c9","tool":"Poll","text":""}"#
+
+test "a call whose end only its result tells is over" {
+    let result = r#"{"kind":"row","door":"tool-result","row":"r1","message":{"type":"user","content":[{"type":"tool_result","tool_use_id":"c9","content":[{"type":"text","text":"nothing new"}]}]}}"#
+    let endings = [outcome.clone() for event in heard([ASKED_POLL, result]) if event is .CallEnded { outcome, .. }]
+    assert endings == [conversation.Outcome.Succeeded { output: "nothing new", pictures: [] }]
+    let failed = r#"{"kind":"row","door":"tool-result","row":"r1","message":{"type":"user","content":[{"type":"tool_result","tool_use_id":"c9","is_error":true,"content":"refused"}]}}"#
+    let failures = [outcome.clone() for event in heard([ASKED_POLL, failed]) if event is .CallEnded { outcome, .. }]
+    assert failures == [conversation.Outcome.Failed("refused")]
+}
+
+test "a thought whose words are withheld is over when its message is" {
+    let thinking = r#"{"kind":"piece","turn":"t1","step":1,"block":0,"part":"thinking","text":""}"#
+    let message = r#"{"kind":"row","door":"response","row":"r1","message":{"type":"assistant","content":[{"type":"thinking","thinking":""}]}}"#
+    assert heard([thinking, message.clone()]).count({ event => event is .WroteWhole { voice: .Thought, .. } }) == 1
+    assert heard([message]).is_empty()
+}
