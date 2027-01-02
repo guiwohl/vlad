@@ -33,7 +33,7 @@ class Terminal:
         self.type(text)
         time.sleep(0.4)
         entered = time.monotonic()
-        self.press("Enter")
+        self._run("send-keys", "-t", self.name, "Enter")
         return entered
 
     def title(self):

@@ -1,5 +1,7 @@
 import json
+import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -74,9 +76,9 @@ trust_level = "trusted"
         _wait_for_socket(socket, process)
         return Server(process, socket)
 
-    def terminal(self, *words, program=CODEX, **extra):
+    def terminal(self, *words, program=CODEX, folder=None, **extra):
         self.terminals += 1
-        return Terminal(self.run / "tmux.sock", f"t{self.terminals}", [program, *words], self.environment(**extra), self.project)
+        return Terminal(self.run / "tmux.sock", f"t{self.terminals}", [program, *words], self.environment(**extra), folder or self.project)
 
     def client(self, socket, name="vlad"):
         client = Client(socket, name)
@@ -85,6 +87,19 @@ trust_level = "trusted"
 
     def command(self, *words, **extra):
         return subprocess.run([CODEX, *words], cwd=self.project, env=self.environment(**extra), capture_output=True, text=True, timeout=60)
+
+    def processes(self):
+        marker = f"CODEX_HOME={self.codex_home}".encode()
+        for process in Path("/proc").iterdir():
+            if not process.name.isdigit() or int(process.name) == os.getpid():
+                continue
+            try:
+                surroundings = (process / "environ").read_bytes().split(b"\0")
+                words = (process / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if marker in surroundings:
+                yield int(process.name), words, surroundings
 
     def close(self):
         for client in self.clients:
@@ -98,7 +113,15 @@ trust_level = "trusted"
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=10)
+        self._end_the_rest()
         self.model.close()
+
+    def _end_the_rest(self):
+        for pid, _, _ in list(self.processes()):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def remove(self):
         shutil.rmtree(self.root, ignore_errors=True)
