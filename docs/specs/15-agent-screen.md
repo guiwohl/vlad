@@ -149,8 +149,10 @@ It is one surface. From top to bottom: what waits, the pictures, the draft, and 
 - **Context.** A ring that follows every step of the main agent. It turns amber from 75 % and red from 90 %, and only then
   has a number. Nothing is drawn while the agent has not told how much there is room for.
 - **Send and stop.** One control in one place. It sends when there is something to send, and else stops the agent.
-- **The vein.** While the agent works, a beat in the red of Vlad runs along the upper rim from its middle. With reduced
-  motion it only fades. At rest it is not there.
+- **The light.** While the agent works, one light in the red of Vlad travels round the whole rim of the box, corners
+  included, at one speed by the length of the rim: once in 3.5 seconds, with a long tail and a soft head. It follows the
+  clock and not the frames, and only its own layer is drawn anew. It comes and goes by fading, where it is. With reduced
+  motion the rim stands softly lit. At rest it is not there and nothing is drawn.
 
 ## What the screen does better
 
