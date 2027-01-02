@@ -97,7 +97,10 @@ against the commands the installed agent names:
 1. **Native.** Vlad has its own drawing for it.
 2. **Set in.** The agent draws it in the terminal alone, such as signing in, trusting a folder or a rare panel. The
    screen then shows that part of the living terminal in a sheet over the conversation, with the keys going to it, and
-   closes it when the agent is done. Nobody has to turn the view for it.
+   closes it when the agent is done. Nobody has to turn the view for it. The terminal keeps its size. Escape goes to
+   the agent. The button of the sheet and the switch leave without closing the panel, and a line in the conversation
+   then says that the agent waits in the terminal. An agent that has not begun to speak after a few seconds is set in
+   too, since it may be asking to sign in or to trust a folder.
 3. **Not there.** Empty. An item may not be released in this class.
 
 A command Vlad has never heard of is set in, so a new version of an agent never lacks anything.
