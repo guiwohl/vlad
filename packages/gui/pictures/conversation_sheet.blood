@@ -1,0 +1,182 @@
+namespace gui.pictures.conversation_sheet
+
+@derive(Copy, Eq, Show)
+pub enum Shown {
+    Empty, Finished, Working, Thinking, Writing, Tools, Difference, Plan, Helpers, PermissionChange, PermissionCommand, Held, Question, Trouble, Lost, Queue, LongDraft, Pictures, Commands, Files, Selection, Above
+}
+
+@derive(Copy, Eq, Show)
+pub enum Width { Wide, Narrow }
+
+pub fn Shown.name(shown: Shown) -> str {
+    match shown {
+        .Empty => "empty"
+        .Finished => "finished"
+        .Working => "working"
+        .Thinking => "thinking"
+        .Writing => "writing"
+        .Tools => "tools"
+        .Difference => "difference"
+        .Plan => "plan"
+        .Helpers => "helpers"
+        .PermissionChange => "permission-change"
+        .PermissionCommand => "permission-command"
+        .Held => "permission-held"
+        .Question => "question"
+        .Trouble => "trouble"
+        .Lost => "lost"
+        .Queue => "queue"
+        .LongDraft => "long-draft"
+        .Pictures => "pictures"
+        .Commands => "commands"
+        .Files => "files"
+        .Selection => "selection"
+        .Above => "above"
+    }
+}
+
+pub fn Width.name(width: Width) -> str {
+    match width {
+        .Wide => "wide"
+        .Narrow => "narrow"
+    }
+}
+
+priv fn Width.size(width: Width) -> ui.Size {
+    match width {
+        .Wide => ui.Size { w: 1040.0, h: 800.0 }
+        .Narrow => ui.Size { w: 430.0, h: 760.0 }
+    }
+}
+
+priv fn at(milliseconds: u64) -> std.time.Instant { std.time.Instant { ns: 20_000_000_000 + milliseconds * 1_000_000 } }
+
+pub fn render(theme: gui.theme.Theme, shown: Shown, width: Width) -> image.Image needs { ui.WindowHost } fails { gui.pictures.RenderError } {
+    let size = width.size()
+    gui.pictures.render(size, theme, { mut window => staged(shown, size, theme, mut window) }) { screen, mut v =>
+        v.scope("conversation", { move _ => gui.pictures.Silent.Nothing }) { mut v => gui.conversation.draw(screen, mut v) }
+    }?
+}
+
+priv fn staged(shown: Shown, size: ui.Size, theme: gui.theme.Theme, mut window: ui.Window) -> gui.conversation.Screen needs { ui.WindowHost } {
+    let screen = gui.conversation.Screen.of(conversation_of(shown), gui.parts.Look { theme, motion: .Reduced })
+    if shown is .Pictures { give_pictures(mut screen, mut window) }
+    provide { gui.markdown.WindowRuler(window) } {
+        screen.arrange(size, at(0))
+        act(shown, mut screen)
+        for step in 1..5 { screen.arrange(size, at(step * 500)) }
+        if shown is .Held { type_words(mut screen, " a") }
+        if shown is .Selection { select(mut screen) }
+        screen.arrange(size, at(2600))
+    }
+    screen
+}
+
+priv fn conversation_of(shown: Shown) -> gui.conversation.Conversation {
+    let sent = gui.pictures.conversation_samples.sent(gui.pictures.conversation_samples.FIRST_REQUEST)
+    let steps = gui.pictures.conversation_samples.every_step()
+    let items: Vec<gui.conversation.Item> = match shown {
+        .Empty => []
+        .Finished | .LongDraft | .Commands | .Files | .Selection | .Above => gui.pictures.conversation_samples.two_turns()
+        .Working | .Plan | .Queue | .Lost => {
+            steps.truncate(6)
+            steps.push(gui.conversation.Step { deed: .Ran { command: "cargo test", output: "" }, outcome: .Going, seconds: 12 })
+            [sent, .Said { text: "I will look at who reads the queue first, and then write a test that loses an event.", speech: .Whole }, .Work { steps, course: .Going }]
+        }
+        .PermissionChange | .PermissionCommand | .Held | .Question => {
+            steps.truncate(4)
+            [sent, .Work { steps, course: .Finished }, .Said { text: "Two threads read the same queue. Whichever wakes first takes the event, so the window misses it. I want to give the queue one reader.", speech: .Whole }]
+        }
+        .Thinking => [sent, .Work { steps: [gui.conversation.Step { deed: .Thought { text: "Two readers on one queue would explain why it only happens under load.\nFirst see who calls next, then write a test that fails." }, outcome: .Going, seconds: 7 }], course: .Going }]
+        .Writing => [sent, .Work { steps, course: .Finished }, .Said { text: gui.pictures.conversation_samples.ANSWER[..760].clone(), speech: .Arriving }]
+        .Tools | .Difference => gui.pictures.conversation_samples.finished_turn()
+        .Helpers => [sent, .Work { steps: gui.pictures.conversation_samples.helpers(), course: .Going }]
+        .Trouble => {
+            steps.truncate(3)
+            [sent, .Work { steps, course: .Finished }, .Trouble { title: "The service did not answer", advice: "Nothing was changed. Send the message again, or choose another model below." }]
+        }
+        .Pictures => []
+    }
+    let conversation = gui.pictures.conversation_samples.holding(items)
+    if shown is .Working | .Plan | .Queue | .Lost | .Thinking | .Writing | .Helpers | .PermissionChange | .PermissionCommand | .Held | .Question { conversation.session = .Working { seconds: 42 } }
+    if shown is .Plan | .Helpers { conversation.tasks = gui.pictures.conversation_samples.tasks() }
+    if shown is .Queue { conversation.queue = ["Then measure it with 10 000 changes", "And write two lines about it in the README"] }
+    if shown is .Lost { conversation.link = .Lost { seconds_until_retry: 8 } }
+    conversation
+}
+
+priv fn key(item: u64, part: u64) -> gui.flow.Key { gui.flow.Key { item, part } }
+
+priv fn type_words(mut screen: gui.conversation.Screen, text: str) { let _ = screen.update(.Draft(.Typed(text.clone()))) }
+
+priv const LONG_DRAFT: str = "Before you go on, three things:\n\n1. Keep the polling fallback, but let it read only the folders that changed since the last time.\n2. Look at @src/watch/folder.rs as well. It opens every file to see whether it is a folder.\n3. Say in the README what a listener can expect: once per file, at most 20 ms late.\n\nDo not touch the window yet. I want to see the numbers first, and then decide whether the list should be drawn again at every change or only at the end.\n\nIf something is unclear, ask."
+
+priv fn act(shown: Shown, mut screen: gui.conversation.Screen) {
+    match shown {
+        .Tools => {
+            screen.open(key(1, 0))
+            screen.open(key(1, 1))
+            screen.open(key(1, 13))
+            screen.open(key(1, 22))
+            let _ = screen.update(.Flow(.Scrolled { down: -4000.0 }))
+        }
+        .Difference => {
+            screen.open(key(1, 0))
+            screen.open(key(1, 16))
+            let _ = screen.update(.Flow(.Scrolled { down: -4000.0 }))
+        }
+        .Helpers | .Thinking => {
+            screen.open(key(1, 0))
+            if shown == .Thinking { screen.open(key(1, 1)) }
+        }
+        .Plan => { let _ = screen.update(.TasksTurned) }
+        .PermissionChange => screen.ask(.Some(gui.pictures.conversation_samples.change_asked()))
+        .PermissionCommand => screen.ask(.Some(gui.pictures.conversation_samples.command_asked()))
+        .Question => screen.ask(.Some(gui.pictures.conversation_samples.question_asked()))
+        .Held => type_words(mut screen, "And keep the old")
+        .LongDraft => type_words(mut screen, LONG_DRAFT)
+        .Commands => type_words(mut screen, "/")
+        .Files => {
+            type_words(mut screen, "Look at ")
+            type_words(mut screen, "@wat")
+        }
+        .Above => { let _ = screen.update(.Flow(.Scrolled { down: -600.0 })) }
+        _ => {}
+    }
+}
+
+priv fn select(mut screen: gui.conversation.Screen) {
+    let _ = screen.update(.Flow(.Pressed { x: 300.0, y: 76.0, clicks: 1, reach: .Place }))
+    let _ = screen.update(.Flow(.Moved { x: 520.0, y: 330.0 }))
+    let _ = screen.update(.Flow(.Released))
+}
+
+priv fn give_pictures(mut screen: gui.conversation.Screen, mut window: ui.Window) needs { ui.WindowHost } {
+    let first = gui.conversation.Attachment { name: "hills.png", image: .Some(window.upload_image(hills(0.0), SIDE, SIDE)) }
+    let second = gui.conversation.Attachment { name: "hills at night.png", image: .Some(window.upload_image(hills(1.0), SIDE, SIDE)) }
+    screen.add(.Sent(gui.conversation.Sent { text: "The list looks like this before and after a large copy. Why is it so different?", pictures: [first.clone(), second.clone()] }))
+    screen.add(.Said { text: gui.pictures.conversation_samples.SHORT_ANSWER, speech: .Whole })
+    screen.composer.attachments = [second, gui.conversation.Attachment { name: "trace.log", image: .None }]
+    type_words(mut screen, "And this one, with the trace")
+}
+
+priv const SIDE: u64 = 192
+
+priv fn hills(night: f32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let across = x.to_f32() / SIDE.to_f32()
+            let down = y.to_f32() / SIDE.to_f32()
+            let far = 0.55 + 0.09 * std.f32.sin(across * 7.0 + 1.0)
+            let near = 0.74 + 0.08 * std.f32.sin(across * 5.0 + 3.4)
+            let light = if down > near { 0.24 } else if down > far { 0.42 } else { 0.95 - down * 0.5 }
+            let dimmed = light * (1.0 - night * 0.55)
+            pixels.push((dimmed * 205.0).to_u8())
+            pixels.push((dimmed * 218.0).to_u8())
+            pixels.push(std.num.min<f32>(dimmed * 240.0 + night * 22.0, 255.0).to_u8())
+            pixels.push(255)
+        }
+    }
+    pixels
+}

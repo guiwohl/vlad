@@ -1,0 +1,249 @@
+namespace gui.conversation
+
+pub struct Screen {
+    pub conversation: Conversation
+    pub composer: Composer
+    pub look: gui.parts.Look
+    priv flow: gui.flow.Flow
+    priv card: gui.flow.Flow
+    priv sheet: gui.markdown.Sheet
+    priv openings: Openings
+    priv releasing: Option<Releasing>
+    priv tasks: Opening
+    priv asked: Showing
+    priv typed: Option<std.time.Instant>
+    priv places: Places
+    priv now: std.time.Instant
+}
+
+@derive(Copy, Eq)
+pub struct Places { pub size: ui.Size, pub column: gui.markdown.Column, pub dock: gui.markdown.Column, pub dock_height: f32, pub card_body: f32 }
+
+@derive(Eq, Show)
+pub enum Request {
+    Send(str)
+    Queue(str)
+    Stop
+    Allow
+    AllowAlways
+    Refuse
+    Answer(u64)
+    Open(str)
+    Copy(str)
+    Unqueue(u64)
+    Attach
+    ChangeSetting(Setting)
+    Retry
+}
+
+@derive(Copy, Eq, Show)
+pub enum Setting { Model, Effort, Permission }
+
+pub enum Message {
+    Flow(gui.flow.Message)
+    Card(gui.flow.Message)
+    Draft(DraftMessage)
+    Submitted
+    OfferMoved(i64)
+    OfferTaken(u64)
+    OfferLeft
+    TasksTurned
+    EndWanted
+    Picked(u64)
+    Suggested(str)
+    CopyWanted
+    AllWanted
+    Asked(Request)
+}
+
+pub const WIDEST_COLUMN: f32 = 736.0
+
+priv const NARROW: f32 = 560.0
+
+priv const DOCK_REACH: f32 = COMPOSER_PAD
+
+priv const FOOT_MARGIN: f32 = gui.tokens.SPACE_LARGE
+
+pub fn Screen.of(move conversation: Conversation, look: gui.parts.Look) -> Screen {
+    let reading = reading_look(look.motion)
+    let screen = Screen {
+        conversation, composer: Composer.empty(), look, flow: gui.flow.Flow.empty(reading, look.theme), card: gui.flow.Flow.empty(reading, look.theme),
+        sheet: gui.markdown.Sheet.blank(reading, look.theme), openings: Openings.none(), releasing: .None, tasks: .Closed, asked: .Held, typed: .None,
+        places: Places { size: ui.Size { w: 0.0, h: 0.0 }, column: NO_COLUMN, dock: NO_COLUMN, dock_height: 0.0, card_body: 0.0 }, now: std.time.Instant { ns: 0 },
+    }
+    for at in 0..screen.conversation.items.len() { screen.show_item(at, .AtOnce) }
+    screen.show_card()
+    screen
+}
+
+priv const NO_COLUMN: gui.markdown.Column = gui.markdown.Column { left: 0.0, width: 1.0 }
+
+pub fn Screen.add(mut screen: Screen, move item: Item) {
+    let sent = item is .Sent(_)
+    screen.conversation.items.push(item)
+    screen.releasing = .None
+    let at = screen.conversation.items.len() - 1
+    screen.show_item(at, .Softly)
+    if sent { screen.flow.pin(gui.flow.Key { item: at }) }
+}
+
+pub fn Screen.change(mut screen: Screen, at: u64, move item: Item) {
+    screen.conversation.items[at] = item
+    screen.show_item(at, .Softly)
+}
+
+pub fn Screen.ask(mut screen: Screen, move asking: Option<Asking>) {
+    screen.conversation.asking = asking
+    screen.asked = .Held
+    screen.show_card()
+}
+
+pub fn Screen.open(mut screen: Screen, key: gui.flow.Key) {
+    screen.openings.turn(key)
+    screen.show_item(key.item, .AtOnce)
+}
+
+priv fn Screen.show_item(mut screen: Screen, at: u64, arrival: gui.flow.Arrival) {
+    let item = screen.conversation.items[at]
+    if item is .Said { text, speech: .Arriving } {
+        let releasing = (screen.releasing ?? Releasing.begun(screen.now)).next(text, .Arriving, screen.now)
+        screen.releasing = .Some(releasing)
+        screen.flow.show(at, entries_of(at, .Said { text: text[..releasing.shown].clone(), speech: .Arriving }, screen.openings, screen.look.theme), arrival)
+        return
+    }
+    screen.flow.show(at, entries_of(at, item, screen.openings, screen.look.theme), arrival)
+}
+
+priv fn Screen.show_card(mut screen: Screen) {
+    screen.card = gui.flow.Flow.empty(reading_look(screen.look.motion), screen.look.theme)
+    if screen.conversation.asking is .Some(asking) { screen.card.show(0, [card_entry(asking, screen.look.theme)], .AtOnce) }
+    screen.card.stand_at_start()
+}
+
+priv const MOST_ASKED: u64 = 2_000
+
+priv fn card_entry(asking: Asking, theme: gui.theme.Theme) -> gui.flow.Entry {
+    let code = gui.flow.Manner { across: COMPOSER_PAD, down: gui.tokens.SPACE_TIGHT, size: 12.5, line: 20.0, fit: .Letters }
+    let words = gui.flow.Manner { across: COMPOSER_PAD, size: READING_SIZE, line: READING_LINE }
+    let (written, manner): (gui.flow.Written, gui.flow.Manner) = match asking {
+        .Permission { subject: .Change { path, difference }, .. } => (written_change(path, difference, MOST_ASKED, theme), gui.flow.Manner { margin: CHANGE_MARGIN, ..code })
+        .Permission { subject: .Command { text }, .. } => (gui.flow.Written.plain(text, mono(.Text)), code)
+        .Question { title, .. } => (gui.flow.Written.plain(title, gui.markdown.Voice { face: .Strong, ..gui.markdown.Voice.plain(READING_SIZE) }), words)
+    }
+    gui.flow.Entry { key: gui.flow.Key { item: 0 }, manner, content: .Lines(move written) }
+}
+
+pub fn Screen.arrange(mut screen: Screen, size: ui.Size, now: std.time.Instant) needs { gui.markdown.Ruler } {
+    screen.now = now
+    screen.release_more()
+    screen.asked = if screen.conversation.asking is .None { .Held } else { may_ask(screen.asked, screen.typed, now) }
+    let margin = if size.w < NARROW { DOCK_REACH + gui.tokens.SPACE_SMALL } else { gui.tokens.SPACE_VAST + DOCK_REACH }
+    let width = std.f32.floor(std.num.max<f32>(std.num.min<f32>(size.w - margin * 2.0, WIDEST_COLUMN), 1.0))
+    let column = gui.markdown.Column { left: std.f32.floor((size.w - width) / 2.0), width }
+    let dock = gui.markdown.Column { left: column.left - DOCK_REACH, width: width + DOCK_REACH * 2.0 }
+    screen.composer.arrange(mut screen.sheet, dock.width, screen.conversation)
+    screen.arrange_card(dock.width, now)
+    screen.places = Places { size, column, dock, dock_height: 0.0, card_body: screen.places.card_body }
+    screen.places.dock_height = screen.height_of_dock()
+    let bottom = screen.places.dock_height + FOOT_MARGIN + gui.tokens.SPACE_WIDE
+    screen.flow.arrange(gui.flow.Frame { size, column, top: gui.tokens.SPACE_WIDE, bottom }, now)
+}
+
+priv const TALLEST_CARD_BODY: f32 = 264.0
+
+priv fn Screen.arrange_card(mut screen: Screen, width: f32, now: std.time.Instant) needs { gui.markdown.Ruler } {
+    let .Some(_) = screen.conversation.asking else {
+        screen.places.card_body = 0.0
+        return
+    }
+    let column = gui.markdown.Column { left: 0.0, width }
+    screen.card.arrange(gui.flow.Frame { size: ui.Size { w: width, h: TALLEST_CARD_BODY }, column, top: 0.0, bottom: 0.0 }, now)
+    screen.places.card_body = std.num.min<f32>(screen.card.height(), TALLEST_CARD_BODY)
+}
+
+priv fn Screen.release_more(mut screen: Screen) {
+    let count = screen.conversation.items.len()
+    if count == 0 { return }
+    if screen.conversation.items[count - 1] is .Said { speech: .Arriving, .. } { screen.show_item(count - 1, .Softly) }
+}
+
+pub fn Screen.is_moving(screen: Screen) -> bool {
+    screen.flow.is_moving() || screen.card.is_moving() || screen.releasing is .Some(_) || screen.conversation.session is .Working { .. }
+}
+
+pub fn Screen.is_empty(screen: Screen) -> bool { screen.conversation.items.is_empty() }
+
+pub fn Screen.holds_a_request_back(screen: Screen) -> bool { screen.conversation.asking is .Some(_) && screen.asked == .Held }
+
+pub fn Screen.update(mut screen: Screen, move message: Message) -> Option<Request> {
+    match move message {
+        .Flow(event) => return screen.answer_flow(event)
+        .Card(event) => { let _ = screen.card.update(event) }
+        .Draft(event) => screen.write(event)
+        .Submitted => return screen.submit()
+        .OfferMoved(rows) => if screen.composer.offer is .Some(offer) {
+            let count = offer.rows.len().to_i64()
+            screen.composer.offer = .Some(Offer { chosen: ((offer.chosen.to_i64() + rows + count) % count).to_u64(), ..offer.clone() })
+        }
+        .OfferTaken(at) => screen.take_offer(at)
+        .OfferLeft => screen.composer.offer = .None
+        .TasksTurned => screen.tasks = if screen.tasks == .Open { .Closed } else { .Open }
+        .EndWanted => screen.flow.go_to_end()
+        .Picked(at) => if screen.conversation.asking is .Some(.Question { title, choices, .. }) {
+            screen.conversation.asking = .Some(.Question { title: title.clone(), choices: choices.clone(), picked: .Some(at) })
+        }
+        .Suggested(text) => screen.composer.draft = Draft.of(text)
+        .CopyWanted => {
+            let chosen = screen.composer.draft.chosen()
+            if !chosen.is_empty() { return .Some(.Copy(chosen)) }
+            if screen.flow.has_selection() { return .Some(.Copy(screen.flow.copied())) }
+        }
+        .AllWanted => screen.flow.select_all()
+        .Asked(request) => return .Some(request)
+    }
+    .None
+}
+
+priv fn Screen.write(mut screen: Screen, event: DraftMessage) {
+    if event is .Typed(_) | .Edited(_) { screen.typed = .Some(screen.now) }
+    screen.composer.update(event)
+    if event is .Typed(_) | .Edited(_) | .Undone | .Redone { screen.composer.offer = offer_for(screen.composer.draft, screen.conversation) }
+    if event is .Strode { .. } | .Pressed { .. } { screen.composer.offer = .None }
+}
+
+priv fn Screen.take_offer(mut screen: Screen, at: u64) {
+    let .Some(offer) = std.mem.take(mut screen.composer.offer) else { return }
+    screen.composer.draft.put(offer.word, Offer { chosen: at, ..offer.clone() }.taken())
+}
+
+priv fn Screen.submit(mut screen: Screen) -> Option<Request> {
+    if screen.composer.offer is .Some(offer) {
+        screen.take_offer(offer.chosen)
+        return .None
+    }
+    if screen.composer.draft.is_empty() && screen.composer.attachments.is_empty() {
+        if screen.conversation.asking is .Some(.Question { picked: .Some(at), .. }) { return .Some(.Answer(at)) }
+        return .None
+    }
+    if screen.conversation.link is .Lost { .. } { return .None }
+    let text = screen.composer.draft.text().trim()
+    screen.composer.draft = Draft.empty()
+    if screen.conversation.session is .Working { .. } {
+        screen.conversation.queue.push(text.clone())
+        return .Some(.Queue(text))
+    }
+    screen.add(.Sent(Sent { text: text.clone(), pictures: std.mem.replace(mut screen.composer.attachments, []) }))
+    .Some(.Send(text))
+}
+
+priv fn Screen.answer_flow(mut screen: Screen, event: gui.flow.Message) -> Option<Request> {
+    let request = screen.flow.update(event)?
+    match request {
+        .Open(address) => return .Some(.Open(address.clone()))
+        .Press(key) => {
+            screen.flow.keep_in_place(key)
+            screen.open(key)
+        }
+    }
+    .None
+}
