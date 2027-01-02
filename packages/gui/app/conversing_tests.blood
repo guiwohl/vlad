@@ -172,3 +172,51 @@ test "what an agent says arrives in the conversation in view, and an earlier pag
         assert stage.effects.any { effect => effect is .CopyForPerson { text, .. } && text == "a\n\nb\n\nc" }
     }
 }
+
+priv fn the_key(name: str) -> contract.settings.Key { contract.settings.Key { name: name.clone() } }
+
+priv fn Stage.reads_conversations_at(mut stage: Stage, points: i64) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let setting = contract.settings.Setting { key: the_key("agents.text_size"), value: .Whole(points), source: .Chosen }
+    stage.core_says(.Snapshot { revision: contract.Revision { number: 1 }, state: .Settings(contract.settings.Snapshot { settings: [setting], problems: [] }) })?
+}
+
+test "the keys of text size change the conversation while it is shown, and the terminal while that is" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        stage.send(.Pressed(.LargerText))?
+        assert stage.asked(.Settings(.Set { key: the_key("agents.text_size"), value: .Whole(16) }))
+        assert !stage.asked(.Settings(.Set { key: the_key("terminal.font_size"), value: .Whole(14) }))
+        stage.send(.Pressed(.UsualText))?
+        assert stage.asked(.Settings(.Reset { key: the_key("agents.text_size") }))
+        stage.send(.Pressed(.TurnConversation))?
+        stage.send(.Pressed(.LargerText))?
+        assert stage.asked(.Settings(.Set { key: the_key("terminal.font_size"), value: .Whole(14) }))
+    }
+}
+
+test "the text of a conversation stays within its range" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        for (points, past) in [(32i64, Action.LargerText), (10, .SmallerText)] {
+            stage.reads_conversations_at(points)?
+            stage.told.clear()
+            stage.send(.Pressed(past))?
+            assert !stage.told.any({ message => message is .Command { .. } })
+        }
+    }
+}
+
+test "another text size reaches the open conversation alone, and what is written stays" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.with_an_agent()?
+        stage.talks(1, living_talk())?
+        stage.writes("half a thought")?
+        stage.reads_conversations_at(22)?
+        let .Some(screen) = stage.state.talking.screen else { assert false }
+        assert screen.look.theme.measure.control() > stage.state.theme.measure.control()
+        assert stage.state.theme.measure == gui.tokens.Measure.standard() && stage.state.preferences.terminal.text_size == 13.0
+        assert stage.draft() == "half a thought"
+    }
+}
