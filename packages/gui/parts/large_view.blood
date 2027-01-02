@@ -1,0 +1,148 @@
+namespace gui.parts
+
+@derive(Copy, Eq, Show)
+pub struct FromMiddle { pub x: f32, pub y: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum LargeViewMessage {
+    Gripped { at: FromMiddle, shown: FromMiddle }
+    Dragged { at: FromMiddle }
+    Released
+    Zoomed { by: f32, at: FromMiddle, shown: FromMiddle }
+    Left
+}
+
+@derive(Copy, Eq)
+pub struct LargeView { standing: PanelState, zoom: f32, offset: FromMiddle, grip: Option<FromMiddle> }
+
+priv const MIDDLE: FromMiddle = FromMiddle { x: 0.0, y: 0.0 }
+
+priv const MOST_ZOOM: f32 = 16.0
+
+priv fn LargeView.standing_as(standing: PanelState) -> LargeView { LargeView { standing, zoom: 1.0, offset: MIDDLE, grip: .None } }
+
+pub fn LargeView.closed() -> LargeView { LargeView.standing_as(PanelState.closed()) }
+
+pub fn LargeView.opened_from(origin: ui.Rect) -> LargeView { LargeView.standing_as(PanelState.opened_from(origin)) }
+
+pub fn LargeView.is_open(view: LargeView) -> bool { view.standing.is_open() }
+
+pub fn LargeView.after(view: LargeView, message: LargeViewMessage) -> LargeView {
+    match message {
+        .Gripped { at, shown } => LargeView { grip: .Some(FromMiddle { x: at.x - shown.x, y: at.y - shown.y }), ..view }
+        .Dragged(at) => if view.grip is .Some(grip) { LargeView { offset: FromMiddle { x: at.x - grip.x, y: at.y - grip.y }, ..view } } else { view }
+        .Released => LargeView { grip: .None, ..view }
+        .Zoomed { by, at, shown } => {
+            let zoom = std.num.clamp<f32>(view.zoom * by, 1.0, MOST_ZOOM)
+            let share = zoom / view.zoom
+            LargeView { zoom, offset: FromMiddle { x: gui.motion.between(at.x, shown.x, share), y: gui.motion.between(at.y, shown.y, share) }, ..view }
+        }
+        .Left => LargeView { standing: view.standing.returned(), grip: .None, ..view }
+    }
+}
+
+fn LargeView.place(view: LargeView, natural: ui.Size, window: ui.Size) -> ui.Rect {
+    let room = ui.Size { w: std.num.max<f32>(window.w - 2.0 * gui.tokens.SPACE_WIDE, 1.0), h: std.num.max<f32>(window.h - 2.0 * STRIP, 1.0) }
+    let share = std.num.min<f32>(std.num.min<f32>(room.w / natural.w, room.h / natural.h), 1.0) * view.zoom
+    let size = ui.Size { w: natural.w * share, h: natural.h * share }
+    ui.Rect.new(
+        ((window.w - size.w) / 2.0 + within_reach(view.offset.x, size.w - room.w)).round(), ((window.h - size.h) / 2.0 + within_reach(view.offset.y, size.h - room.h)).round(),
+        size.w, size.h,
+    )
+}
+
+priv fn within_reach(wanted: f32, hidden: f32) -> f32 {
+    let reach = ui.nonneg_f32(hidden) / 2.0
+    std.num.clamp<f32>(wanted, 0.0 - reach, reach)
+}
+
+priv fn middle_of(place: ui.Rect, window: ui.Size) -> FromMiddle { FromMiddle { x: place.x + (place.w - window.w) / 2.0, y: place.y + (place.h - window.h) / 2.0 } }
+
+fn LargeView.grown(view: LargeView, natural: ui.Size, window: ui.Size, openness: f32) -> ui.Rect {
+    let rest = view.place(natural, window)
+    let origin = view.standing.origin()
+    let small = if origin.h > 0.0 { covering(natural, origin) } else { ui.Rect.new(rest.x + rest.w * SETTLING / 2.0, rest.y + rest.h * SETTLING / 2.0, rest.w * (1.0 - SETTLING), rest.h * (1.0 - SETTLING)) }
+    ui.Rect.new(gui.motion.between(small.x, rest.x, openness), gui.motion.between(small.y, rest.y, openness), gui.motion.between(small.w, rest.w, openness), gui.motion.between(small.h, rest.h, openness))
+}
+
+priv fn LargeView.shown_at(view: LargeView, natural: ui.Size, window: ui.Size, openness: f32, motion: gui.tokens.MotionChoice) -> ui.Rect { view.grown(natural, window, if motion == .Full { openness } else { 1.0 }) }
+
+priv const SETTLING: f32 = 0.04
+
+priv const ZOOM_OF_A_KEY: f32 = 1.25
+
+priv const ZOOM_OF_A_POINT: f32 = 0.004
+
+fn zoom_by_wheel(down: f32) -> f32 {
+    let turn = 1.0 + std.num.min<f32>(down.abs(), 250.0) * ZOOM_OF_A_POINT
+    if down < 0.0 { turn } else { 1.0 / turn }
+}
+
+priv fn answered(event: ui.InputEvent, view: LargeView, natural: ui.Size) -> Option<LargeViewMessage> {
+    let window = ui.Size { w: event.rect.w, h: event.rect.h }
+    let place = view.place(natural, window)
+    let at = FromMiddle { x: event.x - window.w / 2.0, y: event.y - window.h / 2.0 }
+    let shown = middle_of(place, window)
+    match event.kind {
+        .Down { button: .Left, .. } => .Some(if place.contains(event.x, event.y) { .Gripped { at, shown } } else { .Left })
+        .Move if view.grip is .Some(_) => .Some(.Dragged(at))
+        .Up { .. } | .Cancel => .Some(.Released)
+        .Wheel { dy, .. } if dy != 0.0 => .Some(.Zoomed { by: zoom_by_wheel(dy), at, shown })
+        _ => .None
+    }
+}
+
+priv const STRIP: f32 = 56.0
+
+priv const GROUND: f32 = 0.9
+
+priv const PLATE: f32 = 0.6
+
+pub fn large_view<Host>(
+    mut v: ui.View<Host>, key: str, view: LargeView, natural: ui.Size, look: Look, send: LargeViewMessage -> Host,
+    foot: |mut ui.View<Host>, move Look| -> (), body: |mut ui.View<Host>, move ui.Size, move Look| -> (),
+) {
+    let openness = gui.motion.presence_by(mut v, "$key openness", view.standing.presence(), .Enlarge)
+    if openness <= 0.0 && !view.is_open() { return }
+    let window = v.vp()
+    let rest = view.place(natural, window)
+    let place = view.shown_at(natural, window, openness, look.motion)
+    let dark = look.on_dark()
+    let ground = ui.Style { overlay: true, blocks_input: view.is_open(), clip_children: true, bg: .Some(gui.theme.BLACK.ink().with_alpha(GROUND * ui.clamp01(openness))) }
+    v.stack(key, ui.Box { h: .Fill, style: v.style(faded(ground, look)) }) { mut v =>
+        v.describe_dialog()
+        if view.is_open() {
+            let shown = middle_of(rest, window)
+            v.key(.Escape, ui.Mods {}, send(.Left))
+            v.key(.Char { ch: '+' }, ui.Mods {}, send(.Zoomed { by: ZOOM_OF_A_KEY, at: MIDDLE, shown }))
+            v.key(.Char { ch: '=' }, ui.Mods {}, send(.Zoomed { by: ZOOM_OF_A_KEY, at: MIDDLE, shown }))
+            v.key(.Char { ch: '-' }, ui.Mods {}, send(.Zoomed { by: 1.0 / ZOOM_OF_A_KEY, at: MIDDLE, shown }))
+        }
+        v.stack("stage", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: opacity_at(openness) }) }) { mut v => show_held(mut v, place, dark, body) }
+        if view.is_open() { v.on_input { move event => if answered(event, view, natural) is .Some(message) { .Send(send(message)) } else { .Take } } }
+        v.col("strips", ui.Box { h: .Fill, pad: ui.Insets.all(gui.tokens.SPACE_MEDIUM), style: v.style(ui.Style { opacity: opacity_at(openness) }) }) { mut v =>
+            v.row("top", ui.Box { justify: .End }) { mut v => show_closing(mut v, dark, send) }
+            v.space()
+            v.row("foot", ui.Box { justify: .Center }) { mut v => show_plate_of_foot(mut v, dark, foot) }
+        }
+    }
+}
+
+priv fn show_held<Host>(mut v: ui.View<Host>, place: ui.Rect, look: Look, body: |mut ui.View<Host>, move ui.Size, move Look| -> ()) {
+    v.col("down", reaching_down_to(place)) { mut v =>
+        v.row("across", reaching_across_to(place)) { mut v =>
+            v.col("held", filling(place)) { mut v => body(mut v, ui.Size { w: place.w, h: place.h }, look) }
+        }
+    }
+}
+
+priv fn show_closing<Host>(mut v: ui.View<Host>, look: Look, send: LargeViewMessage -> Host) {
+    v.row("plate", plate(mut v)) { mut v => icon_press(mut v, "close", "Close", .Action(.Close), look, send(.Left)) }
+}
+
+priv fn show_plate_of_foot<Host>(mut v: ui.View<Host>, look: Look, foot: |mut ui.View<Host>, move Look| -> ()) { v.row("plate", plate(mut v)) { mut v => foot(mut v, look) } }
+
+priv fn plate<Host>(mut v: ui.View<Host>) -> ui.Box {
+    let style = v.style(ui.Style { radius: gui.tokens.RADIUS_MEDIUM, bg: .Some(gui.theme.BLACK.ink().with_alpha(PLATE)) })
+    ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets.all(gui.tokens.SPACE_TIGHT), style }
+}

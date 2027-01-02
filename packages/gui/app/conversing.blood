@@ -7,17 +7,19 @@ struct Conversing {
     priv clock_ahead: i64
     priv faces: Map<client.OnMachine<contract.TerminalId>, gui.conversation.Face>
     pub pictures_sought: Vec<str>
+    copying: Option<contract.conversation.Picture>
     priv composers: Map<client.OnMachine<contract.TerminalId>, gui.conversation.Composer>
 }
 
 fn Conversing.nowhere() -> Conversing {
-    Conversing { screen: .None, watched: .None, earliest: .None, clock_ahead: 0, faces: Map.new(), pictures_sought: [], composers: Map.new() }
+    Conversing { screen: .None, watched: .None, earliest: .None, clock_ahead: 0, faces: Map.new(), pictures_sought: [], copying: .None, composers: Map.new() }
 }
 
 fn Conversing.forget(mut talking: Conversing) {
     talking.screen = .None
     talking.watched = .None
     talking.earliest = .None
+    talking.copying = .None
 }
 
 fn draft_id() -> ui.Id { gui.conversation.draft_id(terminal_id().child("talk")) }
@@ -34,8 +36,10 @@ fn State.face(state: State) -> gui.conversation.Face {
 }
 
 fn State.writes_to_agent(state: State) -> bool {
-    state.view == .Agents && state.keyboard == .Work && state.page is .None && state.panel == .Closed && state.trail.renaming is .None && !state.crypt.is_on() && state.face_in_hand() == .Conversation
+    state.view == .Agents && state.keyboard == .Work && state.page is .None && state.panel == .Closed && state.trail.renaming is .None && !state.crypt.is_on() && state.face_in_hand() == .Conversation && !state.is_previewing()
 }
+
+fn State.is_previewing(state: State) -> bool { state.talking.screen is .Some(screen) && screen.is_previewing() }
 
 fn State.offers_a_choice(state: State) -> bool { state.talking.screen is .Some(screen) && screen.is_choosing() }
 
@@ -189,6 +193,8 @@ priv fn State.grant_to_conversation(mut state: State, terminal: contract.Termina
         }
         .Open(address) => if leads_outside(address) { state.open_address(address) } else { state.open_at_line(state.full_path(address), .None, state.now) }
         .Copy(text) => state.effects.push(.CopyForPerson { text: text.clone(), from: state.tab_in_use() })
+        .CopyPicture(picture) => state.effects.push(.WritePicture(picture.clone()))
+        .CopySentPicture(picture) => state.copy_sent_picture(terminal, picture)
         .Paste => state.effects.push(.ReadClipboard)
         .Attach => state.effects.push(.ReadPicture(.Conversation(state.on_hand(terminal))))
         .Reconnect => state.fleet.try_now(state.at_hand)
@@ -247,7 +253,7 @@ fn State.take_conversation_answer(mut state: State, terminal: contract.TerminalI
             screen.hear_returned()
             .None
         }
-        (.ReadPicture(picture), .ImageRead(bytes)) => state.effects.push(.ShowTalkPicture { wanted: .Sent { terminal: state.on_hand(terminal), picture: picture.clone() }, bytes: bytes.clone() })
+        (.ReadPicture(picture), .ImageRead(bytes)) => state.take_read_picture(terminal, picture, bytes)
         (.ListCommands, .Conversation(.Commands(commands))) => state.change_talk { mut screen, _ =>
             screen.take_commands(commands.clone())
             .None
@@ -267,6 +273,7 @@ fn State.refuse_conversation(mut state: State, machine: contract.machines.Machin
         return state.refuse(machine, .Conversing { terminal, command: command.clone() }, words)
     }
     state.sheet.await_nothing()
+    if state.refuses_copy(command) { return state.tell_copied_picture(.Gone, 0) }
     state.change_talk { mut screen, talk =>
         screen.hear_refusal(talk, command, words)
         .None
@@ -318,4 +325,11 @@ fn show_talk(state: State, mut v: ui.View<Message>) {
     let .Some(screen) = state.talking.screen else { return }
     let .Some(talk) = state.talk() else { return }
     v.scope("talk", { move used: gui.conversation.Message => Message.ConversationUsed(used) }) { mut v => gui.conversation.draw(screen, talk, mut v) }
+}
+
+fn show_talk_preview(state: State, mut v: ui.View<Message>) {
+    if state.view != .Agents || state.face() != .Conversation { return }
+    let .Some(screen) = state.talking.screen else { return }
+    let .Some(talk) = state.talk() else { return }
+    v.scope("talk preview", { move used: gui.conversation.Message => Message.ConversationUsed(used) }) { mut v => gui.conversation.show_preview(screen, talk, mut v) }
 }

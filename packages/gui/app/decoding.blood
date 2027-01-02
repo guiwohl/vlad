@@ -1,0 +1,49 @@
+namespace gui.app
+
+struct Decoded { wanted: TalkPicture, image: Option<image.Image>, byte_count: u64 }
+
+priv linear struct Decoding { wanted: TalkPicture, byte_count: u64, thread: std.sys.Thread<Option<image.Image>> }
+
+linear struct Decodings { priv running: Vec<Decoding>, priv ready: Vec<Decoded> }
+
+fn Decodings.none() -> Decodings { Decodings { running: Vec.new_linear(), ready: [] } }
+
+fn Decodings.are_running(decodings: Decodings) -> bool { decodings.running.len_linear() > 0 || !decodings.ready.is_empty() }
+
+fn Decodings.begin(mut decodings: Decodings, wanted: TalkPicture, bytes: Vec<u8>) needs { std.sys.Threads } {
+    let byte_count = bytes.len()
+    let started = std.sys.Thread.spawn(bytes.clone(), { move held => decoded(held) })
+    match move started {
+        .Ok(thread) => decodings.running.push_linear(Decoding { wanted: wanted.clone(), byte_count, thread: move thread })
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+            decodings.ready.push(Decoded { wanted: wanted.clone(), image: decoded(arg), byte_count })
+        }
+    }
+}
+
+priv fn decoded(bytes: [u8]) -> Option<image.Image> { (try image.decode(bytes, image.Caps.default())).ok() }
+
+fn Decodings.finished(mut decodings: Decodings) -> Vec<Decoded> {
+    let finished = std.mem.replace(mut decodings.ready, [])
+    let at: u64 = 0
+    while at < decodings.running.len_linear() {
+        if !std.sys.Thread.is_finished(decodings.running[at].thread) {
+            at += 1
+            continue
+        }
+        let ended = decodings.running.remove(at) catch { std.NotFound {} => return finished }
+        finished.push(joined(move ended))
+    }
+    finished
+}
+
+priv fn joined(move decoding: Decoding) -> Decoded {
+    let Decoding { wanted, byte_count, thread } = move decoding
+    Decoded { wanted, image: std.sys.Thread.join(move thread), byte_count }
+}
+
+fn Decodings.leave(move decodings: Decodings) {
+    let Decodings { running, ready: _ } = move decodings
+    for decoding in move running { let _ = joined(move decoding) }
+}

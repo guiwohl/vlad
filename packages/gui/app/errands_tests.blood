@@ -2,7 +2,7 @@ namespace gui.app
 
 priv const AT_MOST: u64 = 10_000_000_000
 
-priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live }
+priv bundle TrialHost = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Threads.Live }
 
 priv const TARGET: PictureTarget = .Terminal(here(contract.TerminalId { number: 5 }))
 
@@ -110,5 +110,30 @@ test "one picker is asked for however often it is pressed, and its answer goes o
         let heard = errands.hear(std.time.Instant { ns: 2 })
         assert heard.len() == 1 && heard[0] is .FoldersPicked { asker, picking } && asker == .Sidebar(gui.sidebar.FolderWish { space: contract.SpaceId { number: 1 } }) && picking == .Picked(["/work/site"])
         assert errands.look_again_at(std.time.Instant { ns: 3 }) is .None
+    }
+}
+
+@tag("processes")
+test "a picture goes to the clipboard whole, and one is decoded beside the drawing" {
+    provide { TrialHost, folder_picker.FolderPicker.Answering(.Dismissed), gui.fonts.Installed, Desktop.Silent } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_errands")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let picture = contract.conversation.Attachment { bytes: std.bytes.of_str("pixels"), format: .Png }
+        for (script, expected) in [("[ \"$2\" = image/png ] && [ \"$(cat)\" = pixels ]", ClipboardOutcome.Written), ("cat >/dev/null; exit 1", ClipboardOutcome.Refused)] {
+            let errands = Errands.none(Helpers { clipboard_reader: "none", notifier: "none", clipboard_writer: placed_program(folder.path(), "writer", script)? })
+            defer errands.leave()
+            assert outcome(mut errands, .WritePicture(picture.clone())) == [Message.PictureCopied { outcome: expected, byte_count: 6 }]
+        }
+        let errands = Errands.none(Helpers { clipboard_reader: "none", notifier: "none", clipboard_writer: "/nowhere/writer" })
+        defer errands.leave()
+        assert outcome(mut errands, .WritePicture(picture.clone())) == [Message.PictureCopied { outcome: .NoWriter, byte_count: 6 }]
+        let wanted: TalkPicture = .Attached { terminal: here(contract.TerminalId { number: 1 }), name: "a" }
+        let _ = errands.begin(.DecodePicture { wanted: wanted.clone(), bytes: picture.bytes.clone() }, now())
+        let decoded: Vec<Decoded> = []
+        while decoded.is_empty() && errands.look_again_at(now()) is .Some(_) {
+            decoded.append_move(errands.decodings.finished())
+            std.sys.Clock.sleep(std.time.nanos(LOOK_AT_CLIPBOARD_EVERY))
+        }
+        assert decoded.len() == 1 && decoded[0].wanted == wanted && decoded[0].image is .None
     }
 }
