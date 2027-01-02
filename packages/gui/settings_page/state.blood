@@ -25,6 +25,8 @@ pub struct State {
     priv samples: FontSamples,
     priv tile_reached: Option<u64> = .None,
     priv desk: Option<MachineDesk> = .None,
+    priv themes: Option<ThemeGallery> = .None,
+    priv keeping: Option<str> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -52,6 +54,7 @@ pub enum Event {
     OptionPicked { key: str, name: str },
     TileReached { at: u64 },
     TilesLeft,
+    Themes { event: ThemeEvent },
     AvatarsPicked { at: u64 },
     OptionsOpened { key: str, at: ui.canvas.Pt },
     OptionMenu { event: gui.parts.MenuEvent },
@@ -63,13 +66,20 @@ pub enum Event {
     MemberFlipped { key: str, name: str },
     MemberMoved { key: str, name: str, nudge: Nudge },
     ResetAsked { key: str },
+    ReopenAsked,
     Scrolled { offset: f32 },
 }
+
+@derive(Eq, Show)
+pub enum FocusTarget { Themes, ThemeLine { key: str } }
 
 @derive(Eq, Show)
 pub enum Request {
     Change { command: contract.settings.Command },
     Scroll { offset: f32 },
+    ScrollOnceDrawn { offset: f32 },
+    FocusOn { target: FocusTarget },
+    ReopenSessions,
     ListFonts,
     SampleFonts { faces: Vec<gui.fonts.Sample> },
     Machines { request: MachineRequest },
@@ -106,6 +116,7 @@ pub fn State.receive(mut state: State, move event: Event, snapshot: contract.set
         .OptionPicked { key, name } => state.change(lines, key, { _ => .Some(.Choice(name.clone())) }),
         .TileReached { at } => { state.tile_reached = .Some(at); [] }
         .TilesLeft => { state.tile_reached = .None; [] }
+        .Themes { event: heard } => state.on_themes(lines, heard),
         .AvatarsPicked { at } => {
             state.tile_reached = .Some(at)
             state.change(lines, SPACE_AVATARS, { line => option_at(line, at) })
@@ -123,16 +134,19 @@ pub fn State.receive(mut state: State, move event: Event, snapshot: contract.set
         .MemberFlipped { key, name } => state.change(lines, key, { line => with_member_flipped(line, name) }),
         .MemberMoved { key, name, nudge } => state.change(lines, key, { line => with_member_moved(line, name, nudge) }),
         .ResetAsked { key } => state.reset(key),
+        .ReopenAsked => [.ReopenSessions],
         .Scrolled { offset } => [.Scroll(offset)],
     }
 }
 
 pub fn State.take_refusal(mut state: State, key: str, explanation: str) {
+    if picks_a_theme(key) { state.settle_theme() }
     state.forget_unsaved(key)
     state.unsaved.push(Unsaved { key: key.clone(), explanation: explanation.clone() })
 }
 
 fn State.meaning_of_escape(state: State) -> Option<Event> {
+    if state.themes.is_some() { return .Some(.Themes(.Left)) }
     if state.fonts.is_some() && state.typing.is_none() { return .Some(.FontsClosed) }
     if state.typing.is_some() { return .Some(.TypingAbandoned) }
     if !state.query.is_empty() { return .Some(.QueryTyped("")) }
@@ -214,7 +228,7 @@ priv fn State.use_custom_accent(mut state: State, lines: Vec<Line>) -> Vec<Reque
     [state.set(ACCENT_SOURCE, .Choice("custom"))]
 }
 
-priv fn State.change(mut state: State, lines: Vec<Line>, key: str, decide: Line -> Option<settings.Value>) -> Vec<Request> {
+fn State.change(mut state: State, lines: Vec<Line>, key: str, decide: Line -> Option<settings.Value>) -> Vec<Request> {
     state.typing = .None
     let .Some(line) = line_named(lines, key) else { return [] }
     let .Some(value) = decide(line) else { return [] }

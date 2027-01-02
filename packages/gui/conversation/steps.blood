@@ -1,0 +1,102 @@
+namespace gui.conversation
+
+@derive(Copy, Eq, Show)
+pub enum Course { Going, Finished }
+
+pub fn step_of(talk: contract.conversation.Snapshot, at: u64, light: Light) -> Step {
+    let entry = talk.newest.entries[at]
+    let lasted = lasting_of(entry.content)
+    match entry.content {
+        .Call { tool, state } => {
+            let standing = if standing_of(state) == .Going && is_over(talk, at) { Standing.Stopped } else { standing_of(state) }
+            if helper_of(talk, entry.entry) is .Some(helper) { return step_of_helper(helper) }
+            if tool is .Delegation(_) { return step_of_delegation(standing) }
+            Step { clause: clause_of(tool), standing, phrase: phrase_of(tool, standing, light.folder), seconds: seconds_of(entry, standing, lasted, light.clock) }
+        }
+        _ => {
+            let standing = if entry.content is .Thought { writing: .Growing, .. } { Standing.Going } else { Standing.Done }
+            Step { clause: .Thought, standing, phrase: Phrase { verb: verb_of(.Thought, standing), object: "" }, seconds: seconds_of(entry, standing, lasted, light.clock) }
+        }
+    }
+}
+
+priv fn step_of_helper(helper: contract.conversation.Subagent) -> Step {
+    let standing = if helper.state is .Ended(outcome) { standing_after(outcome) } else { Standing.Done }
+    Step { clause: .Helped, standing, phrase: Phrase { verb: verb_of(.Helped, .Done), object: if helper.name.is_empty() { AN_AGENT } else { helper.name.clone() } }, seconds: .None }
+}
+
+priv fn step_of_delegation(called: Standing) -> Step {
+    let standing = if called == .Going { Standing.Done } else { called }
+    Step { clause: .Helped, standing, phrase: Phrase { verb: verb_of(.Helped, standing), object: AN_AGENT }, seconds: .None }
+}
+
+const AN_AGENT: str = "an agent"
+
+pub fn errand_of(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> str {
+    if helper_of(talk, entry.entry) is .Some(helper) { return helper.description.clone() }
+    if entry.content is .Call { tool: .Delegation(errand), .. } { errand.clone() } else { "" }
+}
+
+priv fn is_over(talk: contract.conversation.Snapshot, at: u64) -> bool {
+    for later in at + 1..talk.newest.entries.len() { if talk.newest.entries[later].content is .TurnEnded { .. } { return true } }
+    false
+}
+
+priv fn seconds_of(entry: contract.conversation.Entry, standing: Standing, lasted: Option<u64>, clock: contract.Timestamp) -> Option<u64> {
+    if standing == .Going { return .Some(seconds_between(entry.at, clock)) }
+    .Some(lasted? / MILLISECONDS)
+}
+
+fn lasting_of(content: contract.conversation.Content) -> Option<u64> {
+    match content {
+        .Thought { writing: .Finished(lasted), .. } => lasted
+        .Call { state: .Ended { lasted_milliseconds, .. }, .. } => lasted_milliseconds
+        _ => .None
+    }
+}
+
+pub fn busy_since(activity: contract.conversation.Activity) -> Option<contract.Timestamp> {
+    match activity {
+        .Working(since) | .Compacting(since) => .Some(since)
+        .Idle | .Ended => .None
+    }
+}
+
+pub fn is_at_work(talk: contract.conversation.Snapshot) -> bool { busy_since(talk.activity).is_some() || talk.subagents.any { helper => helper.state == .Working } }
+
+pub const MILLISECONDS: u64 = 1_000
+
+pub fn seconds_between(from: contract.Timestamp, to: contract.Timestamp) -> u64 { to.unix_milliseconds.saturating_sub(from.unix_milliseconds) / MILLISECONDS }
+
+pub fn helper_of(talk: contract.conversation.Snapshot, entry: contract.conversation.EntryId) -> Option<view contract.conversation.Subagent> {
+    let at = talk.subagents.find_index({ helper => helper.begun_by == entry })?
+    .Some(talk.subagents[at])
+}
+
+pub fn told_by(talk: contract.conversation.Snapshot, entry: contract.conversation.Entry) -> str {
+    match entry.content {
+        .Thought { text, .. } => text.clone()
+        .Call { state, .. } => if helper_of(talk, entry.entry) is .Some(helper) { told_by_helper(helper) } else { output_of(state) }
+        _ => ""
+    }
+}
+
+priv fn told_by_helper(helper: contract.conversation.Subagent) -> str {
+    if helper.state is .Ended(outcome) { output_after(outcome) } else { "" }
+}
+
+priv fn output_of(state: contract.conversation.CallState) -> str {
+    match state {
+        .Preparing(_) => ""
+        .Running(output) => output.text.clone()
+        .Ended { outcome, .. } => output_after(outcome)
+    }
+}
+
+priv fn output_after(outcome: contract.conversation.Outcome) -> str {
+    match outcome {
+        .Succeeded { output, .. } | .Failed(output) => output.text.clone()
+        .Refused(words) => words.clone()
+        .Stopped => ""
+    }
+}

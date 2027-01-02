@@ -1,0 +1,126 @@
+namespace core
+
+pub fn Core.visited(mut core: Core, visit: core.conversations.Visit, now_ms: u64) -> Vec<Request> {
+    let reaction = core.subjects.agent_visited(visit, now_ms)
+    core.publish(reaction)
+}
+
+pub fn Core.app_server_reported(mut core: Core, terminal: contract.TerminalId, report: core.codex_feed.Report, now_ms: u64) -> Vec<Request> {
+    let reaction = core.subjects.server_reported(terminal, report, now_ms)
+    core.publish(reaction)
+}
+
+pub fn Core.hung_up(mut core: Core, exchange: core.conversations.ExchangeId, now_ms: u64) { core.subjects.conversations.hung_up(exchange, now_ms) }
+
+pub fn Core.clock_says(mut core: Core, wall_ms: u64) { core.subjects.conversations.clock_says(wall_ms) }
+
+pub fn Core.equip(mut core: Core, equipment: core.conversations.Equipment) { core.subjects.conversations.equip(equipment.clone()) }
+
+pub fn Core.knows_caller(core: Core, terminal: contract.TerminalId, process: u64) -> bool { core.subjects.conversations.knows_caller(terminal, process) }
+
+pub fn Core.process_of(core: Core, terminal: contract.TerminalId) -> Option<u32> { core.subjects.terminals.process_of(terminal) }
+
+fn Subjects.agent_visited(mut subjects: Subjects, visit: core.conversations.Visit, now_ms: u64) -> Reaction {
+    let terminal = visit.terminal
+    let is_left_over = visit.visitor.lineage == .OfTheTerminal && !subjects.conversations.holds(terminal)
+        && (subjects.organisation.is_claude(terminal) || (subjects.gives_shells_screens(terminal) && visit.visitor.stance == .InFront))
+    if is_left_over { subjects.conversations.expect(terminal) }
+    let before = subjects.conversations.status(terminal)
+    let reaction = subjects.conversations.visited(visit, now_ms)
+    if is_left_over { reaction.renewed.push(.Conversation(terminal)) }
+    reaction.then(subjects.status_since(terminal, before, now_ms))
+    reaction
+}
+
+fn Subjects.server_reported(mut subjects: Subjects, terminal: contract.TerminalId, report: core.codex_feed.Report, now_ms: u64) -> Reaction {
+    let before = subjects.conversations.status(terminal)
+    let reaction = subjects.conversations.app_server_reported(terminal, report, now_ms)
+    reaction.then(subjects.status_since(terminal, before, now_ms))
+    subjects.keep_codex_thread(terminal, now_ms)
+    reaction
+}
+
+priv fn Subjects.keep_codex_thread(mut subjects: Subjects, terminal: contract.TerminalId, now_ms: u64) {
+    let .Some(thread) = subjects.conversations.codex_thread(terminal) else { return }
+    subjects.organisation.codex_converses(terminal, thread, now_ms)
+}
+
+fn Subjects.hear_title(mut subjects: Subjects, terminal: contract.TerminalId, signal: agents.Signal, now_ms: u64) -> Reaction {
+    let .TitleChanged(title) = signal else { return subjects.organisation.hear(terminal, signal, now_ms) }
+    if !subjects.conversations.is_codex(terminal) { return subjects.organisation.hear(terminal, signal, now_ms) }
+    let before = subjects.conversations.status(terminal)
+    let reaction = subjects.conversations.codex_titled(terminal, title, now_ms)
+    reaction.then(subjects.organisation.hear(terminal, .TitleChanged(core.codex_feed.title_for_vlad(title)), now_ms))
+    reaction.then(subjects.status_since(terminal, before, now_ms))
+    reaction
+}
+
+priv fn Subjects.status_since(mut subjects: Subjects, terminal: contract.TerminalId, before: Option<agents.HookReport>, now_ms: u64) -> Reaction {
+    let after = subjects.conversations.status(terminal)
+    if before == after { return Reaction.none() }
+    let .Some(report) = after else { return Reaction.none() }
+    if before.is_none() && report == .Finished { return Reaction.none() }
+    subjects.organisation.hear(terminal, .HookReported(report), now_ms)
+}
+
+fn Subjects.give_screens(mut subjects: Subjects, mut reaction: Reaction) {
+    for at in 0..reaction.requests.len() {
+        let .Terminal(asked) = reaction.requests[at] else { continue }
+        let launch = match asked.action {
+            .Open(launch) | .StartAgain(launch) => launch.clone()
+            _ => continue
+        }
+        let terminal = asked.terminal
+        subjects.conversations.forget(terminal)
+        reaction.renewed.push(.Conversation(terminal))
+        if subjects.gives_shells_screens(terminal) && subjects.conversations.equipment() is .Some(equipment) {
+            let action = launched_with(asked.action, dressed_shell(launch, equipment))
+            reaction.requests[at] = .Terminal(core.terminals.Request { terminal, action })
+            continue
+        }
+        let .Some(equipment) = subjects.equipment_for(terminal) else { continue }
+        let .Command(words) = launch.program else { continue }
+        let given = launch.clone()
+        let more = words.clone()
+        more.append_move(["--plugin-dir", equipment.folder.clone()])
+        given.program = .Command(more)
+        given.variables = [socket_of_feed(equipment)]
+        subjects.conversations.expect(terminal)
+        reaction.requests[at] = .Terminal(core.terminals.Request { terminal, action: launched_with(asked.action, given) })
+    }
+}
+
+priv fn Subjects.equipment_for(subjects: Subjects, terminal: contract.TerminalId) -> Option<core.conversations.Equipment> {
+    if !subjects.organisation.is_claude(terminal) { return .None }
+    subjects.screen_equipment()
+}
+
+fn Subjects.screen_equipment(subjects: Subjects) -> Option<core.conversations.Equipment> {
+    if !wants_screens(subjects.settings) { return .None }
+    subjects.conversations.equipment()
+}
+
+fn Subjects.without_a_screen(subjects: Subjects) -> Vec<contract.Subject> {
+    [.Conversation(terminal) for terminal in subjects.organisation.terminals() if !subjects.conversations.holds(terminal)]
+}
+
+fn wants_screens(settings: core.settings.State) -> bool { settings.value("agents.screen") is .Some(.Toggle(true)) }
+
+fn Subjects.conversation_of(subjects: Subjects, terminal: contract.TerminalId) -> contract.conversation.Snapshot {
+    subjects.conversations.snapshot(terminal) ?? core.conversations.unheard(subjects.hindrance_at(terminal), contract.Timestamp { unix_milliseconds: subjects.conversations.wall_ms() })
+}
+
+fn Subjects.obey_conversation(mut subjects: Subjects, terminal: contract.TerminalId, command: contract.conversation.Command, asker: Asker, now_ms: u64) -> Reaction {
+    if subjects.lacks(.Conversation(terminal)) { return Reaction.refusing(asker, refusal(.Missing, "That terminal no longer exists.")) }
+    if command is .Reopen(when) { return subjects.reopen(terminal, when, asker, now_ms) }
+    if !subjects.conversations.holds(terminal) { return Reaction.refusing(asker, refusal(.Failed, core.conversations.reason(subjects.hindrance_at(terminal)))) }
+    subjects.conversations.obey(terminal, command, asker, now_ms)
+}
+
+fn Subjects.hindrance_at(subjects: Subjects, terminal: contract.TerminalId) -> contract.conversation.Hindrance {
+    let is_shell = subjects.organisation.is_shell(terminal)
+    if is_shell && !subjects.terminals.has_claude_in_front(terminal) { return .NoAgent }
+    if !is_shell && !subjects.organisation.is_claude(terminal) && !subjects.organisation.is_codex(terminal) { return .AgentHasNone }
+    if std.os.target() is .Windows { return .SystemHasNone }
+    if wants_screens(subjects.settings) { .StartedWithoutIt } else { .SettingIsOff }
+}

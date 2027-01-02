@@ -1,0 +1,73 @@
+namespace gui.conversation
+
+priv const NOTHING_TOLD: contract.conversation.CallState = .Ended { outcome: .Succeeded { output: contract.conversation.Excerpt { text: "", first_byte: 0, whole_bytes: 0 }, pictures: [] }, lasted_milliseconds: .None }
+
+priv fn sending(errand: str) -> contract.conversation.Content { .Call { tool: .Delegation(errand.clone()), state: NOTHING_TOLD.clone() } }
+
+priv fn thinking(text: str) -> contract.conversation.Content { .Thought { text: text.clone(), writing: .Finished(.Some(5_000)) } }
+
+priv fn saying(text: str) -> contract.conversation.Content { .Said { text: text.clone(), writing: .Finished(.None) } }
+
+priv fn agent_begun_by(name: str, at: u64) -> contract.conversation.Subagent {
+    let agent = helper_named(name)
+    agent.begun_by = contract.conversation.EntryId { text: "$at" }
+    agent.newest.entries = [contract.conversation.Entry { entry: contract.conversation.EntryId { text: "$name 0" }, at: contract.Timestamp { unix_milliseconds: 0 }, content: .Call { tool: .Command { line: "git commit -am wip", explanation: "" }, state: .Running(contract.conversation.Excerpt.nothing()) } }]
+    agent
+}
+
+priv fn Room.with_agents(mut room: Room, names: [str]) needs { gui.markdown.Ruler } {
+    for at in 0..names.len { room.send(agent_begun_by(names[at], at + 1)) }
+    room.pass(20)
+}
+
+priv fn Room.opens(mut room: Room, part: u64) needs { gui.markdown.Ruler } {
+    room.screen.turn_in_place(room.talk, gui.flow.Key { item: 1, part })
+    room.pass(40)
+}
+
+test "agents that work behind are told in the one line of their group, without rows of their own" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([.Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of("go"), pictures: [] }, sending("look left"), sending("look right"), saying("They look.")], .Reduced)
+        room.with_agents(["scout", "reader"])
+        let words = room.screen.copied_all()
+        assert words.contains("Started 2 agents")
+        for never in ["scout", "git commit", "Nothing done", "Working"] { assert !words.contains(never) }
+        room.opens(SUMMARY)
+        let opened = room.screen.copied_all()
+        assert opened.contains("scout  look at scout") && opened.contains("reader  look at reader") && !opened.contains("git commit")
+    }
+}
+
+test "an agent started alone is named, and its result opens once it ended" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([.Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of("go"), pictures: [] }, sending("look left"), saying("It looks.")], .Reduced)
+        room.with_agents(["scout"])
+        room.opens(SUMMARY)
+        assert room.screen.copied_all().contains("Started scout  look at scout")
+        let found: contract.conversation.Outcome = .Succeeded { output: contract.conversation.Excerpt.end_of("four callers"), pictures: [] }
+        room.talk.subagents[0].state = .Ended(found.clone())
+        let _ = room.screen.hear(room.talk, .SubagentEnded { subagent: room.talk.subagents[0].subagent.clone(), outcome: found })
+        room.pass(60)
+        assert room.screen.copied_all().contains("four callers")
+    }
+}
+
+test "while the agent waits for the ones it started, its group does not repeat them" {
+    let agent = Step { clause: .Helped, standing: .Done, phrase: Phrase { verb: "Started", object: "scout" }, seconds: .None }
+    let read = Step { clause: .Read, ..agent.clone() }
+    assert now_at_work([agent.clone()], .Going) == []
+    assert now_at_work([read, agent], .Going) == [0]
+}
+
+test "a thought without words is not drawn once it ended, and one with words is" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([saying("One."), thinking(""), saying("Two."), thinking("because"), saying("Three.")], .Reduced)
+        room.pass(20)
+        assert room.top_of(1, SUMMARY) is .None && room.top_of(3, SUMMARY) is .Some(_)
+    }
+}
+
+test "a thought beside a group is in it, also over messages without words" {
+    let entries = [contract.conversation.Entry { entry: contract.conversation.EntryId { text: "e" }, at: contract.Timestamp { unix_milliseconds: 0 }, content: content.clone() } for content in [saying("One."), thinking("why"), saying(" "), sending("look"), saying(""), thinking(""), saying("Two.")]]
+    assert sections_of(entries) == [Section.Alone(0), .Work { from: 1, to: 6 }, .Alone(6)]
+}

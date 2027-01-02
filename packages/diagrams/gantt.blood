@@ -1,0 +1,111 @@
+namespace diagrams
+
+@derive(Copy, Eq, Show)
+enum Progress { Waiting, Active, Done, Milestone }
+
+@derive(Eq, Show)
+struct Task { name: str, section: str, id: str, progress: Progress, urgency: Urgency, start: i64, end: i64 }
+
+@derive(Copy, Eq, Show)
+enum Urgency { Usual, Critical }
+
+@derive(Eq, Show)
+struct Gantt { title: str, format: str, excluded: Vec<str>, tasks: Vec<Task>, section: str }
+
+priv const MOST_TASKS: u64 = 400
+
+priv const MOST_SPAN: i64 = 105120000
+
+fn read_gantt(script: Script) -> Gantt fails { Refusal } {
+    let gantt = Gantt { title: script.title.clone(), format: "YYYY-MM-DD", excluded: [], tasks: [], section: "" }
+    for line in script.lines { gantt.read(line)? }
+    if gantt.tasks.is_empty() { fail Refusal.Empty }
+    let (from, to) = gantt.span()
+    if gantt.tasks.len() > MOST_TASKS || to - from > MOST_SPAN { fail Refusal.TooLarge }
+    gantt
+}
+
+priv fn Gantt.read(mut gantt: Gantt, line: ScriptLine) fails { Refusal } {
+    let (word, rest) = word_and_rest(line.text)
+    match word {
+        "title" => gantt.title = rest
+        "dateFormat" => gantt.format = rest
+        "section" => gantt.section = rest
+        "excludes" => for item in rest.replace(",", " ").split(" ") { if !item.is_empty() { gantt.excluded.push(item.lower()) } }
+        "axisFormat" | "tickInterval" | "todayMarker" | "includes" | "inclusiveEndDates" | "topAxis" | "weekday" | "weekend" | "displayMode" | "click" => {}
+        _ => gantt.tasks.push(gantt.task_in(line)?)
+    }
+}
+
+priv fn Gantt.task_in(gantt: Gantt, line: ScriptLine) -> Task fails { Refusal } {
+    let .Some((name, written)) = parted(line.text, ":") else { fail line.refused() }
+    let task = Task { name, section: gantt.section.clone(), id: "", progress: .Waiting, urgency: .Usual, start: 0, end: 0 }
+    let items: Vec<str> = []
+    for item in listed(written) {
+        match item {
+            "done" => task.progress = .Done
+            "active" => task.progress = .Active
+            "milestone" | "vert" => task.progress = .Milestone
+            "crit" => task.urgency = .Critical
+            "" => {}
+            _ => items.push(item.clone())
+        }
+    }
+    let before: Option<i64> = if gantt.tasks.is_empty() { .None } else { .Some(gantt.tasks[gantt.tasks.len() - 1].end) }
+    let count = items.len()
+    if count == 0 || count > 3 { fail line.refused() }
+    if count == 3 { task.id = items[0].clone() }
+    task.start = if count == 1 { before ?? 0 } else { gantt.moment(items[count - 2]) ?? fail line.refused() }
+    task.end = gantt.end_of(task.start, items[count - 1]) ?? fail line.refused()
+    if task.end < task.start { fail line.refused() }
+    task
+}
+
+priv fn Gantt.moment(gantt: Gantt, text: str) -> Option<i64> {
+    let .Some(names) = after_word(text, "after") else { return minutes_in(text, gantt.format) }
+    let latest: Option<i64> = .None
+    for name in names.split(" ") {
+        for task in gantt.tasks { if task.id == name && !name.is_empty() { latest = .Some(std.num.max<i64>(latest ?? task.end, task.end)) } }
+    }
+    latest
+}
+
+priv fn Gantt.end_of(gantt: Gantt, start: i64, text: str) -> Option<i64> {
+    if after_word(text, "until") is .Some(name) {
+        for task in gantt.tasks { if task.id == name { return .Some(task.start) } }
+        return .None
+    }
+    if minutes_in(text, gantt.format) is .Some(moment) { return .Some(moment) }
+    let length = length_in(text)?
+    if gantt.excluded.is_empty() || length < DAY { return .Some(start + length) }
+    let left = length
+    let now = start
+    let walked: u64 = 0
+    while left > 0 && walked < MOST_WALKED {
+        if !gantt.rests_on(whole_days(now)) { left -= DAY }
+        now += DAY
+        walked += 1
+    }
+    .Some(now + left)
+}
+
+priv const MOST_WALKED: u64 = 2000
+
+priv fn Gantt.rests_on(gantt: Gantt, day: i64) -> bool {
+    let weekday = weekday_of(day)
+    for item in gantt.excluded {
+        if item == weekday || (item == "weekends" && (weekday == "saturday" || weekday == "sunday")) { return true }
+        if minutes_in(item, gantt.format) is .Some(moment) { if whole_days(moment) == day { return true } }
+    }
+    false
+}
+
+fn Gantt.span(gantt: Gantt) -> (i64, i64) {
+    let from = gantt.tasks[0].start
+    let to = gantt.tasks[0].end
+    for task in gantt.tasks {
+        from = std.num.min<i64>(from, task.start)
+        to = std.num.max<i64>(to, task.end)
+    }
+    (from, std.num.max<i64>(to, from + 1))
+}

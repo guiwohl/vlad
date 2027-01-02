@@ -1,0 +1,78 @@
+namespace gui.conversation
+
+@derive(Copy, Eq, Show)
+pub enum OfferKind { Commands, Files }
+
+@derive(Eq, Show)
+pub struct Offer { pub kind: OfferKind, pub word: markdown.Range, pub rows: Vec<OfferRow>, pub chosen: u64 }
+
+@derive(Eq, Show)
+pub struct OfferRow { pub label: str, pub detail: str }
+
+pub const MOST_OFFERED: u64 = 7
+
+@derive(Eq, Show)
+struct Named { kind: OfferKind, word: markdown.Range, query: str }
+
+fn named_at_the_caret(draft: Draft) -> Option<Named> {
+    if !draft.caret().range().is_empty() { return .None }
+    let end = draft.caret().head
+    let text = draft.text()
+    let start = end
+    while start > 0 && text.byte(start - 1) != ' ' && text.byte(start - 1) != '\n' { start -= 1 }
+    if start == end { return .None }
+    let word = markdown.Range { start, end }
+    let kind: OfferKind = if text.byte(start) == '/' && start == 0 { .Commands } else if text.byte(start) == '@' { .Files } else { return .None }
+    .Some(Named { kind, word, query: std.text.lower(text[start + 1..end]) })
+}
+
+pub fn offer_for(draft: Draft, beside: Beside) -> Option<Offer> {
+    let named = named_at_the_caret(draft)?
+    match named.kind {
+        .Commands => offer(.Commands, named.word, commands_named(named.query, beside.commands))
+        .Files => offer(.Files, named.word, files_named(named.query, beside.files))
+    }
+}
+
+priv fn commands_named(query: str, commands: [contract.conversation.Offered]) -> Vec<OfferRow> {
+    let begun: Vec<OfferRow> = []
+    let held: Vec<OfferRow> = []
+    for command in commands {
+        let row = OfferRow { label: "/${command.name}", detail: if command.place == .InTheTerminal { "${command.explanation}, in the terminal" } else { command.explanation.clone() } }
+        if command.name.starts_with(query) { begun.push(row) } else if command.name.contains(query) { held.push(row) }
+    }
+    begun.append_move(held)
+    begun
+}
+
+priv fn files_named(query: str, files: [str]) -> Vec<OfferRow> {
+    let named: Vec<OfferRow> = []
+    let held: Vec<OfferRow> = []
+    for path in files {
+        let row = file_row(path)
+        if std.text.lower(row.label).contains(query) { named.push(row) } else if std.text.lower(path).contains(query) { held.push(row) }
+    }
+    named.append_move(held)
+    named
+}
+
+priv fn offer(kind: OfferKind, word: markdown.Range, move rows: Vec<OfferRow>) -> Option<Offer> {
+    if rows.is_empty() { return .None }
+    rows.truncate(MOST_OFFERED)
+    .Some(Offer { kind, word, rows, chosen: 0 })
+}
+
+priv fn file_row(path: str) -> OfferRow {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let folder = if name.len() < path.len() { path[..path.len() - name.len() - 1].clone() } else { "" }
+    OfferRow { label: name, detail: folder }
+}
+
+pub fn Offer.taken(offer: Offer) -> str {
+    let row = offer.rows[offer.chosen]
+    match offer.kind {
+        .Commands => "${row.label} "
+        .Files => if row.detail.is_empty() { "@${row.label} " } else { "@${row.detail}/${row.label} " }
+    }
+}

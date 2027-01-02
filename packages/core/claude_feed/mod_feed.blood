@@ -1,0 +1,217 @@
+namespace core.claude_feed
+
+priv const FEED: str = r#"const LONGEST_BATCH = 512 * 1024
+const MOST_WAITING = 8 * 1024 * 1024
+const FIRST_DELAY = 50
+const LONGEST_DELAY = 2000
+const LONGEST_LETTERS = 4096
+const MOST_REMEMBERED = 4 * 1024 * 1024
+const REMEMBERED = new Set([
+  'turn-start', 'turn-end', 'step-start', 'step-end', 'piece', 'row', 'tool-start', 'tool-end', 'request', 'request-answered', 'agent', 'agent-report', 'hook',
+])
+const NEWEST_ONLY = new Set(['state', 'usage'])
+
+export function createFeed(lost) {
+  const epoch = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  let wire
+  let owner
+  let silent = false
+  let wake = () => {}
+  let sequence = 0
+  let waiting = []
+  let waitingSize = 0
+  let turns = []
+  let newest = new Map()
+  let introduction = standingPromise()
+
+  function report(kind, fields = {}) {
+    if (silent) return
+    const at = Date.now()
+    remember({ at, kind, ...fields })
+    const last = waiting[waiting.length - 1]
+    if (kind === 'piece' && last && continues(last.event, fields)) {
+      last.event.text += fields.text
+      last.size += fields.text.length
+      waitingSize += fields.text.length
+    } else {
+      sequence += 1
+      keep({ sequence, at, kind, ...fields })
+    }
+    if (waitingSize > MOST_WAITING) {
+      waiting = []
+      waitingSize = 0
+      lost()
+    }
+    wake()
+  }
+
+  function remember(event) {
+    if (NEWEST_ONLY.has(event.kind)) newest.set(event.kind, event)
+    if (!REMEMBERED.has(event.kind)) return
+    if (turns.length === 0) turns.push({ events: [], size: 0 })
+    const turn = turns[turns.length - 1]
+    const last = turn.events[turn.events.length - 1]
+    if (event.kind === 'piece' && last && continues(last, event)) {
+      last.text += event.text
+      turn.size += event.text.length
+    } else {
+      const light = withoutPictures(event)
+      turn.events.push(light)
+      turn.size += JSON.stringify(light).length
+    }
+    if (event.kind === 'turn-end' && !event.agent) turns.push({ events: [], size: 0 })
+    forgetOldest()
+  }
+
+  function forgetOldest() {
+    while (turns.length > 1 && turns.reduce((sum, turn) => sum + turn.size, 0) > MOST_REMEMBERED) turns.shift()
+    const [only] = turns
+    if (turns.length > 1 || only.size <= MOST_REMEMBERED) return
+    const start = only.events.find(({ kind, agent }) => kind === 'turn-start' && !agent)
+    const kept = only.events.slice(Math.ceil(only.events.length / 2))
+    only.events = start && !kept.includes(start) ? [{ ...start, text: '' }, ...kept] : kept
+    only.size = JSON.stringify(only.events).length
+  }
+
+  function introduce(hello, past) {
+    waiting = []
+    waitingSize = 0
+    const recalled = [...newestOf([...past.map(withoutPictures), ...turns.flatMap(({ events }) => events)]), ...newest.values()]
+    const older = introduction
+    introduction = standingPromise()
+    void introduction.promise.then(older.keep)
+    report('hello', hello)
+    for (const events of inBatches(recalled)) report('recall', { events })
+    if (recalled.length > 0) report('recalled')
+  }
+
+  function keep(event) {
+    const size = JSON.stringify(event).length
+    waiting.push({ event, size })
+    waitingSize += size
+  }
+
+  async function pump() {
+    while (!silent) {
+      if (waiting.length === 0) await somethingToSay()
+      const batch = takeBatch()
+      let delay = FIRST_DELAY
+      while (!silent && !(await send(batch))) {
+        await wire.pause(delay)
+        delay = Math.min(delay * 2, LONGEST_DELAY)
+      }
+      if (batch.includes('"kind":"hello"')) introduction.keep()
+    }
+  }
+
+  function somethingToSay() {
+    return new Promise((resolve) => { wake = resolve })
+  }
+
+  function takeBatch() {
+    const batch = []
+    let size = 0
+    while (waiting.length > 0 && (batch.length === 0 || size + waiting[0].size < LONGEST_BATCH)) {
+      const first = waiting.shift()
+      size += first.size
+      batch.push(JSON.stringify(first.event))
+    }
+    waitingSize -= size
+    return batch.join('\n')
+  }
+
+  async function send(body) {
+    const answer = await ask('feed', { method: 'POST', body, timeoutMs: 10_000 })
+    return answer !== undefined
+  }
+
+  async function ask(path, init) {
+    const separator = path.includes('?') ? '&' : '?'
+    try {
+      const response = await wire.fetch(`http://vlad/${path}${separator}epoch=${epoch}&terminal=${owner}`, init)
+      return response.ok ? response.text : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  return {
+    report,
+    introduce,
+    introduced: () => introduction.promise,
+    ask,
+    startAnew() {
+      turns = []
+      newest = new Map()
+    },
+    remembers: () => new Set(turns.flatMap(({ events }) => events.filter(({ row }) => row).map(({ row }) => row))),
+    open(terminal, given) {
+      wire = given
+      owner = encodeURIComponent(terminal)
+      void pump()
+    },
+    silence() {
+      silent = true
+      waiting = []
+    },
+    isOpen: () => wire !== undefined && !silent,
+    pause: (milliseconds) => wire.pause(milliseconds),
+  }
+}
+
+function continues(last, piece) {
+  return last.kind === 'piece' && last.part === piece.part && last.turn === piece.turn
+    && last.step === piece.step && last.agent === piece.agent && last.block === piece.block
+    && piece.part !== 'tool'
+}
+
+function inBatches(events) {
+  const batches = []
+  let size = LONGEST_BATCH
+  for (const event of events) {
+    const added = JSON.stringify(event).length
+    if (size + added > LONGEST_BATCH) {
+      batches.push([])
+      size = 0
+    }
+    batches[batches.length - 1].push(event)
+    size += added
+  }
+  return batches
+}
+
+function standingPromise() {
+  let keep
+  const promise = new Promise((resolve) => { keep = resolve })
+  return { promise, keep }
+}
+
+function newestOf(events) {
+  let size = 0
+  let first = events.length
+  while (first > 0 && size <= MOST_REMEMBERED) {
+    first -= 1
+    size += JSON.stringify(events[first]).length
+  }
+  if (size <= MOST_REMEMBERED) return events
+  const kept = events.slice(first + 1)
+  const turn = kept.findIndex(({ kind, agent }) => kind === 'turn-start' && !agent)
+  return turn < 0 ? kept : kept.slice(turn)
+}
+
+function withoutPictures(event) {
+  return JSON.parse(JSON.stringify(event, (key, value) => withoutLetters(value)))
+}
+
+function withoutLetters(value) {
+  for (const name of ['data', 'base64']) {
+    const letters = value?.[name]
+    if (typeof letters === 'string' && letters.length > LONGEST_LETTERS) return { ...value, [name]: '', bytes: bytesIn(letters) }
+  }
+  return value
+}
+
+function bytesIn(letters) {
+  return Math.floor(letters.length / 4) * 3 - (letters.match(/=*$/)[0].length)
+}
+"#

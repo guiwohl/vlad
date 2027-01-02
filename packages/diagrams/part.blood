@@ -1,0 +1,141 @@
+namespace diagrams
+
+priv const LOOP_REACH: f32 = 18.0
+
+priv const LOOP_ROOM: f32 = 8.0
+
+@derive(Copy, Eq, Show)
+priv struct Loop { priv edge: u64, priv cell: u64, priv begins: f32, priv reach: f32, priv label: diagrams.layered.Extent }
+
+priv struct Layering { priv plan: diagrams.layered.Plan, priv edges: Vec<u64>, priv loops: Vec<Loop>, priv bands: Vec<u64> }
+
+fn Direction.extent(direction: Direction, width: f32, height: f32) -> diagrams.layered.Extent {
+    if direction.is_across() { diagrams.layered.Extent { across: height, along: width } } else { diagrams.layered.Extent { across: width, along: height } }
+}
+
+fn Arranger.arrange_part(arranger: Arranger, scope: Scope, members: [u64], edges: [u64]) -> Arranged needs { Letters } fails { Refusal } {
+    let layering = arranger.layering_of(scope, members, edges)
+    let laid = layering.plan.clone().laid()?
+    let (along, direction) = (laid.along, scope.direction)
+    let size = direction.extent(laid.across, along)
+    let arranged = Arranged { width: if direction.is_across() { along } else { laid.across }, height: if direction.is_across() { laid.across } else { along }, nodes: [], groups: [], edges: [] }
+    assert size.across >= 0.0
+    for i in 0..members.len {
+        let centre = direction.turned(laid.cells[i], along)
+        let area = Area.around(centre, scope.sizes[members[i]].x, scope.sizes[members[i]].y)
+        match scope.cells[members[i]] {
+            .Node(index) => arranged.nodes.push(Placed { index, area })
+            .Group(index) => arranged.groups.push(Placed { index, area })
+        }
+    }
+    for i in 0..layering.bands.len() {
+        let corners = laid.bands[i]
+        let area = spanned([direction.turned(Point { x: corners.left, y: corners.top }, along), direction.turned(Point { x: corners.right(), y: corners.bottom() }, along)])
+        if area.width > 0.0 { arranged.groups.push(Placed { index: layering.bands[i], area }) }
+    }
+    for i in 0..layering.edges.len() {
+        arranged.edges.push(Routed {
+            edge: layering.edges[i], path: [direction.turned(point, along) for point in laid.paths[i]], label: direction.turned(laid.labels[i], along),
+            near_from: direction.turned(laid.near_from[i], along), near_to: direction.turned(laid.near_to[i], along),
+        })
+    }
+    for turning in layering.loops {
+        let centre = laid.cells[turning.cell]
+        let height = std.num.min<f32>(layering.plan.cells[turning.cell].along / 4.0, LOOP_REACH)
+        let side = centre.x + layering.plan.cells[turning.cell].before
+        let far = centre.x + turning.begins + turning.reach
+        let path = [Point { x: side, y: centre.y - height }, Point { x: far, y: centre.y - height }, Point { x: far, y: centre.y + height }, Point { x: side, y: centre.y + height }]
+        let label = direction.turned(Point { x: far + LOOP_ROOM / 2.0 + turning.label.across / 2.0, y: centre.y }, along)
+        arranged.edges.push(Routed { edge: turning.edge, path: [direction.turned(point, along) for point in path], label, near_from: label, near_to: label })
+    }
+    arranged
+}
+
+priv fn Direction.turned(direction: Direction, point: Point, along: f32) -> Point {
+    match direction {
+        .Down => point
+        .Up => Point { x: point.x, y: along - point.y }
+        .Right => Point { x: point.y, y: point.x }
+        .Left => Point { x: along - point.y, y: point.x }
+    }
+}
+
+priv fn Arranger.layering_of(arranger: Arranger, scope: Scope, members: [u64], edges: [u64]) -> Layering needs { Letters } {
+    let layering = Layering { plan: diagrams.layered.Plan { cells: [], ties: [], bands: [] }, edges: [], loops: [], bands: [] }
+    for band in scope.bands { for member in members { if arranger.graph.groups_around(scope.cells[member]).contains(band) && !layering.bands.contains(band) { layering.bands.push(band) } } }
+    for band in layering.bands { layering.plan.bands.push(arranger.band_of(band, layering.bands, scope.direction)) }
+    for member in members {
+        let extent = scope.direction.extent(scope.sizes[member].x, scope.sizes[member].y)
+        let bands: Vec<u64> = []
+        for group in arranger.graph.groups_around(scope.cells[member]) { if layering.bands.find_index({ band => band == group }) is .Some(at) { bands.push(at) } }
+        layering.plan.cells.push(diagrams.layered.Cell { before: extent.across / 2.0, after: extent.across / 2.0, along: extent.along, bands })
+    }
+    for edge in edges {
+        let .Some(from) = arranger.cell_of(scope, arranger.graph.edges[edge].from) else { continue }
+        let .Some(to) = arranger.cell_of(scope, arranger.graph.edges[edge].to) else { continue }
+        let .Some(first) = members.find_index({ member => member == from }) else { continue }
+        let .Some(second) = members.find_index({ member => member == to }) else { continue }
+        if first == second {
+            if arranger.graph.edges[edge].from == arranger.graph.edges[edge].to { layering.add_loop(first, edge, arranger.label_extent(edge, scope.direction)) }
+            continue
+        }
+        layering.edges.push(edge)
+        layering.plan.ties.push(arranger.tie_of(edge, first, second, scope.direction))
+    }
+    layering
+}
+
+priv fn Layering.add_loop(mut layering: Layering, cell: u64, edge: u64, label: diagrams.layered.Extent) {
+    let begins = layering.plan.cells[cell].after
+    layering.loops.push(Loop { edge, cell, begins, reach: LOOP_REACH, label })
+    layering.plan.cells[cell].after = begins + LOOP_REACH + LOOP_ROOM + label.across
+}
+
+priv fn Arranger.label_extent(arranger: Arranger, edge: u64, direction: Direction) -> diagrams.layered.Extent needs { Letters } {
+    let lines = arranger.labels[edge]
+    if lines.is_empty() { return diagrams.layered.Extent {} }
+    direction.extent(SOFT.widest(lines) + 12.0, SOFT.height(lines.len()) + 4.0)
+}
+
+priv fn Arranger.tie_of(arranger: Arranger, edge: u64, from: u64, to: u64, direction: Direction) -> diagrams.layered.Tie needs { Letters } {
+    let wanted = arranger.graph.edges[edge]
+    let (near_from, near_to) = (near_extent(wanted.near_from, wanted.head_from, direction), near_extent(wanted.near_to, wanted.head_to, direction))
+    diagrams.layered.Tie {
+        from, to, span: std.num.max<u64>(wanted.span, 1), label: arranger.label_extent(edge, direction), near_from, near_to,
+        port_from: arranger.port_of(edge, wanted.head_from, wanted.near_from), port_to: arranger.port_of(edge, wanted.head_to, wanted.near_to),
+    }
+}
+
+priv const TALL_HEAD: f32 = 16.0
+
+priv fn near_extent(text: str, head: Head, direction: Direction) -> diagrams.layered.Extent needs { Letters } {
+    let extent = if text.is_empty() { diagrams.layered.Extent {} } else { direction.extent(SOFT.width(text), SOFT.line()) }
+    if head.number() < 2 { return extent }
+    diagrams.layered.Extent { along: std.num.max<f32>(extent.along, TALL_HEAD), ..extent }
+}
+
+priv const OWN_PORTS: u64 = 1_000
+
+priv fn Arranger.port_of(arranger: Arranger, edge: u64, head: Head, near: str) -> u64 {
+    if !near.is_empty() || head.stands_alone() || arranger.has_twin(edge) { return OWN_PORTS + edge }
+    head.number()
+}
+
+priv fn Arranger.has_twin(arranger: Arranger, edge: u64) -> bool {
+    let wanted = arranger.graph.edges[edge]
+    for i in 0..arranger.graph.edges.len() { if i != edge && arranger.graph.edges[i].from == wanted.from && arranger.graph.edges[i].to == wanted.to { return true } }
+    false
+}
+
+priv fn Arranger.band_of(arranger: Arranger, group: u64, bands: [u64], direction: Direction) -> diagrams.layered.Band needs { Letters } {
+    let title = arranger.graph.groups[group].title
+    let heading = GROUP_PAD + if title.is_empty() { 0.0 } else { GROUP_TITLE }
+    let least = direction.extent(HEADING.width(title) + GROUP_PAD * 2.0, 0.0)
+    let parent: Option<u64> = if arranger.graph.groups[group].parent is .Some(above) { bands.find_index { band => band == above } } else { .None }
+    let (start, end, low) = match direction {
+        .Down => (heading, GROUP_PAD, GROUP_PAD)
+        .Up => (GROUP_PAD, heading, GROUP_PAD)
+        .Right | .Left => (GROUP_PAD, GROUP_PAD, heading)
+    }
+    diagrams.layered.Band { parent, start, end, low, high: GROUP_PAD, least }
+}

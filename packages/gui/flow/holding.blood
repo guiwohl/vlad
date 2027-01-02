@@ -1,0 +1,155 @@
+namespace gui.flow
+
+enum Body {
+    Prose(markdown.Document)
+    Lines(Written)
+    Room(f32)
+}
+
+@derive(Copy, Eq, Show)
+enum Certainty { Guessed, Measured }
+
+@derive(Copy, Eq, Show)
+struct Piece { block: u64, part: u64 }
+
+struct Slot {
+    piece: Piece = Piece { block: 0, part: 0 }
+    height: f32
+    above: f32 = 0.0
+    below: f32 = 0.0
+    certainty: Certainty = .Guessed
+    drawing: Option<gui.markdown.Drawing> = .None
+    arrived: Option<std.time.Instant> = .None
+    across: f32 = 0.0
+}
+
+struct Held { key: Key, manner: Manner, body: Body, slots: Vec<Slot>, reach: gui.markdown.Column }
+
+pub const LINES_IN_A_SLOT: u64 = 32
+
+fn Held.of(move entry: Entry, look: gui.markdown.Look, measure: gui.tokens.Measure, column: gui.markdown.Column, arrived: Option<std.time.Instant>) -> Held {
+    let Entry { key, manner, content } = move entry
+    let body: Body = match move content {
+        .Prose(source) => .Prose(markdown.parse(move source))
+        .Lines(written) => .Lines(move written)
+        .Room(height) => .Room(height)
+    }
+    let held = Held { key, manner, body: move body, slots: [], reach: column }
+    held.guess_from(0, look, measure, column, arrived)
+    held
+}
+
+fn Held.length(held: Held) -> u64 {
+    match held.body {
+        .Prose(document) => document.source().len()
+        .Lines(written) => written.text().len()
+        .Room(_) => 0
+    }
+}
+
+fn Held.text_in(held: Held, range: markdown.Range) -> str {
+    match held.body {
+        .Prose(document) => document.source()[range.start..range.end].clone()
+        .Lines(written) => written.text()[range.start..range.end].clone()
+        .Room(_) => ""
+    }
+}
+
+fn Held.text(held: Held) -> str { held.text_in(markdown.Range { start: 0, end: held.length() }) }
+
+priv fn Held.guess_from(mut held: Held, first: u64, look: gui.markdown.Look, measure: gui.tokens.Measure, column: gui.markdown.Column, arrived: Option<std.time.Instant>) {
+    held.slots.truncate(held.first_of_block(first))
+    for piece in held.pieces_from(first) {
+        let guess = held.guess(piece, look, measure, column)
+        held.slots.push(Slot { piece, arrived, ..guess })
+    }
+}
+
+fn Held.guess_again(mut held: Held, look: gui.markdown.Look, measure: gui.tokens.Measure, column: gui.markdown.Column) {
+    for at in 0..held.slots.len() {
+        let arrived = held.slots[at].arrived
+        let guess = held.guess(held.slots[at].piece, look, measure, column)
+        held.slots[at] = Slot { piece: held.slots[at].piece, arrived, ..guess }
+    }
+}
+
+priv fn Held.first_of_block(held: Held, block: u64) -> u64 { held.slots.find_index { slot => slot.piece.block >= block } ?? held.slots.len() }
+
+priv fn Held.pieces_from(held: Held, first: u64) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let blocks = match held.body {
+        .Prose(document) => document.count()
+        .Lines(written) => (written.count() + LINES_IN_A_SLOT - 1) / LINES_IN_A_SLOT
+        .Room(_) => 1
+    }
+    for block in first..blocks {
+        let parts = if held.body is .Prose(document) { gui.markdown.parts_of(document.block(block)) } else { 1 }
+        for part in 0..parts { pieces.push(Piece { block, part }) }
+    }
+    pieces
+}
+
+priv const LETTER_SHARE: f32 = 0.5
+
+priv fn Held.guess(held: Held, piece: Piece, look: gui.markdown.Look, measure: gui.tokens.Measure, column: gui.markdown.Column) -> Slot {
+    match held.body {
+        .Room(height) => Slot { height: measure.scaled(height), certainty: .Measured }
+        .Lines(written) => {
+            let manner = held.manner.scaled(measure)
+            let first = if piece.block == 0 { manner.down } else { 0.0 }
+            let padding = first + if (piece.block + 1) * LINES_IN_A_SLOT >= written.count() { manner.down } else { 0.0 }
+            let lines = std.num.min<u64>(written.count() - piece.block * LINES_IN_A_SLOT, LINES_IN_A_SLOT)
+            Slot { height: lines.to_f32() * manner.line + padding }
+        }
+        .Prose(document) => {
+            let block = document.block(piece.block)
+            let parts = gui.markdown.parts_of(block)
+            let around = gui.markdown.margins(block, look.size, .Page)
+            if parts > 1 {
+                return Slot {
+                    height: gui.markdown.LINES_IN_A_PART.to_f32() * std.f32.round(look.size * gui.tokens.CODE_SIZE * gui.tokens.CODE_LINE),
+                    above: if piece.part == 0 { around.above } else { 0.0 }, below: if piece.part + 1 == parts { around.below } else { 0.0 },
+                }
+            }
+            let letters = std.num.max<f32>(column.width / (look.size * LETTER_SHARE), 1.0)
+            let lines = std.f32.ceil(block.range.length().to_f32() / letters)
+            Slot { height: std.num.max<f32>(lines, 1.0) * look.size * look.line, above: around.above, below: around.below }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Taken { Kept, Grown, Refused }
+
+fn Held.take(mut held: Held, entry: Entry, look: gui.markdown.Look, measure: gui.tokens.Measure, column: gui.markdown.Column, arrived: Option<std.time.Instant>) -> Taken {
+    if held.manner != entry.manner { return .Refused }
+    match entry.content {
+        .Room(height) => if held.body is .Room(known) && known == height { .Kept } else { .Refused }
+        .Lines(written) => if held.body is .Lines(known) && known == written { .Kept } else { .Refused }
+        .Prose(source) => {
+            let .Prose(known) = held.body else { return .Refused }
+            if !source.starts_with(known.source()) { return .Refused }
+            let length = known.source().len()
+            if source.len() == length { return .Kept }
+            held.append(source[length..], look, measure, column, arrived)
+            .Grown
+        }
+    }
+}
+
+fn Held.append(mut held: Held, text: str, look: gui.markdown.Look, measure: gui.tokens.Measure, column: gui.markdown.Column, arrived: Option<std.time.Instant>) {
+    let .Prose(document) = std.mem.replace(mut held.body, .Room(0.0)) else { return }
+    let end = document.source().len()
+    let addition = markdown.Replacement { range: markdown.Range { start: end, end }, text: text.clone() }
+    let changed = try { document.replace(addition)?.first } catch { markdown.InvalidRange { .. } => 0 }
+    held.body = .Prose(move document)
+    let earlier: Vec<Slot> = []
+    let first = held.first_of_block(changed)
+    for i in first..held.slots.len() { earlier.push(Slot { height: held.slots[i].height, arrived: held.slots[i].arrived, across: held.slots[i].across }) }
+    held.guess_from(changed, look, measure, column, arrived)
+    for i in 0..std.num.min<u64>(earlier.len(), held.slots.len() - first) {
+        held.slots[first + i].height = earlier[i].height
+        held.slots[first + i].arrived = earlier[i].arrived
+        held.slots[first + i].across = earlier[i].across
+    }
+}

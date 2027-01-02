@@ -1,0 +1,57 @@
+namespace gui.app
+
+priv fn Stage.offered_to_reopen() -> Stage needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    let stage = Stage.with_an_agent()?
+    stage.talks(1, barred_talk(.StartedWithoutIt))?
+    stage.send(.Pressed(.TurnConversation))?
+    stage
+}
+
+priv fn Stage.is_told_of_reopening(mut stage: Stage, told: contract.conversation.Reopening) needs { client.Lines, client.Errands, client.MemoryMachines } fails { contract.FrameTooLarge, std.Malformed } {
+    stage.answer(.Done(.Conversation(.Reopening(told.clone()))))?
+}
+
+priv fn hindered(obstacle: contract.conversation.Obstacle) -> contract.conversation.Reopening { .Hindered { obstacle, explanation: "Words of the core." } }
+
+test "a session that began without its screen is reopened only after the person says so" {
+    provide { client.Lines.Memory } {
+        let stage = Stage.offered_to_reopen()?
+        assert commands_to(stage, 1).is_empty() && !stage.state.answers().is_empty()
+        stage.send(.QuestionAnswered(.Dismissed))?
+        assert commands_to(stage, 1).is_empty() && stage.state.question() is .None
+        stage.send(.Pressed(.TurnConversation))?
+        stage.send(.QuestionAnswered(.Confirmed))?
+        assert commands_to(stage, 1) == [contract.conversation.Command.Reopen(.Now)] && stage.state.question() is .None
+        stage.is_told_of_reopening(.Reopened)?
+        stage.talks(1, living_talk())?
+        assert stage.state.face() == .Conversation
+    }
+}
+
+test "one that works is offered to be reopened when it finishes" {
+    provide { client.Lines.Memory } {
+        for obstacle in [contract.conversation.Obstacle.Working, .RunningCommands] {
+            let stage = Stage.offered_to_reopen()?
+            stage.send(.QuestionAnswered(.Confirmed))?
+            stage.is_told_of_reopening(hindered(obstacle))?
+            assert stage.state.question() is .Some(.Reopen(asked)) && asked.when == .WhenItRests
+            stage.send(.QuestionAnswered(.Confirmed))?
+            assert commands_to(stage, 1) == [contract.conversation.Command.Reopen(.Now), .Reopen(.WhenItRests)]
+            stage.is_told_of_reopening(.WillFollow)?
+            assert stage.state.jump_reply is .Some(_) && stage.state.question() is .None
+            stage.talks(1, living_talk())?
+            assert stage.state.jump_reply is .None
+        }
+    }
+}
+
+test "what else is in the way is said in the words of the core" {
+    provide { client.Lines.Memory } {
+        for obstacle in [contract.conversation.Obstacle.UnsentWords, .WaitingForThePerson, .Uncertain, .StartedItsOwnWay, .DidNotEnd] {
+            let stage = Stage.offered_to_reopen()?
+            stage.send(.QuestionAnswered(.Confirmed))?
+            stage.is_told_of_reopening(hindered(obstacle))?
+            assert stage.state.question() is .None && stage.state.jump_reply is .Some(reply) && reply.text == "Words of the core."
+        }
+    }
+}

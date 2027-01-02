@@ -1,0 +1,59 @@
+namespace conversation
+
+fn Conversation.write(mut conversation: Conversation, author: Author, entry: EntryId, voice: Voice, text: str, at_ms: u64) -> Change fails { Misplaced } {
+    let .Some(place) = conversation.place_of(entry) else {
+        let writing = Writing { voice, text: text.clone(), state: .Growing }
+        return conversation.append(author, Entry { id: entry.clone(), at_ms, content: .Written(move writing) })?
+    }
+    if !(conversation.content_at(place) is .Written(Writing { state: .Growing, .. })) { fail .AlreadyFinished }
+    match move conversation.take_content(place) {
+        .Written(grown) => {
+            grown.text.push(text)
+            conversation.put_content(place, .Written(move grown))
+        },
+        other => conversation.put_content(place, move other),
+    }
+    .Grew { author: conversation.author_at(place), entry: entry.clone(), text: text.clone() }
+}
+
+fn Conversation.write_whole(mut conversation: Conversation, author: Author, entry: EntryId, voice: Voice, move text: str, at_ms: u64) -> Change fails { Misplaced } {
+    let .Some(place) = conversation.place_of(entry) else {
+        let writing = Writing { voice, text: move text, state: .Finished { lasted_ms: .None } }
+        return conversation.append(author, Entry { id: entry.clone(), at_ms, content: .Written(move writing) })?
+    }
+    let .Written(known) = conversation.content_at(place) else { fail .AlreadyFinished }
+    let is_what_was_heard = known.text == text
+    let lasted_ms = at_ms.saturating_sub(conversation.begun_at(place))
+    conversation.put_content(place, .Written(Writing { voice, text: move text, state: .Finished { lasted_ms: .Some(lasted_ms) } }))
+    let holder = conversation.author_at(place)
+    if is_what_was_heard { .Finished { author: holder, entry: entry.clone(), lasted_ms } } else { .Altered { author: holder, entry: entry.clone() } }
+}
+
+fn Conversation.close_all_of(mut conversation: Conversation, author: Author, at_ms: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let open = [entry.id.clone() for entry in conversation.entries_of(author) ?? [] if is_open(entry.content)]
+    for id in open {
+        let .Some(place) = conversation.place_of(id) else { continue }
+        let lasted_ms = at_ms.saturating_sub(conversation.begun_at(place))
+        match move conversation.take_content(place) {
+            .Written(writing) => {
+                conversation.put_content(place, .Written(Writing { state: .Finished { lasted_ms: .Some(lasted_ms) }, ..move writing }))
+                changes.push(.Finished { author: author.clone(), entry: id.clone(), lasted_ms })
+            },
+            .Called(call) => {
+                conversation.put_content(place, .Called(ToolCall { state: .Ended { outcome: .Stopped, lasted_ms: .Some(lasted_ms) }, ..move call }))
+                changes.push(.Altered { author: author.clone(), entry: id.clone() })
+            },
+            other => conversation.put_content(place, move other),
+        }
+    }
+    changes
+}
+
+priv fn is_open(content: Content) -> bool {
+    match content {
+        .Written(writing) => writing.state is .Growing
+        .Called(call) => !(call.state is .Ended { .. })
+        _ => false
+    }
+}

@@ -1,0 +1,181 @@
+namespace core.claude_feed
+
+priv fn heard(lines: Vec<str>) -> Vec<conversation.Event> {
+    let ear = Ear.of("e1")
+    let events: Vec<conversation.Event> = []
+    for line in lines {
+        for told in ear.hear(parsed(line) ?? .Null) { if told is .Happened(event) { events.push(event.clone()) } }
+    }
+    events
+}
+
+priv const NOTICE: str = "<task-notification>\\n<task-id>b1</task-id>\\n<summary>It is over</summary>\\n</task-notification>"
+
+priv fn notice_by(door: str) -> str { "{\"kind\":\"row\",\"door\":\"$door\",\"row\":\"r-$door\",\"message\":{\"type\":\"user\",\"content\":\"$NOTICE\"}}" }
+
+priv const BEGUN: str = r#"{"kind":"tool-end","call":"c1","tool":"Bash","input":{"command":"sleep 9"},"result":{"backgroundTaskId":"b1"},"text":"behind"}"#
+
+test "work in the background ends once and its notice is told once" {
+    let events = heard([BEGUN, notice_by("queue"), notice_by("prompt"), "{\"kind\":\"turn-start\",\"turn\":\"t2\",\"text\":\"$NOTICE\"}"])
+    assert events.count({ event => event is .WorkBegan(_) }) == 1
+    assert events.count({ event => event is .WorkEnded(_) }) == 1
+    let prompts = [prompt.clone() for event in events if event is .Prompted { prompt, .. }]
+    assert prompts == [conversation.Prompt { speaker: .Notice, text: "It is over", pictures: [] }]
+}
+
+test "work that the agent no longer lists is over" {
+    let events = heard([BEGUN, r#"{"kind":"hook","name":"Stop","told":{"background_tasks":[]}}"#])
+    assert events.count({ event => event is .WorkEnded(_) }) == 1
+}
+
+test "what is given to a subagent is not a prompt of the person" {
+    let events = heard([r#"{"kind":"row","door":"prompt","agent":"a1","row":"r1","message":{"content":"look around"}}"#])
+    assert events.count({ event => event is .Prompted { .. } }) == 0
+}
+
+test "every line of a subagent tells that it is there, and its turn names it and ends it" {
+    let resumed = r#"{"kind":"turn-start","agent":"a1","turn":"t9","text":"The coordinator sent a message while you were working:\nsee to the roses in the far bed by the wall\n\nAddress this."}"#
+    assert heard([resumed]) == [conversation.Event.SubagentHeard { subagent: conversation.SubagentId { text: "a1" }, sign: .AtWork, words: "see to the roses in the far bed" }]
+    let late = r#"{"kind":"tool-end","agent":"a1","call":"c5","tool":"Bash","text":"ok"}"#
+    assert heard([late])[0] is .SubagentHeard { sign: .Echo, .. }
+    let over = r#"{"kind":"turn-end","agent":"a1","turn":"t9","reason":"aborted"}"#
+    assert heard([over]) == [conversation.Event.SubagentRested { subagent: conversation.SubagentId { text: "a1" }, report: .Stopped }]
+}
+
+test "a picture whose letters were left out still tells its size" {
+    let row = r#"{"kind":"row","door":"prompt","row":"r1","message":{"content":[{"type":"text","text":"see"},{"type":"image","source":{"media_type":"image/png","data":"","bytes":70000}}]}}"#
+    let events = heard([row])
+    let counts = [prompt.pictures[0].byte_count for event in events if event is .Prompted { prompt, .. }]
+    assert counts == [70_000]
+}
+
+test "a compaction that ends without a summary is given up" {
+    let idle = r#"{"kind":"state","status":"idle"}"#
+    let begun = r#"{"kind":"hook","name":"PreCompact","told":{}}"#
+    assert heard([begun.clone(), idle.clone()]) == [conversation.Event.CompactionBegan, .CompactionGivenUp]
+    let summary = r#"{"kind":"row","door":"compaction","row":"r1","message":{"type":"user","content":"In short"}}"#
+    assert heard([begun, summary, idle]).count({ event => event is .CompactionGivenUp }) == 0
+}
+
+priv fn row_by(door: str, words: str) -> str { "{\"kind\":\"row\",\"door\":\"$door\",\"row\":\"r-$door\",\"message\":{\"type\":\"user\",\"content\":\"$words\"}}" }
+
+priv const ENDED_SCRIPT: str = "<event kind='repl-eval' eval='1' status='settled'></event>"
+
+priv const WORDS_OF_A_HELPER: str = "Another Claude session sent a message:\\n<agent-message from='tests'>\\nAll green\\n</agent-message>\\n\\nNot typed by the person."
+
+test "only what the person wrote waits in the queue" {
+    let events = heard([row_by("queue", ENDED_SCRIPT), row_by("queue", WORDS_OF_A_HELPER), row_by("queue", "and the tests")])
+    assert events == [conversation.Event.QueueIs(["and the tests"])]
+}
+
+test "what a program told the agent is not a prompt of the person" {
+    let began = "{\"kind\":\"turn-start\",\"turn\":\"t2\",\"text\":\"$ENDED_SCRIPT\"}"
+    assert heard([row_by("prompt", ENDED_SCRIPT)]).is_empty()
+    assert heard([began]).count({ event => event is .Prompted { .. } }) == 0
+}
+
+test "words of another session are told as a notice without their wrapping" {
+    for door in ["prompt", "delivery"] {
+        let prompts = [prompt.clone() for event in heard([row_by(door, WORDS_OF_A_HELPER)]) if event is .Prompted { prompt, .. }]
+        assert prompts == [conversation.Prompt { speaker: .Notice, text: "All green", pictures: [] }]
+    }
+}
+
+test "a compaction is given up when the agent takes up a tool again" {
+    let begun = r#"{"kind":"hook","name":"PreCompact","told":{}}"#
+    let tool = r#"{"kind":"tool-start","call":"c2","tool":"Bash","input":{"command":"ls"}}"#
+    let of_a_helper = r#"{"kind":"tool-start","agent":"a1","call":"c3","tool":"Bash","input":{"command":"ls"}}"#
+    assert heard([begun.clone(), of_a_helper]).count({ event => event is .CompactionGivenUp }) == 0
+    assert heard([begun, tool.clone(), tool]).count({ event => event is .CompactionGivenUp }) == 1
+}
+
+priv const ASKED_POLL: str = r#"{"kind":"piece","turn":"t1","step":1,"block":1,"part":"tool","call":"c9","tool":"Poll","text":""}"#
+
+test "a call whose end only its result tells is over" {
+    let result = r#"{"kind":"row","door":"tool-result","row":"r1","message":{"type":"user","content":[{"type":"tool_result","tool_use_id":"c9","content":[{"type":"text","text":"nothing new"}]}]}}"#
+    let endings = [outcome.clone() for event in heard([ASKED_POLL, result]) if event is .CallEnded { outcome, .. }]
+    assert endings == [conversation.Outcome.Succeeded { output: "nothing new", pictures: [] }]
+    let failed = r#"{"kind":"row","door":"tool-result","row":"r1","message":{"type":"user","content":[{"type":"tool_result","tool_use_id":"c9","is_error":true,"content":"refused"}]}}"#
+    let failures = [outcome.clone() for event in heard([ASKED_POLL, failed]) if event is .CallEnded { outcome, .. }]
+    assert failures == [conversation.Outcome.Failed("refused")]
+}
+
+test "a thought whose words are withheld is over when its message is" {
+    let thinking = r#"{"kind":"piece","turn":"t1","step":1,"block":0,"part":"thinking","text":""}"#
+    let message = r#"{"kind":"row","door":"response","row":"r1","message":{"type":"assistant","content":[{"type":"thinking","thinking":""}]}}"#
+    assert heard([thinking, message.clone()]).count({ event => event is .WroteWhole { voice: .Thought, .. } }) == 1
+    assert heard([message]).is_empty()
+}
+
+priv const WRAPPED_WORDS_OF_A_HELPER: str = "<system-reminder id='3fd5'>\\nAnother Claude session sent a message while you were working:\\n<agent-message from='tests'>\\nAll green\\n</agent-message>\\n\\nNot typed by the person.\\n</system-reminder id='3fd5'>"
+
+test "words of another session within a reminder are a notice too" {
+    for door in ["prompt", "delivery"] {
+        let prompts = [prompt.clone() for event in heard([row_by(door, WRAPPED_WORDS_OF_A_HELPER)]) if event is .Prompted { prompt, .. }]
+        assert prompts == [conversation.Prompt { speaker: .Notice, text: "All green", pictures: [] }]
+    }
+    assert heard([row_by("queue", WRAPPED_WORDS_OF_A_HELPER), row_by("prompt", "<system-reminder id='1'>quiet</system-reminder id='1'>")]).is_empty()
+}
+
+test "a person who writes about these marks is still heard" {
+    for words in ["what is an <agent-message from='x'>y</agent-message>?", "why <event kind='a'> shows"] {
+        assert heard([row_by("prompt", words)]).count({ event => event is .Prompted { prompt: conversation.Prompt { speaker: .Person, .. }, .. } }) == 1
+    }
+}
+
+test "what the person says while the agent works is heard as theirs" {
+    for opening in ["<system-reminder>", "<system-reminder id='7a1'>"] {
+        let wrapped = "$opening\\nThe user sent a new message while you were working:\\nfaster please\\n\\nThis is how Claude Code surfaces messages the user sends mid-turn.\\n</system-reminder>"
+        let prompts = [prompt.clone() for event in heard([row_by("delivery", wrapped)]) if event is .Prompted { prompt, .. }]
+        assert prompts == [conversation.Prompt { speaker: .Person, text: "faster please", pictures: [] }]
+    }
+}
+
+priv const USAGE: str = r#"{"kind":"usage","usage":{"context":{"tokens":1000,"window":200000},"cost":{"usd":0.5}}}"#
+
+priv fn step_read(tokens: u64, author: str) -> str { "{\"kind\":\"step-end\",\"turn\":\"t\",\"step\":0$author,\"usage\":{\"input_tokens\":$tokens,\"output_tokens\":9,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":40}}" }
+
+test "the context follows every step of the agent itself, and keeps the window and the cost it knows" {
+    let usages = [event.clone() for event in heard([USAGE, step_read(5_000, ""), step_read(9_000, ",\"agent\":\"a1\"")]) if event is .UsageIs(_)]
+    assert usages == [
+        conversation.Event.UsageIs(conversation.Usage { context_tokens: 1_000, window_tokens: 200_000, cost_in_microdollars: 500_000 })
+        .UsageIs(conversation.Usage { context_tokens: 5_340, window_tokens: 200_000, cost_in_microdollars: 500_000 })
+    ]
+}
+
+test "a step tells no context while its window is unknown" {
+    assert heard([step_read(5_000, "")]).is_empty()
+}
+
+test "a message given to the agent leaves the queue even when its leaving was never told" {
+    let given = "<system-reminder>\\nThe user sent a new message while you were working:\\nfaster please\\n\\nThis is how Claude Code surfaces messages the user sends mid-turn.\\n</system-reminder>"
+    let queues = [words.clone() for event in heard([row_by("queue", "faster please"), row_by("queue", "and the tests"), row_by("delivery", given)]) if event is .QueueIs(words)]
+    assert queues == [["faster please"], ["faster please", "and the tests"], ["and the tests"]]
+}
+
+priv const SAID_WITH_A_PICTURE: str = r#"{"kind":"row","door":"prompt","row":"r9","message":{"content":[{"type":"text","text":"[Image #5] look at this"}]}}"#
+
+priv const GIVEN_WHILE_WORKING: str = "<system-reminder>\\nThe user sent a new message while you were working:\\n[Image #5] look at this\\n\\nThis is how Claude Code surfaces messages the user sends mid-turn.\\n</system-reminder>"
+
+test "a message the agent was given waits no more, whichever way it came and whenever its leaving is told" {
+    let waits = row_by("queue", "[Image #5] look at this")
+    for given in [SAID_WITH_A_PICTURE, row_by("delivery", GIVEN_WHILE_WORKING)] {
+        let orders: Vec<Vec<str>> = [[waits.clone(), given.clone()], [waits.clone(), given.clone(), waits.clone()], [waits.clone(), waits.clone(), given.clone()]]
+        for lines in orders {
+            let queues = [words.clone() for event in heard(lines) if event is .QueueIs(words)]
+            assert queues[queues.len() - 1].is_empty()
+        }
+    }
+}
+
+test "the same words can wait again after they were given" {
+    let waits = row_by("queue", "go on")
+    let queues = [words.clone() for event in heard([waits.clone(), waits.clone(), row_by("prompt", "go on"), waits.clone()]) if event is .QueueIs(words)]
+    assert queues[queues.len() - 1] == ["go on"]
+}
+
+test "a row without words or pictures is nothing the person said" {
+    for door in ["prompt", "delivery"] {
+        for words in ["", " "] { assert heard([row_by(door, words)]).is_empty() }
+    }
+}

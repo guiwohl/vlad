@@ -1,0 +1,279 @@
+namespace gui.pictures.conversation_samples
+
+const ANSWER: str = r##"The watcher lost events because two threads read the same queue. Whichever woke first took the event, and the other one, which was the only one that told the window, found nothing.
+
+I gave the queue one reader and let it hand each event to everyone who asked for it:
+
+```rust
+pub fn listen(&mut self) -> Receiver<Change> {
+    let (sender, receiver) = channel();
+    self.listeners.push(sender);
+    receiver
+}
+```
+
+Three things are different for the rest of the code:
+
+- `Watcher::next` is gone. Ask for a receiver with `listen` and read from it.
+- A listener that goes away is forgotten at the next event, so nothing has to be closed by hand.
+- Events that arrive within 20 ms of each other are told once.
+
+## What I did not change
+
+The polling fallback still reads the whole folder every second. It is correct, but on a large folder it is the next thing worth a look."##
+
+const SHORT_ANSWER: str = "The tests pass again. I looked at the queue under load as well: with 10 000 changes in one second nothing is lost, and the window hears of the last one after **34 ms**."
+
+const TEST_OUTPUT: str = "   Compiling harbour v0.4.0\n    Finished test profile in 3.41s\n     Running unittests src/lib.rs\n\nrunning 18 tests\ntest queue::keeps_order ... ok\ntest queue::one_reader ... ok\ntest watch::folder_moved ... ok\ntest watch::folder_removed ... ok\ntest watch::hears_a_new_file ... ok\ntest watch::hears_a_rename ... ok\ntest watch::tells_every_listener ... ok\ntest watch::tells_once_within_20_ms ... ok\ntest window::shows_the_last_change ... ok\n\ntest result: ok. 18 passed; 0 failed; finished in 0.62s"
+
+const UNCHANGED: contract.conversation.FileChanges = contract.conversation.FileChanges { files: 0, added_lines: 0, removed_lines: 0 }
+
+const BEGAN: u64 = 1_767_259_200_000
+
+struct Story { talk: contract.conversation.Snapshot, beside: gui.conversation.Beside, at: u64 }
+
+fn Story.clock(story: Story) -> contract.Timestamp { contract.Timestamp { unix_milliseconds: BEGAN + story.at } }
+
+fn Story.beside_again(story: Story) -> gui.conversation.Beside {
+    gui.conversation.Beside {
+        place: story.beside.place.clone(), folder: story.beside.folder.clone(), link: story.beside.link, files: story.beside.files.clone(), commands: story.beside.commands.clone()
+        choices: story.beside.choices.clone(), images: story.beside.images.clone(), absent: story.beside.absent.clone(),
+    }
+}
+
+fn Story.begun() -> Story {
+    let beside = gui.conversation.Beside.nothing("harbour")
+    beside.files = ["src/main.rs", "src/watch/watcher.rs", "src/watch/queue.rs", "src/watch/folder.rs", "src/window/list.rs", "tests/watch.rs", "benches/queue.rs", "README.md"]
+    beside.commands = [
+        offered("compact", "Make the conversation shorter and go on", .InTheScreen), offered("review", "Look through the changes for mistakes", .InTheScreen)
+        offered("plan", "Plan first, change nothing", .InTheScreen), offered("model", "Choose another model", .InTheScreen), offered("config", "Change the settings of the agent", .InTheTerminal)
+    ]
+    let efforts: Vec<str> = ["auto", "low", "medium", "high", "xhigh", "max", "ultracode"]
+    beside.choices = .Some(gui.conversation.Choices {
+        models: [contract.conversation.ModelChoice { name: name.clone(), efforts: efforts.clone() } for name in ["default", "sonnet", "opus", "haiku", "fable", "best", "sonnet[1m]", "opus[1m]", "fable[1m]", "opusplan"]], chosen_model: .Some("claude-opus-5-6"), modes: [.AskEach, .AcceptChanges, .Planning]
+    })
+    Story {
+        talk: contract.conversation.Snapshot {
+            taken_at: contract.Timestamp { unix_milliseconds: BEGAN }, feed: .Live, agent: .Some(.Claude), session: .Some(contract.conversation.SessionId { text: "made up" }), activity: .Idle, panel: .Closed, mode: .Some(.AskEach)
+            model: .Some(contract.conversation.Model { name: "claude-opus-5-6", effort: .Some("high") }), usage: .Some(contract.conversation.Usage { context_tokens: 84_200, window_tokens: 200_000, cost_in_microdollars: 1_240_000 })
+            newest: contract.conversation.Page { entries: [], earlier: 0 }, subagents: [], askings: [], tasks: [], works: [], queue: [],
+        }, beside, at: 0,
+    }
+}
+
+priv fn offered(name: str, explanation: str, place: contract.conversation.Place) -> contract.conversation.Offered { contract.conversation.Offered { name: name.clone(), explanation: explanation.clone(), place } }
+
+fn Story.tell(mut story: Story, move content: contract.conversation.Content, milliseconds: u64) -> contract.conversation.EntryId {
+    let entry = contract.conversation.EntryId { text: "entry ${story.talk.newest.entries.len()}" }
+    story.talk.newest.entries.push(contract.conversation.Entry { entry: entry.clone(), at: story.clock(), content: lasting(content, milliseconds) })
+    story.at += milliseconds
+    entry
+}
+
+priv fn lasting(move content: contract.conversation.Content, milliseconds: u64) -> contract.conversation.Content {
+    if content is .Call { tool, state: .Ended { outcome, .. } } { return .Call { tool: tool.clone(), state: .Ended { outcome: outcome.clone(), lasted_milliseconds: .Some(milliseconds) } } }
+    match move content {
+        .Said { text, writing: .Finished(_) } => .Said { text, writing: .Finished(.Some(milliseconds)) }
+        .Thought { text, writing: .Finished(_) } => .Thought { text, writing: .Finished(.Some(milliseconds)) }
+        other => other
+    }
+}
+
+fn Story.ask(mut story: Story, text: str) {
+    story.talk.activity = .Working(story.clock())
+    let _ = story.tell(.Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of(text), pictures: [] }, 400)
+}
+
+fn Story.say(mut story: Story, text: str) { let _ = story.tell(.Said { text: text.clone(), writing: .Finished(.None) }, 2_000) }
+
+fn Story.end(mut story: Story, move ending: contract.conversation.TurnEnding, lasted_milliseconds: u64, changes: contract.conversation.FileChanges) {
+    let _ = story.tell(.TurnEnded { ending, lasted_milliseconds: .Some(lasted_milliseconds), changes }, 0)
+    story.talk.activity = .Idle
+}
+
+priv fn output(text: str) -> contract.conversation.Excerpt { contract.conversation.Excerpt.end_of(text) }
+
+fn worked(text: str) -> contract.conversation.CallState { ended(.Succeeded { output: output(text), pictures: [] }) }
+
+fn ended(move outcome: contract.conversation.Outcome) -> contract.conversation.CallState { .Ended { outcome, lasted_milliseconds: .None } }
+
+fn command(line: str) -> contract.conversation.Tool { .Command { line: line.clone(), explanation: "" } }
+
+priv fn line(kind: contract.git.LineKind, text: str) -> contract.git.Line { contract.git.Line { kind, text: text.clone() } }
+
+fn queue_change(completeness: contract.conversation.Completeness) -> contract.conversation.Change {
+    let hunks: Vec<contract.git.Hunk> = [
+        contract.git.Hunk { old_first_line: 41, new_first_line: 41, lines: [
+            line(.Context, "impl Watcher {"), line(.Removed, "    pub fn next(&self) -> Option<Change> {"), line(.Removed, "        self.queue.lock().unwrap().pop_front()"), line(.Removed, "    }")
+            line(.Added, "    pub fn listen(&mut self) -> Receiver<Change> {"), line(.Added, "        let (sender, receiver) = channel();"), line(.Added, "        self.listeners.push(sender);"), line(.Added, "        receiver"), line(.Added, "    }")
+            line(.Context, ""), line(.Context, "    fn tell(&mut self, change: Change) {"),
+        ] }
+        contract.git.Hunk { old_first_line: 63, new_first_line: 65, lines: [
+            line(.Context, "        // everyone who still listens hears it"), line(.Removed, "        self.queue.lock().unwrap().push_back(change);"), line(.Added, "        self.listeners.retain(|it| it.send(change.clone()).is_ok());"), line(.Context, "    }"),
+        ] }
+    ]
+    if completeness == .Cut { hunks.truncate(1) }
+    contract.conversation.Change { path: contract.Path { text: "src/watch/watcher.rs" }, former: .Shown, added_lines: 6, removed_lines: 4, hunks, completeness }
+}
+
+const STEPS: u64 = 9
+
+fn Story.take_steps(mut story: Story, count: u64) {
+    let steps: Vec<(contract.conversation.Content, u64)> = [
+        (.Thought { text: "Two readers on one queue would explain why it only happens under load. First see who calls next, then write a test that fails.", writing: .Finished(.None) }, 9_000)
+        (.Call { tool: .Search("Watcher::next"), state: worked("src/watch/watcher.rs:42\nsrc/window/list.rs:17\nsrc/main.rs:88\ntests/watch.rs:9") }, 300)
+        (.Call { tool: .Reading(contract.Path { text: "src/watch/watcher.rs" }), state: worked("") }, 200)
+        (.Call { tool: .Fetch("docs.example.org/notify/events"), state: worked("") }, 1_400)
+        (.Call { tool: command("cargo test watch::tells_every_listener"), state: ended(.Failed(output("test watch::tells_every_listener ... FAILED\n\nassertion failed: second.recv_timeout(SHORT).is_ok()"))) }, 6_000)
+        (.Call { tool: .Change(queue_change(.Whole)), state: worked("") }, 900)
+        (.Call { tool: command("cargo test"), state: worked(TEST_OUTPUT) }, 4_000)
+        (.Call { tool: .Borrowed { server: "tracker", tool: "find issue", input: output("query: lost events") }, state: worked("#112 Changes are missed while many files are written") }, 800)
+        (.Call { tool: command("git push"), state: ended(.Refused("")) }, 500)
+    ]
+    steps.truncate(count)
+    for (content, milliseconds) in steps { let _ = story.tell(content.clone(), milliseconds) }
+}
+
+const FIRST_REQUEST: str = "Some changes never reach the window when many files are written at once. Find out why and fix it, with a test that fails first."
+
+fn finished_turn() -> Story {
+    let story = Story.begun()
+    story.ask(FIRST_REQUEST)
+    story.take_steps(STEPS)
+    story.say(ANSWER)
+    story.end(.Answered, 134_000, contract.conversation.FileChanges { files: 1, added_lines: 6, removed_lines: 4 })
+    story
+}
+
+fn two_turns() -> Story {
+    let story = finished_turn()
+    story.ask("Good. Now see whether it holds under load.")
+    let _ = story.tell(.Call { tool: command("cargo bench queue"), state: worked(TEST_OUTPUT) }, 31_000)
+    let _ = story.tell(.Call { tool: .Reading(contract.Path { text: "benches/queue.rs" }), state: worked("") }, 200)
+    story.say(SHORT_ANSWER)
+    story.end(.Answered, 41_000, UNCHANGED)
+    story
+}
+
+fn working_turn() -> Story {
+    let story = Story.begun()
+    story.ask(FIRST_REQUEST)
+    story.say("I will look at who reads the queue first, and then write a test that loses an event.")
+    story.take_steps(6)
+    let _ = story.tell(.Call { tool: command("cargo test"), state: .Running(output("")) }, 12_000)
+    story
+}
+
+fn asking_turn() -> Story {
+    let story = Story.begun()
+    story.ask(FIRST_REQUEST)
+    story.take_steps(4)
+    story.say("Two threads read the same queue. Whichever wakes first takes the event, so the window misses it. I want to give the queue one reader.")
+    story
+}
+
+fn Story.request(mut story: Story, move tool: contract.conversation.Tool, move asked: contract.conversation.Asked) {
+    let entry = story.tell(.Call { tool, state: .Running(output("")) }, 1_000)
+    story.talk.askings.push(contract.conversation.Asking { asking: contract.conversation.AskingId { text: "asking ${entry.text}" }, thread: .Main, entry, asked })
+}
+
+fn Story.request_change(mut story: Story, completeness: contract.conversation.Completeness) {
+    let change = queue_change(completeness)
+    story.request(.Change(change.clone()), .Permission { tool: .Change(change), rules: ["Every change inside src/watch, until this session ends"] })
+}
+
+fn Story.request_replacing(mut story: Story) {
+    let change = contract.conversation.Change {
+        path: contract.Path { text: "assets/palette.bin" }, former: .NotShown("The file is replaced. What it holds now is not text."), added_lines: 2, removed_lines: 0, completeness: .Whole
+        hunks: [contract.git.Hunk { old_first_line: 0, new_first_line: 1, lines: [line(.Added, "ink 1b1c1d"), line(.Added, "paper f7f7f5")] }],
+    }
+    story.request(.Change(change.clone()), .Permission { tool: .Change(change), rules: [] })
+}
+
+fn Story.request_command(mut story: Story) {
+    let tool: contract.conversation.Tool = .Command { line: "cargo bench --bench queue -- --changes 10000", explanation: "Measures the queue with many changes at once. It writes its numbers to target/criterion, takes about a minute and changes nothing else." }
+    story.request(tool.clone(), .Permission { tool, rules: ["Commands that begin with cargo bench, in this project"] })
+}
+
+priv fn choice(label: str, explanation: str) -> contract.conversation.Choice { contract.conversation.Choice { label: label.clone(), explanation: explanation.clone(), preview: .None } }
+
+fn questions() -> Vec<contract.conversation.Question> {
+    [
+        contract.conversation.Question {
+            heading: "Telling", words: "How should a listener hear of many changes to the same file?", picking: .One
+            choices: [
+                choice("Once, after the file has been quiet for 20 ms", "Fewest redraws. The list is up to 20 ms late.")
+                choice("At once, then again at the end", "The list reacts at once. Two redraws for most files.")
+                choice("Every time", "Simple, but a large copy redraws the list thousands of times.")
+            ]
+        }
+        contract.conversation.Question {
+            heading: "Folders", words: "Which folders should never be watched?", picking: .Several
+            choices: [choice("target", "Written by every build"), choice("node_modules", "Large, and seldom changed by hand"), choice(".git", "Changes at every commit")]
+        }
+    ]
+}
+
+fn Story.request_answers(mut story: Story, count: u64) {
+    let asked = questions()
+    asked.truncate(count)
+    story.request(.Inquiry(asked.clone()), .Questions(asked))
+}
+
+const PLAN: str = "Three steps, in this order:\n\n1. **Write a test that loses an event.** Two listeners, one queue, 10 000 changes.\n2. **Give the queue one reader.** `Watcher::next` goes, and `listen` hands each event to everyone who asked.\n3. **Tell the window through a listener**, and join events that arrive within 20 ms.\n\nThe polling fallback stays as it is. Nothing outside `src/watch` changes except the two callers in `src/window/list.rs` and `src/main.rs`."
+
+fn Story.request_plan(mut story: Story) {
+    story.talk.mode = .Some(.Planning)
+    story.request(.Plan(PLAN), .Plan { text: PLAN, continues_in: [.AcceptChanges, .AskEach] })
+}
+
+fn tasks() -> Vec<contract.conversation.Task> {
+    let subjects: [(str, contract.conversation.TaskState); 5] = [
+        ("Find who reads the queue", .Done), ("Write a test that loses an event", .Done), ("Give the queue one reader", .Doing)
+        ("Tell the window through a listener", .Pending), ("Measure it with 10 000 changes", .Pending)
+    ]
+    [contract.conversation.Task { task: contract.conversation.TaskId { text: subject.clone() }, subject: subject.clone(), state } for (subject, state) in subjects]
+}
+
+fn Story.send_helper(mut story: Story, name: str, description: str, move state: contract.conversation.SubagentState, calls: u64, move now: contract.conversation.Tool, seconds: u64) {
+    let begun = story.clock()
+    let entry = story.tell(.Call { tool: .Delegation(description.clone()), state: .Running(output("")) }, seconds * 1_000)
+    let entries: Vec<contract.conversation.Entry> = []
+    for at in 0..calls {
+        let call: contract.conversation.Content = .Call { tool: if at + 1 == calls { now.clone() } else { .Reading(contract.Path { text: "src/main.rs" }) }, state: if at + 1 == calls && state is .Working { .Running(output("")) } else { worked("") } }
+        entries.push(contract.conversation.Entry { entry: contract.conversation.EntryId { text: "$name $at" }, at: story.clock(), content: call })
+    }
+    story.talk.subagents.push(contract.conversation.Subagent { subagent: contract.conversation.SubagentId { text: name.clone() }, begun_by: entry, name: if name.contains(" ") { "" } else { name.clone() }, description: description.clone(), since: begun, tokens: 8_400 * (calls + story.talk.subagents.len() * 2), state, newest: contract.conversation.Page { entries, earlier: 0 } })
+}
+
+priv const ERRANDS: [(str, str, contract.conversation.Tool); 9] = [
+    ("theme-gallery", "draw every theme of the gallery", .Command { line: "cargo test -p gallery", explanation: "Running the gallery's tests" })
+    ("codex-feed-trial", "prove the feed of Codex against the real program", .Reading(contract.Path { text: "src/window/list.rs" }))
+    ("queue-in-the-box", "move the queue into the box", .Command { line: "git commit -am wip", explanation: "Committing open work before merge" })
+    ("start-measure", "measure the start", .Search("Watcher::next"))
+    ("windows-build", "build for Windows", .Command { line: "cargo build", explanation: "" })
+    ("release-notes", "write the notes of the release", .Fetch("https://example.com/notes"))
+    ("usage-meter", "follow the usage at every step", .Reading(contract.Path { text: "src/usage.rs" }))
+    ("crypt-light", "correct the light of the Crypt", .Command { line: "cargo run", explanation: "Rendering the wall again" })
+    ("first-start", "the first start on a new machine", .Search("first_start"))
+]
+
+fn working_helpers(count: u64) -> Story {
+    let story = finished_turn()
+    for at in 0..count {
+        let (name, errand, tool) = ERRANDS[at % ERRANDS.len]
+        story.send_helper(name, errand, .Working, 4, tool.clone(), 21)
+    }
+    story.at += 47_000
+    story
+}
+
+fn helpers_turn() -> Story {
+    let story = Story.begun()
+    story.ask(FIRST_REQUEST)
+    story.send_helper("reader", "find every caller of the queue", .Ended(.Succeeded { output: output("There are 4 callers in 3 files. Two of them take events, the others only look."), pictures: [] }), 11, .Reading(contract.Path { text: "src/main.rs" }), 2)
+    story.send_helper("tester", "write a test under load", .Working, 6, command("cargo test"), 31)
+    story.send_helper("reviewer", "look for other shared queues", .Working, 3, .Reading(contract.Path { text: "src/window/list.rs" }), 21)
+    story.talk.tasks = tasks()
+    story
+}

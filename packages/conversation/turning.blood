@@ -1,0 +1,73 @@
+namespace conversation
+
+fn Conversation.begin_session(mut conversation: Conversation, session: SessionId) {
+    let fresh = Conversation.of(session)
+    fresh.mode = std.mem.replace(mut conversation.mode, .None)
+    fresh.model = std.mem.replace(mut conversation.model, .None)
+    conversation = move fresh
+}
+
+fn Conversation.end_session(mut conversation: Conversation, at_ms: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    if conversation.open_turn is .Some(turn) { changes.append_move(conversation.close_turn(turn.clone(), .Stopped, .None, at_ms)) }
+    let working = [subagent.id.clone() for subagent in conversation.subagents if subagent.state is .Working]
+    for id in working { changes.append_move(conversation.close_subagent(id, .Stopped, at_ms)) }
+    for request in conversation.requests { changes.push(.RequestSettled(request.id.clone())) }
+    conversation.requests = []
+    if !conversation.works.is_empty() { changes.push(.Works) }
+    conversation.works = []
+    if !conversation.queue.is_empty() { changes.push(.Queue) }
+    conversation.queue = []
+    conversation.compacting_since_ms = .None
+    conversation.panel = .Closed
+    conversation.stage = .Over
+    changes
+}
+
+fn Conversation.begin_turn(mut conversation: Conversation, turn: TurnId, at_ms: u64) fails { Misplaced } {
+    if conversation.open_turn.is_some() { fail .TurnStillOpen }
+    conversation.open_turn = .Some(OpenTurn { id: turn.clone(), since_ms: at_ms, first_entry: conversation.entries.len() })
+}
+
+fn Conversation.end_turn(mut conversation: Conversation, turn: TurnId, move ending: TurnEnding, lasted_ms: Option<u64>, at_ms: u64) -> Vec<Change> fails { Misplaced } {
+    let .Some(open) = conversation.open_turn else { fail .TurnNotOpen }
+    if open.id != turn { fail .UnknownTurn }
+    conversation.close_turn(open.clone(), move ending, lasted_ms, at_ms)
+}
+
+priv fn Conversation.close_turn(mut conversation: Conversation, turn: OpenTurn, move ending: TurnEnding, lasted_ms: Option<u64>, at_ms: u64) -> Vec<Change> {
+    let changes = conversation.close_all_of(.Main, at_ms)
+    for request in conversation.requests { if request.author == .Main { changes.push(.RequestSettled(request.id.clone())) } }
+    conversation.requests.retain({ request => request.author != .Main })
+    let changed = conversation.files_changed_in(turn)
+    let id = EntryId { text: "${turn.id.text}.end" }
+    conversation.entries.push(Entry { id: id.clone(), at_ms, content: .TurnEnded { ending: move ending, lasted_ms, changes: changed } })
+    conversation.open_turn = .None
+    changes.push(.Added { author: .Main, entry: move id })
+    changes
+}
+
+priv fn Conversation.files_changed_in(conversation: Conversation, turn: OpenTurn) -> FileChanges {
+    let differences = [difference for entry in conversation.entries[std.num.min(turn.first_entry, conversation.entries.len())..] if difference_made_by(entry) is .Some(difference)]
+    for subagent in conversation.subagents {
+        for entry in subagent.entries {
+            if entry.at_ms >= turn.since_ms && difference_made_by(entry) is .Some(difference) { differences.push(move difference) }
+        }
+    }
+    FileChanges.of(differences)
+}
+
+priv fn difference_made_by(entry: Entry) -> Option<Difference> {
+    let .Called(ToolCall { tool: .Change(difference), state: .Ended { outcome: .Succeeded { .. }, .. } }) = entry.content else { return .None }
+    .Some(difference.clone())
+}
+
+fn Conversation.close_subagent(mut conversation: Conversation, id: SubagentId, move report: Outcome, at_ms: u64) -> Vec<Change> {
+    let author = Author.Subagent(id.clone())
+    let changes = conversation.close_all_of(author, at_ms)
+    for request in conversation.requests { if request.author == author { changes.push(.RequestSettled(request.id.clone())) } }
+    conversation.requests.retain({ request => request.author != author })
+    if conversation.subagent_index(id) is .Some(at) { conversation.subagents[at].state = .Reported(report.clone()) }
+    changes.push(.SubagentEnded { subagent: id.clone(), report: move report })
+    changes
+}

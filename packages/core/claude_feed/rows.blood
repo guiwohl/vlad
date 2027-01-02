@@ -1,0 +1,135 @@
+namespace core.claude_feed
+
+fn Ear.row(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let message = input_named(line, "message")
+    if is_set(message, "isMeta") { return [] }
+    let row = text_or_nothing(line, "row")
+    let door = text_or_nothing(line, "door")
+    if author_of(line) != .Main { return if door == "response" { ear.answered(author_of(line), row, message) } else { [] } }
+    if tagged(text_of(message), "task-notification") is .Some(notice) { return ear.notified(Notice { door, row, words: notice, whole: text_of(message) }) }
+    if door == "prompt" || door == "queue" || door == "delivery" {
+        let origin = origin_of(text_of(message))
+        if origin != .Person { return ear.told_by_others(door, row, text_of(message), origin) }
+    }
+    match door {
+        "response" => ear.answered(.Main, row, message)
+        "prompt" => ear.prompted(row, message)
+        "queue" => ear.queue_turned(text_of(message))
+        "compaction" => ear.compacted(row, message)
+        "delivery" => ear.delivered(row, message)
+        "tool-result" => results_in(message)
+        "command" => {
+            let told = from_the_command_line(row, text_of(message))
+            told.push(.PromptTaken(text_of(message)))
+            told
+        }
+        _ => []
+    }
+}
+
+priv fn Ear.answered(mut ear: Ear, author: conversation.Author, row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
+    let told: Vec<core.conversations.Told> = []
+    let at: u64 = 0
+    for block in items_in(message, "content") {
+        at += 1
+        let kind = text_or_nothing(block, "type")
+        let voice: conversation.Voice = if kind == "thinking" { .Thought } else { .Said }
+        if kind != "text" && kind != "thinking" { continue }
+        let text = text_or_nothing(block, kind)
+        let heard_growing = ear.take_block(author, voice)
+        if text.is_empty() && (voice == .Said || heard_growing.is_none()) { continue }
+        let entry = heard_growing ?? entry_named("$row.$at")
+        told.push(happened(.WroteWhole { author: author.clone(), entry, voice, text }))
+    }
+    told
+}
+
+priv fn results_in(message: std.json.Value) -> Vec<core.conversations.Told> {
+    let told: Vec<core.conversations.Told> = []
+    for block in items_in(message, "content") {
+        if text_or_nothing(block, "type") != "tool_result" { continue }
+        let words = text_of(block)
+        let outcome: conversation.Outcome = if is_set(block, "is_error") { .Failed(words) } else { .Succeeded { output: words, pictures: [] } }
+        told.push(happened(.CallEnded { entry: entry_named(text_or_nothing(block, "tool_use_id")), outcome }))
+    }
+    told
+}
+
+priv fn Ear.compacted(mut ear: Ear, row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
+    if text_or_nothing(message, "type") != "user" { return [] }
+    ear.compaction = .Resting
+    [happened(.Compacted { entry: entry_named(row), summary: text_of(message) })]
+}
+
+priv struct Notice { door: str, row: str, words: str, whole: str }
+
+priv fn Ear.notified(mut ear: Ear, notice: Notice) -> Vec<core.conversations.Told> {
+    let told = ear.work_over(tagged(notice.words, "task-id") ?? "")
+    if notice.door == "queue" { return told }
+    ear.last_prompt = .Some(notice.whole.clone())
+    told.push(said(notice.row, .Notice, tagged(notice.words, "summary") ?? notice.words))
+    told
+}
+
+priv fn Ear.told_by_others(mut ear: Ear, door: str, row: str, whole: str, origin: Origin) -> Vec<core.conversations.Told> {
+    if door == "queue" { return [] }
+    if door == "prompt" { ear.last_prompt = .Some(whole.clone()) }
+    if origin is .AnotherSession(words) { noticed(row, words) } else { [] }
+}
+
+priv fn Ear.prompted(mut ear: Ear, row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
+    let text = text_of(message)
+    let (pictures, told) = pictures_in(message, row)
+    if text.trim().is_empty() && pictures.is_empty() { return told }
+    ear.last_prompt = .Some(text.clone())
+    told.append_move(ear.left_the_queue(text))
+    told.push(happened(.Prompted { author: .Main, entry: entry_named(row), prompt: conversation.Prompt { speaker: .Person, text, pictures } }))
+    told
+}
+
+priv fn Ear.delivered(mut ear: Ear, row: str, message: std.json.Value) -> Vec<core.conversations.Told> {
+    let lines = text_of(message).split("\n")
+    let words: Vec<str> = []
+    for at in 0..lines.len() {
+        if at < 2 { continue }
+        if lines[at].starts_with("This is how Claude Code") { break }
+        words.push(lines[at].clone())
+    }
+    let given = std.text.join(words, "\n").trim()
+    if given.is_empty() { return [] }
+    let told = ear.left_the_queue(given)
+    told.push(said(row, .Person, given))
+    told
+}
+
+priv fn from_the_command_line(row: str, text: str) -> Vec<core.conversations.Told> {
+    if tagged(text, "bash-input") is .Some(line) { return [said(row, .Shell, line)] }
+    if tagged(text, "bash-stdout") is .Some(output) {
+        let errors = tagged(text, "bash-stderr") ?? ""
+        return noticed(row, "$output$errors")
+    }
+    if tagged(text, "command-name") is .Some(name) {
+        let arguments = tagged(text, "command-args") ?? ""
+        return [said(row, .Person, "$name $arguments".trim())]
+    }
+    noticed(row, tagged(text, "local-command-stdout") ?? tagged(text, "local-command-stderr") ?? "")
+}
+
+priv fn noticed(row: str, words: str) -> Vec<core.conversations.Told> {
+    if words.trim().is_empty() { [] } else { [said(row, .Notice, words)] }
+}
+
+priv fn said(row: str, speaker: conversation.Speaker, text: str) -> core.conversations.Told {
+    happened(.Prompted { author: .Main, entry: entry_named(row), prompt: conversation.Prompt { speaker, text: text.clone(), pictures: [] } })
+}
+
+fn text_of(message: std.json.Value) -> str {
+    if text_in(message, "content") is .Some(text) { return text }
+    std.text.join([text_or_nothing(block, "text") for block in items_in(message, "content") if text_or_nothing(block, "type") == "text"], "\n")
+}
+
+priv fn tagged(text: str, tag: str) -> Option<str> {
+    let parts = text.split("<$tag>")
+    if parts.len() < 2 { return .None }
+    .Some(parts[1].split("</$tag>")[0].clone())
+}

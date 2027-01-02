@@ -1,0 +1,95 @@
+namespace gui.app
+
+@derive(Eq, Show)
+pub enum TalkPicture {
+    Sent { terminal: client.OnMachine<contract.TerminalId>, picture: contract.conversation.PictureId }
+    Attached { terminal: client.OnMachine<contract.TerminalId>, name: str }
+}
+
+fn TalkPicture.terminal(wanted: TalkPicture) -> client.OnMachine<contract.TerminalId> {
+    match wanted {
+        .Sent { terminal, .. } | .Attached { terminal, .. } => terminal
+    }
+}
+
+fn State.seek_pictures(mut state: State) {
+    let .Some(terminal) = state.talking.watched else { return }
+    let .Some(screen) = state.talking.screen else { return }
+    let .Some(talk) = state.talk() else { return }
+    let missing = [picture.clone() for picture in screen.pictures_in_sight(talk) if !state.talking.pictures_sought.contains(picture.text)]
+    for picture in missing {
+        state.talking.pictures_sought.push(picture.text.clone())
+        state.ask_conversation(terminal, .ReadPicture(picture.clone()))
+    }
+}
+
+fn State.take_sent_picture(mut state: State, terminal: contract.TerminalId, picture: contract.conversation.PictureId, bytes: Vec<u8>) {
+    let is_coming_back = false
+    state.change_talk { mut screen, _ =>
+        is_coming_back = screen.keep_coming_back(picture, bytes)
+        .None
+    }
+    if is_coming_back { return }
+    if state.talking.copying is .Some(copied) && copied.picture == picture {
+        state.effects.push(.WritePicture(contract.conversation.Attachment { bytes: bytes.clone(), format: copied.format }))
+        state.talking.copying = .None
+        return
+    }
+    state.effects.push(.ShowTalkPicture { wanted: .Sent { terminal: state.on_hand(terminal), picture: picture.clone() }, bytes: bytes.clone() })
+}
+
+fn State.hear_returned(mut state: State, terminal: contract.TerminalId) {
+    let attached: Vec<gui.conversation.Attached> = []
+    state.change_talk { mut screen, _ =>
+        attached = screen.hear_returned()
+        .None
+    }
+    for shown in attached { state.effects.push(.ShowTalkPicture { wanted: .Attached { terminal: state.on_hand(terminal), name: shown.name.clone() }, bytes: shown.bytes.clone() }) }
+}
+
+fn State.show_talk_picture(mut state: State, wanted: TalkPicture, picture: Option<gui.code.Picture>) {
+    let .Some(read) = picture else { return state.miss_talk_picture(wanted) }
+    if !state.is_watched(wanted.terminal()) || state.talking.screen is .None { return state.effects.push(.ReleasePicture(read.image)) }
+    let kept = false
+    state.change_talk { mut screen, _ =>
+        kept = screen.keep_picture(wanted, read)
+        .None
+    }
+    if !kept { state.effects.push(.ReleasePicture(read.image)) }
+}
+
+priv fn State.miss_talk_picture(mut state: State, wanted: TalkPicture) {
+    let .Sent { terminal, picture } = wanted else { return }
+    if !state.is_watched(terminal) { return }
+    state.change_talk { mut screen, talk =>
+        screen.hear_refusal(talk, .ReadPicture(picture.clone()), "This picture cannot be read. It may be damaged.")
+        .None
+    }
+}
+
+fn State.copy_sent_picture(mut state: State, terminal: contract.TerminalId, picture: contract.conversation.Picture) {
+    state.talking.copying = .Some(picture.clone())
+    state.ask_conversation(terminal, .ReadPicture(picture.picture.clone()))
+}
+
+fn State.refuses_copy(mut state: State, command: contract.conversation.Command) -> bool {
+    let .ReadPicture(picture) = command else { return false }
+    if !(state.talking.copying is .Some(copied) && copied.picture == picture) { return false }
+    state.talking.copying = .None
+    true
+}
+
+priv fn gui.conversation.Screen.keep_picture(mut screen: gui.conversation.Screen, wanted: TalkPicture, picture: gui.code.Picture) -> bool {
+    match wanted {
+        .Sent { picture: name, .. } => {
+            screen.beside.images.insert(name.text.clone(), picture)
+            true
+        }
+        .Attached { name, .. } => screen.show_attached(name, picture)
+    }
+}
+
+fn State.release_talk_pictures(mut state: State, screen: gui.conversation.Screen) {
+    state.talking.pictures_sought = []
+    for (_, picture) in screen.beside.images.entries() { state.effects.push(.ReleasePicture(picture.image)) }
+}

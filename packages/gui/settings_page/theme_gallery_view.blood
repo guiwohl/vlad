@@ -1,0 +1,163 @@
+namespace gui.settings_page
+
+priv const NARROWEST_CARD: f32 = 176.0
+
+priv const MOST_CARDS_ACROSS: u64 = 4
+
+priv const CARD_GAP: f32 = gui.tokens.SPACE_LARGE
+
+priv const SEARCH_WIDTH: f32 = 180.0
+
+priv const FOOTER_HEIGHT: f32 = 40.0
+
+priv const ROWS_BEYOND_SIGHT: u64 = 1
+
+priv const SHOWN: [(ShownThemes, str); 3] = [(.All, "All"), (.Dark, "Dark"), (.Light, "Light")]
+
+pub fn themes_id(page: ui.Id) -> ui.Id { page_area(page).child("scroll").child("content").child("place").child("themes") }
+
+struct Shelf { gallery: ThemeGallery, tiles: Vec<ThemeTile>, chosen: str, width: f32, grid: Grid, reached: Option<u64>, place: gui.parts.ScrollPlace, desktop: Option<gui.theme.Palette>, look: gui.parts.Look }
+
+fn card_grid(width: f32, measure: gui.tokens.Measure) -> Grid {
+    let columns = std.num.clamp(columns_within(width, NARROWEST_CARD, CARD_GAP), 1, MOST_CARDS_ACROSS)
+    Grid { columns, tile: ui.Size { w: tile_width(width, columns, CARD_GAP), h: THEME_PICTURE.h + 2.0 * FRAME_EDGE + gui.tokens.SPACE_TIGHT + measure.line(.Body) }, gap: CARD_GAP }
+}
+
+fn theme_gallery(mut v: ui.View<Event>, state: State, line: Line, gallery: ThemeGallery, desktop: Option<gui.theme.Palette>, size: ui.Size, look: gui.parts.Look) {
+    let tiles = gallery.tiles(line)
+    let reached = tiles.find_index({ tile => tile.name == gallery.tried })
+    let width = size.w - 2.0 * CONTENT_SIDE
+    let shelf = Shelf { chosen: line.value.text(), width, grid: card_grid(width, look.theme.measure), reached, place: state.place, tiles, desktop, gallery: gallery.clone(), look }
+    v.col("content", ui.Box { h: .Fill }) { mut v =>
+        v.col("arriving", ui.Box { h: .Fill, style: v.style(entering(look)) }) { mut v =>
+            gallery_header(mut v, line.setting.title, look)
+            gallery_tools(mut v, shelf)
+            gui.parts.scroll_area(mut v, "page", state.place, look, { offset => .Scrolled(offset) }) { mut v =>
+                v.col("place", ui.Box { pad: ui.Insets { left: CONTENT_SIDE, top: gui.tokens.SPACE_SMALL, right: CONTENT_SIDE, bottom: gui.tokens.SPACE_WIDE } }) { mut v => cards(mut v, shelf, size.h) }
+            }
+            gallery_footer(mut v, shelf)
+        }
+    }
+    gallery_keys(mut v, shelf)
+}
+
+priv fn gallery_header(mut v: ui.View<Event>, title: str, look: gui.parts.Look) {
+    v.row("header", ui.Box { h: .Fixed(HEADER_HEIGHT), align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets { left: gui.tokens.SPACE_MEDIUM, top: gui.tokens.SPACE_SMALL, right: CONTENT_SIDE } }) { mut v =>
+        gui.parts.icon_button(mut v, "back", "Back to the former theme", .View(.Back), .Start, look, .Themes(.Left))
+        v.row("title", ui.Box { w: .Hug }) { mut v =>
+            v.describe_heading()
+            gui.parts.words(mut v, "words", title, .Title, look.theme.text, look.theme.measure)
+        }
+    }
+}
+
+priv fn gallery_tools(mut v: ui.View<Event>, shelf: Shelf) {
+    let look = shelf.look
+    let spare = shelf.width - shelf.grid.width()
+    v.row("tools", ui.Box { align: .Center, gap: gui.tokens.SPACE_SMALL, pad: ui.Insets { left: CONTENT_SIDE, right: CONTENT_SIDE + spare, bottom: gui.tokens.SPACE_SMALL } }) { mut v =>
+        if shelf.gallery.key == settings.THEME_KEY {
+            let labels = [label.clone() for (_, label) in SHOWN]
+            let at = SHOWN.find_index({ offered => offered.0 == shelf.gallery.shown }) ?? 0
+            gui.parts.choice(mut v, "shown", labels, at, look, { picked => .Themes(.Shown(SHOWN[picked].0)) })
+        }
+        v.space()
+        v.row("seek", ui.Box { w: .Fixed(look.theme.measure.scaled(SEARCH_WIDTH)) }) { mut v => gui.parts.search_field(mut v, "search", "Search themes", shelf.gallery.query, look, { move query => .Themes(.Sought(query)) }) }
+    }
+}
+
+priv fn cards(mut v: ui.View<Event>, shelf: Shelf, sight: f32) {
+    let look = shelf.look
+    let grid = shelf.grid
+    let count = shelf.tiles.len()
+    if count == 0 { return gui.parts.words(mut v, "nothing", "No theme is called “${shelf.gallery.query.trim()}”.", .Body, look.theme.quiet_text, look.theme.measure) }
+    let rows = rows_in_sight(grid, count, shelf.place.offset, sight)
+    v.col("themes", ui.Box { h: .Fixed(grid.height(count)), gap: grid.gap }) { mut v =>
+        v.describe(ui.SELECTABLE, spoken_card(shelf))
+        let owner = v.scope_id()
+        if rows.0 > 0 { v.spacer("before", .Fill, .Fixed(grid.top_of(rows.0 * grid.columns) - grid.gap)) }
+        for row in rows.0..rows.1 {
+            v.row_ix(row, ui.Box { h: .Fixed(grid.tile.h), gap: grid.gap }) { mut v =>
+                for at in row * grid.columns..std.num.min((row + 1) * grid.columns, count) { card(mut v, shelf, at, owner) }
+            }
+        }
+    }
+    let names = [tile.name.clone() for tile in shelf.tiles]
+    let reached = shelf.reached
+    v.on_input { move event => cards_answer(event, grid, names, reached) }
+}
+
+fn rows_in_sight(grid: Grid, tiles: u64, offset: f32, sight: f32) -> (u64, u64) {
+    let down = grid.tile.h + grid.gap
+    let first = (ui.nonneg_f32(offset) / down).floor().to_u64().saturating_sub(ROWS_BEYOND_SIGHT)
+    let rows = grid.rows(tiles)
+    let last = std.num.min(((ui.nonneg_f32(offset) + sight) / down).ceil().to_u64() + ROWS_BEYOND_SIGHT, rows)
+    (std.num.min(first, last), last)
+}
+
+priv fn spoken_card(shelf: Shelf) -> str {
+    let .Some(at) = shelf.reached else { return "Themes" }
+    spoken_tile(shelf.tiles[at].title, shelf.tiles[at].name == shelf.chosen, at, shelf.tiles.len())
+}
+
+priv fn card(mut v: ui.View<Event>, shelf: Shelf, at: u64, owner: ui.Id) {
+    let tile = shelf.tiles[at]
+    let theme = shelf.look.theme
+    let is_reached = shelf.reached == .Some(at)
+    let is_chosen = tile.name == shelf.chosen
+    let resting = framed(if is_reached { theme.accent } else { theme.hairline() })
+    let frame = if is_reached { ui.Style { border_w: gui.tokens.LINE_STRONG, ..resting }.with_focus_for(owner) } else { resting }
+    v.col(tile.name, ui.Box { w: .Fixed(shelf.grid.tile.w), h: .Fixed(shelf.grid.tile.h), gap: gui.tokens.SPACE_TIGHT }) { mut v =>
+        v.decorative()
+        v.row("frame", ui.Box { h: .Fixed(THEME_PICTURE.h + 2.0 * FRAME_EDGE), style: v.style(frame) }) { mut v => theme_picture(mut v, "picture", palette_of(tile.name, shelf.desktop), shelf.grid.tile.w - 2.0 * FRAME_EDGE) }
+        v.row("name", ui.Box { h: .Fixed(theme.measure.line(.Body)), align: .Center }) { mut v =>
+            gui.parts.words(mut v, "title", tile.title, .Body, if is_reached || is_chosen { theme.text } else { theme.quiet_text }, theme.measure)
+            v.space()
+            if is_chosen { icons.show(mut v, "chosen", .Action(.Confirm), gui.tokens.ICON_SMALL, icons.Brush { ink: theme.accent.ink() }) }
+        }
+    }
+}
+
+priv fn cards_answer(event: ui.InputEvent, grid: Grid, names: Vec<str>, reached: Option<u64>) -> ui.Reply<Event> {
+    match event.kind {
+        .Move => {
+            let .Some(at) = grid.tile_under(event.x, event.y, names.len()) else { return .Pass }
+            if reached == .Some(at) { .Pass } else { .Send(.Themes(.Pointed(names[at].clone()))) }
+        }
+        .Down { button, .. } => {
+            if button != .Left { return .Pass }
+            let .Some(at) = grid.tile_under(event.x, event.y, names.len()) else { return .Take }
+            .Send(.Themes(.Kept(names[at].clone())))
+        }
+        .Text { text } => .Send(.Themes(.Continued(text.clone()))),
+        .Key { key, .. } => if key == .Backspace { .Send(.Themes(.Erased)) } else if key == .Space { .Send(.Themes(.Continued(" "))) } else { stepped_to(grid, names, reached, key) },
+        _ => .Pass,
+    }
+}
+
+priv fn stepped_to(grid: Grid, names: Vec<str>, reached: Option<u64>, key: ui.KeyIn) -> ui.Reply<Event> {
+    let .Some(at) = grid.tile_reached(reached ?? 0, key, names.len()) else { return .Pass }
+    .Send(.Themes(.Stepped { name: names[at].clone(), top: grid.top_of(at), height: grid.tile.h + gui.tokens.SPACE_WIDE }))
+}
+
+priv fn gallery_keys(mut v: ui.View<Event>, shelf: Shelf) {
+    v.key(.Escape, ui.Mods {}, .Themes(.Left))
+    if shelf.tiles.is_empty() { return }
+    let names = [tile.name.clone() for tile in shelf.tiles]
+    if shelf.reached is .Some(at) { v.key(.Enter, ui.Mods {}, .Themes(.Kept(names[at].clone()))) }
+    for key in [ui.KeyIn.Up, .Down] { if stepped_to(shelf.grid, names, shelf.reached, key) is .Send(event) { v.key(key, ui.Mods {}, event.clone()) } }
+}
+
+priv fn gallery_footer(mut v: ui.View<Event>, shelf: Shelf) {
+    let look = shelf.look
+    v.rect("edge", ui.Box { h: .Fixed(gui.tokens.BORDER_WIDTH), style: v.style(ui.Style { bg: .Some(look.theme.hairline().ink()) }) })
+    v.row("footer", ui.Box { h: .Fixed(FOOTER_HEIGHT), align: .Center, gap: gui.tokens.SPACE_LARGE, pad: ui.Insets.xy(CONTENT_SIDE, 0.0) }) { mut v =>
+        if shelf.reached is .Some(at) { gui.parts.words(mut v, "tried", shelf.tiles[at].title, .Label, look.theme.text, look.theme.measure) }
+        v.space()
+        for (key, told) in [("Enter", "Keep"), ("Escape", "Go back")] {
+            v.row(key, ui.Box { w: .Hug, align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+                gui.parts.key_caps(mut v, "keys", key, gui.parts.CapInk.usual(look.theme), look)
+                gui.parts.words(mut v, "told", told, .Caption, look.theme.quiet_text, look.theme.measure)
+            }
+        }
+    }
+}

@@ -36,6 +36,7 @@ priv fn picture_happened(mut subjects: Subjects, happening: core.pictures.Happen
     match happening {
         .Saved { terminal, asker, path } => obey_terminal(mut subjects, terminal, .Paste(escaped(path)), asker, now_ms)
         .NotSaved { asker, explanation } => Reaction.refusing(asker, refusal(.Failed, explanation.clone()))
+        .Collected { terminal, asker, paths } => subjects.conversations.pictures_collected(terminal, asker, paths, now_ms)
         .Forgotten => Reaction.none()
         .Fetched { terminal, transfer, fetched } => {
             subjects.take_note_of(core.terminals.Happening { terminal, occurrence: .PictureFetched { transfer, fetched: fetched.clone() } }, now_ms)
@@ -48,6 +49,7 @@ priv fn escaped(path: str) -> str { std.text.join(path.split(" "), "\\ ") }
 priv fn terminal_happened(mut subjects: Subjects, happening: core.terminals.Happening, now_ms: u64) -> Reaction {
     let terminal = happening.terminal
     if happening.occurrence is .Ended(ending) {
+        if subjects.start_claude_again(terminal, now_ms) is .Some(again) { return again }
         let again = subjects.organisation.launch_after_failed_resume(terminal, ending, start_commands(subjects.settings), now_ms)
         if again is .Some(launch) { return subjects.terminals.start_again(terminal, launch.clone()) }
     }
@@ -56,15 +58,23 @@ priv fn terminal_happened(mut subjects: Subjects, happening: core.terminals.Happ
 
 priv fn Subjects.take_note_of(mut subjects: Subjects, happening: core.terminals.Happening, now_ms: u64) -> Reaction {
     let terminal = happening.terminal
+    let ended = Reaction.none()
     let has_tab = subjects.organisation.terminals().contains(terminal)
     if happening.occurrence == .Gone && has_tab {
         if subjects.terminals.has_ended(terminal) { return Reaction.none() }
         return subjects.take_note_of(core.terminals.Happening { terminal, occurrence: .Ended(.Signalled(0)) }, now_ms)
     }
+    if happening.occurrence is .Ended(_) { ended = subjects.conversations.program_ended(terminal) }
+    if happening.occurrence == .Gone { subjects.conversations.forget(terminal) }
+    if happening.occurrence is .Ended(_) | .Gone { ended.then(subjects.reopening.finish(terminal, core.reopening.hindered(.Uncertain))) }
+    ended.then(subjects.leave_agent_of_shell(happening))
+    let hindrance = subjects.hindrance_at(terminal)
     let settled = subjects.without_claimed_conversation(happening)
     let heard = subjects.terminals.happened(settled, now_ms)
     let reaction = subjects.organisation.happened(settled, now_ms)
     reaction.then(subjects.with_signals(terminal, heard, now_ms))
+    reaction.then(ended)
+    if has_tab && hindrance != subjects.hindrance_at(terminal) && !subjects.conversations.holds(terminal) { reaction.renewed.push(.Conversation(terminal)) }
     if happening.occurrence is .OpeningFailed(_) && !subjects.organisation.terminals().contains(terminal) {
         subjects.terminals.forget(terminal, now_ms)
     }
@@ -139,7 +149,7 @@ priv fn Subjects.with_signals(
     reaction.requests = heard.reaction.requests.clone()
     reaction.notices = heard.reaction.notices.clone()
     reaction.renewed = heard.reaction.renewed.clone()
-    for signal in heard.signals { reaction.then(subjects.organisation.hear(terminal, signal, now_ms)) }
+    for signal in heard.signals { reaction.then(subjects.hear_title(terminal, signal, now_ms)) }
     reaction.replies.append_move(heard.reaction.replies.clone())
     reaction
 }

@@ -1,0 +1,216 @@
+namespace gui.conversation
+
+const SUMMARY: u64 = 0
+
+const PARTS_OF_A_STEP: u64 = 3
+
+const ICON_ROOM: f32 = 24.0
+
+const ROW_LINE: f32 = 28.0
+
+const MOST_OUTPUT: u64 = 12
+
+const MOST_CHANGE: u64 = 400
+
+priv const MOST_SENT: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Opening { Closed, Open }
+
+pub struct Openings { priv open: Vec<gui.flow.Key> }
+
+pub fn Openings.none() -> Openings { Openings { open: [] } }
+
+pub fn Openings.of(openings: Openings, key: gui.flow.Key) -> Opening { if openings.open.contains(key) { .Open } else { .Closed } }
+
+pub fn Openings.item_with(openings: Openings, part: u64) -> Option<u64> {
+    let at = openings.open.find_index({ key => key.part == part && key.item < PENDING })?
+    .Some(openings.open[at].item)
+}
+
+pub fn Openings.turn(mut openings: Openings, key: gui.flow.Key) {
+    if openings.of(key) == .Open { openings.open.retain { open => open != key } } else { openings.open.push(key) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Doing { Resting, Working, Waiting }
+
+pub struct Light { pub theme: gui.theme.Theme, pub working: gui.theme.Rgb, pub clock: contract.Timestamp, pub doing: Doing, pub folder: str }
+
+struct Writer { item: u64, entries: Vec<gui.flow.Entry>, light: Light, theme: gui.theme.Theme }
+
+fn Writer.at(item: u64, light: Light) -> Writer { Writer { item, entries: [], light: light.clone(), theme: light.theme } }
+
+fn Writer.add(mut writer: Writer, part: u64, manner: gui.flow.Manner, move content: gui.flow.Content) {
+    writer.entries.push(gui.flow.Entry { key: gui.flow.Key { item: writer.item, part }, manner, content })
+}
+
+pub fn entries_of(talk: contract.conversation.Snapshot, section: Section, openings: Openings, light: Light) -> Vec<gui.flow.Entry> {
+    let writer = Writer.at(talk.newest.earlier + section.first(), light)
+    let is_last = section.past() == talk.newest.entries.len()
+    let .Alone(at) = section else {
+        writer.work(talk, section, openings)
+        return writer.entries
+    }
+    match talk.newest.entries[at].content {
+        .Prompt { speaker, words, pictures } => writer.prompt(speaker, words_beside_pictures(words.text, pictures.len()), pictures.len(), openings)
+        .Said { text, .. } => return prose_entries(writer.item, text)
+        .Compacted(summary) => writer.shortened(summary.text, openings)
+        .TurnEnded { ending, lasted_milliseconds, changes } => {
+            let changed = changes_in_turn(talk.newest.entries, at)
+            writer.ending(ending, lasted_milliseconds, changes, is_last && light.doing == .Resting, if changed.is_empty() { .None } else { .Some(openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })) })
+            writer.changed_files(talk, changed, openings)
+        }
+        .Thought { .. } | .Call { .. } => {}
+    }
+    writer.entries
+}
+
+pub fn prose_entries(item: u64, text: str) -> Vec<gui.flow.Entry> {
+    if text.trim().is_empty() { return [] }
+    [gui.flow.Entry { key: gui.flow.Key { item }, manner: gui.flow.Manner { above: gui.tokens.SPACE_LARGE }, content: .Prose(text.clone()) }]
+}
+
+pub fn sent_entries(item: u64, text: str, pictures: u64, light: Light) -> Vec<gui.flow.Entry> {
+    let writer = Writer.at(item, light)
+    writer.prompt(.Person, text, pictures, Openings.none())
+    writer.entries
+}
+
+const PICTURES: u64 = 0
+
+const BUBBLE: u64 = 1
+
+const MORE: u64 = 2
+
+pub fn first_part_of(pictures: u64) -> u64 { if pictures == 0 { BUBBLE } else { PICTURES } }
+
+pub const TILE: f32 = 96.0
+
+priv fn Writer.prompt(mut writer: Writer, speaker: contract.conversation.Speaker, text: str, pictures: u64, openings: Openings) {
+    if speaker == .Notice { return writer.notice(text) }
+    writer.sent(speaker, text, pictures, openings)
+    if openings.of(gui.flow.Key { item: writer.item, part: RETURN }) == .Open { writer.add(RETURN, gui.flow.Manner { above: gui.tokens.SPACE_TIGHT }, .Room(RETURN_ROW)) }
+}
+
+priv fn Writer.sent(mut writer: Writer, speaker: contract.conversation.Speaker, text: str, pictures: u64, openings: Openings) {
+    let above = gui.tokens.SPACE_VAST
+    if pictures > 0 { writer.add(PICTURES, gui.flow.Manner { above }, .Room(TILE)) }
+    if text.is_empty() { return }
+    let voice = if speaker == .Shell { mono(.Text) } else { gui.markdown.Voice.plain(READING_SIZE) }
+    let lines = text.lines().len()
+    let open = openings.of(gui.flow.Key { item: writer.item, part: MORE }) == .Open
+    let shown = if lines > MOST_SENT && !open { first_lines(text, MOST_SENT) } else { text.clone() }
+    writer.add(BUBBLE, gui.flow.Manner {
+        above: if pictures == 0 { above } else { gui.tokens.SPACE_SMALL }, across: gui.tokens.SPACE_LARGE, down: gui.tokens.SPACE_MEDIUM - gui.tokens.SPACE_HAIR,
+        size: READING_SIZE, line: READING_LINE, side: .Right, ground: .Some(bubble_ground(writer.theme)),
+    }, .Lines(gui.flow.Written.plain(shown, voice)))
+    if lines <= MOST_SENT { return }
+    let words = if open { "Show less" } else { "Show all $lines lines" }
+    writer.add(MORE, gui.flow.Manner { above: gui.tokens.SPACE_TIGHT, line: gui.tokens.SPACE_WIDE, side: .Right, answer: .Press }, .Lines(gui.flow.Written.one(words, plain(.Quiet))))
+}
+
+priv fn Writer.notice(mut writer: Writer, text: str) {
+    writer.add(BUBBLE, gui.flow.Manner { above: gui.tokens.SPACE_WIDE, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, mark: .Some(quiet_mark(.Action(.Notify))) }, .Lines(gui.flow.Written.one(text.replace("\n", " "), plain(.Quiet))))
+}
+
+priv fn Writer.shortened(mut writer: Writer, summary: str, openings: Openings) {
+    let opening = openings.of(gui.flow.Key { item: writer.item, part: SUMMARY })
+    let opens = !summary.trim().is_empty()
+    writer.add(SUMMARY, gui.flow.Manner {
+        above: gui.tokens.SPACE_LARGE, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, answer: if opens { .Press } else { .Nothing },
+        mark: .Some(quiet_mark(.View(.CollapseAll))), tail: if opens { .Some(turning_mark(opening)) } else { .None },
+    }, .Lines(gui.flow.Written.one("Earlier parts were made shorter for the agent", plain(.Quiet))))
+    if opening == .Open { writer.add(1, gui.flow.Manner { indent: ICON_ROOM, down: gui.tokens.SPACE_TIGHT }, .Lines(gui.flow.Written.plain(summary, plain(.Quiet)))) }
+}
+
+priv fn bubble_ground(theme: gui.theme.Theme) -> gui.flow.Ground {
+    gui.flow.Ground { ink: .Given(theme.surface.stepped(theme.share_by_light(0.085, 0.055)).ink()), radius: gui.tokens.RADIUS_LARGE }
+}
+
+fn panel_ground(theme: gui.theme.Theme) -> gui.flow.Ground {
+    gui.flow.Ground { ink: .Given(theme.surface.stepped(theme.share_by_light(0.035, 0.03)).ink()), radius: gui.tokens.RADIUS_MEDIUM }
+}
+
+priv fn first_lines(text: str, most: u64) -> str {
+    let lines = text.lines()
+    lines.truncate(most)
+    std.text.join(lines, "\n")
+}
+
+fn last_lines(text: str, most: u64) -> str {
+    let lines = text.lines()
+    if lines.len() > most { lines.drop_front(lines.len() - most) }
+    std.text.join(lines, "\n")
+}
+
+fn quiet_mark(name: icons.Name) -> gui.flow.Mark { gui.flow.Mark { name, ink: .Quiet, size: gui.tokens.ICON_SMALL } }
+
+fn turning_mark(opening: Opening) -> gui.flow.Mark {
+    gui.flow.Mark { name: .View(if opening == .Open { .Down } else { .Right }), ink: .Quiet, size: gui.tokens.SPACE_MEDIUM }
+}
+
+fn Writer.working_mark(writer: Writer) -> gui.flow.Mark {
+    gui.flow.Mark { name: .Agent(.Working), ink: .Given(writer.light.working.ink()), size: gui.tokens.ICON_SMALL, movement: .Working }
+}
+
+fn Writer.live_mark(writer: Writer) -> gui.flow.Mark {
+    if writer.light.doing != .Waiting { return writer.working_mark() }
+    gui.flow.Mark { name: .Agent(.Waiting), ink: .Given(writer.theme.waiting.ink()), size: gui.tokens.ICON_SMALL }
+}
+
+fn Writer.mark_of(writer: Writer, standing: Standing, done: icons.Name) -> gui.flow.Mark {
+    match standing {
+        .Going => writer.working_mark()
+        .Done => quiet_mark(done)
+        .Failed => gui.flow.Mark { ink: .Given(writer.theme.danger.ink()), ..quiet_mark(.Action(.Failure)) }
+        .Refused => gui.flow.Mark { ink: .Given(writer.theme.waiting.ink()), ..quiet_mark(.Action(.Lock)) }
+        .Stopped => quiet_mark(.Action(.Close))
+    }
+}
+
+pub fn pulse_entries(words: str, seconds: Option<u64>, light: Light) -> Vec<gui.flow.Entry> {
+    let writer = Writer.at(PULSE, light)
+    writer.add(SUMMARY, gui.flow.Manner { above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, fit: .OneLine, mark: .Some(writer.live_mark()) }, .Lines(writer.going_line(Phrase { verb: "", object: words.clone() }, seconds)))
+    writer.entries
+}
+
+pub const PULSE: u64 = 1_000_000_000_000
+
+pub const PENDING: u64 = PULSE - 1
+
+priv fn Writer.ending(mut writer: Writer, ending: contract.conversation.TurnEnding, lasted_milliseconds: Option<u64>, changes: contract.conversation.FileChanges, is_last: bool, opening: Option<Opening>) {
+    let written = gui.flow.Written.blank()
+    written.start_line(.None)
+    let lasted: Option<str> = if lasted_milliseconds is .Some(known) { .Some(duration(known / MILLISECONDS)) } else { .None }
+    let mark = match ending {
+        .Answered => if is_last { Option<gui.flow.Mark>.None } else { Option<gui.flow.Mark>.Some(quiet_mark(.Action(.Confirm))) }
+        .Stopped => {
+            written.write(if lasted.is_some() { "You stopped this after " } else { "You stopped this" }, plain(.Quiet))
+            Option<gui.flow.Mark>.Some(quiet_mark(.Action(.Close)))
+        }
+        .Failed(words) => return writer.trouble(words, is_last)
+    }
+    if lasted is .Some(words) { written.write(words, plain(.Quiet)) }
+    if changes.files > 0 {
+        if lasted.is_some() || ending is .Stopped { written.write("  ·  ", plain(.Quiet)) }
+        written.write("${counted(changes.files, "file", "files")} changed ", plain(.Quiet))
+        written.write(" +${changes.added_lines}", plain(.Given(writer.theme.code.added.ink())))
+        written.write(" −${changes.removed_lines}", plain(.Given(writer.theme.code.removed.ink())))
+    }
+    let tail: Option<gui.flow.Mark> = if opening is .Some(known) { .Some(turning_mark(known)) } else { .None }
+    if !is_last && written.text().is_empty() { return }
+    writer.add(SUMMARY, gui.flow.Manner { above: gui.tokens.SPACE_MEDIUM, inset: ICON_ROOM, line: ROW_LINE, mark, answer: if tail.is_some() { .Press } else { .Nothing }, tail }, .Lines(move written))
+}
+
+pub const ROOM_OF_TRYING_AGAIN: f32 = 112.0
+
+priv fn Writer.trouble(mut writer: Writer, words: str, is_last: bool) {
+    let written = gui.flow.Written.one("The agent could not go on", strong(.Text))
+    for line in words.trim().lines() {
+        written.start_line(.None)
+        written.write(line, plain(.Quiet))
+    }
+    let mark = gui.flow.Mark { name: .Action(.Failure), ink: .Given(writer.theme.danger.ink()), size: gui.tokens.ICON_SMALL }
+    writer.add(0, gui.flow.Manner { above: gui.tokens.SPACE_LARGE, inset: ICON_ROOM, line: 22.0, aside: if is_last { ROOM_OF_TRYING_AGAIN } else { 0.0 }, mark: .Some(mark) }, .Lines(move written))
+}

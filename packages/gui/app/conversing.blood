@@ -1,0 +1,351 @@
+namespace gui.app
+
+struct Conversing {
+    pub screen: Option<gui.conversation.Screen>
+    priv watched: Option<contract.TerminalId>
+    priv earliest: Option<contract.conversation.EntryId>
+    priv clock_ahead: i64
+    priv faces: Map<client.OnMachine<contract.TerminalId>, gui.conversation.Face>
+    pub pictures_sought: Vec<str>
+    copying: Option<contract.conversation.Picture>
+    priv composers: Map<client.OnMachine<contract.TerminalId>, gui.conversation.Composer>
+}
+
+fn Conversing.nowhere() -> Conversing {
+    Conversing { screen: .None, watched: .None, earliest: .None, clock_ahead: 0, faces: Map.new(), pictures_sought: [], copying: .None, composers: Map.new() }
+}
+
+fn Conversing.forget(mut talking: Conversing) {
+    talking.screen = .None
+    talking.watched = .None
+    talking.earliest = .None
+    talking.copying = .None
+}
+
+fn draft_id() -> ui.Id { gui.conversation.draft_id(terminal_id().child("talk")) }
+
+fn State.talk(state: State) -> Option<view contract.conversation.Snapshot> {
+    let .Some(terminal) = state.talking.watched else { return .None }
+    state.connection().mirror().conversation(terminal)
+}
+
+fn State.face(state: State) -> gui.conversation.Face {
+    let .Some(terminal) = state.talking.watched else { return .Terminal }
+    if state.hindrance() is .Some(_) { return .Terminal }
+    state.talking.faces.get_cloned(state.on_hand(terminal)) ?? .Conversation
+}
+
+fn State.writes_to_agent(state: State) -> bool {
+    state.view == .Agents && state.keyboard == .Work && state.page is .None && state.panel == .Closed && state.trail.renaming is .None && !state.crypt.is_on() && state.face_in_hand() == .Conversation && !state.is_previewing()
+}
+
+fn State.is_previewing(state: State) -> bool { state.talking.screen is .Some(screen) && screen.is_previewing() }
+
+fn State.offers_a_choice(state: State) -> bool { state.talking.screen is .Some(screen) && screen.is_choosing() }
+
+fn State.follow_conversation(mut state: State) {
+    let wanted = state.agent_terminal()
+    if wanted == state.talking.watched { return }
+    state.leave_conversation()
+    state.talking.watched = wanted
+    if wanted is .Some(terminal) { state.follow(.Conversation(terminal)) }
+}
+
+priv fn State.agent_terminal(state: State) -> Option<contract.TerminalId> {
+    let .Some(terminal) = state.watched_terminal else { return .None }
+    let .Some(tab) = state.current_tab() else { return state.talking.watched }
+    if tab.program is .Agent(_) { .Some(terminal) } else { .None }
+}
+
+fn State.leave_conversation(mut state: State) {
+    let .Some(terminal) = std.mem.take(mut state.talking.watched) else { return }
+    state.put_screen_away(terminal)
+    state.talking.earliest = .None
+    state.unfollow(.Conversation(terminal))
+}
+
+priv fn State.put_screen_away(mut state: State, terminal: contract.TerminalId) {
+    let .Some(screen) = std.mem.take(mut state.talking.screen) else { return }
+    let _ = state.talking.composers.insert(state.on_hand(terminal), screen.composer.clone())
+    state.release_talk_pictures(screen)
+}
+
+fn State.load_conversation(mut state: State, terminal: contract.TerminalId) {
+    if state.talking.watched != .Some(terminal) { return }
+    state.settle_reopening()
+    let .Some(talk) = state.talk() else { return }
+    let known = state.talking.earliest.clone()
+    let first: Option<contract.conversation.EntryId> = if talk.newest.entries.is_empty() { .None } else { .Some(talk.newest.entries[0].entry.clone()) }
+    let taken_at = talk.taken_at.unix_milliseconds.to_i64()
+    let held = std.mem.take(mut state.talking.screen)
+    state.talking.earliest = first
+    let .Some(screen) = held else {
+        state.talking.clock_ahead = taken_at - state.clock.unix_milliseconds.to_i64()
+        state.open_conversation(terminal)
+        return
+    }
+    state.talking.screen = .Some(screen)
+    state.change_talk { mut screen, talk =>
+        if screen.take_earlier_of_helper(talk) == .Helper { return .None }
+        let past = if known is .Some(before) { talk.newest.entries.find_index({ entry => entry.entry == before }) } else { Option<u64>.None }
+        match past {
+            .Some(0) => screen.renew(talk)
+            .Some(count) => screen.hear_earlier(talk, count)
+            .None => screen.begin(talk)
+        }
+        .None
+    }
+}
+
+priv fn State.open_conversation(mut state: State, terminal: contract.TerminalId) {
+    let .Some(talk) = state.talk() else { return }
+    let beside = gui.conversation.Beside.nothing(state.name_of_work())
+    beside.folder = state.folder_of_program()
+    let screen = gui.conversation.Screen.of(talk, beside, state.conversation_look(), state.core_clock())
+    if state.talking.composers.get_cloned(state.on_hand(terminal)) is .Some(composer) { screen.composer = composer }
+    state.talking.screen = .Some(screen)
+}
+
+priv fn State.name_of_work(state: State) -> str {
+    let .Some(organisation) = state.organisation() else { return "" }
+    let .Some(space) = state.desk.current_space(organisation) else { return "" }
+    if presenting.spaces.space_of(organisation, space) is .Some(held) { held.name.clone() } else { "" }
+}
+
+fn State.core_clock(state: State) -> contract.Timestamp {
+    contract.Timestamp { unix_milliseconds: std.num.max<i64>(state.clock.unix_milliseconds.to_i64() + state.talking.clock_ahead, 0).to_u64() }
+}
+
+fn State.dress_conversation(mut state: State) {
+    let .Some(terminal) = state.talking.watched else { return }
+    if state.talk() is .None { return state.put_screen_away(terminal) }
+    let look = state.conversation_look()
+    state.change_talk { mut screen, talk =>
+        screen.wear(talk, look)
+        .None
+    }
+}
+
+priv fn State.conversation_look(state: State) -> gui.parts.Look {
+    let window = state.parts_look()
+    let measure = gui.conversation.measure_for(state.preferences.conversation_text_size, window.theme.measure)
+    gui.parts.Look { theme: gui.theme.Theme { measure, ..window.theme }, ..window }
+}
+
+fn State.shows_running_light(state: State) -> bool {
+    state.view == .Agents && !state.crypt.is_on() && state.preferences.motion == .Full && state.face() == .Conversation
+        && state.talking.screen is .Some(screen) && state.talk() is .Some(talk) && screen.is_at_work(talk)
+}
+
+fn State.fit_conversation(mut state: State, window: ui.Window, pixels_per_point: f32) needs { ui.WindowHost } {
+    let .Some(size) = state.screen.area else { return }
+    if state.face() != .Conversation { return }
+    let link = state.link_to_core()
+    let clock = state.core_clock()
+    let .Some(held) = std.mem.take(mut state.talking.screen) else { return }
+    let screen = held
+    if state.talk() is .Some(talk) {
+        screen.beside.link = link
+        screen.pixels_per_point = pixels_per_point
+        provide { gui.markdown.WindowRuler(window) } { screen.arrange(talk, size, state.now, clock) }
+    }
+    state.talking.screen = .Some(screen)
+    state.read_back()
+    state.seek_pictures()
+}
+
+priv fn State.read_back(mut state: State) {
+    let .Some(terminal) = state.talking.watched else { return }
+    let .Some(screen) = state.talking.screen else { return }
+    let .Some(talk) = state.talk() else { return }
+    let .Some(thread) = screen.thread_reaching_back(talk) else { return }
+    if state.connection().status() != .Connected { return }
+    state.change_connection { mut connection => let _ = try connection.read_earlier(terminal, thread) }
+}
+
+priv fn State.link_to_core(state: State) -> gui.conversation.Link {
+    match state.connection().status() {
+        .Connected => .Living
+        .Waiting { retry_at, .. } => .Lost { seconds_until_retry: (retry_at.ns.saturating_sub(state.now.ns) + 999_999_999) / 1_000_000_000 }
+        _ => .Lost { seconds_until_retry: 0 }
+    }
+}
+
+fn State.conversation_wakes_at(state: State) -> Option<std.time.Instant> {
+    if state.face() != .Conversation { return .None }
+    let .Some(screen) = state.talking.screen else { return .None }
+    let .Some(talk) = state.talk() else { return .None }
+    screen.wakes_at(talk)
+}
+
+fn State.change_talk(mut state: State, change: (mut gui.conversation.Screen, contract.conversation.Snapshot) -> Option<gui.conversation.Request>) {
+    let .Some(terminal) = state.talking.watched else { return }
+    let .Some(held) = std.mem.take(mut state.talking.screen) else { return }
+    let screen = held
+    let request = if state.talk() is .Some(talk) { change(mut screen, talk) } else { Option<gui.conversation.Request>.None }
+    state.talking.screen = .Some(screen)
+    if request is .Some(wanted) { state.grant_to_conversation(terminal, wanted) }
+}
+
+fn State.hear_conversation(mut state: State, terminal: contract.TerminalId, event: contract.conversation.Event) {
+    if state.talking.watched == .Some(terminal) { state.change_talk { mut screen, talk => screen.hear(talk, event) } }
+}
+
+fn State.use_conversation(mut state: State, message: gui.conversation.Message) {
+    if message is .Draft(.Typed(_)) | .Submitted && state.preferences.seen == .WhenTyped { state.mark_seen() }
+    state.change_talk { mut screen, talk => screen.update(talk, message.clone()) }
+}
+
+priv fn State.grant_to_conversation(mut state: State, terminal: contract.TerminalId, request: gui.conversation.Request) {
+    match request {
+        .Tell(command) => {
+            state.ask_conversation(terminal, command)
+            state.await_panel(terminal, command)
+        }
+        .GoBack { prompt, pictures } => {
+            for picture in pictures { state.ask_conversation(terminal, .ReadPicture(picture.clone())) }
+            state.ask_conversation(terminal, .RewindConversation(prompt.clone()))
+        }
+        .Open(address) => if leads_outside(address) { state.open_address(address) } else { state.open_at_line(state.full_path(address), .None, state.now) }
+        .Copy(text) => state.effects.push(.CopyForPerson { text: text.clone(), from: state.tab_in_use() })
+        .CopyPicture(picture) => state.effects.push(.WritePicture(picture.clone()))
+        .CopySentPicture(picture) => state.copy_sent_picture(terminal, picture)
+        .Paste => state.effects.push(.ReadClipboard)
+        .Attach => state.effects.push(.ReadPicture(.Conversation(state.on_hand(terminal))))
+        .Reconnect => state.fleet.try_now(state.at_hand)
+        .ShowTerminal => state.show_terminal_of(terminal)
+        .SeekFiles(query) => if state.current_tab() is .Some(tab) { state.ask(.Tree { space: tab.place.space, command: .FindFiles { query: query.clone(), limit: MOST_FILES_OFFERED } }, .FilesToName { terminal, query: query.clone() }) }
+    }
+}
+
+fn State.ask_conversation(mut state: State, terminal: contract.TerminalId, command: contract.conversation.Command) {
+    state.ask(.Conversation { terminal, command: command.clone() }, .Conversing { terminal, command: command.clone() })
+}
+
+priv const MOST_FILES_OFFERED: u32 = 24
+
+fn State.offer_files(mut state: State, terminal: contract.TerminalId, query: str, paths: Vec<contract.Path>) {
+    if state.talking.watched != .Some(terminal) { return }
+    state.change_talk { mut screen, _ =>
+        screen.take_files(query, paths)
+        .None
+    }
+}
+
+fn State.show_face(mut state: State, terminal: contract.TerminalId, face: gui.conversation.Face) {
+    if face == .Conversation { state.set_sheet_aside(terminal) }
+    let _ = state.talking.faces.insert(state.on_hand(terminal), face)
+    state.keep_input_clear()
+    state.type_into_terminal(.Focus(face == .Terminal && state.focus == .Focused))
+}
+
+fn State.attach_to_draft(mut state: State, terminal: client.OnMachine<contract.TerminalId>, picture: contract.conversation.Attachment) {
+    if !state.is_watched(terminal) { return }
+    let name = ""
+    state.change_talk { mut screen, _ =>
+        name = screen.attach(picture.clone())
+        .None
+    }
+    if !name.is_empty() { state.effects.push(.ShowTalkPicture { wanted: .Attached { terminal, name }, bytes: picture.bytes.clone() }) }
+}
+
+fn State.turn_face(mut state: State) {
+    if state.view != .Agents { return }
+    if state.may_reopen() { return state.ask_to_reopen() }
+    if state.hindrance() is .Some(reason) { return state.say_for_a_moment(reason) }
+    let .Some(terminal) = state.talking.watched else { return }
+    state.show_face(terminal, state.face_in_hand().other())
+}
+
+priv const READING_TIME: u64 = 4_000_000_000
+
+fn State.say_for_a_moment(mut state: State, text: str) { state.jump_reply = .Some(JumpReply { text: text.clone(), until: after(state.now, READING_TIME) }) }
+
+fn State.take_conversation_answer(mut state: State, terminal: contract.TerminalId, command: contract.conversation.Command, answer: contract.Answer) {
+    if state.talking.watched != .Some(terminal) { return }
+    match (command, answer) {
+        (.ReadDifference(entry), .Difference(difference)) => state.change_talk { mut screen, talk =>
+            screen.take_difference_of(talk, entry, difference)
+            .None
+        }
+        (.RewindConversation(_), _) => state.hear_returned(terminal)
+        (.ReadPicture(picture), .ImageRead(bytes)) => state.take_sent_picture(terminal, picture, bytes)
+        (.ListCommands, .Conversation(.Commands(commands))) => state.change_talk { mut screen, _ =>
+            screen.take_commands(commands.clone())
+            .None
+        }
+        (.ListChoices, .Conversation(.Choices { models, chosen_model, modes })) => state.change_talk { mut screen, talk =>
+            screen.take_choices(talk, gui.conversation.Choices { models: models.clone(), chosen_model: chosen_model.clone(), modes: modes.clone() })
+            .None
+        }
+        (.SetModel(_) | .SetEffort(_), _) => state.change_talk { mut screen, _ => screen.hear_done(command) }
+        (_, .Conversation(.Reopening(told))) => state.hear_reopening(terminal, told)
+        _ => ()
+    }
+}
+
+fn State.refuse_conversation(mut state: State, machine: contract.machines.Machine, terminal: contract.TerminalId, command: contract.conversation.Command, words: str) {
+    if machine != state.at_hand || state.talking.watched != .Some(terminal) || state.talking.screen is .None {
+        return state.refuse(machine, .Conversing { terminal, command: command.clone() }, words)
+    }
+    state.sheet.await_nothing()
+    if state.refuses_copy(command) { return state.tell_copied_picture(.Gone, 0) }
+    state.change_talk { mut screen, talk =>
+        screen.hear_refusal(talk, command, words)
+        .None
+    }
+}
+
+fn State.hindrance(state: State) -> Option<str> {
+    if state.talking.watched is .None { return .Some("Only a session of an agent has a conversation.") }
+    let .Some(talk) = state.talk() else { return .Some("The conversation of this session has not come yet.") }
+    let .NotOffered { hindrance, explanation } = talk.feed else { return .None }
+    .Some(if explanation.is_empty() { words_of_hindrance(hindrance) } else { explanation.clone() })
+}
+
+priv fn words_of_hindrance(hindrance: contract.conversation.Hindrance) -> str {
+    match hindrance {
+        .NoAgent => "No agent runs in this terminal."
+        .SettingIsOff => "The screen for agents is turned off in the settings."
+        .StartedWithoutIt => "This session began without its screen. Start it again to have one."
+        .AgentHasNone => "This agent has no screen in Vlad yet."
+        .SystemHasNone => "The screen for agents does not run on this system yet."
+        .AgentRefusesIt => "This version of the agent does not let Vlad show its conversation."
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum SwitchPlace { Away, Barred, Ready }
+
+fn State.switch_place(state: State) -> SwitchPlace {
+    let .Some(talk) = state.talk() else { return .Away }
+    match talk.feed {
+        .NotOffered { hindrance: .NoAgent | .SettingIsOff, .. } => .Away
+        .NotOffered { .. } => .Barred
+        _ => .Ready
+    }
+}
+
+priv fn State.key_of_switch(state: State) -> str { state.preferences.shortcuts.chord_of(.TurnConversation) ?? "" }
+
+fn width_of_face_switch(state: State) -> f32 { if state.switch_place() == .Away { 0.0 } else { gui.conversation.SWITCH_WIDTH } }
+
+fn show_face_switch(state: State, mut v: ui.View<Message>) {
+    let place = state.switch_place()
+    if place == .Away { return }
+    let standing: gui.conversation.SwitchStanding = if place == .Barred { .Barred } else { .Turns(state.face_in_hand()) }
+    gui.conversation.show_switch(mut v, standing, state.key_of_switch(), state.parts_look(), Message.Pressed(.TurnConversation))
+}
+
+fn show_talk(state: State, mut v: ui.View<Message>) {
+    let .Some(screen) = state.talking.screen else { return }
+    let .Some(talk) = state.talk() else { return }
+    v.scope("talk", { move used: gui.conversation.Message => Message.ConversationUsed(used) }) { mut v => gui.conversation.draw(screen, talk, mut v) }
+}
+
+fn show_talk_preview(state: State, mut v: ui.View<Message>) {
+    if state.view != .Agents || state.face() != .Conversation { return }
+    let .Some(screen) = state.talking.screen else { return }
+    let .Some(talk) = state.talk() else { return }
+    v.scope("talk preview", { move used: gui.conversation.Message => Message.ConversationUsed(used) }) { mut v => gui.conversation.show_preview(screen, talk, mut v) }
+}

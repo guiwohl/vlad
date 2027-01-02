@@ -1,0 +1,117 @@
+namespace core.claude_feed
+
+fn texts_in(value: std.json.Value, name: str) -> Vec<str> { [text.clone() for item in items_in(value, name) if item is .Str(text)] }
+
+fn subagent_began(line: std.json.Value) -> Vec<core.conversations.Told> {
+    let .Some(agent) = text_in(line, "agent") else { return [] }
+    let subagent = conversation.SubagentId { text: agent }
+    let call = entry_named(text_or_nothing(line, "call"))
+    let description = text_or_nothing(line, "description")
+    let told: Vec<core.conversations.Told> = [happened(.SubagentBegan { subagent: subagent.clone(), call: call.clone(), description: description.clone() })]
+    if text_in(line, "name") is .Some(name) { told.push(happened(.SubagentNamed { subagent, call, name, description })) }
+    told
+}
+
+fn subagent_reported(line: std.json.Value) -> Vec<core.conversations.Told> {
+    let words = text_or_nothing(line, "text")
+    let report: conversation.Outcome = match text_or_nothing(line, "status") {
+        "completed" => .Succeeded { output: words, pictures: [] }
+        "stopped" | "killed" | "aborted" => .Stopped
+        _ => .Failed(words)
+    }
+    [happened(.SubagentReported { subagent: conversation.SubagentId { text: text_or_nothing(line, "agent") }, report })]
+}
+
+fn subagent_rested(subagent: conversation.SubagentId, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let reason = text_or_nothing(line, "reason")
+    let report: conversation.Outcome = match reason {
+        "answer" => .Succeeded { output: text_or_nothing(line, "answer"), pictures: [] }
+        "aborted" => .Stopped
+        _ => .Failed(reason.clone())
+    }
+    [happened(.SubagentRested { subagent: subagent.clone(), report })]
+}
+
+fn sign_of_subagent(line: std.json.Value) -> Vec<core.conversations.Told> {
+    let .Subagent(subagent) = author_of(line) else { return [] }
+    let kind = text_or_nothing(line, "kind")
+    let sign: conversation.Sign = match kind {
+        "turn-start" | "step-start" | "piece" | "tool-start" | "request" => .AtWork
+        "row" | "step-end" | "tool-end" => .Echo
+        _ => return []
+    }
+    [happened(.SubagentHeard { subagent: subagent.clone(), sign, words: if kind == "turn-start" { first_words_given(text_or_nothing(line, "text")) } else { "" } })]
+}
+
+priv const WORDS_IN_A_NAME: u64 = 8
+
+priv const SENT_WHILE_WORKING: str = "The coordinator sent a message while you were working:"
+
+priv fn first_words_given(text: str) -> str {
+    let lines = [row.trim() for row in text.split("\n") if !row.trim().is_empty() && row.trim() != SENT_WHILE_WORKING]
+    if lines.is_empty() { return "" }
+    let words = lines[0].split(" ")
+    std.text.join(words[..std.num.min(words.len(), WORDS_IN_A_NAME)].to_vec(), " ")
+}
+
+fn Ear.hooked(mut ear: Ear, name: str, told: std.json.Value) -> Vec<core.conversations.Told> {
+    match name {
+        "UserPromptSubmit" => [.PromptTaken(text_or_nothing(told, "prompt"))]
+        "PreCompact" => {
+            ear.compaction = .Underway
+            [happened(.CompactionBegan)]
+        }
+        "Stop" => ear.works_left([text_or_nothing(task, "id") for task in items_in(told, "background_tasks")])
+        _ => []
+    }
+}
+
+priv fn Ear.works_left(mut ear: Ear, going_on: Vec<str>) -> Vec<core.conversations.Told> {
+    let over = [work.clone() for work in ear.works if !going_on.contains(work)]
+    let told: Vec<core.conversations.Told> = []
+    for work in over { told.append_move(ear.work_over(work)) }
+    told
+}
+
+fn Ear.work_over(mut ear: Ear, work: str) -> Vec<core.conversations.Told> {
+    if !ear.works.contains(work) { return [] }
+    ear.works.retain({ going => going != work })
+    [happened(.WorkEnded(conversation.WorkId { text: work.clone() }))]
+}
+
+fn Ear.stopped(mut ear: Ear, name: str) -> Vec<core.conversations.Told> {
+    let told = ear.work_over(name)
+    told.push(happened(.SubagentRested { subagent: conversation.SubagentId { text: name.clone() }, report: .Stopped }))
+    told
+}
+
+fn Ear.work_told(mut ear: Ear, line: std.json.Value) -> Vec<core.conversations.Told> {
+    let result = input_named(line, "result")
+    let input = input_of(line)
+    match text_or_nothing(line, "tool") {
+        "TaskStop" => ear.stopped(text_or_nothing(result, "task_id"))
+        "TaskCreate" => task_made(input, result)
+        "TaskUpdate" => task_changed(input)
+        _ => {
+            let .Some(work) = text_in(result, "backgroundTaskId") else { return [] }
+            ear.works.push(work.clone())
+            [happened(.WorkBegan(conversation.Work { id: conversation.WorkId { text: work }, call: entry_named(text_or_nothing(line, "call")), command: text_or_nothing(input, "command") }))]
+        }
+    }
+}
+
+priv fn task_made(input: std.json.Value, result: std.json.Value) -> Vec<core.conversations.Told> {
+    let .Some(id) = text_in(input_named(result, "task"), "id") else { return [] }
+    [happened(.TaskIs(conversation.Task { id: conversation.TaskId { text: id }, subject: text_or_nothing(input, "subject"), state: .Pending }))]
+}
+
+priv fn task_changed(input: std.json.Value) -> Vec<core.conversations.Told> {
+    let id = conversation.TaskId { text: text_or_nothing(input, "taskId") }
+    match text_or_nothing(input, "status") {
+        "in_progress" => [happened(.TaskTurned { task: id, state: .Doing })]
+        "completed" => [happened(.TaskTurned { task: id, state: .Done })]
+        "pending" => [happened(.TaskTurned { task: id, state: .Pending })]
+        "deleted" => [happened(.TaskDropped(id))]
+        _ => []
+    }
+}

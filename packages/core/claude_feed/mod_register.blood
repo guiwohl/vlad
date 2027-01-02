@@ -1,0 +1,89 @@
+namespace core.claude_feed
+
+priv const REGISTER: str = r#"import { actionsOf } from './actions.js'
+import { createFeed } from './feed.js'
+import { observe } from './observe.js'
+import { answerRequests } from './requests.js'
+import { followOrders } from './orders.js'
+import { readPast } from './past.js'
+
+const OTHER_SESSION = new Set(['clear', 'resume', 'fork'])
+const LONGEST_HOLD = 5000
+const TIME_TO_ASK = 50
+
+export function register(on) {
+  let introduce = async () => {}
+  const feed = createFeed(() => void introduce())
+  const remarks = new Map()
+  const settling = { settle: () => {} }
+  const session = { turn: undefined, switching: false, hearAnswer: () => {}, held: [] }
+  const gate = createGate(feed)
+
+  on('session.start', async ($, e, next) => {
+    const socketPath = await $.env.get('VLAD_FEED_SOCKET')
+    const terminal = await $.env.get('VLAD_TERMINAL')
+    if (!socketPath || !terminal) {
+      feed.silence()
+      return next(e)
+    }
+    feed.open(terminal, {
+      fetch: (url, init) => $.http.fetch(url, { ...init, socketPath }),
+      pause: (milliseconds) => $.clock.sleep(milliseconds),
+    })
+    introduce = async () => {
+      const [id, version, model, mode] = await Promise.all([
+        $.session.id(), $.session.version(), $.session.model(), $.state.get({ plugin: 'engine', key: 'mode' }),
+      ])
+      const past = await readPast($, feed.remembers())
+      feed.introduce({ session: id, version: version.version, model, mode: mode.value, held: session.held }, past)
+      return {}
+    }
+    await introduce()
+    followOrders(feed, actionsOf($, { feed, session, gate, introduce: () => introduce() }))
+    return next(e)
+  })
+
+  on('classic.PreModelSwitch', async ($, e, next) => {
+    const answer = await next(e)
+    return session.switching && !answer?.permissionDecision ? { ...answer, permissionDecision: 'allow' } : answer
+  })
+
+  on('classic.SessionStart', async ($, e, next) => {
+    const answer = await next(e)
+    if (feed.isOpen() && OTHER_SESSION.has(e.source)) {
+      feed.startAnew()
+      void introduce()
+    }
+    return answer
+  })
+
+  observe(on, feed, session, remarks, settling)
+  answerRequests(on, feed, remarks, settling, gate)
+}
+
+function createGate(feed) {
+  let open = Promise.resolve()
+  let release = () => {}
+  const running = new Set()
+  return {
+    async hold() {
+      release()
+      open = new Promise((resolve) => { release = resolve })
+      void feed.pause(LONGEST_HOLD).then(release)
+      await Promise.allSettled([...running])
+      await feed.pause(TIME_TO_ASK)
+      return {}
+    },
+    release() {
+      release()
+      return {}
+    },
+    passed: () => open,
+    during(check) {
+      const checked = Promise.resolve(check).finally(() => running.delete(checked))
+      running.add(checked)
+      return checked
+    },
+  }
+}
+"#

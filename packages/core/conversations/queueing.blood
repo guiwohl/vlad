@@ -1,0 +1,136 @@
+namespace core.conversations
+
+priv const MOST_PICTURES: u64 = core.pictures.KEPT_FOR_EACH_TERMINAL
+
+priv const LARGEST_ALBUM: u64 = 27_962_030
+
+priv const TOO_LARGE: str = "A picture can have 5 MiB at most, and all of a prompt 20 MiB."
+
+@derive(Eq, Show) priv struct Held { number: u64, saying: Saying }
+
+@derive(Eq, Show) priv struct AtTheAgent { number: u64, words: str }
+
+@derive(Eq, Show) priv struct Gathering { asker: core.Asker, words: str, moment: contract.conversation.Moment }
+
+@derive(Eq, Show) priv struct Letters { picture: conversation.PictureId, text: str }
+
+fn Screen.take_prompt(
+    mut screen: Screen, words: str, pictures: Vec<contract.conversation.Attachment>, moment: contract.conversation.Moment, asker: core.Asker, now_ms: u64,
+) -> core.Reaction {
+    if words.trim().is_empty() && pictures.is_empty() { return refused(asker, .Invalid, "The prompt is empty.") }
+    if pictures.is_empty() { return screen.take_saying(Saying { words: words.clone(), paths: [] }, moment, asker, now_ms) }
+    if refusal_of_pictures(pictures) is .Some(reason) { return refused(asker, .Invalid, reason) }
+    screen.gathering.push(Gathering { asker, words: words.clone(), moment })
+    core.Reaction.asking(.Errand(.Pictures(.Collect { terminal: screen.terminal, asker, pictures: pictures.clone() })))
+}
+
+priv fn refusal_of_pictures(pictures: Vec<contract.conversation.Attachment>) -> Option<str> {
+    if pictures.len() > MOST_PICTURES { return .Some("A prompt can have $MOST_PICTURES pictures at most.") }
+    let whole: u64 = 0
+    for picture in pictures {
+        if picture.bytes.len() > contract.conversation.LARGEST_PICTURE_BYTES { return .Some(TOO_LARGE) }
+        if picture.format is .Bmp | .Svg { return .Some("The agent takes pictures in PNG, JPEG, GIF and WebP.") }
+        whole += picture.bytes.len()
+    }
+    if whole > contract.conversation.LARGEST_PICTURES_OF_A_PROMPT_BYTES { .Some(TOO_LARGE) } else { .None }
+}
+
+fn Screen.pictures_collected(mut screen: Screen, asker: core.Asker, paths: Result<Vec<str>, str>, now_ms: u64) -> core.Reaction {
+    let .Some(at) = screen.gathering.find_index({ gathering => gathering.asker == asker }) else { return core.Reaction.none() }
+    let gathering = screen.gathering[at].clone()
+    let _ = screen.gathering.try_remove(at)
+    match paths {
+        .Ok(places) => screen.take_saying(Saying { words: gathering.words.clone(), paths: places.clone() }, gathering.moment, asker, now_ms)
+        .Err(explanation) => refused(asker, .Failed, explanation)
+    }
+}
+
+priv fn Screen.take_saying(mut screen: Screen, saying: Saying, moment: contract.conversation.Moment, asker: core.Asker, now_ms: u64) -> core.Reaction {
+    if moment == .AtTheNextStep || !screen.is_busy() { return screen.say(saying, .Client(asker), now_ms) }
+    screen.last_number += 1
+    let held = Held { number: screen.last_number, saying: saying.clone() }
+    let reaction = core.Reaction.answering(asker, .Conversation(.Queued(contract.conversation.QueuedId { number: held.number })))
+    if moment == .InPlaceOfThisTurn {
+        let later = std.mem.take(mut screen.held)
+        screen.held.push(held)
+        screen.held.append_move(later)
+        if screen.codex.is_some() { let _ = screen.order(.Interrupt) }
+        else { reaction.requests.push(screen.keys(core.claude_feed.STOP)) }
+    } else { screen.held.push(held) }
+    reaction.events.push(screen.queue_changed())
+    reaction
+}
+
+fn Screen.take_back(mut screen: Screen, queued: contract.conversation.QueuedId, asker: core.Asker) -> core.Reaction {
+    if screen.at_the_agent.any({ waiting => waiting.number == queued.number }) {
+        return refused(asker, .Occupied, "The agent holds that prompt already. The key Up in its terminal takes it back.")
+    }
+    let .Some(at) = screen.held.find_index({ held => held.number == queued.number }) else { return refused(asker, .Missing, "That prompt does not wait any more.") }
+    let _ = screen.held.try_remove(at)
+    let reaction = core.Reaction.answering(asker, .Nothing)
+    reaction.events.push(screen.queue_changed())
+    reaction
+}
+
+fn Screen.rested(mut screen: Screen, now_ms: u64) -> core.Reaction {
+    if screen.held.is_empty() || screen.is_busy() || screen.refusal_to_drive().is_some() { return core.Reaction.none() }
+    let next = screen.held[0].clone()
+    screen.say(next.saying, .Held(next.number), now_ms)
+}
+
+fn Screen.held_was_said(mut screen: Screen, number: u64) -> core.Reaction {
+    screen.held.retain({ held => held.number != number })
+    core.Reaction { events: [screen.queue_changed()], ..core.Reaction.none() }
+}
+
+fn Screen.hold_again(mut screen: Screen, held: Vec<Saying>) {
+    if !screen.held.is_empty() { return }
+    for saying in held {
+        screen.last_number += 1
+        screen.held.push(Held { number: screen.last_number, saying: saying.clone() })
+    }
+}
+
+fn Screen.queue_changed(mut screen: Screen) -> contract.Event {
+    let _ = screen.order(.KeepHeld([held.saying.clone() for held in screen.held]))
+    screen.event(.QueueChanged(screen.queue()))
+}
+
+fn Screen.number_the_queue(mut screen: Screen) {
+    let before = std.mem.take(mut screen.at_the_agent)
+    for words in screen.talk.queue {
+        let known = before.find_index({ waiting => waiting.words == words })
+        if known is .Some(at) {
+            screen.at_the_agent.push(before[at].clone())
+            let _ = before.try_remove(at)
+            continue
+        }
+        screen.last_number += 1
+        screen.at_the_agent.push(AtTheAgent { number: screen.last_number, words: words.clone() })
+    }
+}
+
+fn Screen.queue(screen: Screen) -> Vec<contract.conversation.Queued> {
+    let queue = [contract.conversation.Queued { queued: contract.conversation.QueuedId { number: waiting.number }, words: waiting.words.clone(), keeper: .Agent } for waiting in screen.at_the_agent]
+    for held in screen.held { queue.push(contract.conversation.Queued { queued: contract.conversation.QueuedId { number: held.number }, words: held.saying.words.clone(), keeper: .Vlad }) }
+    queue
+}
+
+fn Screen.keep_picture(mut screen: Screen, picture: conversation.PictureId, letters: str) {
+    screen.album.push(Letters { picture: picture.clone(), text: letters.clone() })
+    let whole: u64 = 0
+    for kept in screen.album { whole += kept.text.len() }
+    while whole > LARGEST_ALBUM && screen.album.len() > 1 {
+        whole -= screen.album[0].text.len()
+        let _ = screen.album.try_remove(0)
+    }
+}
+
+fn Screen.read_picture(screen: Screen, picture: contract.conversation.PictureId, asker: core.Asker) -> core.Reaction {
+    for kept in screen.album {
+        if kept.picture.text != picture.text { continue }
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(kept.text), .Standard)
+        if bytes is .Some(found) { return core.Reaction.answering(asker, .ImageRead(found.clone())) }
+    }
+    refused(asker, .Missing, "Vlad no longer keeps that picture. The terminal of the agent names its file.")
+}

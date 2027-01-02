@@ -33,6 +33,24 @@ picture by picture.
 - An outline, folding, search and replace.
 - Vim keys can be switched on and off.
 
+## Diagrams and tables
+
+The editor and the conversation share one engine. `packages/diagrams` reads Mermaid text into a model,
+lays it out by a measure of letters it is given, and answers with a sketch: shapes and words in tones,
+never in colours. `gui.markdown` gives each tone its colour from the theme.
+
+- Drawn: flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, xychart-beta, pie, gantt,
+  timeline, mindmap, gitGraph, journey and quadrantChart.
+- Colours an author names are kept as a tint, so words on them stay at 4.5 to 1. White and grey become
+  the plain box.
+- No edge passes through a box it does not join. Words interrupt the lines under them.
+- A diagram shrinks to the column down to 0.85 of its size, then moves sideways. So does a table whose
+  columns cannot get narrower; long columns give way first.
+- In the conversation a fence still being written shows as code. One that cannot be drawn shows its
+  source and one sentence with the reason.
+- At most 400 nodes, 800 edges and 100 groups. Beyond that the text is refused, in bounded time.
+- A layout is kept for each text and width, so scrolling and typing elsewhere never lay it out again.
+
 ## Never lose text
 
 Unsaved text survives a crash of any process. A file changed on disk while it is being edited is shown

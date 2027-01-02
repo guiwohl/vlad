@@ -1,23 +1,31 @@
 namespace gui.app
 
-pub struct Helpers { pub clipboard_reader: str, pub notifier: str, pub font_lister: str = "fc-list" }
+pub struct Helpers { pub clipboard_reader: str, pub notifier: str, pub font_lister: str = "fc-list", pub clipboard_writer: str = "wl-copy" }
 
 fn Helpers.installed() -> Helpers { Helpers { clipboard_reader: "wl-paste", notifier: "notify-send" } }
 
 @derive(Eq, Show)
-enum Order { ReadPicture { target: PictureTarget }, Announce { news: AgentNews }, ListFonts, PickFolders { asker: FolderAsker } }
+enum Order {
+    ReadPicture { target: PictureTarget }
+    WritePicture { picture: contract.conversation.Attachment }
+    DecodePicture { wanted: TalkPicture, bytes: Vec<u8> }
+    Announce { news: AgentNews }
+    ListFonts
+    PickFolders { asker: FolderAsker }
+}
 
 @derive(Copy, Eq, Show)
 priv enum Purpose {
     ListKinds { target: PictureTarget }
     ReadPicture { target: PictureTarget, format: contract.ImageFormat }
+    WritePicture { byte_count: u64 }
     AwaitOpening { tab: client.OnMachine<contract.TabId> }
     ListFonts
 }
 
 priv linear struct Errand { purpose: Purpose, child: std.sys.IoChild, heard: std.bytes.Bytes, given_up_at: Option<std.time.Instant> }
 
-linear struct Errands { helpers: Helpers, running: Vec<Errand>, picking_for: Option<FolderAsker> }
+linear struct Errands { helpers: Helpers, running: Vec<Errand>, picking_for: Option<FolderAsker>, decodings: Decodings }
 
 @derive(Copy, Eq, Show)
 priv enum Progress { Running, Ended, Overflowing, Late, Broken }
@@ -36,12 +44,17 @@ pub const LARGEST_PICTURE: u64 = contract.MAX_PAYLOAD_BYTES - 1024
 
 priv const OPENED: str = "default"
 
-fn Errands.none(move helpers: Helpers) -> Errands { Errands { helpers, running: Vec.new_linear(), picking_for: .None } }
+fn Errands.none(move helpers: Helpers) -> Errands { Errands { helpers, running: Vec.new_linear(), picking_for: .None, decodings: Decodings.none() } }
 
-fn Errands.begin(mut errands: Errands, order: Order, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio, folder_picker.FolderPicker, Desktop } {
+fn Errands.begin(mut errands: Errands, order: Order, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio, std.sys.Threads, folder_picker.FolderPicker, Desktop } {
     if answered_here(order) is .Here(message) { return message }
     match order {
         .ReadPicture(target) => errands.start(.ListKinds(target), ["--list-types"], now)
+        .WritePicture(picture) => errands.write_picture(picture, now)
+        .DecodePicture { wanted, bytes } => {
+            errands.decodings.begin(wanted, bytes)
+            .None
+        }
         .Announce(news) => if errands.open_news_of(news.tab) >= MOST_OPEN_NEWS_OF_A_TAB { .None } else { errands.start(.AwaitOpening(news.tab), words_of(news), now) }
         .ListFonts => errands.start(.ListFonts, gui.fonts.LISTING_WORDS.to_vec(), now)
         .PickFolders(asker) => {
@@ -58,7 +71,8 @@ priv fn answered_here(order: Order) -> Told<Option<Message>> needs { Desktop } {
         .ReadPicture(target) => if Desktop.copied_picture() is .Here(finding) { .Here(.Some(.PictureFound { target, finding })) } else { .ByProgram }
         .Announce(news) => if Desktop.announce(news) is .Here(_) { .Here(.None) } else { .ByProgram }
         .ListFonts => if Desktop.font_families() is .Here(families) { .Here(.Some(.SettingsUsed(.FontsListed(families)))) } else { .ByProgram }
-        .PickFolders(_) => .ByProgram
+        .WritePicture(picture) => if Desktop.copy_picture(picture) is .Here(outcome) { .Here(.Some(.PictureCopied { outcome, byte_count: picture.bytes.len() })) } else { .ByProgram }
+        .PickFolders(_) | .DecodePicture { .. } => .ByProgram
     }
 }
 
@@ -69,7 +83,7 @@ priv fn Errands.open_news_of(errands: Errands, tab: client.OnMachine<contract.Ta
 }
 
 fn Errands.look_again_at(errands: Errands, now: std.time.Instant) -> Option<std.time.Instant> needs { folder_picker.FolderPicker } {
-    let next: Option<std.time.Instant> = if folder_picker.FolderPicker.is_asking() { .Some(after(now, LOOK_AT_PICKER_EVERY)) } else { .None }
+    let next: Option<std.time.Instant> = if folder_picker.FolderPicker.is_asking() { .Some(after(now, LOOK_AT_PICKER_EVERY)) } else if errands.decodings.are_running() { .Some(after(now, LOOK_AT_CLIPBOARD_EVERY)) } else { .None }
     for errand in errands.running.view_linear() {
         let pause = if errand.purpose is .AwaitOpening(_) { LOOK_AT_NEWS_EVERY } else { LOOK_AT_CLIPBOARD_EVERY }
         next = gui.terminal.earliest(next, .Some(after(now, pause)))
@@ -96,7 +110,8 @@ fn Errands.hear(mut errands: Errands, now: std.time.Instant) -> Vec<Message> nee
 
 fn Errands.leave(move errands: Errands) needs { std.sys.Process, folder_picker.FolderPicker } {
     folder_picker.FolderPicker.leave()
-    let Errands { running, .. } = move errands
+    let Errands { running, decodings, .. } = move errands
+    decodings.leave()
     for errand in move running {
         let Errand { purpose, child, .. } = move errand
         if purpose is .AwaitOpening(_) { let_live(move child) } else { std.sys.IoChild.abort(move child) }
@@ -126,9 +141,9 @@ priv fn Errands.start(mut errands: Errands, purpose: Purpose, words: Vec<str>, n
         .AwaitOpening(_) => errands.helpers.notifier.clone()
         .ListFonts => errands.helpers.font_lister.clone()
         .ListKinds(_) | .ReadPicture { .. } => errands.helpers.clipboard_reader.clone()
+        .WritePicture { .. } => errands.helpers.clipboard_writer.clone()
     }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let started = try std.sys.spawn_io(std.sys.Command { args: words.clone(), ..std.sys.command(program) }, options)
+    let started = try spawned(program, words, .Null)
     match move started {
         .Ok(child) => {
             let given_up_at: Option<std.time.Instant> = if purpose is .AwaitOpening(_) { .None } else { .Some(after(now, PATIENCE_WITH_CLIPBOARD)) }
@@ -139,12 +154,35 @@ priv fn Errands.start(mut errands: Errands, purpose: Purpose, words: Vec<str>, n
     }
 }
 
+priv fn spawned(program: str, words: Vec<str>, stdin: std.sys.StdinMode) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(std.sys.Command { args: words.clone(), ..std.sys.command(program) }, std.sys.SpawnOptions { stdin, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn Errands.write_picture(mut errands: Errands, picture: contract.conversation.Attachment, now: std.time.Instant) -> Option<Message> needs { std.sys.Process } {
+    let started = try spawned(errands.helpers.clipboard_writer, ["--type", kind_of(picture.format)], .Pipe)
+    match move started {
+        .Ok(child) => {
+            let writer = move child
+            let written = try writer.write_all(picture.bytes)
+            writer.close_stdin()
+            if written is .Err(_) {
+                std.sys.IoChild.abort(move writer)
+                return .Some(.PictureCopied { outcome: .Refused, byte_count: picture.bytes.len() })
+            }
+            errands.running.push_linear(Errand { purpose: .WritePicture { byte_count: picture.bytes.len() }, child: move writer, heard: std.bytes.Bytes.new(), given_up_at: .Some(after(now, PATIENCE_WITH_CLIPBOARD)) })
+            .None
+        }
+        .Err(error) => .Some(.PictureCopied { outcome: if error.kind is .NotFound { .NoWriter } else { .Refused }, byte_count: picture.bytes.len() })
+    }
+}
+
 priv fn not_started(purpose: Purpose, program: str, error: std.sys.IoError) -> Option<Message> needs { std.sys.Stdio } {
     match purpose {
         .ListKinds(target) | .ReadPicture { target, .. } => .Some(.PictureFound {
             target, finding: if error.kind is .NotFound { .NoReader } else { .Unreadable(error.kind.message()) },
         })
         .ListFonts => .Some(.SettingsUsed(.FontsListed([])))
+        .WritePicture { byte_count } => .Some(.PictureCopied { outcome: .Refused, byte_count })
         .AwaitOpening(_) => {
             std.sys.Stdio.eprintln("Vlad could not start $program: $error")
             .None
@@ -167,14 +205,17 @@ priv fn listen_to(mut errand: Errand, now: std.time.Instant) -> Progress {
 
 priv fn Errands.conclude(mut errands: Errands, move errand: Errand, progress: Progress, now: std.time.Instant) -> Option<Message> needs { std.sys.Process, std.sys.Stdio } {
     let Errand { purpose, child, heard, .. } = move errand
+    let outcome = ClipboardOutcome.Refused
     if progress == .Ended {
         let ended = try std.sys.IoChild.close_exit(move child)
         if ended is .Err(error) { std.sys.Stdio.eprintln("Vlad could not see a program end: $error") }
+        if ended is .Ok(.Code(0)) { outcome = .Written }
     } else {
         std.sys.IoChild.abort(move child)
     }
     match purpose {
         .AwaitOpening(tab) => if heard.view_of() == std.bytes.of_str("$OPENED\n").view_of() { .Some(.NewsOpened(tab)) } else { .None }
+        .WritePicture { byte_count } => .Some(.PictureCopied { outcome, byte_count })
         .ListFonts => .Some(.SettingsUsed(.FontsListed(if progress == .Ended { gui.fonts.families_in(std.text.from_utf8_lossy(heard.view_of())) } else { [] })))
         .ListKinds(target) => {
             if refusal_of(progress) is .Some(finding) { return .Some(.PictureFound { target, finding }) }

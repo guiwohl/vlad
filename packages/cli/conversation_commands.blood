@@ -1,0 +1,127 @@
+namespace cli
+
+priv const BETWEEN_LOOKS_NS: u64 = 1_000_000
+
+priv fn run_conversation(action: cli.ConversationAction) -> Answer needs { Reach, std.sys.Stdio } fails { Failure } {
+    match action {
+        .Show(tab) => told("${followed_talk(tab)?}")
+        .Follow(tab) => {
+            follow_conversation(contract.TerminalId { number: tab })?
+            told("")
+        }
+        .Say { tab, words, moment, picture } => converse(tab, .Say { words: words.clone(), pictures: pictures_from(picture)?, moment: moment_called(moment) })?
+        .TakeBack { tab, queued } => converse(tab, .TakeBack(contract.conversation.QueuedId { number: queued }))?
+        .Earlier { tab, entry } => converse(tab, .ReadEarlier { thread: .Main, before: contract.conversation.EntryId { text: entry.clone() } })?
+        .Text { tab, entry, part, from } => converse(tab, .ReadText { entry: contract.conversation.EntryId { text: entry.clone() }, part: part_called(part), from_byte: from })?
+        .Difference { tab, entry } => converse(tab, .ReadDifference(contract.conversation.EntryId { text: entry.clone() }))?
+        .Picture { tab, picture } => converse(tab, .ReadPicture(contract.conversation.PictureId { text: picture.clone() }))?
+        .Model { tab, name } => converse(tab, .SetModel(name.clone()))?
+        .Effort { tab, name } => converse(tab, .SetEffort(name.clone()))?
+        .Choices(tab) => converse(tab, .ListChoices)?
+        .Commands(tab) => converse(tab, .ListCommands)?
+        .Run { tab, command, arguments } => converse(tab, .Run { command: command.clone(), arguments: (arguments ?? "").clone() })?
+        .Aside { tab, question } => converse(tab, .AskAside(question.clone()))?
+        .Compact(tab) => converse(tab, .Compact(""))?
+        .Rewind { tab, prompt } => converse(tab, .RewindConversation(contract.conversation.EntryId { text: prompt.clone() }))?
+        .Draft { tab, words } => converse(tab, if words is .Some(text) { .SetDraft(text.clone()) } else { .ReadDraft })?
+        .StopWork { tab, work } => converse(tab, .StopWork(contract.conversation.WorkId { text: work.clone() }))?
+        .StopSubagent { tab, subagent } => converse(tab, .StopSubagent(contract.conversation.SubagentId { text: subagent.clone() }))?
+        .Stop(tab) => converse(tab, .Stop)?
+        .Reopen { tab, when_it_rests } => converse(tab, .Reopen(if when_it_rests { .WhenItRests } else { .Now }))?
+        .Mode { tab, mode } => converse(tab, .SetMode(mode_called(mode)))?
+        .Allow { tab, rule, remark, mode } => {
+            let asking = first_asking(tab)?
+            let decision: contract.conversation.Decision = if asking.asked is .Plan { .. } { .ApprovePlan(mode_called(mode ?? "ask")) }
+                else if rule is .Some(number) { .AllowFromNowOn(number) } else { .Allow(remark.clone()) }
+            converse(tab, .Answer { asking: asking.asking, decision })?
+        }
+        .Refuse { tab, words, stop } => {
+            let asking = first_asking(tab)?
+            let decision: contract.conversation.Decision = if asking.asked is .Plan { .. } { .SendPlanBack(words.clone()) } else { .Refuse { words: words.clone(), after: if stop { .Stop } else { .GoOn } } }
+            converse(tab, .Answer { asking: asking.asking, decision })?
+        }
+        .Reply { tab, answers } => converse(tab, .Answer { asking: first_asking(tab)?.asking, decision: .Reply([reply_written(answer) for answer in answers.split("/")]) })?
+    }
+}
+
+priv fn followed_talk(tab: u64) -> contract.conversation.Snapshot needs { Reach } fails { Failure } {
+    let state = look_at(.Conversation(contract.TerminalId { number: tab }))?
+    let .Conversation { snapshot, .. } = state else { fail not_done("The core sent something else than a conversation.") }
+    snapshot.clone()
+}
+
+priv fn first_asking(tab: u64) -> contract.conversation.Asking needs { Reach } fails { Failure } {
+    followed_talk(tab)?.askings.get_cloned(0) ?? fail not_done("The agent asks nothing.")
+}
+
+priv fn converse(tab: u64, command: contract.conversation.Command) -> Answer needs { Reach } fails { Failure } {
+    told("${ask_core(.Conversation { terminal: contract.TerminalId { number: tab }, command: command.clone() }, PATIENCE_OF_A_PERSON_NS)?}")
+}
+
+priv fn mode_called(name: str) -> contract.conversation.Mode {
+    match name {
+        "ask" => .AskEach
+        "accept" => .AcceptChanges
+        "plan" => .Planning
+        "auto" => .Automatic
+        "unrestricted" => .Unrestricted
+        other => .Other(other.clone())
+    }
+}
+
+priv fn moment_called(name: Option<str>) -> contract.conversation.Moment {
+    match name ?? "next" {
+        "after" => .AfterThisTurn
+        "instead" => .InPlaceOfThisTurn
+        _ => .AtTheNextStep
+    }
+}
+
+priv fn part_called(name: str) -> contract.conversation.TextPart {
+    match name {
+        "input" => .Input
+        "output" => .Output
+        _ => .Words
+    }
+}
+
+priv fn pictures_from(path: Option<str>) -> Vec<contract.conversation.Attachment> needs { std.sys.Fs } fails { Failure } {
+    let .Some(place) = path else { return [] }
+    let pictures: Vec<contract.conversation.Attachment> = []
+    for name in place.split(",") {
+        let bytes = std.sys.Fs.read(name) catch { _ => fail not_done("That picture cannot be read.") }
+        pictures.push(contract.conversation.Attachment { bytes, format: .Png })
+    }
+    pictures
+}
+
+priv fn reply_written(answer: str) -> contract.conversation.QuestionReply {
+    let picks: Vec<u32> = []
+    for word in answer.split(",") {
+        let number: Option<u64> = try std.num.parse_u64(word.trim())
+        let .Some(pick) = number else { return .Worded(answer.clone()) }
+        picks.push(pick.to_u32())
+    }
+    .Picked(picks)
+}
+
+priv fn follow_conversation(terminal: contract.TerminalId) needs { Reach, std.sys.Stdio } fails { Failure } {
+    provide { client.ByteStream.Toward(place_of_core()?) } {
+        let connection = line_to_core()
+        connection.follow(.Conversation(terminal))
+        loop {
+            for change in step(mut connection, std.sys.Clock.now() + PATIENCE_OF_A_PERSON_NS)? {
+                match change {
+                    .Loaded(.Conversation(_)) => if connection.mirror().conversation(terminal) is .Some(snapshot) { say_line("${snapshot.to_owned()}")? }
+                    .Happened(.Conversation { event, .. }) => say_line("$event")?
+                    _ => {}
+                }
+            }
+            std.sys.Clock.sleep(std.time.nanos(BETWEEN_LOOKS_NS))
+        }
+    }
+}
+
+priv fn say_line(line: str) needs { std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.time.wall_ns() / 1_000_000} $line\n")) catch { _ => fail not_done("Nobody reads the conversation any more.") }
+}

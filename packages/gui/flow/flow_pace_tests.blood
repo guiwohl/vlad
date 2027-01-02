@@ -1,0 +1,153 @@
+namespace gui.flow
+
+priv const SIZE: ui.Size = ui.Size { w: 1100.0, h: 900.0 }
+
+priv const LONGEST_FRAME: u64 = 8_000_000
+
+priv const DISPLAY_FRAME: u64 = 8_333_333
+
+priv struct Host { flow: Flow }
+
+priv struct Pace { window: ui.Window, scene: ui.Scene<Message>, host: Host, clock: u64 }
+
+priv struct Timed { whole: Vec<u64>, arranged: Vec<u64>, drawn: Vec<u64>, processor: Vec<u64> }
+
+priv fn show(host: Host, mut v: ui.View<Message>) { draw(host.flow, mut v, { move message => message }, { mut _ => }) }
+
+priv fn processor_time() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.text.from_utf8_lossy(std.sys.Fs.read("/proc/thread-self/schedstat")?).split(" ")[0])?
+}
+
+priv fn memory_in_use() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/statm")?).split(" ")[1])? * 4 / 1024
+}
+
+priv fn Pace.frame(mut pace: Pace, mut taken: Timed) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let began = std.sys.Clock.now()
+    let used = processor_time()?
+    pace.clock += DISPLAY_FRAME
+    let column = gui.markdown.Column { left: 182.0, width: 736.0 }
+    provide { gui.markdown.WindowRuler(pace.window) } {
+        pace.host.flow.arrange(Frame { size: SIZE, column, top: 24.0, bottom: 140.0 }, std.time.Instant { ns: pace.clock })
+    }
+    taken.arranged.push(std.sys.Clock.now() - began)
+    pace.scene.invalidate()
+    let kind = pace.scene.step_host_with(pace.host, mut pace.window, show)
+    taken.drawn.push(std.sys.Clock.now() - began)
+    let _ = pace.window.present_offscreen(mut pace.scene, kind, false)
+    taken.processor.push(processor_time()? - used)
+    taken.whole.push(std.sys.Clock.now() - began)
+}
+
+priv fn at_share(times: [u64], thousandths: u64) -> u64 {
+    let ordered = times.to_vec()
+    ordered.sort()
+    ordered[std.num.min<u64>(ordered.len() * thousandths / 1000, ordered.len() - 1)]
+}
+
+priv fn spoken(times: [u64]) -> str {
+    "median ${at_share(times, 500) / 1000}, p99 ${at_share(times, 990) / 1000}, slowest ${at_share(times, 1000) / 1000}"
+}
+
+priv fn Timed.tell(taken: Timed, name: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name, ${taken.whole.len()} frames, microseconds: whole ${spoken(taken.whole)}; arranging ${spoken(taken.arranged)}; until handed to the graphics ${spoken(taken.drawn)}; processor ${spoken(taken.processor)}")
+}
+
+priv fn nothing_taken() -> Timed { Timed { whole: [], arranged: [], drawn: [], processor: [] } }
+
+@target(os: "linux")
+@tag("pace")
+test "a conversation of 50 diagrams scrolls within 8 milliseconds a frame, also while they are laid out" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, ui.WindowHost } {
+        let window = ui.Window.open(SIZE.w, SIZE.h, "pace", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        assert window.is_open()
+        gui.pictures.load_picture_fonts(mut window)?
+        let flow = Flow.empty(gui.markdown.Look { size: 15.0, line: 1.6, line_numbers: .Hidden }, gui.theme.Theme.dark())
+        for item in 0..50u64 {
+            let sample = gui.pictures.diagram_sheet.SAMPLES[item % gui.pictures.diagram_sheet.SAMPLES.len()]
+            flow.show(item, [Entry { key: Key { item }, manner: Manner { above: 20.0 }, content: .Prose("Number $item\n\n${sample.source()}") }], .AtOnce)
+        }
+        let pace = Pace { window, scene: ui.Scene.new<Message>(SIZE.w, SIZE.h), host: Host { flow }, clock: 5_000_000_000 }
+        pace.scene.rebase_clock(pace.clock)
+        for (name, direction) in [("first way up", -60.0f32), ("way down", 60.0f32), ("way up again", -60.0f32)] {
+            let taken = nothing_taken()
+            for _ in 0..480 {
+                pace.host.flow.scroll_by(direction)
+                pace.frame(mut taken)?
+            }
+            taken.tell(name)
+            assert at_share(taken.processor, 990) < LONGEST_FRAME
+        }
+        pace.window.close()
+    }
+}
+
+@target(os: "linux")
+@tag("pace")
+test "a flow of 2000 uneven blocks scrolls, streams and changes above the view within 8 milliseconds a frame" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, ui.WindowHost } {
+        let window = ui.Window.open(SIZE.w, SIZE.h, "pace", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        assert window.is_open()
+        gui.pictures.load_picture_fonts(mut window)?
+        let theme = gui.theme.Theme.dark()
+        let empty = memory_in_use()?
+        let filling = std.sys.Clock.now()
+        let Uneven { flow, blocks, bytes, next } = uneven(2000, gui.markdown.Look { size: 15.0, line: 1.6, line_numbers: .Hidden }, theme)
+        let filled = std.sys.Clock.now() - filling
+        let pace = Pace { window, scene: ui.Scene.new<Message>(SIZE.w, SIZE.h), host: Host { flow }, clock: 5_000_000_000 }
+        pace.scene.rebase_clock(pace.clock)
+        std.sys.Stdio.eprintln("$blocks blocks, ${bytes / 1024} KB, read in ${filled / 1000} microseconds, ${memory_in_use()? - empty} MB more memory")
+        let opening = nothing_taken()
+        for _ in 0..6 { pace.frame(mut opening)? }
+        opening.tell("opening")
+
+        let wheel = nothing_taken()
+        for i in 0..600 {
+            if i % 4 == 0 { pace.host.flow.scroll_by(-108.0) }
+            pace.frame(mut wheel)?
+        }
+        wheel.tell("wheel back")
+
+        let flick = nothing_taken()
+        for _ in 0..900 {
+            pace.host.flow.scroll_by(-100.0)
+            pace.frame(mut flick)?
+        }
+        flick.tell("fastest flick, 12000 points a second")
+
+        let above = nothing_taken()
+        for i in 0..120 {
+            pace.host.flow.show(1, [Entry { key: Key { item: 1 }, manner: Manner {}, content: .Prose(prose_of(i, 1 + i % 30)) }], .AtOnce)
+            pace.frame(mut above)?
+        }
+        above.tell("changing above the view")
+
+        pace.host.flow.select_all()
+        let selected = nothing_taken()
+        for _ in 0..120 { pace.frame(mut selected)? }
+        selected.tell("all selected")
+        let copying = std.sys.Clock.now()
+        let copied = pace.host.flow.copied().len()
+        std.sys.Stdio.eprintln("${copied / 1024} KB copied in ${(std.sys.Clock.now() - copying) / 1000} microseconds")
+        pace.host.flow.select(.None)
+
+        pace.host.flow.go_to_end()
+        let returning = nothing_taken()
+        for _ in 0..60 { pace.frame(mut returning)? }
+        returning.tell("back to the end")
+
+        let streaming = nothing_taken()
+        let answer = ""
+        for i in 0..900 {
+            if i % 5 == 0 {
+                answer.push(if i % 50 == 0 { code_of(i, 12) } else { "${prose_of(i, 3)}\n\n" })
+                pace.host.flow.show(next, [Entry { key: Key { item: next }, manner: Manner { above: 20.0 }, content: .Prose(answer.clone()) }], .Softly)
+            }
+            pace.frame(mut streaming)?
+        }
+        streaming.tell("streaming an answer of ${answer.len() / 1024} KB")
+        std.sys.Stdio.eprintln("${memory_in_use()? - empty} MB more memory than an empty window at the end")
+        pace.window.close()
+        for taken in [wheel, flick, above, selected, returning, streaming] { assert at_share(taken.processor, 1000) < LONGEST_FRAME }
+    }
+}

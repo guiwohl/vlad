@@ -1,0 +1,107 @@
+namespace gui.conversation
+
+priv fn stamp(seconds: u64) -> contract.Timestamp { contract.Timestamp { unix_milliseconds: 9_000_000 + seconds * 1_000 } }
+
+fn helper_named(name: str) -> contract.conversation.Subagent {
+    contract.conversation.Subagent { subagent: contract.conversation.SubagentId { text: name.clone() }, begun_by: contract.conversation.EntryId { text: "" }, name: "$name", description: "look at $name", since: stamp(0), tokens: 0, state: .Working, newest: contract.conversation.Page { entries: [], earlier: 0 } }
+}
+
+priv fn running(tool: contract.conversation.Tool, seconds: u64) -> contract.conversation.Entry {
+    contract.conversation.Entry { entry: contract.conversation.EntryId { text: "e$seconds" }, at: stamp(seconds), content: .Call { tool: tool.clone(), state: .Running(contract.conversation.Excerpt.end_of("")) } }
+}
+
+priv fn file_read(name: str) -> contract.conversation.Tool { .Reading(contract.Path { text: "/work/$name" }) }
+
+fn Room.send(mut room: Room, helper: contract.conversation.Subagent) needs { gui.markdown.Ruler } {
+    room.talk.subagents.push(helper.clone())
+    let _ = room.screen.hear(room.talk, .SubagentBegan(helper.clone()))
+    room.pass(0)
+}
+
+priv const DONE: contract.conversation.Outcome = .Stopped
+
+priv fn Room.end(mut room: Room, at: u64) {
+    room.talk.subagents[at].state = .Ended(DONE.clone())
+    let _ = room.screen.hear(room.talk, .SubagentEnded { subagent: room.talk.subagents[at].subagent.clone(), outcome: DONE.clone() })
+}
+
+test "the strip stands there only while agents work, and a moment longer" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([prompt("a")], .Reduced)
+        assert room.screen.height_of_helpers(room.talk) == 0.0
+        let before = room.screen.places.dock_height
+        room.send(helper_named("one"))
+        assert room.screen.height_of_helpers(room.talk) > 0.0 && room.screen.places.dock_height > before
+        room.pass(1_000)
+        room.end(0)
+        room.pass(2_000)
+        assert room.screen.height_of_helpers(room.talk) > 0.0 && room.screen.wakes_at(room.talk) is .Some(_)
+        room.pass(6_000)
+        assert room.screen.height_of_helpers(room.talk) == 0.0 && room.screen.places.dock_height == before && room.screen.wakes_at(room.talk) is .None
+    }
+}
+
+test "the strip grows with its agents up to a part of one that waits below" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([prompt("a")], .Reduced)
+        for at in 0..3 { room.send(helper_named("$at")) }
+        let folded = room.screen.height_of_helpers(room.talk)
+        let _ = room.do(.Helper(.FoldTurned))
+        let three = room.screen.height_of_helpers(room.talk)
+        assert three > folded
+        for at in 3..6 { room.send(helper_named("$at")) }
+        let six = room.screen.height_of_helpers(room.talk)
+        for at in 6..9 { room.send(helper_named("$at")) }
+        assert six > three && room.screen.height_of_helpers(room.talk) == six
+        let _ = room.do(.Helper(.FoldTurned))
+        assert room.screen.height_of_helpers(room.talk) == folded
+    }
+}
+
+test "an agent is stopped only after the question" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([prompt("a")], .Reduced)
+        room.send(helper_named("one"))
+        let name = room.talk.subagents[0].subagent.clone()
+        assert room.do(.Helper(.StopWanted(name.clone()))) is .None
+        assert room.do(.Helper(.StopLeft)) is .None
+        let _ = room.do(.Helper(.StopWanted(name.clone())))
+        assert room.do(.Helper(.StopDecided(name.clone()))) == .Some(.Tell(.StopSubagent(name)))
+    }
+}
+
+test "the folded strip names the agents, and counts those without room" {
+    let names = ["scout", "reader", "tester", "writer"]
+    assert gathering(["scout"], 3) == Gathering { names: "scout", rest: "is working" }
+    assert gathering(["scout", "reader"], 2) == Gathering { names: "scout and reader", rest: "are working" }
+    assert gathering(["scout", "reader", "tester"], 3) == Gathering { names: "scout, reader and tester", rest: "are working" }
+    assert gathering(names.to_vec(), 2) == Gathering { names: "scout, reader", rest: "and 2 more are working" }
+}
+
+test "an agent is called by its name, and by its errand when it has none" {
+    let agent = helper_named("scout")
+    agent.description = "look around"
+    assert name_of_helper(agent) == "scout" && errand_of_helper(agent) == "look around"
+    agent.name = ""
+    assert name_of_helper(agent) == "Look around" && errand_of_helper(agent) == ""
+}
+
+test "a command is never shown as it is typed" {
+    let agent = helper_named("scout")
+    agent.newest.entries = [running(.Command { line: "git commit -am wip", explanation: "" }, 1)]
+    assert doing_of_helper(silent_talk(), agent) == "Running a command"
+}
+
+test "what an agent does is told in quiet words" {
+    let talk = silent_talk()
+    let helper = helper_named("one")
+    assert doing_of_helper(talk, helper) == "Thinking"
+    helper.newest.entries = [running(file_read("a.txt"), 1)]
+    assert doing_of_helper(talk, helper) == "Reading a.txt"
+    helper.newest.entries.push(running(file_read("b.txt"), 2))
+    assert doing_of_helper(talk, helper) == "Reading 2 files"
+    helper.newest.entries.push(running(.Command { line: "cargo test", explanation: "run the tests" }, 3))
+    assert doing_of_helper(talk, helper) == "Run the tests"
+    helper.state = .Ended(DONE.clone())
+    assert doing_of_helper(talk, helper) == "Stopped"
+}

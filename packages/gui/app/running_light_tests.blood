@@ -1,0 +1,45 @@
+namespace gui.app
+
+priv fn working_talk(activity: contract.conversation.Activity) -> contract.conversation.Snapshot { contract.conversation.Snapshot { activity, ..living_talk() } }
+
+@tag("motion")
+test "the light round the box moves at every frame of the display while the agent works, draws nothing else anew, and rests with the agent" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_light")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), client.Lines.ByOneStream, Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.shell.state.screen.pane.cursor_blink_enabled = false
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Conversation { terminal: terminal_of(1), snapshot: working_talk(.Working { since: hour(0) }) } })?
+            let _ = room.rest(1_500)
+            assert room.shell.state.shows_running_light()
+            assert room.shell.moving_frame_time(now()) <= 16_000_000 && room.shell.scene.wants_frame()
+
+            let focus = room.shell.state.focus
+            room.shell.state.focus = .Elsewhere
+            assert room.shell.moving_frame_time(now()) <= 16_000_000
+            room.shell.state.focus = focus
+
+            let moment = now()
+            room.shell.pass_scene_time(after(moment, 16_000_000))
+            let kind = room.shell.scene.step_host_with(room.shell.state, mut room.shell.window) { state, mut v => draw(state, mut v) }
+            assert kind == .Paint
+
+            room.says(core, .Snapshot { revision: contract.Revision { number: 2 }, state: .Conversation { terminal: terminal_of(1), snapshot: working_talk(.Idle) } })?
+            let _ = room.rest(1_500)
+            room.says(core, .Snapshot { revision: contract.Revision { number: 3 }, state: .Conversation { terminal: terminal_of(1), snapshot: working_talk(.Idle) } })?
+            let _ = room.rest(1_000)
+            assert !room.shell.state.has_hint() && !room.shell.state.shows_running_light() && !room.shell.scene.wants_frame()
+            close_shell(mut room.shell)
+        }
+    }
+}

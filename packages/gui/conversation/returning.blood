@@ -1,0 +1,127 @@
+namespace gui.conversation
+
+const RETURN: u64 = 3
+
+const RETURN_ROW: f32 = 36.0
+
+struct ComingBack { words: str, pictures: Vec<PictureBack> }
+
+priv struct PictureBack { picture: contract.conversation.Picture, bytes: Option<Vec<u8>> }
+
+pub struct Attached { pub name: str, pub bytes: Vec<u8> }
+
+pub fn Screen.may_return(screen: Screen, talk: contract.conversation.Snapshot) -> bool { talk.activity == .Idle && screen.pending is .None && screen.can_send(talk) }
+
+pub fn is_there_a_way_back(talk: contract.conversation.Snapshot, item: u64) -> bool {
+    let entries = talk.newest.entries
+    if item < talk.newest.earlier || item >= talk.newest.earlier + entries.len() { return false }
+    let at = item - talk.newest.earlier
+    let .Prompt { speaker: .Person, words, .. } = entries[at].content else { return false }
+    if words.text.starts_with("/") { return false }
+    for later in at + 1..entries.len() { if entries[later].content is .Compacted(_) { return false } }
+    if talk.newest.earlier > 0 { return true }
+    for before in 0..at { if entries[before].content is .Prompt { speaker: .Person, .. } | .Said { .. } | .Compacted(_) { return true } }
+    false
+}
+
+fn Screen.ask_to_return(mut screen: Screen, talk: contract.conversation.Snapshot, item: u64) {
+    let asked = screen.asks_to_return()
+    screen.leave_return(talk)
+    if asked != .Some(item) { screen.turn_in_place(talk, gui.flow.Key { item, part: RETURN }) }
+}
+
+fn Screen.asks_to_return(screen: Screen) -> Option<u64> { screen.openings.item_with(RETURN) }
+
+fn Screen.leave_return(mut screen: Screen, talk: contract.conversation.Snapshot) {
+    if screen.asks_to_return() is .Some(item) { screen.open(talk, gui.flow.Key { item, part: RETURN }) }
+}
+
+fn Screen.return_to(mut screen: Screen, talk: contract.conversation.Snapshot, item: u64) -> Option<Request> {
+    if !screen.may_return(talk) || !is_there_a_way_back(talk, item) { return .None }
+    let entry = talk.newest.entries[item - talk.newest.earlier]
+    let .Prompt { speaker: .Person, words, pictures } = entry.content else { return .None }
+    screen.leave_return(talk)
+    let wanted: Vec<contract.conversation.Picture> = if words.is_whole() && screen.composer.is_untouched() { pictures.clone() } else { [] }
+    screen.coming_back = if words.is_whole() { .Some(ComingBack { words: words_beside_pictures(words.text, pictures.len()), pictures: [PictureBack { picture: picture.clone(), bytes: .None } for picture in wanted] }) } else { .None }
+    .Some(.GoBack { prompt: entry.entry.clone(), pictures: [picture.picture.clone() for picture in wanted] })
+}
+
+pub fn Screen.keep_coming_back(mut screen: Screen, picture: contract.conversation.PictureId, bytes: Vec<u8>) -> bool {
+    let .Some(coming) = std.mem.take(mut screen.coming_back) else { return false }
+    let back = coming
+    let at = back.pictures.find_index({ awaited => awaited.picture.picture == picture && awaited.bytes is .None })
+    if at is .Some(found) { back.pictures[found].bytes = .Some(bytes.clone()) }
+    screen.coming_back = .Some(back)
+    at is .Some(_)
+}
+
+pub fn Screen.hear_returned(mut screen: Screen) -> Vec<Attached> {
+    let attached: Vec<Attached> = []
+    let .Some(back) = std.mem.take(mut screen.coming_back) else { return attached }
+    if !screen.composer.is_untouched() { return attached }
+    screen.composer.draft = Draft.of(back.words)
+    for held in back.pictures {
+        let .Some(bytes) = held.bytes else { continue }
+        attached.push(Attached { name: screen.attach(contract.conversation.Attachment { bytes: bytes.clone(), format: held.picture.format }), bytes: bytes.clone() })
+    }
+    if attached.len() < back.pictures.len() { screen.refusal = .Some(Refusal { title: "Not every picture came back", words: "Vlad no longer keeps it. Attach it again if the agent needs it." }) }
+    attached
+}
+
+priv fn Composer.is_untouched(composer: Composer) -> bool { composer.draft.is_empty() && composer.attachments.is_empty() }
+
+@derive(Copy, Eq, Show)
+pub enum PicturesAfterReturn { NoneSent, ComeBack, Lost }
+
+pub fn Screen.pictures_after_return(screen: Screen, talk: contract.conversation.Snapshot, item: u64) -> PicturesAfterReturn {
+    let .Prompt { pictures, .. } = talk.newest.entries[item - talk.newest.earlier].content else { return .NoneSent }
+    if pictures.is_empty() { return .NoneSent }
+    if pictures.all({ sent => screen.beside.images.contains_str(sent.picture.text) }) { .ComeBack } else { .Lost }
+}
+
+pub fn question_of_return(pictures: PicturesAfterReturn, width: f32) -> str {
+    if pictures == .Lost { return if width < ROOM_OF_THE_LONGEST_QUESTION { "All from here on is forgotten, the picture too." } else { "The agent forgets all from here on. Files stay. The picture does not come back." } }
+    if width < ROOM_OF_THE_WHOLE_QUESTION { "All from here on is forgotten." } else { "The agent forgets all from here on. Files stay as they are." }
+}
+
+pub fn words_beside_pictures(text: str, pictures: u64) -> str {
+    if pictures == 0 { return text.clone() }
+    let rest = text.clone()
+    while rest.starts_with(PICTURE_NAMED) {
+        let end: Option<u64> = try rest.find("]")
+        let .Some(at) = end else { break }
+        rest = rest[at + 1..].trim_start()
+    }
+    rest
+}
+
+priv const PICTURE_NAMED: str = "[Image #"
+
+priv const ROOM_OF_THE_WHOLE_QUESTION: f32 = 520.0
+
+priv const ROOM_OF_THE_LONGEST_QUESTION: f32 = 660.0
+
+fn show_returns(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    if !screen.may_return(talk) { return }
+    for key in screen.flow.keys_in_view() {
+        if key.item >= PENDING { continue }
+        let .Some(place) = screen.flow.place_of(key) else { continue }
+        if key.part == RETURN { show_question_of_return(mut v, key.item, question_of_return(screen.pictures_after_return(talk, key.item), place.w / screen.look.theme.measure.letters(1.0)), place, screen.look) }
+        if key.part == BUBBLE && is_there_a_way_back(talk, key.item) {
+            let size = screen.look.theme.measure.control()
+            v.col("return ${key.item}", gui.flow.held_at(ui.Rect.new(place.x - size - gui.tokens.SPACE_TIGHT, place.y + (std.num.min<f32>(place.h, screen.look.theme.measure.scaled(READING_LINE + gui.tokens.SPACE_MEDIUM * 2.0)) - size) / 2.0, size, size))) { mut v =>
+                gui.parts.icon_press(mut v, "press", "Go back to before this message", .Action(.Undo), screen.look, .ReturnTurned(key.item))
+            }
+        }
+    }
+}
+
+priv fn show_question_of_return(mut v: ui.View<Message>, item: u64, question: str, place: ui.Rect, look: gui.parts.Look) {
+    v.col("question $item", gui.flow.held_at(place)) { mut v =>
+        v.row("row", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), align: .Center, justify: .End, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            gui.parts.words(mut v, "words", question, .Body, look.theme.quiet_text, look.theme.measure)
+            gui.parts.button(mut v, "keep", "Keep", .Quiet, look, .ReturnTurned(item))
+            gui.parts.button(mut v, "go", "Go back", .Secondary, look, .Returned(item))
+        }
+    }
+}

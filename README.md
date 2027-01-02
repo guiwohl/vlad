@@ -26,6 +26,7 @@ https://github.com/user-attachments/assets/23aca22a-cf94-47b1-bef5-0de93913879a
 - **It works in a terminal too.** `vlad tui` shows the same sessions, over SSH as well.
 - **Markdown is edited on the finished page.** Or beside its source, with Vim keys if you like.
 - **Your limits stay in sight.** So do the tokens each project spent.
+- **It wears your theme.** 52 are built in, dark and light, and each is tried on the whole window before you keep it.
 - **It is small.** A native program in a 12 MB download, with no browser inside.
 
 ## Next to the others

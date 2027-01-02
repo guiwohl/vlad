@@ -1,0 +1,210 @@
+namespace core.conversations
+
+const HERE: contract.TerminalId = contract.TerminalId { number: 7 }
+
+const AGENT: u64 = 4_242
+
+const FIRST_LOOK: core.Asker = core.Asker { client: contract.ClientId { number: 1 }, request: contract.RequestId { number: 11 } }
+
+const SECOND_LOOK: core.Asker = core.Asker { client: contract.ClientId { number: 2 }, request: contract.RequestId { number: 21 } }
+
+const HELLO: str = r#"{"sequence":1,"at":100,"kind":"hello","session":"made-up","version":"2.1.358","model":"claude-opus-5-6","mode":"default"}"#
+
+const TURN: str = r#"{"sequence":2,"at":200,"kind":"turn-start","text":"please dig","turn":"t1"}"#
+
+const CALL: str = r#"{"sequence":3,"at":250,"kind":"tool-start","call":"call-1","tool":"Bash","input":{"command":"touch made.txt","description":"Make a file"}}"#
+
+const ASKS: str = r#"{"sequence":4,"at":300,"kind":"request","request":1,"tool":"Bash","input":{"command":"touch made.txt","description":"Make a file"},"suggestions":[],"call":"call-1"}"#
+
+fn listening() -> State {
+    let state = State.without_equipment()
+    state.expect(HERE)
+    let _ = state.time_passed(0)
+    state
+}
+
+fn from(process: u64, lineage: Lineage, exchange: u64, move asked: Asked) -> Visit {
+    Visit { visitor: Visitor { exchange: ExchangeId { number: exchange }, process, lineage }, terminal: HERE, epoch: "e1", asked }
+}
+
+fn told(mut state: State, move lines: Vec<str>) -> core.Reaction { state.visited(from(AGENT, .OfTheTerminal, 1, .Hear(lines)), 1_000) }
+
+fn seen(state: State) -> contract.conversation.Snapshot fails { std.NotFound } { state.snapshot(HERE) ?? fail std.NotFound {} }
+
+fn page_given(reaction: core.Reaction) -> str {
+    for request in reaction.requests { if request is .Feed(gift) && gift.given is .Page(page) { return page.clone() } }
+    ""
+}
+
+fn answered_to(reaction: core.Reaction, asker: core.Asker) -> Vec<contract.Outcome> {
+    [reply.outcome.clone() for reply in reaction.replies if reply.asker == asker]
+}
+
+fn asking_agent() -> State {
+    let state = listening()
+    let _ = told(mut state, [HELLO, TURN, CALL, ASKS])
+    state
+}
+
+test "a feed is coming until the agent speaks and then it is live" {
+    let state = listening()
+    assert seen(state)?.feed == .Coming
+    let _ = told(mut state, [HELLO])
+    let snapshot = seen(state)?
+    assert snapshot.feed == .Live
+    assert snapshot.mode == .Some(.AskEach)
+}
+
+test "an agent that never speaks is not offered" {
+    let state = listening()
+    let _ = state.time_passed(SPEAKS_WITHIN_MS)
+    assert seen(state)?.feed is .NotOffered { hindrance: .AgentRefusesIt, .. }
+}
+
+test "a process that is not of the terminal is turned away and changes nothing" {
+    let state = listening()
+    let reaction = state.visited(from(666, .Foreign, 9, .Hear([HELLO])), 1_000)
+    assert reaction.requests == [giving(ExchangeId { number: 9 }, .Forbidden)]
+    assert seen(state)?.feed == .Coming
+}
+
+test "once the agent has spoken no other process of the terminal is heard" {
+    let state = asking_agent()
+    for asked in [Asked.Orders, .Answer(1), .Hear([TURN])] {
+        let reaction = state.visited(from(AGENT + 1, .OfTheTerminal, 9, asked.clone()), 1_000)
+        assert reaction.requests == [giving(ExchangeId { number: 9 }, .Forbidden)]
+    }
+}
+
+test "lines that were heard are not heard again" {
+    let state = asking_agent()
+    let before = seen(state)?
+    let again = told(mut state, [HELLO, TURN, CALL, ASKS])
+    assert again.events.is_empty()
+    assert seen(state)? == before
+}
+
+test "the first of two answers wins and the other is told" {
+    let state = asking_agent()
+    let asking = seen(state)?.askings[0].asking.clone()
+    let first = state.obey(HERE, .Answer { asking: asking.clone(), decision: .Allow(.None) }, FIRST_LOOK, 1_000)
+    assert answered_to(first, FIRST_LOOK).is_empty()
+    let second = state.obey(HERE, .Answer { asking, decision: .Refuse { words: "No", after: .GoOn } }, SECOND_LOOK, 1_000)
+    let outcomes = answered_to(second, SECOND_LOOK)
+    assert outcomes.len() == 1
+    assert outcomes[0] is .Refused(contract.Refusal { kind: .Stale, .. })
+    let given = state.visited(from(AGENT, .OfTheTerminal, 5, .Answer(1)), 1_000)
+    assert page_given(given).contains("\"behavior\":\"allow\"")
+    let settled = told(mut state, [r#"{"sequence":5,"at":400,"kind":"request-answered","request":1,"by":"vlad"}"#])
+    assert answered_to(settled, FIRST_LOOK).len() == 1
+    assert answered_to(settled, FIRST_LOOK)[0] is .Done(_)
+    assert seen(state)?.askings.is_empty()
+}
+
+test "what the terminal settled is told to the one who was answering" {
+    let state = asking_agent()
+    let asking = seen(state)?.askings[0].asking.clone()
+    let _ = state.obey(HERE, .Answer { asking, decision: .Allow(.None) }, FIRST_LOOK, 1_000)
+    let settled = told(mut state, [r#"{"sequence":5,"at":400,"kind":"request-answered","request":1,"by":"terminal"}"#])
+    assert answered_to(settled, FIRST_LOOK)[0] is .Refused(contract.Refusal { kind: .Stale, .. })
+}
+
+test "a stop is kept from an agent that does nothing" {
+    let state = listening()
+    let _ = told(mut state, [HELLO])
+    assert answered_to(state.obey(HERE, .Stop, FIRST_LOOK, 1_000), FIRST_LOOK)[0] is .Refused(_)
+}
+
+test "an agent that stops asking for orders is lost" {
+    let state = asking_agent()
+    let _ = state.visited(from(AGENT, .OfTheTerminal, 3, .Orders), 1_000)
+    state.hung_up(ExchangeId { number: 3 }, 2_000)
+    let _ = state.time_passed(2_000 + LOST_AFTER_MS)
+    assert seen(state)?.feed is .Lost(_)
+}
+
+test "an agent that is heard in its midst is asked to introduce itself" {
+    let state = listening()
+    let given = state.visited(from(AGENT, .OfTheTerminal, 3, .Orders), 1_000)
+    assert page_given(given).contains("introduce")
+    let _ = told(mut state, [TURN, CALL])
+    assert seen(state)?.newest.entries.is_empty()
+}
+
+test "what an agent recalls comes as one snapshot" {
+    let state = listening()
+    let recalled = "{\"sequence\":2,\"at\":150,\"kind\":\"recall\",\"events\":[$TURN,$CALL,$ASKS]}"
+    let reaction = told(mut state, [HELLO, recalled, r#"{"sequence":3,"at":160,"kind":"recalled"}"#])
+    assert reaction.renewed.contains(.Conversation(HERE))
+    assert !reaction.events.any({ event => event is .Conversation { event: .EntryAdded { .. }, .. } })
+    let snapshot = seen(state)?
+    assert snapshot.newest.entries.len() == 2
+    assert snapshot.askings.len() == 1
+    assert snapshot.newest.entries[0].at.unix_milliseconds == 200
+}
+
+fn outcome_of(reaction: core.Reaction) -> contract.Outcome fails { std.NotFound } {
+    if reaction.replies.is_empty() { fail std.NotFound {} }
+    reaction.replies[0].outcome.clone()
+}
+
+test "a difference can be read whole while its permission is asked and after the feed is lost" {
+    let state = listening()
+    let writes = CALL.replace("Bash", "Write").replace("\"command\":\"touch made.txt\"", "\"file_path\":\"/a\",\"content\":\"x\"")
+    let _ = told(mut state, [HELLO, TURN, writes])
+    let read = state.obey(HERE, .ReadDifference(contract.conversation.EntryId { text: "call-1" }), FIRST_LOOK, 1_000)
+    assert outcome_of(read)? is .Done(.Difference(_))
+    let _ = state.program_ended(HERE)
+    let again = state.obey(HERE, .ReadDifference(contract.conversation.EntryId { text: "call-1" }), FIRST_LOOK, 1_000)
+    assert outcome_of(again)? is .Done(.Difference(_))
+}
+
+test "a wish is answered by what the agent says to its own order" {
+    let state = listening()
+    let _ = told(mut state, [HELLO])
+    let _ = state.obey(HERE, .SetEffort("high"), FIRST_LOOK, 1_000)
+    let _ = state.obey(HERE, .ReadDraft, SECOND_LOOK, 1_000)
+    let said = told(mut state, [r#"{"sequence":2,"at":1,"kind":"done","order":2,"answer":{"text":"half"}}"#, r#"{"sequence":3,"at":1,"kind":"done","order":1,"refused":"Not that one."}"#])
+    assert answered_to(said, SECOND_LOOK) == [contract.Outcome.Done(.Conversation(.Words("half")))]
+    assert answered_to(said, FIRST_LOOK) == [contract.Outcome.Refused(core.refusal(.Failed, "Not that one."))]
+}
+
+test "a wish nobody grants is refused in time" {
+    let state = listening()
+    let _ = told(mut state, [HELLO])
+    let _ = state.obey(HERE, .ReadDraft, FIRST_LOOK, 1_000)
+    assert answered_to(state.time_passed(1_000 + WISHED_WITHIN_MS), FIRST_LOOK).len() == 1
+}
+
+priv const HELPER_TURN: str = r#"{"sequence":5,"at":500,"kind":"turn-start","turn":"h1","agent":"a1","text":"water the roses"}"#
+
+priv const HELPER_CALL: str = r#"{"sequence":6,"at":600,"kind":"tool-start","call":"repl_1","tool":"Bash","agent":"a1","input":{"command":"ls"}}"#
+
+priv const HELPER_RESTS: str = r#"{"sequence":7,"at":700,"kind":"turn-end","turn":"h1","agent":"a1","reason":"answer","answer":"wet"}"#
+
+priv const HELPER_AGAIN: str = r#"{"sequence":8,"at":800,"kind":"turn-start","turn":"h2","agent":"a1","text":"and the lilies"}"#
+
+test "a helper the session went on with is at work with its tools, over, and at work again" {
+    let state = asking_agent()
+    let began = told(mut state, [HELPER_TURN, HELPER_CALL])
+    assert !began.requests.any({ request => request is .Note(_) })
+    let helper = seen(state)?.subagents[0].clone()
+    assert helper.description == "water the roses" && helper.state == .Working && helper.since.unix_milliseconds == 500
+    assert helper.newest.entries.len() == 1
+    let _ = told(mut state, [HELPER_RESTS])
+    assert seen(state)?.subagents[0].state is .Ended(.Succeeded { .. })
+    let _ = told(mut state, [HELPER_AGAIN])
+    let again = seen(state)?.subagents[0].clone()
+    assert again.state == .Working && again.since.unix_milliseconds == 800 && again.newest.entries.len() == 1
+}
+
+test "a call that ended is not ended again by its result" {
+    let state = asking_agent()
+    let ending = r#"{"sequence":5,"at":400,"kind":"tool-end","call":"call-1","tool":"Bash","text":"made"}"#
+    let result = r#"{"sequence":6,"at":900,"kind":"row","door":"tool-result","row":"r1","message":{"type":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"made"}]}}"#
+    let _ = told(mut state, [ending])
+    let before = seen(state)?
+    let reaction = told(mut state, [result])
+    assert !reaction.requests.any({ request => request is .Note(_) })
+    assert seen(state)?.newest == before.newest
+}

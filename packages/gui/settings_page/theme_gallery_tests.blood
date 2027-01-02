@@ -1,0 +1,78 @@
+namespace gui.settings_page
+
+priv fn browsing(chosen: str) -> (State, contract.settings.Snapshot) {
+    let state = State.new()
+    let snapshot = snapshot_with([(THEME.clone(), .Text { text: chosen.clone() })])
+    let _ = state.receive(.Themes(.Opened(THEME.clone())), snapshot)
+    (state, snapshot)
+}
+
+priv fn names_shown(state: State, snapshot: contract.settings.Snapshot) -> Vec<str> {
+    let .Some(gallery) = state.themes else { assert false }
+    let .Some(line) = line_named(lines_of(snapshot), THEME) else { assert false }
+    [tile.name.clone() for tile in gallery.tiles(line)]
+}
+
+test "the gallery opens on the chosen theme with following the desktop first and then every theme" {
+    let (state, snapshot) = browsing("nord")
+    let names = names_shown(state, snapshot)
+    assert state.tried_theme() == .Some("nord")
+    assert names.len() == themes.all().len() + 1 && !themes.all().any({ theme => theme.name == names[0] })
+}
+
+test "a theme is tried without being chosen, and leaving gives the former back" {
+    let (state, snapshot) = browsing("nord")
+    assert state.receive(.Themes(.Pointed("paper")), snapshot).is_empty()
+    assert state.tried_theme() == .Some("paper")
+    assert !state.receive(.Themes(.Left), snapshot).any({ request => request is .Change(_) })
+    assert state.tried_theme() is .None && state.themes is .None
+}
+
+test "a kept theme is asked for and worn until the answer comes, and a refusal takes it off" {
+    let (state, snapshot) = browsing("nord")
+    assert state.receive(.Themes(.Kept("paper")), snapshot)[0] == change_to(THEME, .Text { text: "paper" })[0]
+    assert state.themes is .None && state.tried_theme() == .Some("paper")
+    state.take_refusal(THEME, "The disk is full.")
+    assert state.tried_theme() is .None
+}
+
+test "keeping the theme that is chosen already asks for nothing" {
+    let (state, snapshot) = browsing("nord")
+    assert !state.receive(.Themes(.Kept("nord")), snapshot).any({ request => request is .Change(_) })
+    assert state.tried_theme() is .None
+}
+
+test "typing finds themes by their names and tries the first one" {
+    let (state, snapshot) = browsing("nord")
+    for letter in ["t", "o", "k"] { let _ = state.receive(.Themes(.Continued(letter.clone())), snapshot) }
+    assert names_shown(state, snapshot) == ["tokyo-night", "tokyo-night-storm", "tokyo-night-moon", "tokyo-night-day"]
+    assert state.tried_theme() == .Some("tokyo-night")
+    for _ in 0..3 { let _ = state.receive(.Themes(.Erased), snapshot) }
+    assert names_shown(state, snapshot).len() == themes.all().len() + 1
+}
+
+test "dark and light show their own, and following the desktop stays in both" {
+    let (state, snapshot) = browsing("nord")
+    for (shown, shade) in [(ShownThemes.Dark, themes.Shade.Dark), (.Light, .Light)] {
+        let _ = state.receive(.Themes(.Shown(shown)), snapshot)
+        let names = names_shown(state, snapshot)
+        assert names.len() == themes.all().filter({ theme => theme.shade == shade }).len() + 1
+    }
+}
+
+test "only the rows in sight are drawn" {
+    let grid = Grid { columns: 4, tile: ui.Size { w: 200.0, h: 130.0 }, gap: 16.0 }
+    assert rows_in_sight(grid, 53, 0.0, 600.0) == (0, 6)
+    assert rows_in_sight(grid, 53, 730.0, 600.0) == (4, 11)
+    assert rows_in_sight(grid, 53, 9_000.0, 600.0) == (14, 14)
+}
+
+test "the themes for a dark and for a light system are shown only while the system is followed" {
+    for (theme, count) in [("system", 2u64), ("nord", 0)] {
+        let lines = lines_of(snapshot_with([(THEME.clone(), .Text { text: theme.clone() })]))
+        for line in mut lines { if line.setting.key() == THEME { line.value = .Choice(theme.clone()) } }
+        let shown: u64 = 0
+        for cluster in section_chapter(lines, .Appearance).clusters { for line in cluster.lines { if line.setting.key() != THEME && picks_a_theme(line.setting.key()) { shown += 1 } } }
+        assert shown == count
+    }
+}

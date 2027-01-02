@@ -1,0 +1,48 @@
+namespace gui.app
+
+priv fn strip_part(name: str) -> ui.Id { gui.conversation.helpers_id(terminal_id().child("talk")).child(name) }
+
+priv fn Room.clicks_the_middle(mut room: Room, core: std.os.Fd, thing: ui.Id)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Net, client.Lines, client.Errands, Desktop } fails { std.sys.IoError, contract.FrameTooLarge, std.Malformed }
+{
+    let .Some(place) = room.shell.scene.rect_of(thing) else { assert false }
+    room.clicks_by_hand(core, ui.canvas.Pt.new(place.x + place.w / 2.0, place.y + place.h / 2.0))?
+    let _ = room.rest(600)
+}
+
+priv fn scout() -> contract.conversation.Subagent {
+    contract.conversation.Subagent {
+        subagent: contract.conversation.SubagentId { text: "s1" }, begun_by: contract.conversation.EntryId { text: "" }, name: "scout", description: "look around", since: hour(0), tokens: 0, state: .Working,
+        newest: contract.conversation.Page { entries: [], earlier: 0 },
+    }
+}
+
+@tag("processes")
+test "the strip of agents opens and closes under the pointer, and a press on an agent opens its page" {
+    provide { std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_agents")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("core.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { client.ByteStream.UnixSocket(path), client.Lines.ByOneStream, Desktop.Silent } {
+            let shell = window_of("/home/ana")
+            take_turn(mut shell) { => client.CoreStart.Started }
+            let core = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move core)
+            std.sys.Net.set_nonblocking(core, true)?
+            let room = Room { shell, heard: contract.FrameReader.new(), told: [] }
+            room.settle(core)?
+            room.says(core, .Snapshot { revision: contract.Revision { number: 1 }, state: .Conversation { terminal: terminal_of(1), snapshot: contract.conversation.Snapshot { subagents: [scout()], ..living_talk() } } })?
+            let _ = room.rest(900)
+            room.clicks_the_middle(core, strip_part("gathering"))?
+            assert room.shell.scene.rect_of(strip_part("opened")) is .Some(_)
+            room.clicks_the_middle(core, strip_part("opened").child("heading"))?
+            assert room.shell.scene.rect_of(strip_part("gathering")) is .Some(_)
+            room.clicks_the_middle(core, strip_part("gathering"))?
+            room.clicks_the_middle(core, strip_part("opened").child("agents").child("rows").child("content").child("agent s1").child("open"))?
+            assert room.shell.scene.rect_of(terminal_id().child("talk").child("conversation").child("flow").child("page top")) is .Some(_)
+            close_shell(mut room.shell)
+        }
+    }
+}

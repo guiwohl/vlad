@@ -1,0 +1,142 @@
+namespace gui.conversation
+
+pub fn draw(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let theme = screen.look.theme
+    v.stack("conversation", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(theme.surface.ink()), clip_children: true }) }) { mut v =>
+        show_keys(screen, talk, mut v)
+        gui.flow.draw(screen.flow_in_sight(), mut v, { move event => .Flow(event) }) { mut v =>
+            if screen.page is .None { show_beside_the_main(screen, talk, mut v) }
+            if screen.page is .None && screen.is_empty(talk) { show_invitation(screen, mut v) } else { show_fade(screen, mut v) }
+            show_page_top(screen, talk, mut v)
+            show_dock(screen, talk, mut v)
+            show_risen(screen, talk, mut v)
+        }
+    }
+}
+
+priv fn show_beside_the_main(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    show_sent_pictures(screen, talk, mut v)
+    show_beside_the_end(screen, talk, mut v)
+    show_returns(screen, talk, mut v)
+}
+
+pub fn draft_id(around: ui.Id) -> ui.Id { gui.parts.lit_face_id(around.child("conversation").child("flow").child("dock").child("composer")).child("held").child("inside").child("written").child("draft").child("draft") }
+
+priv fn show_keys(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyWanted)
+    v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .CutWanted)
+    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Asked(.Paste))
+    v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .AllWanted)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Draft(.Undone))
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Draft(.Redone))
+    v.key(.Enter, ui.Mods {}, .Submitted)
+    if screen.composer.offer is .Some(_) {
+        v.key(.Down, ui.Mods {}, .OfferMoved(1))
+        v.key(.Up, ui.Mods {}, .OfferMoved(-1))
+        v.key(.Tab, ui.Mods {}, .Submitted)
+        v.key(.Escape, ui.Mods {}, .OfferLeft)
+    } else if screen.risen is .Models(_) | .Modes { .. } {
+        v.key(.Down, ui.Mods {}, .Draft(.Climbed { rows: 1, reach: .Place }))
+        v.key(.Up, ui.Mods {}, .Draft(.Climbed { rows: -1, reach: .Place }))
+        v.key(.Left, ui.Mods {}, .Draft(.Strode { stride: .Left, reach: .Place }))
+        v.key(.Right, ui.Mods {}, .Draft(.Strode { stride: .Right, reach: .Place }))
+        v.key(.Tab, ui.Mods {}, .Submitted)
+        v.key(.Escape, ui.Mods {}, .PanelLeft)
+    } else if !(screen.risen is .Nothing) {
+        v.key(.Escape, ui.Mods {}, .PanelLeft)
+    } else if screen.asks_to_return() is .Some(item) {
+        v.key(.Escape, ui.Mods {}, .ReturnTurned(item))
+    } else if screen.helpers.fold == .Open && screen.height_of_helpers(talk) > 0.0 {
+        v.key(.Escape, ui.Mods {}, .Helper(.FoldTurned))
+    } else if screen.page is .Some(_) {
+        v.key(.Escape, ui.Mods {}, .Helper(.Left))
+    } else if busy_since(talk.activity).is_some() && screen.asking(talk) is .None {
+        v.key(.Escape, ui.Mods {}, .Asked(.Tell(.Stop)))
+    }
+}
+
+priv const FADE: f32 = 28.0
+
+priv fn show_fade(screen: Screen, mut v: ui.View<Message>) {
+    let ground = screen.look.theme.surface.ink()
+    let covered = screen.places.dock_height + screen.room_of_the_way() + gui.tokens.SPACE_LARGE
+    v.col("fade", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.decorative()
+        v.rect("falling", ui.Box { h: .Fixed(FADE), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ground.with_alpha(0.0), to: ground, vertical: true }) }) })
+        v.rect("covered", ui.Box { h: .Fixed(covered), style: v.style(ui.Style { bg: .Some(ground) }) })
+    }
+}
+
+priv fn show_sent_pictures(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    for room in screen.flow.rooms() {
+        if room.key.part != PICTURES { continue }
+        v.col("pictures ${room.key.item}", gui.flow.held_at(room.place)) { mut v =>
+            v.row("row", ui.Box { w: .Fixed(room.place.w), h: .Fixed(room.place.h), justify: .End, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+                let exhibits = screen.exhibits(talk, .Sent(room.key.item))
+                for at in 0..exhibits.len() { show_tile(mut v, exhibits[at], .Sent(room.key.item), at, screen.look) }
+            }
+        }
+    }
+}
+
+priv const MARK_AT_REST: f32 = 16.0
+
+priv fn show_beside_the_end(screen: Screen, talk: contract.conversation.Snapshot, mut v: ui.View<Message>) {
+    let count = talk.newest.entries.len()
+    if count == 0 || screen.pending.is_some() || busy_since(talk.activity).is_some() { return }
+    let .TurnEnded { ending, .. } = talk.newest.entries[count - 1].content else { return }
+    let .Some(place) = screen.flow.place_of(gui.flow.Key { item: talk.newest.earlier + count - 1 }) else { return }
+    let mark = screen.look.theme.measure.scaled(MARK_AT_REST)
+    match ending {
+        .Answered => v.col("vlad", gui.flow.held_at(ui.Rect.new(place.x - 1.0, std.f32.round(place.y + (place.h - mark) / 2.0), mark, mark))) { mut v => avatars.brand_mark(mut v, "mark", mark) }
+        .Failed(_) => v.col("again", gui.flow.held_at(ui.Rect.new(place.x, place.y, place.w, place.h))) { mut v =>
+            v.row("row", ui.Box { w: .Fixed(place.w), h: .Fixed(place.h), align: .Center, justify: .End }) { mut v =>
+                gui.parts.button_with_icon(mut v, "try", "Try again", .Action(.Refresh), .Secondary, screen.look, .AgainWanted)
+            }
+        }
+        .Stopped => {}
+    }
+}
+
+priv fn show_tile(mut v: ui.View<Message>, exhibit: Exhibit, gallery: Gallery, at: u64, look: gui.parts.Look) {
+    let side = look.theme.measure.scaled(TILE)
+    let style = v.style(ui.Style { radius: gui.tokens.RADIUS_MEDIUM, clip_children: true, bg: .Some(look.theme.surface.stepped(0.06).ink()), border_w: gui.tokens.BORDER_WIDTH, border: .Some(look.theme.control_rim()) })
+    v.stack("tile $at", ui.Box { w: .Fixed(side), h: .Fixed(side), style }) { mut v => show_small(mut v, exhibit, gallery, at, ui.Size { w: side, h: side }, look) }
+}
+
+priv const SUGGESTIONS: [(str, str); 3] = [
+    ("Explain how this project is built", "Where it starts, what each part does, and where to look first")
+    ("Find what is slow at the start", "Measure first, then say what could go")
+    ("Review what changed since yesterday", "Look for mistakes and for tests that are missing")
+]
+
+priv const MARK_OF_A_BEGINNING: f32 = 40.0
+
+priv fn show_invitation(screen: Screen, mut v: ui.View<Message>) {
+    let look = screen.look
+    let places = screen.places
+    let middle = places.size.h - screen.rise_when_empty()
+    let mark = look.theme.measure.scaled(MARK_OF_A_BEGINNING)
+    let title_height = look.theme.measure.line(.Title)
+    let top = std.num.max<f32>(middle - screen.composer.height() - title_height - gui.tokens.SPACE_WIDE - mark - gui.tokens.SPACE_LARGE, 0.0)
+    v.col("invitation", ui.Box { h: .Fill, pad: ui.Insets { left: places.dock.left, top } }) { mut v =>
+        v.row("vlad", ui.Box { w: .Fixed(places.dock.width), h: .Fixed(mark + gui.tokens.SPACE_LARGE), justify: .Center }) { mut v => avatars.brand_mark(mut v, "mark", mark) }
+        v.row("title", ui.Box { w: .Fixed(places.dock.width), h: .Fixed(title_height), justify: .Center }) { mut v =>
+            gui.parts.words(mut v, "words", "What shall we do in ${screen.beside.place}?", .Title, look.theme.text, look.theme.measure)
+        }
+        v.col("room", ui.Box { h: .Fixed(gui.tokens.SPACE_WIDE + screen.composer.height() + gui.tokens.SPACE_LARGE) }) { mut _ => }
+        for at in 0..SUGGESTIONS.len {
+            let (words, detail) = SUGGESTIONS[at]
+            let id = v.scope_id().child("suggestion $at")
+            let style = v.style(ui.Style { radius: gui.tokens.RADIUS_MEDIUM, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }.with_focus_for(id))
+            v.row("suggestion $at", ui.Box { w: .Fixed(places.dock.width), h: .Fixed(look.theme.measure.scaled(36.0)), align: .Center, gap: gui.tokens.SPACE_MEDIUM, style, pad: ui.Insets.xy(COMPOSER_PAD, 0.0) }) { mut v =>
+                v.on_click(.Suggested(words.clone()))
+                v.describe_click_label(words)
+                icons.show(mut v, "icon", .View(.Forward), look.theme.measure.scaled(gui.tokens.ICON_SMALL), icons.Brush { ink: look.theme.quiet_text.ink() })
+                gui.parts.words(mut v, "words", words, .Label, look.theme.text, look.theme.measure)
+                if places.dock.width > look.theme.measure.scaled(600.0) { gui.parts.words(mut v, "detail", detail, .Body, look.theme.quiet_text, look.theme.measure) }
+            }
+        }
+    }
+}
+

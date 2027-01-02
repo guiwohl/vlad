@@ -348,7 +348,7 @@ Everything above has a second form, chosen when compiling: `DesktopOnMac` in `pa
 
 | What | On Linux | On macOS |
 |---|---|---|
-| Theme that is followed | Omarchy's colours | Light and dark of the system |
+| Theme that is followed | Omarchy's colours | Light and dark of the system, each with a theme of your choice |
 | Addresses, bell | `xdg-open`, `pw-play` | `open`, `afplay` |
 | Picture on the clipboard, notifications | Programs, as errands | Asked in the process, answered at once |
 | Folders | The portal | The panel of the system, which does not hold the window up |

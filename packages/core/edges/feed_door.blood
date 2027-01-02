@@ -1,0 +1,162 @@
+namespace core.edges
+
+priv const FEED_BACKLOG: i32 = 64
+
+priv const MOST_CALLERS: u64 = 1_024
+
+priv const READ_FROM_A_CALLER: u64 = 262_144
+
+priv const FIRST_CALLER: u64 = 1_099_511_627_776
+
+@derive(Copy, Eq) priv enum Manner { Reading, Waiting, Answering, Gone }
+
+linear struct Caller {
+    exchange: core.conversations.ExchangeId
+    socket: std.os.Fd
+    received: std.bytes.Bytes
+    unsent: std.bytes.Bytes
+    sent: u64
+    manner: Manner
+    is_writing_watched: bool
+}
+
+linear struct FeedDoor { listener: Vec<std.os.Fd>, callers: Vec<Caller>, next_caller: u64 }
+
+fn closed_feed_door() -> FeedDoor { FeedDoor { listener: Vec.new_linear(), callers: Vec.new_linear(), next_caller: FIRST_CALLER } }
+
+fn open_feed_door(path: str) -> FeedDoor needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let listener = listen(path)?
+    let door = closed_feed_door()
+    door.listener.push_linear(move listener)
+    door
+}
+
+fn is_caller(token: u64) -> bool { token >= FIRST_CALLER }
+
+fn watch_feed_door(door: FeedDoor, mut poller: std.sys.Poller, token: std.sys.Token) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for listener in door.listener.view_linear() {
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), token, std.sys.Interest.of(.Readable))?
+    }
+}
+
+fn let_callers_in(mut door: FeedDoor, mut poller: std.sys.Poller) needs { std.os.Libc, machine.Kernel, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    loop {
+        if door.listener.len_linear() == 0 { return }
+        let accepted = try std.sys.Unix.accept(door.listener[0])
+        let .Ok(socket) = move accepted else { return }
+        let is_welcome = door.callers.len_linear() < MOST_CALLERS && machine.is_own_person_beyond(socket)
+            && (try std.sys.Net.set_nonblocking(socket, true)).is_ok()
+            && (try std.sys.Poll.register(mut poller, socket.borrow().raw_fd(), std.sys.Token { raw: door.next_caller }, std.sys.Interest.of(.Readable))).is_ok()
+        if !is_welcome {
+            std.sys.Net.close_quiet(move socket)
+            continue
+        }
+        door.callers.push_linear(Caller {
+            exchange: core.conversations.ExchangeId { number: door.next_caller }, socket: move socket,
+            received: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), sent: 0, manner: .Reading, is_writing_watched: false,
+        })
+        door.next_caller += 1
+    }
+}
+
+fn hear_caller(mut door: FeedDoor, token: u64) needs { std.sys.Net } {
+    for at in 0..door.callers.len_linear() {
+        if door.callers[at].exchange.number == token { read_from(mut door.callers[at]) }
+    }
+}
+
+priv fn read_from(mut caller: Caller) needs { std.sys.Net } {
+    let count = std.sys.Net.recv_upto(caller.socket, mut caller.received, READ_FROM_A_CALLER) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { caller.manner = .Gone }
+            return
+        }
+    }
+    if count == 0 && caller.manner != .Answering { caller.manner = .Gone }
+}
+
+fn visits_at(mut door: FeedDoor, served: core.Core) -> Vec<core.conversations.Visit> needs { std.sys.Unix, std.sys.Fs, machine.Kernel } {
+    let visits: Vec<core.conversations.Visit> = []
+    for at in 0..door.callers.len_linear() {
+        if door.callers[at].manner != .Reading { continue }
+        match read_feed_request(door.callers[at].received.view_of()) {
+            .Incomplete => {}
+            .Unreadable => door.callers[at].manner = .Gone
+            .Whole(FeedRequest { terminal, epoch, asked }) => {
+                door.callers[at].manner = .Waiting
+                door.callers[at].received = std.bytes.Bytes.new()
+                let visitor = visitor_beyond(door.callers[at], served, terminal)
+                visits.push(core.conversations.Visit { visitor, terminal, epoch, asked })
+            }
+        }
+    }
+    visits
+}
+
+priv fn visitor_beyond(caller: Caller, served: core.Core, terminal: contract.TerminalId) -> core.conversations.Visitor
+    needs { std.sys.Unix, std.sys.Fs, machine.Kernel } {
+    let process = machine.process_beyond(caller.socket) ?? 0
+    let is_of_it = served.knows_caller(terminal, process) || descends_from(served.process_of(terminal), process)
+    let stance = provide { machine.Processes.Running } { stance_in(served.process_of(terminal), process) }
+    core.conversations.Visitor { exchange: caller.exchange, process, lineage: if is_of_it { .OfTheTerminal } else { .Foreign }, stance }
+}
+
+fn give_to_caller(mut door: FeedDoor, gift: core.conversations.Gift) {
+    for at in 0..door.callers.len_linear() {
+        if door.callers[at].exchange == gift.exchange && door.callers[at].manner == .Waiting {
+            door.callers[at].unsent = feed_reply(gift.given)
+            door.callers[at].manner = .Answering
+        }
+    }
+}
+
+fn speak_to_callers(mut door: FeedDoor, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for at in 0..door.callers.len_linear() {
+        if door.callers[at].manner != .Answering { continue }
+        send_to(mut door.callers[at])
+        if door.callers[at].manner == .Answering && !door.callers[at].is_writing_watched {
+            let token = std.sys.Token { raw: door.callers[at].exchange.number }
+            std.sys.Poll.modify(mut poller, door.callers[at].socket.borrow().raw_fd(), token, std.sys.Interest.of(.Writable))?
+            door.callers[at].is_writing_watched = true
+        }
+    }
+}
+
+priv fn send_to(mut caller: Caller) needs { std.sys.Net } {
+    while caller.sent < caller.unsent.len() {
+        caller.sent += std.sys.Net.send_from(caller.socket, caller.unsent, caller.sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { caller.manner = .Gone }
+                return
+            }
+        }
+    }
+    caller.manner = .Gone
+}
+
+fn see_callers_off(mut door: FeedDoor, mut poller: std.sys.Poller) -> Vec<core.conversations.ExchangeId> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let gone: Vec<core.conversations.ExchangeId> = []
+    let at: u64 = 0
+    while at < door.callers.len_linear() {
+        if door.callers[at].manner != .Gone {
+            at += 1
+            continue
+        }
+        std.sys.Poll.deregister(mut poller, door.callers[at].socket.borrow().raw_fd())?
+        let caller = door.callers.remove(at) catch { std.NotFound {} => return gone }
+        gone.push(caller.exchange)
+        close_caller(move caller)
+    }
+    gone
+}
+
+priv fn close_caller(move caller: Caller) needs { std.sys.Net } {
+    let Caller { socket, .. } = move caller
+    std.sys.Net.close_quiet(move socket)
+}
+
+fn close_feed_door(move door: FeedDoor) needs { std.sys.Net } {
+    let FeedDoor { listener, callers, .. } = move door
+    for socket in move listener { std.sys.Net.close_quiet(move socket) }
+    for caller in move callers { close_caller(move caller) }
+}

@@ -1,0 +1,95 @@
+namespace gui.conversation
+
+@derive(Copy, Eq, Show)
+pub enum Gallery { Attached, Sent { item: u64 } }
+
+@derive(Copy, Eq)
+struct Preview { gallery: Gallery, at: u64, view: gui.parts.LargeView }
+
+fn Preview.closed() -> Preview { Preview { gallery: .Attached, at: 0, view: gui.parts.LargeView.closed() } }
+
+@derive(Copy, Eq)
+pub enum PreviewMessage {
+    Opened { gallery: Gallery, at: u64, origin: ui.Rect }
+    Viewed(gui.parts.LargeViewMessage)
+    Turned(i64)
+    CopyWanted
+}
+
+@derive(Eq)
+enum Sight { Coming, Seen(gui.code.Picture), Absent(str) }
+
+@derive(Eq)
+struct Exhibit { name: str, sight: Sight }
+
+fn Exhibit.of(attached: Attachment) -> Exhibit { Exhibit { name: attached.name.clone(), sight: if attached.image is .Some(picture) { .Seen(picture) } else { .Coming } } }
+
+fn Screen.exhibits(screen: Screen, talk: contract.conversation.Snapshot, gallery: Gallery) -> Vec<Exhibit> {
+    let .Sent(item) = gallery else { return [Exhibit.of(attached) for attached in screen.composer.attachments] }
+    if item == PENDING { return if screen.pending is .Some(pending) { [Exhibit.of(attached) for attached in pending.pictures] } else { [] } }
+    let sent = pictures_sent(talk, item)
+    [Exhibit { name: "Picture ${at + 1}", sight: screen.beside.sight_of(sent[at].picture) } for at in 0..sent.len()]
+}
+
+priv fn pictures_sent(talk: contract.conversation.Snapshot, item: u64) -> Vec<contract.conversation.Picture> {
+    if item < talk.newest.earlier || item >= talk.newest.earlier + talk.newest.entries.len() { return [] }
+    if talk.newest.entries[item - talk.newest.earlier].content is .Prompt { pictures, .. } { pictures.clone() } else { [] }
+}
+
+priv fn Beside.sight_of(beside: Beside, picture: contract.conversation.PictureId) -> Sight {
+    if beside.images.get_cloned(picture.text) is .Some(seen) { return .Seen(seen) }
+    if beside.absent.get_cloned(picture.text) is .Some(words) { .Absent(words) } else { .Coming }
+}
+
+struct Previewed { exhibit: Exhibit, place: u64, count: u64 }
+
+fn Screen.previewed(screen: Screen, talk: contract.conversation.Snapshot) -> Option<Previewed> {
+    let exhibits = screen.exhibits(talk, screen.preview.gallery)
+    let at = screen.preview.at
+    if at >= exhibits.len() || exhibits[at].sight is .Coming { return .None }
+    .Some(Previewed { exhibit: exhibits[at].clone(), place: at, count: exhibits.len() })
+}
+
+pub fn Screen.is_previewing(screen: Screen) -> bool { screen.preview.view.is_open() }
+
+fn Screen.mind_preview(mut screen: Screen, talk: contract.conversation.Snapshot) {
+    if screen.is_previewing() && screen.previewed(talk) is .None { screen.preview = Preview.closed() }
+}
+
+fn Screen.use_preview(mut screen: Screen, talk: contract.conversation.Snapshot, message: PreviewMessage) -> Option<Request> {
+    match message {
+        .Opened { gallery, at, origin } => {
+            screen.leave_offer()
+            let _ = screen.sink()
+            screen.preview = Preview { gallery, at, view: gui.parts.LargeView.opened_from(origin) }
+        }
+        .Viewed(event) => screen.preview = Preview { view: screen.preview.view.after(event), ..screen.preview }
+        .Turned(step) => screen.turn_preview(talk, step)
+        .CopyWanted => return screen.copy_of_previewed(talk)
+    }
+    .None
+}
+
+priv fn Screen.turn_preview(mut screen: Screen, talk: contract.conversation.Snapshot, step: i64) {
+    let exhibits = screen.exhibits(talk, screen.preview.gallery)
+    let at = screen.preview.at
+    for _ in 0..exhibits.len() {
+        at = around(at, step, exhibits.len())
+        if exhibits[at].sight is .Coming { continue }
+        if at != screen.preview.at { screen.preview = Preview { at, view: gui.parts.LargeView.opened_from(ui.Rect.zero()), ..screen.preview } }
+        return
+    }
+}
+
+priv fn Screen.copy_of_previewed(screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
+    let shown = screen.previewed(talk)?
+    if !(shown.exhibit.sight is .Seen(_)) { return .None }
+    match screen.preview.gallery {
+        .Attached => .Some(.CopyPicture(screen.composer.attachments[shown.place].picture.clone()))
+        .Sent(item) => {
+            if item != PENDING { return .Some(.CopySentPicture(pictures_sent(talk, item)[shown.place].clone())) }
+            let .Some(pending) = screen.pending else { return .None }
+            .Some(.CopyPicture(pending.pictures[shown.place].picture.clone()))
+        }
+    }
+}

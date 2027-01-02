@@ -1,0 +1,84 @@
+namespace conversation
+
+fn Conversation.prepare_call(mut conversation: Conversation, author: Author, entry: EntryId, name: str, at_ms: u64) -> Change fails { Misplaced } {
+    if conversation.place_of(entry).is_some() { fail .CallAlreadyKnown }
+    let call = ToolCall { tool: .Other { name: name.clone(), input: "" }, state: .Preparing(0) }
+    conversation.append(author, Entry { id: entry.clone(), at_ms, content: .Called(move call) })?
+}
+
+fn Conversation.grow_input(mut conversation: Conversation, entry: EntryId, by_bytes: u64) -> Change fails { Misplaced } {
+    let place = conversation.place_of_call(entry)?
+    let .Called(ToolCall { state: .Preparing(before), .. }) = conversation.content_at(place) else { fail .CallAlreadyBegan }
+    let received_bytes = before + by_bytes
+    conversation.set_call_state(place, .Preparing(received_bytes))
+    .InputGrew { author: conversation.author_at(place), entry: entry.clone(), received_bytes }
+}
+
+fn Conversation.begin_call(mut conversation: Conversation, author: Author, entry: EntryId, move tool: Tool, at_ms: u64) -> Change fails { Misplaced } {
+    let .Some(place) = conversation.place_of(entry) else {
+        return conversation.append(author, Entry { id: entry.clone(), at_ms, content: .Called(ToolCall { tool: move tool, state: .Running("") }) })?
+    }
+    if !(conversation.content_at(place) is .Called(ToolCall { state: .Preparing(_), .. })) { fail .CallAlreadyKnown }
+    conversation.put_content(place, .Called(ToolCall { tool: move tool, state: .Running("") }))
+    conversation.restart_clock(place, at_ms)
+    .Altered { author: conversation.author_at(place), entry: entry.clone() }
+}
+
+fn Conversation.print(mut conversation: Conversation, entry: EntryId, output: str) -> Change fails { Misplaced } {
+    let place = conversation.place_of_running_call(entry)?
+    match move conversation.take_content(place) {
+        .Called(call) => {
+            let printed = if call.state is .Running(before) { before.clone() } else { "" }
+            printed.push(output)
+            conversation.put_content(place, .Called(ToolCall { state: .Running(move printed), ..move call }))
+        },
+        other => conversation.put_content(place, move other),
+    }
+    .Printed { author: conversation.author_at(place), entry: entry.clone(), text: output.clone() }
+}
+
+fn Conversation.refine_call(mut conversation: Conversation, entry: EntryId, move tool: Tool) -> Change fails { Misplaced } {
+    let place = conversation.place_of_call(entry)?
+    match move conversation.take_content(place) {
+        .Called(call) => conversation.put_content(place, .Called(ToolCall { tool: move tool, ..move call })),
+        other => conversation.put_content(place, move other),
+    }
+    .Altered { author: conversation.author_at(place), entry: entry.clone() }
+}
+
+fn Conversation.end_call(mut conversation: Conversation, entry: EntryId, move outcome: Outcome, at_ms: u64) -> Change fails { Misplaced } {
+    let place = conversation.place_of_running_call(entry)?
+    let lasted_ms = at_ms.saturating_sub(conversation.begun_at(place))
+    conversation.set_call_state(place, .Ended { outcome: move outcome, lasted_ms: .Some(lasted_ms) })
+    .Altered { author: conversation.author_at(place), entry: entry.clone() }
+}
+
+pub fn Conversation.has_ended_call(conversation: Conversation, entry: EntryId) -> bool {
+    conversation.place_of(entry) is .Some(place) && conversation.content_at(place) is .Called(ToolCall { state: .Ended { .. }, .. })
+}
+
+fn Conversation.place_of_call(conversation: Conversation, entry: EntryId) -> Place fails { Misplaced } {
+    let .Some(place) = conversation.place_of(entry) else { fail .UnknownCall }
+    if !(conversation.content_at(place) is .Called(_)) { fail .UnknownCall }
+    place
+}
+
+priv fn Conversation.place_of_running_call(conversation: Conversation, entry: EntryId) -> Place fails { Misplaced } {
+    let place = conversation.place_of_call(entry)?
+    if conversation.content_at(place) is .Called(ToolCall { state: .Ended { .. }, .. }) { fail .CallAlreadyEnded }
+    place
+}
+
+priv fn Conversation.set_call_state(mut conversation: Conversation, place: Place, move state: CallState) {
+    match move conversation.take_content(place) {
+        .Called(call) => conversation.put_content(place, .Called(ToolCall { state: move state, ..move call })),
+        other => conversation.put_content(place, move other),
+    }
+}
+
+priv fn Conversation.restart_clock(mut conversation: Conversation, place: Place, at_ms: u64) {
+    match place {
+        .InMain(at) => conversation.entries[at].at_ms = at_ms
+        .InSubagent { subagent, at } => conversation.subagents[subagent].entries[at].at_ms = at_ms
+    }
+}

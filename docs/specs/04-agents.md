@@ -94,6 +94,9 @@ after a restart. The core chooses the identity of a Claude conversation when it 
 Without an identity the latest conversation of the folder is continued; one that cannot be resumed is
 replaced by a new one. A start command that already chooses a conversation is left as written.
 
+A Claude that is given the [agent screen](15-agent-screen.md) also tells its state through it. What it says there comes
+before the rules above, which go on for every other agent and for a Claude without it.
+
 ## Around the terminals
 
 - Meters at the top of the sidebar: processor, graphics, memory and temperature.

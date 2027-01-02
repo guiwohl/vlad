@@ -1,0 +1,225 @@
+namespace conversation
+
+priv struct Told { conversation: Conversation, changes: Vec<Change> }
+
+priv fn told(move events: Vec<Event>) -> Told fails { Misplaced } {
+    let conversation = Conversation.of(SessionId { text: "one" })
+    let changes: Vec<Change> = []
+    let at_ms: u64 = 0
+    for event in move events {
+        at_ms += 10
+        changes = conversation.hear(move event, at_ms)?
+    }
+    Told { conversation: move conversation, changes: move changes }
+}
+
+priv fn refusal(mut conversation: Conversation, move event: Event) -> Option<Misplaced> {
+    let _ = conversation.hear(move event, 1_000) catch { problem => return .Some(problem) }
+    .None
+}
+
+priv fn entry(name: str) -> EntryId { EntryId { text: name.clone() } }
+
+priv fn turn(name: str) -> TurnId { TurnId { text: name.clone() } }
+
+priv fn begins(name: str) -> Event { .TurnBegan(turn(name)) }
+
+priv fn answered(name: str) -> Event { .TurnEnded { turn: turn(name), ending: .Answered, lasted_ms: .None } }
+
+priv fn says(author: Author, name: str, text: str) -> Event { .Wrote { author: author.clone(), entry: entry(name), voice: .Said, text: text.clone() } }
+
+priv fn command() -> Tool { .Command { line: "ls", explanation: "" } }
+
+priv fn runs(author: Author, name: str) -> Event { .CallBegan { author: author.clone(), entry: entry(name), tool: command() } }
+
+priv fn succeeds(name: str) -> Event { .CallEnded { entry: entry(name), outcome: .Succeeded { output: "ok", pictures: [] } } }
+
+priv fn permission(name: str, about: str) -> Request {
+    Request { id: RequestId { text: name.clone() }, author: .Main, call: entry(about), asked: .Permission { tool: command(), standing_rules: [] } }
+}
+
+priv fn child() -> Author { .Subagent(SubagentId { text: "child" }) }
+
+priv fn child_begins() -> Event { .SubagentBegan { subagent: SubagentId { text: "child" }, call: entry("c1"), description: "look" } }
+
+test "running text grows in its own entry and tells only what was added" {
+    let Told { conversation, changes } = told([begins("t1"), says(.Main, "p1", "one "), says(.Main, "p1", "two")])?
+    assert conversation.entries == [Entry { id: entry("p1"), at_ms: 20, content: .Written(Writing { voice: .Said, text: "one two", state: .Growing }) }]
+    assert changes == [.Grew { author: .Main, entry: entry("p1"), text: "two" }]
+}
+
+test "the whole text finishes an entry, and is told anew only where it differs" {
+    let whole: Event = .WroteWhole { author: .Main, entry: entry("p1"), voice: .Said, text: "a" }
+    let same = told([says(.Main, "p1", "a"), whole.clone()])?
+    assert same.changes == [.Finished { author: .Main, entry: entry("p1"), lasted_ms: 10 }]
+    let other = told([says(.Main, "p1", "b"), move whole])?
+    assert other.changes == [.Altered { author: .Main, entry: entry("p1") }]
+}
+
+test "a call is prepared, runs, prints and ends, and its lasting counts from when it ran" {
+    let prepared: Event = .CallPrepared { author: .Main, entry: entry("c1"), name: "Bash" }
+    let Told { conversation, changes } = told([
+        move prepared, .CallInputGrew { entry: entry("c1"), by_bytes: 3 }, .CallInputGrew { entry: entry("c1"), by_bytes: 4 },
+        runs(.Main, "c1"), .CallPrinted { entry: entry("c1"), output: "a" }, succeeds("c1"),
+    ])?
+    assert changes == [.Altered { author: .Main, entry: entry("c1") }]
+    let ended = ToolCall { tool: command(), state: .Ended { outcome: .Succeeded { output: "ok", pictures: [] }, lasted_ms: .Some(20) } }
+    assert conversation.entries[0].content == .Called(move ended)
+    assert refusal(mut conversation, succeeds("c1")) == .Some(.CallAlreadyEnded)
+}
+
+test "the growth of an input is told as the count so far" {
+    let Told { changes, .. } = told([
+        .CallPrepared { author: .Main, entry: entry("c1"), name: "Bash" }, .CallInputGrew { entry: entry("c1"), by_bytes: 3 },
+        .CallInputGrew { entry: entry("c1"), by_bytes: 4 },
+    ])?
+    assert changes == [.InputGrew { author: .Main, entry: entry("c1"), received_bytes: 7 }]
+}
+
+test "a turn that ends leaves nothing running and no request open, and says what it took" {
+    let Told { conversation, changes } = told([begins("t1"), runs(.Main, "c1"), .Requested(permission("r1", "c1")), .TurnEnded { turn: turn("t1"), ending: .Stopped, lasted_ms: .Some(7) }])?
+    assert conversation.activity() == .Idle
+    assert conversation.requests.is_empty()
+    assert conversation.entries[1].content == .TurnEnded { ending: .Stopped, lasted_ms: .Some(7), changes: FileChanges { files: 0, added_lines: 0, removed_lines: 0 } }
+    assert changes == [
+        .Altered { author: .Main, entry: entry("c1") }, .RequestSettled(RequestId { text: "r1" }),
+        .Added { author: .Main, entry: entry("t1.end") }, .Activity,
+    ]
+}
+
+test "a turn counts the lines its tools and its subagents changed, and each file once" {
+    let difference = Difference { path: "a.txt", former: .Shown, hunks: [Hunk { first_line_before: 1, first_line_after: 1, lines: [.Removed("x"), .Added("y"), .Added("z")] }] }
+    let change: Tool = .Change(move difference)
+    let Told { conversation, .. } = told([
+        begins("t1"), runs(.Main, "c1"), child_begins(),
+        .CallBegan { author: .Main, entry: entry("c2"), tool: change.clone() }, succeeds("c2"),
+        .CallBegan { author: child(), entry: entry("c3"), tool: change.clone() }, succeeds("c3"),
+        .CallBegan { author: .Main, entry: entry("c4"), tool: move change }, .CallEnded { entry: entry("c4"), outcome: .Failed("no") }, answered("t1"),
+    ])?
+    let last = conversation.entries[conversation.entries.len() - 1].content.clone()
+    assert last == .TurnEnded { ending: .Answered, lasted_ms: .None, changes: FileChanges { files: 1, added_lines: 4, removed_lines: 2 } }
+}
+
+test "a request settled anywhere is gone, and settling it again is refused" {
+    let Told { conversation, .. } = told([begins("t1"), runs(.Main, "c1"), .Requested(permission("r1", "c1"))])?
+    assert conversation.waits_for_the_person()
+    let _ = conversation.hear(.RequestSettled(RequestId { text: "r1" }), 50)?
+    assert !conversation.waits_for_the_person()
+    assert refusal(mut conversation, .RequestSettled(RequestId { text: "r1" })) == .Some(.UnknownRequest)
+}
+
+test "a subagent keeps its own entries and outlives the turn that began it" {
+    let Told { conversation, .. } = told([begins("t1"), runs(.Main, "c1"), child_begins(), answered("t1"), says(child(), "p9", "found"), runs(child(), "c2"), succeeds("c2")])?
+    assert conversation.subagents[0].entries.len() == 2
+    let report: Event = .SubagentReported { subagent: SubagentId { text: "child" }, report: .Succeeded { output: "done", pictures: [] } }
+    let _ = conversation.hear(move report, 90)?
+    assert conversation.subagents[0].state == .Reported(.Succeeded { output: "done", pictures: [] })
+}
+
+priv fn child_heard(sign: Sign, words: str) -> Event { .SubagentHeard { subagent: SubagentId { text: "child" }, sign, words: words.clone() } }
+
+priv fn child_rests() -> Event { .SubagentRested { subagent: SubagentId { text: "child" }, report: .Succeeded { output: "done", pictures: [] } } }
+
+test "a subagent nobody saw begin is at work once it is heard, and is named by its first words" {
+    for sign in [Sign.AtWork, .Echo] {
+        let Told { conversation, changes } = told([child_heard(sign, "look twice"), says(child(), "p9", "found")])?
+        assert conversation.subagents[0].description == "look twice"
+        assert conversation.subagents[0].call == .None && conversation.subagents[0].state == .Working && conversation.subagents[0].since_ms == 10
+        assert changes == [.Added { author: child(), entry: entry("p9") }]
+    }
+}
+
+test "a subagent that goes on after its end is at work again and keeps its name and its past" {
+    let Told { conversation, changes } = told([begins("t1"), runs(.Main, "c1"), child_begins(), says(child(), "p9", "found"), child_rests(), child_heard(.AtWork, "once more")])?
+    assert changes == [.SubagentBegan(SubagentId { text: "child" })]
+    let known = conversation.subagents[0].clone()
+    assert conversation.subagents.len() == 1 && known.description == "look" && known.state == .Working && known.since_ms == 60 && known.entries.len() == 1
+    assert conversation.hear(child_heard(.AtWork, ""), 70)?.is_empty()
+}
+
+test "what comes late from a subagent that ended does not put it to work" {
+    let Told { conversation, changes } = told([begins("t1"), runs(.Main, "c1"), child_begins(), child_rests(), child_heard(.Echo, "")])?
+    assert changes.is_empty() && conversation.subagents[0].state is .Reported(_)
+    assert conversation.hear(child_rests(), 90)?.is_empty()
+}
+
+test "a subagent that is called again is bound to that call" {
+    let again: Event = .SubagentBegan { subagent: SubagentId { text: "child" }, call: entry("c2"), description: "look" }
+    let Told { conversation, .. } = told([begins("t1"), runs(.Main, "c1"), child_begins(), child_rests(), runs(.Main, "c2"), child_heard(.AtWork, "x"), move again])?
+    assert conversation.subagents.len() == 1 && conversation.subagents[0].call == .Some(entry("c2")) && conversation.subagents[0].state == .Working
+}
+
+test "a subagent whose call was never told begins all the same" {
+    let Told { conversation, .. } = told([child_begins()])?
+    assert conversation.subagents[0].call == .None && conversation.subagents[0].description == "look"
+}
+
+test "the request of a subagent stays open when the main turn ends" {
+    let request = Request { author: child(), ..permission("r1", "c2") }
+    let Told { conversation, .. } = told([begins("t1"), runs(.Main, "c1"), child_begins(), runs(child(), "c2"), .Requested(move request), answered("t1")])?
+    assert conversation.waits_for_the_person()
+}
+
+test "compacting is an activity of its own until the mark stands" {
+    let Told { conversation, changes } = told([.CompactionBegan])?
+    assert conversation.activity() == .Compacting { since_ms: 10 }
+    assert changes == [.Activity]
+    assert conversation.hear(.Compacted { entry: entry("k"), summary: "short" }, 20)? == [.Added { author: .Main, entry: entry("k") }, .Activity]
+}
+
+test "another session begins empty and keeps mode and model" {
+    let model = Model { name: "large", effort: .Some("high") }
+    let Told { conversation, changes } = told([begins("t1"), .ModeIs(.Planning), .ModelIs(model.clone()), .QueueIs(["later"]), .SessionBegan(SessionId { text: "two" })])?
+    let expected = Conversation.of(SessionId { text: "two" })
+    expected.mode = .Some(.Planning)
+    expected.model = .Some(move model)
+    assert conversation == expected
+    assert changes == [.Everything]
+}
+
+test "a task is told again with each change" {
+    let first = Task { id: TaskId { text: "1" }, subject: "dig", state: .Pending }
+    let Told { conversation, .. } = told([.TaskIs(first.clone()), .TaskIs(Task { state: .Doing, ..first.clone() })])?
+    assert conversation.tasks == [Task { state: .Doing, ..first.clone() }]
+    let _ = conversation.hear(.TaskDropped(TaskId { text: "1" }), 30)?
+    assert refusal(mut conversation, .TaskDropped(TaskId { text: "1" })) == .Some(.UnknownTask)
+}
+
+test "background work is listed until it ends" {
+    let work = Work { id: WorkId { text: "w1" }, call: entry("c1"), command: "sleep" }
+    let Told { conversation, .. } = told([.WorkBegan(work.clone())])?
+    assert refusal(mut conversation, .WorkBegan(move work)) == .Some(.WorkAlreadyKnown)
+    let _ = conversation.hear(.WorkEnded(WorkId { text: "w1" }), 20)?
+    assert conversation.works.is_empty()
+}
+
+test "a panel in the terminal is told when it opens and when it closes" {
+    let Told { conversation, changes } = told([.PanelOpened])?
+    assert changes == [.Panel]
+    assert conversation.hear(.PanelClosed, 20)? == [.Panel]
+}
+
+test "an ended session has nothing running and hears only a new one" {
+    let Told { conversation, .. } = told([begins("t1"), runs(.Main, "c1"), child_begins(), runs(child(), "c2"), .SessionEnded])?
+    assert conversation.activity() == .Ended
+    assert conversation.subagents[0].state == .Reported(.Stopped)
+    assert refusal(mut conversation, begins("t2")) == .Some(.SessionIsOver)
+    let _ = conversation.hear(.SessionBegan(SessionId { text: "one" }), 70)?
+    assert conversation.activity() == .Idle
+}
+
+test "a subagent is named later without being put to work, and a name that is known changes nothing" {
+    let named: Event = .SubagentNamed { subagent: SubagentId { text: "child" }, call: entry("c1"), name: "scout", description: "look around" }
+    let Told { conversation, changes } = told([begins("t1"), runs(.Main, "c1"), child_heard(.AtWork, ""), child_rests(), named.clone()])?
+    assert changes == [.SubagentBegan(SubagentId { text: "child" })]
+    assert conversation.subagents[0].name == "scout" && conversation.subagents[0].description == "look around" && conversation.subagents[0].call == .Some(entry("c1")) && conversation.subagents[0].state is .Reported(_)
+    assert conversation.hear(named, 90)?.is_empty()
+    assert conversation.hear(.SubagentNamed { subagent: SubagentId { text: "nobody" }, call: entry("c1"), name: "", description: "x" }, 95)?.is_empty()
+}
+
+test "what a subagent read stands for its last step and what it wrote adds up" {
+    let spent: Event = .SubagentSpent { subagent: SubagentId { text: "child" }, read_tokens: 900, written_tokens: 20 }
+    let Told { conversation, changes } = told([begins("t1"), child_heard(.AtWork, ""), .SubagentSpent { subagent: SubagentId { text: "child" }, read_tokens: 500, written_tokens: 10 }, spent])?
+    assert changes == [.SubagentSpent(SubagentId { text: "child" })]
+    assert conversation.subagents[0].read_tokens == 900 && conversation.subagents[0].written_tokens == 30
+}

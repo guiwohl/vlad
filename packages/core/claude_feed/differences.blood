@@ -1,0 +1,106 @@
+namespace core.claude_feed
+
+priv const LINES_AROUND: u64 = 3
+
+priv const TOO_LARGE: str = "The file is replaced. What it holds now is too large to be shown here."
+
+priv const NOT_TEXT: str = "The file is replaced. What it holds now is not text."
+
+priv const UNREADABLE: str = "What the file holds now could not be read, so nobody can tell what is replaced."
+
+priv const NOT_LOOKED_AT: str = "What the file held before was not looked at."
+
+@derive(Eq, Show) enum Before {
+    Text { text: str }
+    Missing
+    Unknown { explanation: str }
+}
+
+fn before_of(line: std.json.Value) -> Before {
+    if text_in(line, "before") is .Some(text) { return .Text(text) }
+    match text_or_nothing(line, "withoutBefore") {
+        "missing" => .Missing
+        "too-large" => .Unknown(TOO_LARGE)
+        "not-text" => .Unknown(NOT_TEXT)
+        "unreadable" => .Unknown(UNREADABLE)
+        _ => .Unknown(NOT_LOOKED_AT)
+    }
+}
+
+fn difference_asked_for(input: std.json.Value) -> conversation.Difference { difference_foreseen(input, .Unknown(NOT_LOOKED_AT)) }
+
+fn difference_foreseen(input: std.json.Value, before: Before) -> conversation.Difference {
+    let path = text_in(input, "file_path") ?? text_or_nothing(input, "notebook_path")
+    if text_in(input, "content") is .Some(content) { return difference_written(path, content, before) }
+    let edits = items_in(input, "edits")
+    if !edits.is_empty() {
+        return conversation.Difference { path, former: .Shown, hunks: [hunk_between(text_or_nothing(edit, "old_string"), text_or_nothing(edit, "new_string"), 1) for edit in edits] }
+    }
+    let .Some(old) = text_in(input, "old_string") else {
+        return conversation.Difference { path, former: .NotShown(NOT_LOOKED_AT), hunks: [hunk_between("", text_or_nothing(input, "new_source"), 1)] }
+    }
+    let new = text_or_nothing(input, "new_string")
+    if before is .Text(text) && !old.is_empty() && text.contains(old) {
+        return conversation.Difference { path, former: .Shown, hunks: [hunk_between(text, replaced(text, old, new, input), 1)] }
+    }
+    conversation.Difference { path, former: .Shown, hunks: [hunk_between(old, new, 1)] }
+}
+
+priv fn difference_written(path: str, content: str, before: Before) -> conversation.Difference {
+    match before {
+        .Text(text) => conversation.Difference { path: path.clone(), former: .Shown, hunks: [hunk_between(text, content, 1)] }
+        .Missing => conversation.Difference { path: path.clone(), former: .NotThere, hunks: [hunk_between("", content, 1)] }
+        .Unknown(explanation) => conversation.Difference { path: path.clone(), former: .NotShown(explanation.clone()), hunks: [hunk_between("", content, 1)] }
+    }
+}
+
+priv fn replaced(text: str, old: str, new: str, input: std.json.Value) -> str {
+    let parts = text.split(old)
+    if is_set(input, "replace_all") { return std.text.join(parts, new) }
+    "${parts[0]}$new${std.text.join(parts[1..].to_vec(), old)}"
+}
+
+fn difference_made(result: std.json.Value) -> Option<conversation.Difference> {
+    let path = text_in(result, "filePath")?
+    let patched = items_in(result, "structuredPatch")
+    if patched.is_empty() {
+        if text_or_nothing(result, "type") != "create" { return .None }
+        return .Some(conversation.Difference { path, former: .NotThere, hunks: [hunk_between("", text_or_nothing(result, "content"), 1)] })
+    }
+    .Some(conversation.Difference { path, former: .Shown, hunks: [hunk_told(hunk) for hunk in patched] })
+}
+
+priv fn hunk_told(hunk: std.json.Value) -> conversation.Hunk {
+    let lines: Vec<conversation.DifferenceLine> = []
+    for item in items_in(hunk, "lines") {
+        let .Str(line) = item else { continue }
+        if line.is_empty() || line.starts_with("\\") { continue }
+        let text = line[1..].clone()
+        lines.push(if line.starts_with("+") { .Added(text) } else if line.starts_with("-") { .Removed(text) } else { .Kept(text) })
+    }
+    conversation.Hunk { first_line_before: number_in(hunk, "oldStart") ?? 1, first_line_after: number_in(hunk, "newStart") ?? 1, lines }
+}
+
+priv fn hunk_between(before: str, after: str, first_line: u64) -> conversation.Hunk {
+    let old = lines_of(before)
+    let new = lines_of(after)
+    let shorter = std.num.min(old.len(), new.len())
+    let same_above: u64 = 0
+    while same_above < shorter && old[same_above] == new[same_above] { same_above += 1 }
+    let same_below: u64 = 0
+    while same_below < shorter - same_above && old[old.len() - 1 - same_below] == new[new.len() - 1 - same_below] { same_below += 1 }
+    let from = same_above.saturating_sub(LINES_AROUND)
+    let lines: Vec<conversation.DifferenceLine> = []
+    for at in from..same_above { lines.push(.Kept(old[at].clone())) }
+    for at in same_above..old.len() - same_below { lines.push(.Removed(old[at].clone())) }
+    for at in same_above..new.len() - same_below { lines.push(.Added(new[at].clone())) }
+    for at in old.len() - same_below..std.num.min(old.len(), old.len() - same_below + LINES_AROUND) { lines.push(.Kept(old[at].clone())) }
+    conversation.Hunk { first_line_before: first_line + from, first_line_after: first_line + from, lines }
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let lines = text.split("\n")
+    if text.ends_with("\n") { let _ = lines.try_remove(lines.len() - 1) }
+    lines
+}

@@ -1,0 +1,100 @@
+namespace gui.flow
+
+fn Flow.lay(mut flow: Flow, at: At) needs { gui.markdown.Ruler } {
+    if flow.slot(at).drawing is .Some(_) { return }
+    let manner = flow.manner_of(at.entry)
+    let whole = flow.frame.column
+    let column = gui.markdown.Column { left: whole.left + manner.indent, width: std.num.max<f32>(whole.width - manner.indent, 1.0) }
+    let piece = flow.slot(at).piece
+    let drawing = match flow.entries[at.entry].body {
+        .Room(_) => return
+        .Prose(document) => {
+            let inside = gui.markdown.Column { left: column.left + manner.inset, width: std.num.max<f32>(column.width - manner.inset, 1.0) }
+            if flow.shows_source(at) { flow.sheet.lay_as_source(document, document.block(piece.block), inside) } else { flow.sheet.lay_part(document, document.block(piece.block), piece.part, inside) }
+        }
+        .Lines(written) => {
+            let reach = flow.sheet.reach_of(written, manner, column)
+            let drawing = flow.sheet.lay_written(written, at.slot, manner, reach, manner.down)
+            flow.entries[at.entry].reach = reach
+            drawing
+        }
+    }
+    flow.entries[at.entry].slots[at.slot].height = drawing.height
+    flow.entries[at.entry].slots[at.slot].certainty = .Measured
+    flow.entries[at.entry].slots[at.slot].across = std.num.min<f32>(flow.slot(at).across, std.num.max<f32>(drawing.widest - flow.frame.column.left - flow.frame.column.width, 0.0))
+    flow.entries[at.entry].slots[at.slot].drawing = .Some(move drawing)
+}
+
+priv const WIDEST_BUBBLE: f32 = 0.8
+
+priv const ROOM_OF_A_TAIL: f32 = 22.0
+
+fn gui.markdown.Sheet.reach_of(mut sheet: gui.markdown.Sheet, written: Written, manner: Manner, column: gui.markdown.Column) -> gui.markdown.Column needs { gui.markdown.Ruler } {
+    if manner.side == .Left { return column }
+    let most = column.width * WIDEST_BUBBLE - manner.across * 2.0
+    let longest: f32 = 1.0
+    for i in 0..std.num.min<u64>(written.count(), LINES_IN_A_SLOT) {
+        let (_, width) = written.passage(written.line(i), sheet.theme.measure, mut sheet.measures).widths()
+        longest = std.num.max<f32>(longest, width)
+    }
+    let inner = if longest <= most { longest } else if written.count() > LINES_IN_A_SLOT { most } else { sheet.widest_row(written, manner, most) }
+    let width = std.f32.ceil(inner) + manner.across * 2.0
+    gui.markdown.Column { left: column.left + column.width - width, width }
+}
+
+priv fn gui.markdown.Sheet.widest_row(mut sheet: gui.markdown.Sheet, written: Written, manner: Manner, most: f32) -> f32 needs { gui.markdown.Ruler } {
+    let tried = sheet.lay_written(written, 0, manner, gui.markdown.Column { left: 0.0, width: most + manner.across * 2.0 }, 0.0)
+    let widest: f32 = 1.0
+    for row in tried.rows { widest = std.num.max<f32>(widest, row.right() - manner.across) }
+    widest
+}
+
+fn gui.markdown.Sheet.lay_written(
+    mut sheet: gui.markdown.Sheet, written: Written, slot: u64, manner: Manner, reach: gui.markdown.Column, padding: f32,
+) -> gui.markdown.Drawing needs { gui.markdown.Ruler } {
+    let first = slot * LINES_IN_A_SLOT
+    let last = std.num.min<u64>(first + LINES_IN_A_SLOT, written.count())
+    let edge = reach.left + manner.edge + manner.across + manner.inset
+    let left = edge + manner.margin
+    let frame = gui.markdown.Frame { left, width: std.num.max<f32>(reach.width - (manner.edge + manner.across) * 2.0 - manner.inset - manner.margin - manner.aside, 1.0) }
+    let setting = gui.markdown.Setting { size: manner.size, line_height: manner.line, wrapping: if manner.fit == .Hanging { .Hanging } else { .Words } }
+    if first == 0 { sheet.top += padding }
+    for i in first..last {
+        let line = written.line(i)
+        let passage = written.passage(line, sheet.theme.measure, mut sheet.measures)
+        if manner.fit == .OneLine { passage.cut(mut sheet.measures, frame.width - if manner.tail is .Some(_) { sheet.theme.measure.scaled(ROOM_OF_A_TAIL) } else { 0.0 }) }
+        let top = sheet.top
+        let face = if passage.voices.is_empty() { gui.markdown.Face.Prose } else { passage.voices[0].face }
+        let baseline = sheet.flow(passage, frame, setting, face)
+        if written.margin(line) is .Some(margin) {
+            let voice = margin.voice.scaled(sheet.theme.measure)
+            let width = sheet.measures.width(margin.text, voice)
+            sheet.drawing.runs.push(gui.markdown.Run { text: margin.text.clone(), x: edge, baseline, width, voice })
+        }
+        if line.tint is .Some(ink) { sheet.fill(ui.Rect.new(reach.left, top, reach.width, sheet.top - top), 0.0, ink) }
+    }
+    if last == written.count() { sheet.top += padding }
+    sheet.finished()
+}
+
+priv const ELLIPSIS: str = "…"
+
+fn gui.markdown.Passage.cut(mut passage: gui.markdown.Passage, mut measures: gui.markdown.Measures, width: f32) needs { gui.markdown.Ruler } {
+    let whole: f32 = 0.0
+    for atom in passage.atoms { whole += atom.width }
+    if whole <= width || passage.atoms.is_empty() { return }
+    let end = passage.atoms[passage.atoms.len() - 1].end
+    let voice = passage.voices[0]
+    let room = width - measures.width(ELLIPSIS, voice)
+    let used: f32 = 0.0
+    let kept: u64 = 0
+    while kept < passage.atoms.len() && used + passage.atoms[kept].width <= room {
+        used += passage.atoms[kept].width
+        kept += 1
+    }
+    passage.atoms.truncate(kept)
+    let letters = if kept == 0 { 0 } else { passage.atoms[kept - 1].letters_end }
+    passage.text = passage.text[..letters].clone()
+    let start = if kept == 0 { passage.anchor } else { passage.atoms[kept - 1].end }
+    passage.write(mut measures, ELLIPSIS, voice, start, .Whole { end })
+}

@@ -1,0 +1,81 @@
+namespace gui.conversation
+
+@derive(Copy, Eq, Show)
+pub struct Fullness { pub share: f32, pub percent: u64, pub level: presenting.figures.Level }
+
+pub fn fullness(usage: contract.conversation.Usage) -> Option<Fullness> {
+    if usage.window_tokens == 0 { return .None }
+    let share = ui.clamp01(usage.context_tokens.to_f32() / usage.window_tokens.to_f32())
+    let percent = (share * 100.0).round().to_u64()
+    .Some(Fullness { share, percent, level: presenting.figures.Level.reached(percent, 75, 90) })
+}
+
+pub fn words_of_context(usage: contract.conversation.Usage) -> str { "${presenting.spending.brief_count(usage.context_tokens)} of ${presenting.spending.brief_count(usage.window_tokens)}" }
+
+const CONTEXT_KEY: str = "context"
+
+priv const RING: f32 = 16.0
+
+priv const CARD_WIDTH: f32 = 264.0
+
+fn show_meter(screen: Screen, usage: contract.conversation.Usage, mut v: ui.View<Message>) {
+    let .Some(full) = fullness(usage) else { return }
+    let look = screen.look
+    let foot = look.theme.measure.control()
+    let ring = look.theme.measure.scaled(RING)
+    let id = v.scope_id().child(CONTEXT_KEY)
+    let style = v.style(ui.Style { radius: gui.tokens.RADIUS_SMALL, hover_bg: .Some(look.theme.hover_ink()), pressed_bg: .Some(look.theme.press_ink()) }.with_focus_for(id))
+    v.row(CONTEXT_KEY, ui.Box { w: .Hug, min_w: foot, h: .Fixed(foot), align: .Center, justify: .Center, gap: gui.tokens.SPACE_SMALL, style, pad: ui.Insets.xy((foot - ring) / 2.0, 0.0) }) { mut v =>
+        v.describe(ui.SELECTABLE, "The context is ${full.percent} % full, ${words_of_context(usage)}")
+        if full.level != .Ordinary { gui.parts.words(mut v, "percent", "${full.percent} %", .Label, gui.parts.level_ink(full.level, look.theme), look.theme.measure) }
+        gui.parts.level_ring(mut v, "ring", full.share, full.level, ring, look)
+    }
+    v.on_input { move event => meter_answer(event) }
+}
+
+priv fn meter_answer(event: ui.InputEvent) -> ui.Reply<Message> {
+    match event.kind {
+        .Down { button: .Left, .. } => .Take
+        .Up { button: .Left, .. } => .Send(.ContextTurned)
+        .Key { key: .Enter | .Space, .. } => .Send(.ContextTurned)
+        .Focus => .Send(.ContextReached)
+        _ => .Pass
+    }
+}
+
+priv fn foot_id(flow: ui.Id) -> ui.Id { gui.parts.lit_face_id(flow.child("dock").child("composer")).child("held").child("inside").child("foot") }
+
+priv const HOVER_WAIT: motion.Spring = motion.Spring { duration: 0.25, bounce: 0.0 }
+
+priv const WAITED: f32 = 0.95
+
+fn show_context(screen: Screen, talk: contract.conversation.Snapshot, risen: f32, mut v: ui.View<Message>) {
+    let .Some(usage) = talk.usage else { return }
+    let .Some(full) = fullness(usage) else { return }
+    if screen.holds_a_request_back(talk) { return }
+    let is_over = v.hover_within(foot_id(v.scope_id()).child(CONTEXT_KEY)) || v.hover_within(gui.parts.rising_panel_id(v.scope_id().child("context card")))
+    let waited = v.spring("context waited", if is_over { 1.0 } else { 0.0 }, motion.Token { enter: HOVER_WAIT, exit: motion.SNAP.exit })
+    let is_open = screen.risen is .Context { .. } || (is_over && waited > WAITED)
+    let hovered = gui.motion.presence(mut v, "context risen", if is_open { .Here } else { .Away })
+    if !is_open { return }
+    let width = screen.look.theme.measure.scaled(CARD_WIDTH)
+    let footing = gui.parts.Footing { left: screen.places.dock.left + screen.places.dock.width - COMPOSER_PAD - width, bottom: screen.foot_of_panels(talk), room: screen.places.size }
+    gui.parts.rising_panel(mut v, "context card", footing, width, std.num.max<f32>(risen, hovered), screen.look) { mut v => show_figures(usage, full, screen.look, mut v) }
+}
+
+priv fn show_figures(usage: contract.conversation.Usage, full: Fullness, look: gui.parts.Look, mut v: ui.View<Message>) {
+    v.col("figures", ui.Box { pad: ui.Insets.all(gui.tokens.SPACE_MEDIUM), gap: gui.tokens.SPACE_SMALL }) { mut v =>
+        v.row("share", ui.Box { align: .Center, gap: gui.tokens.SPACE_SMALL }) { mut v =>
+            gui.parts.words(mut v, "percent", "${full.percent}%", .Title, if full.level == .Ordinary { look.theme.text } else { gui.parts.level_ink(full.level, look.theme) }, look.theme.measure)
+            gui.parts.words(mut v, "name", "of the context used", .Body, look.theme.quiet_text, look.theme.measure)
+        }
+        gui.parts.level_bar(mut v, "bar", full.share, full.level, look.theme.measure.scaled(CARD_WIDTH) - 2.0 * (gui.tokens.SPACE_MEDIUM + gui.tokens.SPACE_TIGHT), gui.motion.Telling.over(), look)
+        v.row("tokens", ui.Box { align: .Center }) { mut v =>
+            gui.parts.words(mut v, "used", "${presenting.spending.brief_count(usage.context_tokens)} used", .Label, look.theme.quiet_text, look.theme.measure)
+            v.space()
+            gui.parts.words(mut v, "left", "${presenting.spending.brief_count(tokens_left(usage))} left", .Label, look.theme.text, look.theme.measure)
+        }
+    }
+}
+
+fn tokens_left(usage: contract.conversation.Usage) -> u64 { usage.window_tokens.saturating_sub(usage.context_tokens) }

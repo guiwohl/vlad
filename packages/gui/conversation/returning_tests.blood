@@ -1,0 +1,91 @@
+namespace gui.conversation
+
+priv fn asked_for(text: str) -> contract.conversation.Content { .Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of(text), pictures: [] } }
+
+test "going back asks first, names the message and puts its words into the empty box" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([asked_for("first"), asked_for("second")], .Reduced)
+        assert room.do(.Returned(0)) is .None
+        let _ = room.do(.ReturnTurned(1))
+        room.pass(20)
+        assert room.screen.flow.place_of(gui.flow.Key { item: 1, part: RETURN }) is .Some(_)
+        let request = room.do(.Returned(1))
+        assert request == .Some(Request.GoBack { prompt: contract.conversation.EntryId { text: "1" }, pictures: [] }) && room.screen.composer.draft.is_empty()
+        let _ = room.screen.hear_returned()
+        assert room.screen.composer.draft.text() == "second"
+        room.pass(40)
+        assert room.screen.flow.place_of(gui.flow.Key { item: 1, part: RETURN }) is .None
+        room.become(.Working(contract.Timestamp { unix_milliseconds: 9_000_000 }))
+        assert room.do(.Returned(0)) is .None
+    }
+}
+
+priv fn asked_with_picture(name: str) -> contract.conversation.Content {
+    .Prompt { speaker: .Person, words: contract.conversation.Excerpt.beginning_of("[Image #1] see"), pictures: [contract.conversation.Picture { picture: contract.conversation.PictureId { text: name.clone() }, format: .Jpeg, byte_count: 3 }] }
+}
+
+test "the pictures of a message come back into the box with its words" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([asked_for("first"), asked_with_picture("p")], .Reduced)
+        let name = contract.conversation.PictureId { text: "p" }
+        assert !room.screen.keep_coming_back(name, [1])
+        assert room.do(.Returned(1)) == .Some(Request.GoBack { prompt: contract.conversation.EntryId { text: "1" }, pictures: [name.clone()] })
+        assert room.screen.keep_coming_back(name, [1, 2, 3]) && !room.screen.keep_coming_back(name, [9])
+        let attached = room.screen.hear_returned()
+        assert attached.len() == 1 && attached[0].bytes == [1, 2, 3] && room.screen.composer.draft.text() == "see"
+        assert room.screen.composer.attachments[0].picture == contract.conversation.Attachment { bytes: [1, 2, 3], format: .Jpeg } && room.screen.refusal is .None
+    }
+}
+
+test "a picture that cannot come back is told before, and after when it was lost on the way" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([asked_for("first"), asked_with_picture("p")], .Reduced)
+        assert room.screen.pictures_after_return(room.talk, 1) == .Lost && room.screen.pictures_after_return(room.talk, 0) == .NoneSent
+        for width in [400.0f32, 700.0] { assert question_of_return(.Lost, width).contains("picture") && !question_of_return(.ComeBack, width).contains("picture") }
+        let _ = room.do(.Returned(1))
+        assert room.screen.hear_returned().is_empty() && room.screen.refusal is .Some(_) && room.screen.composer.draft.text() == "see"
+    }
+}
+
+test "one question of going back stands at a time, and it goes when the agent works" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([asked_for("first"), asked_for("second")], .Reduced)
+        for item in 0..2 { let _ = room.do(.ReturnTurned(item)) }
+        assert room.screen.asks_to_return() == .Some(1)
+        room.become(.Working(contract.Timestamp { unix_milliseconds: 9_000_000 }))
+        assert room.screen.asks_to_return() is .None
+    }
+}
+
+test "a draft is not lost by going back" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([asked_for("first"), asked_for("second")], .Reduced)
+        let _ = room.do(.Draft(.Typed("unsent")))
+        assert room.do(.Returned(1)) is .Some(_)
+        let _ = room.screen.hear_returned()
+        assert room.screen.composer.draft.text() == "unsent"
+    }
+}
+
+test "a refused going back leaves the box as it was" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([asked_for("first"), asked_for("second")], .Reduced)
+        let .Some(.GoBack { prompt, .. }) = room.do(.Returned(1)) else { assert false }
+        room.screen.hear_refusal(room.talk, .RewindConversation(prompt), "no")
+        let _ = room.screen.hear_returned()
+        assert room.screen.composer.draft.is_empty()
+    }
+}
+
+test "there is no way back to the first message, to a command, and to what a compaction took" {
+    provide { gui.markdown.EvenRuler } {
+        let room = Room.holding([asked_for("first"), asked_for("second"), .Compacted(contract.conversation.Excerpt.beginning_of("so")), asked_for("/compact"), asked_for("third")], .Reduced)
+        assert [item for item in 0u64..6 if is_there_a_way_back(room.talk, item)] == [4]
+    }
+}
+
+test "the names of pictures that are shown are not told again" {
+    assert words_beside_pictures("[Image #2] [Image #3] olá", 2) == "olá"
+    assert words_beside_pictures("[Image #2] olá", 0) == "[Image #2] olá"
+    assert words_beside_pictures("[Image #1]", 1) == ""
+}

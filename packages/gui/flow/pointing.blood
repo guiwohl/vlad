@@ -1,0 +1,123 @@
+namespace gui.flow
+
+@derive(Copy, Eq, Show)
+enum Drag { Resting, Dragging }
+
+@derive(Copy, Eq, Show)
+struct Press { start: Place, end: Place, clicks: u32, from: gui.markdown.Dot, pointer: gui.markdown.Dot, drag: Drag }
+
+@derive(Copy, Eq, Show)
+pub enum Reach { Place, Extend }
+
+@derive(Eq, Show)
+pub enum Request {
+    Press(Key)
+    Open(str)
+    Copy(str)
+}
+
+priv const DRAG_BEGINS: f32 = 3.0
+
+pub fn Flow.press_at(mut flow: Flow, x: f32, y: f32, clicks: u32, reach: Reach) {
+    let .Some(place) = flow.place_at(x, y) else { return }
+    let (start, end) = flow.around(place, clicks)
+    let from = gui.markdown.Dot { x, y }
+    if reach == .Extend && flow.selection is .Some(selection) {
+        flow.press = .Some(Press { start: selection.anchor, end: selection.anchor, clicks, from, pointer: from, drag: .Dragging })
+        flow.selection = .Some(Selection { anchor: selection.anchor, head: place })
+        return
+    }
+    flow.press = .Some(Press { start, end, clicks, from, pointer: from, drag: .Resting })
+    flow.selection = .Some(Selection { anchor: start, head: end })
+}
+
+priv fn Flow.around(flow: Flow, place: Place, clicks: u32) -> (Place, Place) {
+    let .Some(entry) = flow.index_of(place.key) else { return (place, place) }
+    if clicks < 2 { return (place, place) }
+    let text = flow.entries[entry].text()
+    let range = if clicks == 2 { gui.markdown.word_around(text, place.source) } else {
+        markdown.Range { start: gui.markdown.line_start(text, place.source), end: gui.markdown.line_end(text, place.source) }
+    }
+    (Place { source: range.start, ..place }, Place { source: range.end, ..place })
+}
+
+pub fn Flow.move_to(mut flow: Flow, x: f32, y: f32) {
+    flow.hovered = flow.answering_at(x, y)
+    flow.pointed = flow.figure_at(x, y)
+    let .Some(press) = flow.press else { return }
+    let went = (x - press.from.x).abs() + (y - press.from.y).abs()
+    let drag = if press.drag == .Dragging || went > DRAG_BEGINS { Drag.Dragging } else { Drag.Resting }
+    flow.press = .Some(Press { pointer: gui.markdown.Dot { x, y }, drag, ..press })
+    flow.drag_on()
+}
+
+fn Flow.drag_on(mut flow: Flow) {
+    let .Some(press) = flow.press else { return }
+    if press.drag == .Resting { return }
+    let .Some(place) = flow.place_at(press.pointer.x, press.pointer.y) else { return }
+    let (start, end) = flow.around(place, press.clicks)
+    flow.selection = .Some(if start.is_before(press.start) { Selection { anchor: press.end, head: start } } else { Selection { anchor: press.start, head: end } })
+}
+
+fn Flow.is_dragging_outside(flow: Flow) -> bool { flow.beyond_edge() != 0.0 }
+
+priv fn Flow.beyond_edge(flow: Flow) -> f32 {
+    let .Some(press) = flow.press else { return 0.0 }
+    if press.drag == .Resting { return 0.0 }
+    if press.pointer.y < flow.frame.top { press.pointer.y - flow.frame.top } else { std.num.max<f32>(press.pointer.y - flow.floor(), 0.0) }
+}
+
+priv const EDGE_PACE: f32 = 12.0
+
+fn Flow.scroll_while_dragging(mut flow: Flow) {
+    let seconds = gui.scrolling.seconds(flow.now.ns.saturating_sub(flow.before.ns))
+    flow.unmoved += flow.beyond_edge() * EDGE_PACE * std.num.min<f32>(seconds, 0.05)
+}
+
+pub fn Flow.release(mut flow: Flow) -> Option<Request> {
+    let press = std.mem.take(mut flow.press)?
+    if press.drag == .Dragging || press.clicks > 1 { return .None }
+    if flow.link_at(press.from.x, press.from.y) is .Some(address) { return .Some(.Open(address)) }
+    if flow.answering_at(press.from.x, press.from.y) is .Some(key) { return .Some(.Press(key)) }
+    .None
+}
+
+pub fn Flow.leave(mut flow: Flow) {
+    flow.hovered = .None
+    flow.pointed = .None
+}
+
+priv fn Flow.link_at(flow: Flow, x: f32, y: f32) -> Option<str> {
+    for seen in flow.seen {
+        let .Some(drawing) = flow.slot(seen.at).drawing else { continue }
+        for spot in drawing.spots { if spot is .Link { place, address } && gui.markdown.contains(place, x + flow.slot(seen.at).across, y - seen.top) { return .Some(address.clone()) } }
+    }
+    .None
+}
+
+priv fn Flow.answering_at(flow: Flow, x: f32, y: f32) -> Option<Key> {
+    for seen in flow.seen {
+        let held = flow.entries[seen.at.entry]
+        if held.manner.answer != .Press { continue }
+        if gui.markdown.contains(ui.Rect.new(held.reach.left, seen.top, held.reach.width, flow.slot(seen.at).height), x, y) { return .Some(held.key) }
+    }
+    .None
+}
+
+pub fn Flow.scroll_places(flow: Flow) -> Vec<f32> { [flow.anchor.at.entry.to_f32(), flow.anchor.at.slot.to_f32(), flow.anchor.top, flow.unmoved] }
+
+pub fn Flow.scroll_by(mut flow: Flow, down: f32) { flow.unmoved += down }
+
+pub fn Flow.place_of(flow: Flow, key: Key) -> Option<ui.Rect> {
+    let top: Option<f32> = .None
+    let bottom: f32 = 0.0
+    let reach = flow.frame.column
+    for seen in flow.seen {
+        if flow.entries[seen.at.entry].key != key { continue }
+        if top is .None { top = .Some(seen.top) }
+        bottom = seen.top + flow.slot(seen.at).height
+        reach = flow.entries[seen.at.entry].reach
+    }
+    let from = top?
+    .Some(ui.Rect.new(reach.left, from, reach.width, bottom - from))
+}
