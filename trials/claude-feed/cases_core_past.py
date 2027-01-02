@@ -1,8 +1,11 @@
+import os
 import re
+import shutil
 import time
 
-from case import Proof, expect
+from case import Proof, expect, ms
 from cases_core import asked, came, core_case, say, turn_over
+from core_rig import VLAD, until
 
 
 def entries_in(shown):
@@ -66,6 +69,27 @@ def very_long(rig):
     expect(renewed <= 3, "\n".join("%.2f %s" % (at, line[:330] + " ... " + line[line.find("earlier:"):][:60]) for at, line in rig.follower.lines if re.match(r"\d{13} ", line)))
     turn_over(rig, say(rig, "stream"))
     return Proof("9 MB in two lives: the newest came back once, and it goes on")
+
+
+@core_case("Core: the core is renewed in its place", starts=False)
+def renewed_in_place(rig):
+    rig.program = rig.folder + "/programs/vlad"
+    os.makedirs(os.path.dirname(rig.program))
+    shutil.copy2(VLAD, rig.program)
+    rig.start()
+    turn_over(rig, say(rig, "stream"))
+    before = lasting(rig.talk("show"))
+    shutil.copy2(VLAD, rig.program + ".new")
+    os.utime(rig.program + ".new")
+    at = time.time()
+    os.replace(rig.program + ".new", rig.program)
+    until(lambda: not os.readlink("/proc/%d/exe" % rig.core.pid).endswith("(deleted)"), "the core to become the new program", 60)
+    taken = ms(time.time(), at)
+    rig.follower = rig.live()
+    came(rig, 0, "streamed-29")
+    expect(lasting(rig.talk("show"))[:len(before) - 1] == before[:-1], "the past changed")
+    turn_over(rig, say(rig, "stream"))
+    return Proof("the same process as a new program, the same entries, and it goes on", [taken])
 
 
 @core_case("Core: the conversation is cleared")

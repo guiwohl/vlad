@@ -46,6 +46,7 @@ class CoreRig:
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_UPDATES": "1", "DISABLE_INSTALLATION_CHECKS": "1",
             "VLAD_INSTANCE": INSTANCE, **(environment or {}),
         }
+        self.program = VLAD
         self.screen = screen
         given = list(flags) or ["--permission-mode", "manual"]
         self.flags = [flag.replace("HERE", HERE).replace("NEIGHBOUR", self.folder + "/neighbour") for flag in given]
@@ -65,7 +66,7 @@ class CoreRig:
         self.core.wait(10)
 
     def start_the_core(self):
-        self.core = subprocess.Popen([VLAD, "core", "run"], env=self.environment, cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.core = subprocess.Popen([self.program, "core", "run"], env=self.environment, cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         until(lambda: self.try_vlad("core", "status").returncode == 0, "the core to answer")
 
     def open_claude(self, *flags, ready=True):
