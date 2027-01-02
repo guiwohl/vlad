@@ -22,6 +22,9 @@ With the window, it puts `vlad` and `vlad-window` in `~/.local/bin` and Vlad amo
 `Vlad.app` in `~/Applications` and a link to `vlad` in `~/.local/bin`. It checks that what arrived is whole, and that it
 starts, before it changes anything.
 
+In a terminal it shows how far the download is. Written to a file or a pipe it says one line, without colour. `NO_COLOR` is
+respected.
+
 On macOS Vlad is signed ad hoc, without an Apple account, and few Macs have tried it yet. If macOS refuses to open it, go to System Settings, Privacy & Security, and choose Open Anyway.
 
 The window uses libraries every Linux desktop has: Wayland, xkbcommon, xcb, FreeType, HarfBuzz and Fontconfig. If one is
@@ -36,7 +39,8 @@ irm https://raw.githubusercontent.com/guiwohl/vlad/main/scripts/install.ps1 | ie
 ```
 
 It puts `vlad.exe` and `vlad-window.exe` in `%LOCALAPPDATA%\Programs\Vlad`, adds that folder to your own `Path` and Vlad to the
-Start menu. It checks the published sum of what arrived, and that it starts, before it changes anything.
+Start menu. It checks the published sum of what arrived, and that it starts, before it changes anything. In a console it shows
+how far the download is, as on Linux and macOS, and `NO_COLOR` is respected there too.
 
 The programs carry no signature that Microsoft knows, so Windows cannot name who made them:
 
