@@ -325,11 +325,6 @@ that cannot be watched. On a notice only a readable theme counts, for the file m
 `Repainting` then blends from the colours on screen to `goal_theme`. Only colours change on the way; the text is laid out
 again once, at the end.
 
-The built-in themes are data in `packages/themes`: a new one is one new entry. The window, the terminal app, `vlad config`
-and the gallery in Settings read them from there, and one test holds every theme to the same contrast. In the gallery the
-pointer or the arrows try a theme on the whole window (`Preferences.trying`), Enter or a click keeps it and Escape goes back.
-Programs in terminals hear of the new colours only when it is kept.
-
 `desktop_motion` asks the portal (`org.freedesktop.portal.Settings`) over the session bus whether the person wants less motion, and
 hears when that changes. `reduced-motion` or animations that are turned off mean Reduced. The window waits on its descriptor
 and never on an answer. `session_bus` is the small client that it shares with `folder_picker`.

@@ -162,3 +162,10 @@ action. With three answers, for unsaved text, the focused one saves. How it is k
 ## Proof
 
 A movement is checked as a film: its frames side by side in one picture, and the numbers of its curve in tests.
+
+## Built-in themes
+
+The built-in themes are data in `packages/themes`: a new one is one new entry. The window, the terminal app, `vlad config`
+and the gallery in Settings read them from there, and one test holds every theme to the same contrast. In the gallery the
+pointer or the arrows try a theme on the whole window (`Preferences.trying`), Enter or a click keeps it and Escape goes back.
+Programs in terminals hear of the new colours only when it is kept.
