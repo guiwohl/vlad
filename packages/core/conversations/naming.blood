@@ -1,10 +1,16 @@
 namespace core.conversations
 
+priv const MOST_LOOKS: u64 = 5
+
+@derive(Copy, Eq, Show) priv enum Found { NotYet, Underway, Yes }
+
+@derive(Eq, Show) priv struct Look { helper: str, times: u64, found: Found }
+
 @derive(Eq, Show) pub enum Errand {
     ReadHelpers { terminal: contract.TerminalId, process: u64, session: str, helpers: Vec<str> }
 }
 
-@derive(Eq, Show) pub struct HelperRecord { pub helper: str, pub call: str, pub name: str }
+@derive(Eq, Show) pub struct HelperRecord { pub helper: str, pub call: str, pub name: str, pub description: str }
 
 @derive(Eq, Show) pub enum Happening {
     HelpersRead { terminal: contract.TerminalId, session: str, records: Vec<HelperRecord> }
@@ -15,18 +21,35 @@ pub fn State.happened(mut state: State, happening: Happening) -> core.Reaction {
     let .Some(at) = state.index_of(terminal) else { return core.Reaction.none() }
     if state.screens[at].talk.session.text != session { return core.Reaction.none() }
     let wall_ms = state.wall_ms
+    state.screens[at].settle_looks(records)
     let reaction = core.Reaction.none()
-    for record in records {
-        let named: conversation.Event = .SubagentNamed { subagent: conversation.SubagentId { text: record.helper.clone() }, call: conversation.EntryId { text: record.call.clone() }, description: record.name.clone() }
-        reaction.then(state.screens[at].hear_event(named, wall_ms))
-    }
+    for record in records { reaction.then(state.screens[at].hear_event(named_by(record), wall_ms)) }
     reaction
+}
+
+priv fn named_by(record: HelperRecord) -> conversation.Event {
+    .SubagentNamed { subagent: conversation.SubagentId { text: record.helper.clone() }, call: conversation.EntryId { text: record.call.clone() }, name: record.name.clone(), description: record.description.clone() }
+}
+
+priv fn Screen.settle_looks(mut screen: Screen, records: Vec<HelperRecord>) {
+    for look in mut screen.looks {
+        if look.found == .Underway { look.found = if records.any({ record => record.helper == look.helper }) { .Yes } else { .NotYet } }
+    }
 }
 
 fn Screen.look_for_names(mut screen: Screen) -> Vec<core.Request> {
     let .Some(process) = screen.process else { return [] }
-    let helpers = [subagent.id.text.clone() for subagent in screen.talk.subagents if subagent.call.is_none() && !screen.looked_for.contains(subagent.id.text)]
-    if helpers.is_empty() || screen.talk.session.text.is_empty() { return [] }
-    screen.looked_for.append_move(helpers.clone())
+    if screen.talk.session.text.is_empty() { return [] }
+    for subagent in screen.talk.subagents {
+        if !screen.looks.any({ look => look.helper == subagent.id.text }) { screen.looks.push(Look { helper: subagent.id.text.clone(), times: 0, found: .NotYet }) }
+    }
+    let helpers: Vec<str> = []
+    for look in mut screen.looks {
+        if look.found != .NotYet || look.times == MOST_LOOKS { continue }
+        look.times += 1
+        look.found = .Underway
+        helpers.push(look.helper.clone())
+    }
+    if helpers.is_empty() { return [] }
     [.Errand(.Conversations(.ReadHelpers { terminal: screen.terminal, process, session: screen.talk.session.text.clone(), helpers }))]
 }
