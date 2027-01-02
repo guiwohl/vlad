@@ -8,7 +8,17 @@ pub enum Message {
     OfferMoved(i64)
     OfferTaken(u64)
     OfferLeft
-    ChoiceWanted(Setting)
+    ModelsTurned
+    ModelsScrolled(f32)
+    ModelTaken(str)
+    EffortTaken(str)
+    ModesTurned
+    ModeTaken(u64)
+    ContextTurned
+    ContextReached
+    ShorteningWanted
+    PanelLeft
+    WaitingRolled(f32)
     RefusalRead
     TasksTurned
     EndWanted
@@ -37,7 +47,20 @@ pub fn Screen.update(mut screen: Screen, talk: contract.conversation.Snapshot, m
         .OfferMoved(rows) => if screen.composer.offer is .Some(offer) { screen.move_offer(offer.clone(), rows) }
         .OfferTaken(at) => return screen.take_offer(at)
         .OfferLeft => screen.leave_offer()
-        .ChoiceWanted(setting) => return screen.want_choices(talk, setting)
+        .ModelsTurned => return screen.turn_models()
+        .ModelsScrolled(offset) => if screen.risen is .Models(picker) { screen.risen = .Models(ModelPicker { scrolled: offset, ..picker.clone() }) }
+        .ModelTaken(name) => return if screen.model_now(talk) == .Some(name.clone()) { screen.sink() } else { screen.take_model(name) }
+        .EffortTaken(name) => return screen.take_effort(name)
+        .ModesTurned => return screen.turn_modes(talk)
+        .ModeTaken(at) => return screen.take_mode(at)
+        .ContextTurned => screen.turn_context()
+        .ContextReached => if screen.risen is .Nothing { screen.risen = .Context(.Focus) }
+        .ShorteningWanted => {
+            let _ = screen.sink()
+            return .Some(.Tell(.Compact("")))
+        }
+        .PanelLeft => return screen.sink()
+        .WaitingRolled(offset) => screen.composer.waiting_rolled = offset
         .RefusalRead => screen.refusal = .None
         .TasksTurned => screen.tasks = if screen.tasks == .Open { .Closed } else { .Open }
         .EndWanted => screen.flow.go_to_end()
@@ -120,6 +143,11 @@ priv fn Screen.send_replies(mut screen: Screen, talk: contract.conversation.Snap
 }
 
 priv fn Screen.write(mut screen: Screen, talk: contract.conversation.Snapshot, event: DraftMessage) -> Option<Request> {
+    if event is .Focused && screen.risen == .Context(.Focus) { let _ = screen.sink() }
+    if event is .Typed(_) | .Edited(_) | .Climbed { .. } | .Strode { .. } && screen.risen is .Models(_) | .Modes { .. } {
+        screen.steer(talk, event)
+        return .None
+    }
     if screen.choice_typed(talk, event) is .Some(at) {
         screen.pick(talk, at)
         return .None
@@ -144,7 +172,6 @@ priv fn Screen.missing_offer(screen: Screen) -> Option<Request> {
     match named.kind {
         .Commands => if screen.beside.commands.is_empty() { .Some(.Tell(.ListCommands)) } else { .None }
         .Files => .Some(.SeekFiles(named.query))
-        .Setting(_) => .None
     }
 }
 
@@ -162,7 +189,7 @@ pub fn Screen.take_files(mut screen: Screen, query: str, paths: Vec<contract.Pat
 
 priv fn Screen.offer_named(mut screen: Screen, kind: OfferKind) {
     let .Some(named) = named_at_the_caret(screen.composer.draft) else { return }
-    if named.kind == kind && screen.wanted is .None { screen.composer.offer = offer_for(screen.composer.draft, screen.beside) }
+    if named.kind == kind { screen.composer.offer = offer_for(screen.composer.draft, screen.beside) }
 }
 
 priv fn Screen.move_offer(mut screen: Screen, offer: Offer, rows: i64) {
@@ -172,7 +199,6 @@ priv fn Screen.move_offer(mut screen: Screen, offer: Offer, rows: i64) {
 
 priv fn Screen.take_offer(mut screen: Screen, at: u64) -> Option<Request> {
     let offer = std.mem.take(mut screen.composer.offer)?
-    if offer.kind is .Setting(setting) { return screen.choose(setting, at) }
     screen.composer.draft.put(offer.word, Offer { chosen: at, ..offer.clone() }.taken())
     .None
 }
@@ -180,6 +206,7 @@ priv fn Screen.take_offer(mut screen: Screen, at: u64) -> Option<Request> {
 fn Screen.can_send(screen: Screen, talk: contract.conversation.Snapshot) -> bool { screen.beside.link == .Living && talk.feed is .Live | .Coming }
 
 priv fn Screen.submit(mut screen: Screen, talk: contract.conversation.Snapshot) -> Option<Request> {
+    if screen.risen is .Models(_) | .Modes { .. } { return screen.take_pointed(talk) }
     if screen.composer.offer is .Some(offer) { return screen.take_offer(offer.chosen) }
     if !screen.can_send(talk) { return .None }
     if screen.composer.draft.is_empty() && screen.composer.attachments.is_empty() {
