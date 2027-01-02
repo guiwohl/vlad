@@ -1,0 +1,100 @@
+namespace core
+
+priv const ALONE: str = "--no-daemon"
+
+priv const ELSEWHERE: str = "--remote"
+
+@derive(Copy, Eq, Show) pub enum AloneFlag { Known, Unknown }
+
+pub struct HeldBack {
+    priv awaited: Vec<contract.TerminalId>
+    priv requests: Vec<core.terminals.Request>
+}
+
+pub fn HeldBack.nothing() -> HeldBack { HeldBack { awaited: [], requests: [] } }
+
+pub fn Subjects.hold_back(mut subjects: Subjects, move requests: Vec<Request>) -> Vec<Request> {
+    let codex = start_commands(subjects.settings).codex
+    let passed: Vec<Request> = []
+    for request in requests {
+        let .Terminal(asked) = request else {
+            passed.push(request.clone())
+            continue
+        }
+        if subjects.held_back.awaited.contains(asked.terminal) {
+            subjects.held_back.requests.push(asked.clone())
+            continue
+        }
+        let .Some(directory) = subjects.starting_codex(asked, codex) else {
+            passed.push(request.clone())
+            continue
+        }
+        subjects.held_back.awaited.push(asked.terminal)
+        subjects.held_back.requests.push(asked.clone())
+        passed.push(.Errand(.AskProgram { terminal: asked.terminal, words: codex.clone(), directory }))
+    }
+    passed
+}
+
+priv fn Subjects.starting_codex(subjects: Subjects, asked: core.terminals.Request, codex: Vec<str>) -> Option<str> {
+    if codex.is_empty() || codex.any({ word => word == ALONE || word.starts_with(ELSEWHERE) }) { return .None }
+    let launch = match asked.action {
+        .Open(launch) | .StartAgain(launch) => launch
+        _ => return .None
+    }
+    let runs_codex = launch.program is .Command(words) && begins_with(words, codex)
+    if !runs_codex && subjects.codex_to_bring_back(asked.terminal).is_none() { return .None }
+    .Some(launch.directory.clone())
+}
+
+priv fn Subjects.codex_to_bring_back(subjects: Subjects, terminal: contract.TerminalId) -> Option<core.terminals.Guest> {
+    if !subjects.terminals.has_a_line_to_type(terminal) { return .None }
+    let .Some(guest) = subjects.terminals.guest_of(terminal) else { return .None }
+    if agents.Program.named(guest.program) == .Codex { .Some(guest.clone()) } else { .None }
+}
+
+priv fn begins_with(words: Vec<str>, start: Vec<str>) -> bool {
+    words.len() >= start.len() && words[..start.len()].to_vec() == start
+}
+
+pub fn Subjects.let_through(mut subjects: Subjects, terminal: contract.TerminalId, flag: AloneFlag) -> Vec<Request> {
+    let commands = start_commands(subjects.settings)
+    let held = std.mem.take(mut subjects.held_back.requests)
+    subjects.held_back.awaited.retain { awaited => awaited != terminal }
+    if flag == .Known && subjects.codex_to_bring_back(terminal) is .Some(guest) {
+        let alone = core.organisation.StartCommands { codex: alone_words(commands.codex), ..commands.clone() }
+        if line_back_to(guest, alone) is .Some(line) { subjects.terminals.type_once_ready(terminal, line) }
+    }
+    let released: Vec<Request> = []
+    for asked in held {
+        if asked.terminal != terminal {
+            subjects.held_back.requests.push(asked.clone())
+            continue
+        }
+        released.push(.Terminal(if flag == .Known { started_alone(asked, commands.codex) } else { asked.clone() }))
+    }
+    released
+}
+
+priv fn alone_words(words: Vec<str>) -> Vec<str> {
+    let alone = words.clone()
+    alone.push(ALONE.clone())
+    alone
+}
+
+priv fn started_alone(asked: core.terminals.Request, codex: Vec<str>) -> core.terminals.Request {
+    let action: core.terminals.Action = match asked.action {
+        .Open(launch) => .Open(launched_alone(launch, codex))
+        .StartAgain(launch) => .StartAgain(launched_alone(launch, codex))
+        _ => return asked.clone()
+    }
+    core.terminals.Request { terminal: asked.terminal, action }
+}
+
+priv fn launched_alone(launch: core.terminals.Launch, codex: Vec<str>) -> core.terminals.Launch {
+    let .Command(words) = launch.program else { return launch.clone() }
+    if !begins_with(words, codex) { return launch.clone() }
+    let alone = alone_words(codex)
+    for word in words[codex.len()..] { alone.push(word.clone()) }
+    core.terminals.Launch { program: .Command(alone), ..launch.clone() }
+}

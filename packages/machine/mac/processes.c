@@ -37,6 +37,11 @@ int32_t vlad_machine_foreground_leader(int32_t process) {
     return facts_of(process, &facts) == 0 ? (int32_t)facts.e_tpgid : -1;
 }
 
+int32_t vlad_machine_parent(int32_t process) {
+    struct proc_bsdinfo facts;
+    return facts_of(process, &facts) == 0 ? (int32_t)facts.pbi_ppid : -1;
+}
+
 int32_t vlad_machine_began_at(int32_t process, int64_t *moment_ns) {
     struct proc_bsdinfo facts;
     if (facts_of(process, &facts) != 0) return -1;

@@ -34,6 +34,23 @@ printf '\r\nInterrupted'
 while IFS= read -r -s -d '' -n1 key; do :; done
 "#
 
+priv const PRETEND_COMPOSER: str = r#"
+stty raw -echo
+printf '\033[?2004h\033[6n'
+IFS= read -r -s -d R _
+touch "$1/ready"
+typed= fresh=
+while IFS= read -r -s -d '' -n1 key; do
+    case $key in
+        $'\033') read -r -s -d '' -n5 mark; fresh= ;;
+        $'\r'|$'\n')
+            if [ -n "$fresh" ]; then typed="$typed+newline"; else printf '<%s>' "$typed" >> "$1/taken"; typed=; fi
+            fresh= ;;
+        *) typed="$typed$key" fresh=yes ;;
+    esac
+done
+"#
+
 priv const TOLD_WITHIN_NS: u64 = 20_000_000_000
 
 priv const LONG_ENOUGH_TO_BE_WRONG_NS: u64 = 3_000_000_000
@@ -105,5 +122,59 @@ test "a tab waits from the moment its agent asks until the person answers, not u
         assert vlad(trial, ["tab", "send", "2", "\u{1b}", "--no-enter"], [])?.code == 0
         assert becomes(trial, "finished")? && stays(trial, "finished")?
         assert std.sys.Fs.read_text("${trial.folder}/said")? == ""
+    }
+}
+
+priv fn reads_as(path: str, wanted: str) -> bool needs { RemoteHost } fails { std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now() + TOLD_WITHIN_NS
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.read_text(path)? == wanted { return true }
+        std.sys.Clock.sleep(std.time.nanos(20_000_000))
+    }
+    false
+}
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "one call types a line that is submitted, also by a program that takes a quick Enter for part of what was typed" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = installed_as_vlad(folder.path())?
+        defer stop(trial)
+        std.sys.write_text("${trial.folder}/composer", PRETEND_COMPOSER)?
+        assert vlad(trial, ["space", "add", "web"], [])?.code == 0
+        assert vlad(trial, ["tab", "open", "web"], [])?.code == 0
+        assert vlad(trial, ["tab", "send", "2", "exec /bin/bash ${trial.folder}/composer ${trial.folder}"], [])?.code == 0
+        assert reads_as("${trial.folder}/ready", "")?
+        assert vlad(trial, ["tab", "send", "2", "run it"], [])?.code == 0
+        assert reads_as("${trial.folder}/taken", "<run it>")?
+        assert vlad(trial, ["tab", "send", "2", "y"], [])?.code == 0
+        assert reads_as("${trial.folder}/taken", "<run it><y >")?
+    }
+}
+
+priv const PRETEND_SERVER_HOOK: str = r#"
+"$1/bin/vlad" agent report waiting codex < /dev/null
+touch "$1/told"
+"#
+
+@tag("processes")
+@timeout(ms: 600_000)
+test "a hook run by the server all Codex tabs share changes no tab, while a tab's own server is heard" {
+    provide { RemoteHost } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "vlad_cli")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let trial = installed_as_vlad(folder.path())?
+        defer stop(trial)
+        std.sys.write_text("${trial.folder}/hook", PRETEND_SERVER_HOOK)?
+        assert vlad(trial, ["space", "add", "web"], [])?.code == 0
+        assert vlad(trial, ["tab", "open", "web"], [])?.code == 0
+        let shared = "/bin/bash -c 'exec -a codex /bin/bash ${trial.folder}/hook ${trial.folder} app-server --listen unix://'"
+        assert vlad(trial, ["tab", "send", "2", shared], [])?.code == 0
+        assert reads_as("${trial.folder}/told", "")? && !vlad(trial, ["tab", "list"], [])?.said.contains("waiting")
+        let own = "/bin/bash -c 'exec -a codex /bin/bash ${trial.folder}/hook ${trial.folder} app-server --listen unix:///run/own.sock'"
+        assert vlad(trial, ["tab", "send", "2", own], [])?.code == 0
+        assert becomes(trial, "waiting")?
     }
 }
