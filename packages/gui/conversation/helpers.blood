@@ -1,0 +1,116 @@
+namespace gui.conversation
+
+pub enum HelperMessage {
+    FoldTurned
+    StopWanted(contract.conversation.SubagentId)
+    StopLeft
+    StopDecided(contract.conversation.SubagentId)
+}
+
+priv struct SeenOff { helper: contract.conversation.SubagentId, until: std.time.Instant }
+
+pub struct Helpers { fold: Opening, seen_off: Vec<SeenOff>, stopping: Option<contract.conversation.SubagentId> }
+
+priv const SEEN_OFF_FOR: u64 = 4_000_000_000
+
+fn Helpers.unwatched() -> Helpers { Helpers { fold: .Closed, seen_off: [], stopping: .None } }
+
+fn Helpers.hear(mut helpers: Helpers, event: contract.conversation.Event, now: std.time.Instant) {
+    match event {
+        .SubagentBegan(helper) => helpers.seen_off.retain { leaving => leaving.helper != helper.subagent }
+        .SubagentEnded { subagent, .. } => helpers.see_off(subagent, now)
+        _ => {}
+    }
+}
+
+priv fn Helpers.see_off(mut helpers: Helpers, helper: contract.conversation.SubagentId, now: std.time.Instant) {
+    if helpers.stopping == .Some(helper.clone()) { helpers.stopping = .None }
+    if helpers.is_seen_off(helper) { return }
+    helpers.seen_off.push(SeenOff { helper: helper.clone(), until: std.time.Instant { ns: now.ns + SEEN_OFF_FOR } })
+}
+
+priv fn Helpers.is_seen_off(helpers: Helpers, helper: contract.conversation.SubagentId) -> bool { helpers.seen_off.any { leaving => leaving.helper == helper } }
+
+fn Helpers.pass(mut helpers: Helpers, now: std.time.Instant) { helpers.seen_off.retain { leaving => leaving.until.ns > now.ns } }
+
+fn Helpers.changes_at(helpers: Helpers) -> Option<std.time.Instant> {
+    if helpers.seen_off.is_empty() { .None } else { .Some(helpers.seen_off[0].until) }
+}
+
+fn Helpers.update(mut helpers: Helpers, message: HelperMessage) -> Option<Request> {
+    match message {
+        .FoldTurned => {
+            helpers.fold = if helpers.fold == .Open { .Closed } else { .Open }
+            helpers.stopping = .None
+        }
+        .StopWanted(helper) => helpers.stopping = .Some(helper.clone())
+        .StopLeft => helpers.stopping = .None
+        .StopDecided(helper) => {
+            helpers.stopping = .None
+            return .Some(.Tell(.StopSubagent(helper.clone())))
+        }
+    }
+    .None
+}
+
+fn Helpers.in_sight(helpers: Helpers, talk: contract.conversation.Snapshot) -> Vec<u64> {
+    [at for at in 0..talk.subagents.len() if talk.subagents[at].state == .Working || helpers.is_seen_off(talk.subagents[at].subagent)]
+}
+
+pub fn helpers_at_work(talk: contract.conversation.Snapshot) -> u64 { talk.subagents.count { helper => helper.state == .Working } }
+
+pub fn name_of_helper(helper: contract.conversation.Subagent) -> str { if helper.description.is_empty() { "A helper" } else { capitalised(helper.description) } }
+
+pub fn last_moved(talk: contract.conversation.Snapshot) -> Option<u64> {
+    let latest: Option<u64> = .None
+    for at in 0..talk.subagents.len() {
+        if talk.subagents[at].state != .Working { continue }
+        if latest is .Some(before) && moved_at(talk.subagents[before]) > moved_at(talk.subagents[at]) { continue }
+        latest = .Some(at)
+    }
+    latest
+}
+
+priv fn moved_at(helper: contract.conversation.Subagent) -> u64 {
+    let entries = helper.newest.entries
+    if entries.is_empty() { helper.since.unix_milliseconds } else { std.num.max<u64>(entries[entries.len() - 1].at.unix_milliseconds, helper.since.unix_milliseconds) }
+}
+
+pub fn doing_of_helper(talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent, folder: str) -> str {
+    if helper.state is .Ended(outcome) { return end_of_helper(outcome) }
+    if waits_for_an_answer(talk, helper) { return "Waits for your answer" }
+    let entries = helper.newest.entries
+    let going = [tool.clone() for entry in entries if entry.content is .Call { tool, state } && standing_of(state) == .Going]
+    if going.is_empty() { return if !entries.is_empty() && entries[entries.len() - 1].content is .Said { writing: .Growing, .. } { "Writing" } else { "Thinking" } }
+    let latest = going[going.len() - 1].clone()
+    let alike = going.count { tool => clause_of(tool) == clause_of(latest) }
+    if alike > 1 { return doing_several(clause_of(latest), alike) }
+    if latest is .Command { explanation, .. } && !explanation.is_empty() { return capitalised(explanation) }
+    let phrase = phrase_of(latest, .Going, folder)
+    "${phrase.verb} ${phrase.object}"
+}
+
+pub fn waits_for_an_answer(talk: contract.conversation.Snapshot, helper: contract.conversation.Subagent) -> bool {
+    talk.askings.any { asking => asking.thread == .Subagent(helper.subagent.clone()) }
+}
+
+priv fn doing_several(clause: Clause, count: u64) -> str {
+    match clause {
+        .Ran => "Running $count commands"
+        .Read => "Reading $count files"
+        .Changed => "Changing $count files"
+        .Searched => "Searching in $count ways"
+        .Fetched => "Opening $count pages"
+        .Helped => "Waiting for $count helpers"
+        _ => "Using $count tools"
+    }
+}
+
+priv fn end_of_helper(outcome: contract.conversation.Outcome) -> str {
+    match standing_after(outcome) {
+        .Done | .Going => "Done"
+        .Failed => "Failed"
+        .Refused => "Not allowed"
+        .Stopped => "Stopped"
+    }
+}
