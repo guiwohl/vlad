@@ -13,7 +13,13 @@ def scenes_in(project):
             [("text", ["Tools are done."], 0)],
         ],
         "bash": [[("text", ["I make a file. "], 0), ("tool", "Bash", {"command": "touch made.txt", "description": "Make a file"})]],
+        "wait": [[("tool", "Bash", {"command": "touch waited.txt; sleep 2", "description": "Wait a little"})]],
         "bash2": [[("tool", "Bash", {"command": "touch again.txt", "description": "Make another file"})]],
+        "write": [[("tool", "Write", {"file_path": project + "/new.txt", "content": "fresh\n"})]],
+        "two": [[("tool", "Bash", {"command": "touch a.txt", "description": "First"}),
+                 ("tool", "Bash", {"command": "touch b.txt", "description": "Second"})]],
+        "mcp": [[("tool", "mcp__garden__water", {"bed": "roses"})]],
+        "skill": [[("tool", "Skill", {"skill": "simplify"})]],
         "edit": [[("tool", "Read", {"file_path": notes})], [("tool", "Edit", {"file_path": notes, "old_string": "two", "new_string": "zwei"})]],
         "ask": [[("tool", "AskUserQuestion", {"questions": [
             {"question": "Which colour?", "header": "Colour", "multiSelect": False, "options": [

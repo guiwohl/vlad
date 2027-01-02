@@ -50,6 +50,8 @@ class VladSide:
                     self.repeated += 1
                     continue
                 self.seen[epoch] = event["sequence"]
+                if event["kind"] == "request-answered":
+                    self.answers.setdefault((epoch, event["request"]), {"decision": None})
                 self.events.append({**event, "epoch": epoch, "terminal": terminal, "received": time.time()})
             self.changed.notify_all()
 

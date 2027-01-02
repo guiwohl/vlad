@@ -1,8 +1,10 @@
 const LONGEST_WAIT = 600_000
 const PAUSE_WITHOUT_VLAD = 200
 
-export function answerRequests(on, feed, remarks) {
+export function answerRequests(on, feed, remarks, settling) {
   const asking = []
+  const open = new Map()
+  settling.settle = settle
   let asked = 0
 
   on('tool.check', async ($, e, next) => {
@@ -23,13 +25,29 @@ export function answerRequests(on, feed, remarks) {
       request, call, tool: e.tool_name, input: e.tool_input, suggestions: e.permission_suggestions,
       mode: e.permission_mode, agent: e.agent_id,
     })
-    next.signal.addEventListener('abort', () => feed.report('request-gone', { request, call }))
+    const settledElsewhere = new Promise((resolve) => {
+      open.set(request, { call, settle: () => resolve({ by: 'terminal', answer: {} }) })
+    })
+    next.signal.addEventListener('abort', () => open.get(request)?.settle())
     const ownHooks = next(e).then((answer) => (answer?.decision ? { by: 'own-hook', answer } : waitForever()))
-    const { by, answer, remark } = await Promise.race([ownHooks, answerOfVlad(request, next.signal)])
+    const { by, answer, remark } = await Promise.race([
+      ownHooks, settledElsewhere, answerOfVlad(request, next.signal),
+    ])
+    open.delete(request)
     if (remark && call) remarks.set(call, remark)
     feed.report('request-answered', { request, call, by })
     return answer
   })
+
+  on('tool.run', ($, e, next) => {
+    settle(e.tool_use_id)
+    feed.report('tool-running', { call: e.tool_use_id, tool: e.tool, agent: e.agentId })
+    return next(e)
+  })
+
+  function settle(call) {
+    for (const request of open.values()) if (request.call === call) request.settle()
+  }
 
   function callAskedFor(tool, input) {
     const exact = asking.findIndex((ask) => ask.tool === tool && ask.input === input)

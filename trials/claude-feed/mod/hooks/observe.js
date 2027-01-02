@@ -2,7 +2,7 @@ const TOLD_ELSEWHERE = new Set([
   'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PostToolBatch', 'PermissionRequest', 'MessageDisplay',
 ])
 
-export function observe(on, feed, session, remarks) {
+export function observe(on, feed, session, remarks, settling) {
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) session.turn = e.turnId
     feed.report('turn-start', { turn: e.turnId, agent: e.agentId, text: e.text })
@@ -45,6 +45,7 @@ export function observe(on, feed, session, remarks) {
     const { tool, tool_use_id: call, agentId: agent, ...input } = e
     feed.report('tool-start', { call, tool, agent, input })
     const answer = await next(e)
+    settling.settle(call)
     feed.report('tool-end', {
       call, tool, agent, result: answer.result, text: answer.text, failed: answer.isError === true, denied: answer.deny,
     })

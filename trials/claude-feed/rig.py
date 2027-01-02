@@ -19,7 +19,7 @@ class Rig:
         self.project = os.path.join(self.folder, "garden")
         self.home = os.path.join(self.folder, "home")
         self.config = os.path.join(self.home, ".claude")
-        self.flags = list(flags)
+        self.flags = [flag.replace("HERE", HERE) for flag in flags]
         self.with_mod = mod
         self.hooks = list(hooks)
         os.makedirs(self.config)
@@ -69,6 +69,9 @@ class Rig:
     def read(self, name):
         with open(os.path.join(self.project, name)) as file:
             return file.read()
+
+    def has(self, name):
+        return os.path.exists(os.path.join(self.project, name))
 
     def keep(self, name, value):
         with open(os.path.join(self.config, name), "w") as file:

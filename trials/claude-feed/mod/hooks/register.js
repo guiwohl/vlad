@@ -6,6 +6,7 @@ import { followOrders } from './orders.js'
 export function register(on) {
   const feed = createFeed()
   const remarks = new Map()
+  const settling = { settle: () => {} }
   const session = { turn: undefined, switching: false }
 
   on('session.start', async ($, e, next) => {
@@ -60,6 +61,6 @@ export function register(on) {
     return session.switching && !answer?.permissionDecision ? { ...answer, permissionDecision: 'allow' } : answer
   })
 
-  observe(on, feed, session, remarks)
-  answerRequests(on, feed, remarks)
+  observe(on, feed, session, remarks, settling)
+  answerRequests(on, feed, remarks, settling)
 }
